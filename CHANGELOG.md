@@ -17,6 +17,8 @@ GitHub are its section here.
 
 - A session started on a connected PC can no longer begin in a folder outside its shares (`..`, `.git` or a link pointing out); the PC checks the folder itself.
 
+- On macOS and Linux the terminal of `azazel serve` and of a connected PC starts your own shell (`$SHELL`) instead of the first `bash` on `PATH`.
+
 ## [0.42.0] - 2026-12-05
 
 ### Added

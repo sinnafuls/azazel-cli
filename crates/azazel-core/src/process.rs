@@ -98,9 +98,17 @@ impl Shell {
 
     /// The line that replaces the shell that runs it with an interactive one. The path is quoted
     /// as a literal: single quotes on POSIX, a PowerShell single-quoted string otherwise.
+    ///
+    /// On Unix a terminal is the user's own shell (`$SHELL`) when that is an absolute path to an
+    /// executable file; otherwise, and on Windows, the shell azazel resolved.
     pub fn interactive_command(&self) -> String {
-        let program = self.program.display().to_string();
-        if self.is_posix() {
+        let user = if cfg!(windows) {
+            None
+        } else {
+            user_shell(std::env::var("SHELL").ok().as_deref())
+        };
+        let program = user.as_ref().unwrap_or(&self.program).display().to_string();
+        if user.is_some() || self.is_posix() {
             format!("exec '{}' -i", program.replace('\'', r"'\''"))
         } else {
             format!("& '{}' -NoLogo", program.replace('\'', "''"))
@@ -120,6 +128,22 @@ impl Shell {
             ]
         }
     }
+}
+
+/// `$SHELL` when it is an absolute path to an executable file.
+fn user_shell(value: Option<&str>) -> Option<PathBuf> {
+    let path = PathBuf::from(value?.trim());
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(&path).ok()?.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    Some(path)
 }
 
 fn windows_bash() -> Option<PathBuf> {
@@ -966,6 +990,26 @@ mod tests {
         assert_eq!(posix, r"exec '/opt/it'\''s $HOME/`x`/bash' -i");
         let ps = shell(r"C:\it's $x\pwsh.exe", ShellKind::Pwsh).interactive_command();
         assert_eq!(ps, r"& 'C:\it''s $x\pwsh.exe' -NoLogo");
+    }
+
+    #[test]
+    fn the_terminal_shell_is_the_users_when_it_is_an_absolute_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("zsh");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let plain = dir.path().join("plain");
+            std::fs::write(&plain, "x").unwrap();
+            assert_eq!(user_shell(plain.to_str()), None);
+        }
+        assert_eq!(user_shell(exe.to_str()), Some(exe));
+        assert_eq!(user_shell(Some("zsh")), None);
+        assert_eq!(user_shell(Some("")), None);
+        assert_eq!(user_shell(None), None);
+        assert_eq!(user_shell(dir.path().join("none").to_str()), None);
     }
 
     #[test]
