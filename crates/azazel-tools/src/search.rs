@@ -16,7 +16,7 @@ use ignore::WalkBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::util::{Shown, parse_input, search_base};
+use crate::util::{Hidden, Shown, parse_input, search_base};
 
 const MAX_GLOB_RESULTS: usize = 1000;
 const DEFAULT_GREP_LIMIT: usize = 200;
@@ -39,11 +39,18 @@ fn compile_glob(pattern: &str) -> Result<GlobMatcher, String> {
 }
 
 /// Files under `base` that are not ignored, as `(path, path relative to base)`.
-fn walk(base: &Path) -> impl Iterator<Item = (PathBuf, PathBuf)> + '_ {
+fn walk<'a>(base: &'a Path, hidden: Option<&Path>) -> impl Iterator<Item = (PathBuf, PathBuf)> + 'a {
+    let hidden = hidden.map(Path::to_path_buf);
     WalkBuilder::new(base)
         .hidden(false)
         .require_git(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
+        .filter_entry(move |entry| {
+            entry.file_name() != ".git"
+                && !hidden.as_ref().is_some_and(|h| {
+                    entry.file_type().is_some_and(|t| t.is_dir())
+                        && azazel_core::paths::canonical(entry.path()) == *h
+                })
+        })
         .build()
         .flatten()
         .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
@@ -62,8 +69,8 @@ struct GlobInput {
     path: Option<String>,
 }
 
-fn glob_files(base: &Path, matcher: &GlobMatcher) -> Vec<PathBuf> {
-    let mut found: Vec<(SystemTime, PathBuf)> = walk(base)
+fn glob_files(base: &Path, matcher: &GlobMatcher, hidden: Option<&Path>) -> Vec<PathBuf> {
+    let mut found: Vec<(SystemTime, PathBuf)> = walk(base, hidden)
         .filter(|(_, relative)| matcher.is_match(relative))
         .map(|(path, _)| {
             let modified = path
@@ -136,8 +143,9 @@ impl Tool for GlobTool {
         if !base.is_dir() {
             return ToolOutput::error(format!("{} is not a directory", base.display()));
         }
+        let hidden = ctx.services.get::<Hidden>().map(|h| h.0.clone());
         let listing = tokio::task::spawn_blocking(move || {
-            let files = glob_files(&base, &matcher);
+            let files = glob_files(&base, &matcher, hidden.as_deref());
             let total = files.len();
             let mut out: Vec<String> = files
                 .iter()
@@ -251,6 +259,7 @@ fn grep_files(
     base: &Path,
     shown_as: &Shown,
     withheld: &dyn Fn(&Path) -> bool,
+    hidden: Option<&Path>,
 ) -> Result<String, String> {
     let mut builder = RegexMatcherBuilder::new();
     builder.case_insensitive(input.ignore_case).multi_line(true);
@@ -285,7 +294,7 @@ fn grep_files(
         let name = base.file_name().map(PathBuf::from).unwrap_or_default();
         Box::new(std::iter::once((base.to_path_buf(), name)))
     } else {
-        Box::new(walk(base).filter(|(_, relative)| {
+        Box::new(walk(base, hidden).filter(|(_, relative)| {
             let wanted = filter.as_ref().is_none_or(|f| f.is_match(relative));
             let hidden = wanted && withheld(&root.join(relative));
             skipped += usize::from(hidden);
@@ -415,7 +424,12 @@ impl Tool for GrepTool {
         // search of a directory names none, so it passes them by.
         let permissions = ctx.services.get::<PermissionState>();
         let withheld = move |path: &Path| permissions.as_ref().is_some_and(|state| state.withholds(path));
-        match tokio::task::spawn_blocking(move || grep_files(&input, &base, &shown, &withheld)).await {
+        let hidden = ctx.services.get::<Hidden>().map(|h| h.0.clone());
+        match tokio::task::spawn_blocking(move || {
+            grep_files(&input, &base, &shown, &withheld, hidden.as_deref())
+        })
+        .await
+        {
             Ok(Ok(text)) => ToolOutput::text(text),
             Ok(Err(error)) => ToolOutput::error(error),
             Err(e) => ToolOutput::error(format!("grep failed: {e}")),
@@ -452,7 +466,7 @@ mod tests {
     }
 
     fn glob(dir: &Path, pattern: &str) -> Vec<String> {
-        let mut names: Vec<String> = glob_files(dir, &compile_glob(pattern).unwrap())
+        let mut names: Vec<String> = glob_files(dir, &compile_glob(pattern).unwrap(), None)
             .iter()
             .map(|p| display_path(dir, p))
             .collect();
@@ -462,7 +476,7 @@ mod tests {
 
     fn grep(dir: &Path, input: Value) -> String {
         let input: GrepInput = serde_json::from_value(input).unwrap();
-        grep_files(&input, dir, &Shown::relative_to(dir), &|_| false).unwrap()
+        grep_files(&input, dir, &Shown::relative_to(dir), &|_| false, None).unwrap()
     }
 
     #[test]
@@ -507,7 +521,7 @@ mod tests {
         };
         let search = |input: Value, base: &Path| {
             let input: GrepInput = serde_json::from_value(input).unwrap();
-            grep_files(&input, base, &Shown::relative_to(dir.path()), &secret).unwrap()
+            grep_files(&input, base, &Shown::relative_to(dir.path()), &secret, None).unwrap()
         };
         assert_eq!(
             search(json!({"pattern": "answer", "mode": "files"}), dir.path()),
@@ -560,7 +574,7 @@ mod tests {
         let single: GrepInput = serde_json::from_value(json!({"pattern": "add"})).unwrap();
         let file = dir.path().join("src/util/math.rs");
         assert_eq!(
-            grep_files(&single, &file, &Shown::relative_to(dir.path()), &|_| false).unwrap(),
+            grep_files(&single, &file, &Shown::relative_to(dir.path()), &|_| false, None).unwrap(),
             "src/util/math.rs:1:pub fn add(a: i32, b: i32) -> i32 {"
         );
         let spanning = grep(
@@ -574,15 +588,27 @@ mod tests {
 
         let across: GrepInput = serde_json::from_value(json!({"pattern": "a\\nb"})).unwrap();
         assert!(
-            grep_files(&across, dir.path(), &Shown::relative_to(dir.path()), &|_| false)
-                .unwrap_err()
-                .contains("multiline")
+            grep_files(
+                &across,
+                dir.path(),
+                &Shown::relative_to(dir.path()),
+                &|_| false,
+                None
+            )
+            .unwrap_err()
+            .contains("multiline")
         );
         let broken: GrepInput = serde_json::from_value(json!({"pattern": "("})).unwrap();
         assert!(
-            grep_files(&broken, dir.path(), &Shown::relative_to(dir.path()), &|_| false)
-                .unwrap_err()
-                .starts_with("invalid pattern")
+            grep_files(
+                &broken,
+                dir.path(),
+                &Shown::relative_to(dir.path()),
+                &|_| false,
+                None
+            )
+            .unwrap_err()
+            .starts_with("invalid pattern")
         );
     }
 }

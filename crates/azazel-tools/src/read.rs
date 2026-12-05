@@ -177,7 +177,13 @@ impl Tool for ReadTool {
             Err(e) => return ToolOutput::error(format!("{}: {e}", path.display())),
         };
         if meta.is_dir() {
-            return list_dir(&path);
+            return list_dir(
+                &path,
+                ctx.services
+                    .get::<crate::util::Hidden>()
+                    .map(|h| h.0.clone())
+                    .as_deref(),
+            );
         }
         if meta.len() > MAX_FILE_BYTES {
             return ToolOutput::error(format!(
@@ -301,13 +307,14 @@ pub(crate) fn render_text(
     (ToolOutput::text(out), Some((first, last)))
 }
 
-fn list_dir(path: &Path) -> ToolOutput {
+fn list_dir(path: &Path, hidden: Option<&Path>) -> ToolOutput {
     let read_dir = match std::fs::read_dir(path) {
         Ok(read_dir) => read_dir,
         Err(e) => return ToolOutput::error(format!("{}: {e}", path.display())),
     };
     let mut entries: Vec<(String, bool, u64)> = read_dir
         .flatten()
+        .filter(|entry| !hidden.is_some_and(|h| azazel_core::paths::canonical(&entry.path()) == h))
         .map(|entry| {
             let meta = entry.metadata().ok();
             let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());

@@ -10,6 +10,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use similar::TextDiff;
 
+/// A service that names one folder (canonical) the search and listing tools leave out of what
+/// they walk: the connector sets it to the PC's azazel home, which can lie inside a shared folder.
+pub struct Hidden(pub PathBuf);
+
 /// Typed tool arguments, or the error result to hand back to the model.
 pub fn parse_input<T: DeserializeOwned>(input: Value) -> Result<T, ToolOutput> {
     serde_json::from_value(input).map_err(|e| ToolOutput::error(format!("invalid arguments: {e}")))

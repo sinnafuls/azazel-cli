@@ -197,6 +197,7 @@ impl State {
         }
         let services = Arc::new(Services::new());
         services.insert(self.permissions.clone());
+        services.insert(Arc::new(azazel_tools::util::Hidden(canonical(&self.home.home))));
         let registry = Arc::new(Registry::new(ExtCtx {
             services,
             cwd: cwd.to_path_buf(),
@@ -403,6 +404,9 @@ impl State {
             if azazel_core::permissions::pc_protected(&name) {
                 continue;
             }
+            if canonical(&entry.path()) == canonical(&self.home.home) {
+                continue;
+            }
             // A link out of the shared folders is not shown.
             let Some(real) = self.inside(&entry.path()) else {
                 continue;
@@ -434,7 +438,9 @@ impl State {
         let root = self
             .inside_open(Path::new(root))
             .ok_or_else(|| format!("{root} is outside the folders this PC shares"))?;
-        let secret = |p: &Path| self.permissions.is_secret(p);
+        // The PC's own home holds its token; it is no file of the share even when the share contains it.
+        let home = canonical(&self.home.home);
+        let secret = |p: &Path| self.permissions.is_secret(p) || canonical(p).starts_with(&home);
         if file {
             crate::rpc::files::project_read(&root, path, &secret)
         } else {
@@ -487,7 +493,7 @@ impl State {
             ));
         }
         let cwd = self
-            .inside(Path::new(cwd))
+            .inside_open(Path::new(cwd))
             .filter(|c| c.is_dir())
             .ok_or_else(|| format!("{cwd} is not a folder this PC shares"))?;
         let mut ptys = self.ptys.lock().unwrap_or_else(PoisonError::into_inner);
@@ -567,6 +573,9 @@ impl State {
             eprintln!("azazel: refused {tool}: {cwd} is outside the shared folders");
             return WireOutput::error(format!("{cwd} is outside the folders this PC shares"));
         };
+        if cwd.starts_with(canonical(&self.home.home)) {
+            return WireOutput::error(format!("{} is outside the folders this PC shares", cwd.display()));
+        }
         if let Err(why) = self.confine(tool, &input, &cwd) {
             eprintln!("azazel: refused {tool}: {why}");
             return WireOutput::error(why);
@@ -664,6 +673,10 @@ impl State {
             let forms = [full.clone(), canonical(&full)];
             if forms.iter().any(|f| self.permissions.is_secret(f)) {
                 return Err(format!("{p} holds secrets; it is not shared with the server"));
+            }
+            // Nothing of the home is read or written, at any allow level.
+            if inside.starts_with(canonical(&self.home.home)) {
+                return Err(format!("{p} is outside the folders this PC shares"));
             }
             let writes = matches!(tool, "write" | "edit" | "patch" | "ast_grep");
             // Also the real place: a cwd inside .git, or a link to it, is not named `.git` in `p`.
@@ -978,6 +991,95 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(text.contains("public") && !text.contains("hunter2"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_share_that_contains_the_home_never_shows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        let home = shared.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("connect.json"), "TOKEN-xyz").unwrap();
+        std::fs::write(home.join("config.toml"), "TOKEN-xyz").unwrap();
+        std::fs::write(shared.join("a.txt"), "plain").unwrap();
+        let paths = Paths::discover(dir.path(), Some(&home.display().to_string()));
+        let state = Arc::new(State::new(
+            &paths,
+            &Config::default(),
+            folders_of(&[shared.display().to_string()]),
+            Allow::Full,
+        ));
+        let cwd = canonical(&shared);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut seen, mut all) = (String::new(), String::new());
+        for (tool, input, at) in [
+            (
+                "read",
+                serde_json::json!({ "path": "home/connect.json" }),
+                cwd.clone(),
+            ),
+            (
+                "read",
+                serde_json::json!({ "path": "../home/config.toml" }),
+                cwd.join("home"),
+            ),
+            ("read", serde_json::json!({ "path": "." }), cwd.clone()),
+            ("grep", serde_json::json!({ "pattern": "TOKEN" }), cwd.clone()),
+            ("glob", serde_json::json!({ "pattern": "**/*" }), cwd.clone()),
+        ] {
+            let out = state
+                .run(
+                    "c",
+                    "s",
+                    "lead",
+                    tool,
+                    input,
+                    &at.display().to_string(),
+                    CancellationToken::new(),
+                    &tx,
+                )
+                .await;
+            for b in &out.content {
+                if let WireBlock::Text { text } = b {
+                    all.push_str(text);
+                    if !out.is_error {
+                        seen.push_str(text);
+                    }
+                }
+            }
+        }
+        assert!(seen.contains("a.txt"), "{seen}");
+        assert!(!all.contains("TOKEN"), "{all}");
+        assert!(
+            !seen.contains("connect.json") && !seen.contains("config.toml"),
+            "{seen}"
+        );
+        assert!(
+            state
+                .fs("list", &cwd.display().to_string(), "home")
+                .get("error")
+                .is_some()
+        );
+        let listing = state.fs("list", &cwd.display().to_string(), "").to_string();
+        assert!(
+            !listing.contains("connect.json") && !listing.contains("\"home\""),
+            "{listing}"
+        );
+        assert!(
+            state
+                .fs("dirs", "", &cwd.join("home").display().to_string())
+                .get("error")
+                .is_some()
+        );
+        let dirs = state.fs("dirs", "", &cwd.display().to_string()).to_string();
+        assert!(!dirs.contains("home"), "{dirs}");
+        assert!(open_error_of(&state, &cwd.join("home")).await);
+    }
+
+    async fn open_error_of(state: &Arc<State>, cwd: &Path) -> bool {
+        state
+            .open_pty("p1", &cwd.display().to_string(), (24, 80))
+            .is_err()
     }
 
     #[tokio::test]
