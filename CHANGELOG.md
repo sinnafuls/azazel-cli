@@ -11,6 +11,8 @@ GitHub are its section here.
 
 ### Fixed
 
+- On Windows, files and folders whose full path is longer than 260 characters in a shared folder are no longer refused as outside it.
+
 - Sharing a folder that contains azazel's own home on a PC no longer lets the server read it: reading, searching, listing and opening a terminal in the home are refused at every access level, and the home is left out of listings.
 
 ## [0.42.0] - 2026-12-05

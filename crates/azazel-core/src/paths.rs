@@ -159,7 +159,7 @@ impl Paths {
 /// its missing tail on the canonical form of its nearest existing ancestor, so it names the same
 /// file before and after it exists even under a symlinked directory (macOS `/var` is one).
 pub fn canonical(path: &Path) -> PathBuf {
-    if let Ok(found) = dunce::canonicalize(path) {
+    if let Ok(found) = resolve(path) {
         return found;
     }
     let full = absolute(path);
@@ -172,11 +172,30 @@ pub fn canonical(path: &Path) -> PathBuf {
         };
         missing.push(name.to_os_string());
         existing = parent;
-        if let Ok(found) = dunce::canonicalize(existing) {
+        if let Ok(found) = resolve(existing) {
             return missing.iter().rev().fold(found, |path, part| path.join(part));
         }
     }
     full
+}
+
+/// `dunce::canonicalize`, which keeps `\\?\` on a path over 260 characters; that form never
+/// compares equal to the plain one a share is kept in. Rust's file functions add the prefix again
+/// when a path needs it.
+pub fn resolve(path: &Path) -> std::io::Result<PathBuf> {
+    let found = dunce::canonicalize(path)?;
+    if cfg!(windows) {
+        let text = found.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return Ok(PathBuf::from(format!(r"\\{rest}")));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return Ok(PathBuf::from(rest));
+        }
+    }
+    Ok(found)
 }
 
 fn absolute(path: &Path) -> PathBuf {
@@ -258,5 +277,27 @@ mod tests {
         assert_eq!(inside.main_project_root(), main);
         let outside = Paths::discover(&main, home.to_str());
         assert_eq!(outside.main_project_root(), main);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod long_path_tests {
+    use super::*;
+
+    #[test]
+    fn a_path_over_260_characters_is_not_verbatim_and_stays_inside_its_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonical(tmp.path());
+        let mut deep = base.clone();
+        for _ in 0..8 {
+            deep.push("d".repeat(40));
+        }
+        let verbatim = format!(r"\\?\{}", deep.display());
+        std::fs::create_dir_all(&verbatim).unwrap();
+        assert!(deep.to_string_lossy().len() > 300);
+        let found = canonical(&deep);
+        assert!(!found.to_string_lossy().starts_with(r"\\?\"), "{found:?}");
+        assert!(found.starts_with(&base));
+        assert!(resolve(&deep).unwrap().starts_with(&base));
     }
 }

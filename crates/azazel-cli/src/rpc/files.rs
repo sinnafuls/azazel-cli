@@ -31,7 +31,7 @@ pub(crate) type IsSecret<'a> = &'a (dyn Fn(&Path) -> bool + Sync);
 fn resolve(root: &Path, relative: &str, is_secret: IsSecret<'_>) -> Result<PathBuf, String> {
     let outside = || format!("`{relative}` is not inside the session's folder");
     let written = written_path(root, relative)?;
-    let real = dunce::canonicalize(&written).map_err(|_| format!("`{relative}` does not exist"))?;
+    let real = azazel_core::paths::resolve(&written).map_err(|_| format!("`{relative}` does not exist"))?;
     let Ok(inside) = real.strip_prefix(canonical(root)) else {
         return Err(outside());
     };
@@ -592,7 +592,7 @@ pub(crate) async fn session_diff(
         };
         let written = top.join(name);
         // A link in the folder may lead out of it; the diff of one would be the file it points to.
-        let leaves = dunce::canonicalize(&written).is_ok_and(|real| {
+        let leaves = azazel_core::paths::resolve(&written).is_ok_and(|real| {
             !real.starts_with(&root_real)
                 || is_secret(&real)
                 || real

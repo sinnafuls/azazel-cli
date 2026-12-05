@@ -46,7 +46,8 @@ fn shown(top: &Path, root_real: &Path, inside: &str, is_secret: IsSecret<'_>) ->
         return false;
     }
     // A link in the folder may lead out of it, or to a secret.
-    dunce::canonicalize(&written).map_or(true, |real| real.starts_with(root_real) && !is_secret(&real))
+    azazel_core::paths::resolve(&written)
+        .map_or(true, |real| real.starts_with(root_real) && !is_secret(&real))
 }
 
 /// `added\tremoved\tpath` entries of `git diff --numstat -z --no-renames`.
