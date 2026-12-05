@@ -136,7 +136,10 @@ impl BackgroundSessions {
         registry
             .fs(machine, "dirs", "", new.cwd.trim())
             .await
-            .map_err(StartError::Refused)?;
+            .map_err(|e| match e {
+                StartError::Invalid(why) => StartError::Refused(why),
+                other => other,
+            })?;
         let home = &self.paths.home;
         let dir = home.join("machines").join(machine);
         std::fs::create_dir_all(dir.join(".azazel")).map_err(|e| StartError::Failed(e.to_string()))?;
@@ -403,11 +406,7 @@ impl Sessions for BackgroundSessions {
     async fn project_files(&self, project: &str, path: &str) -> Result<Value, StartError> {
         #[cfg(feature = "serve")]
         if let Some((machine, root)) = crate::serve::machines::parse_project(project) {
-            return self
-                .machine_registry()?
-                .fs(&machine, "list", &root, path)
-                .await
-                .map_err(StartError::Invalid);
+            return self.machine_registry()?.fs(&machine, "list", &root, path).await;
         }
         let secret = self.secret_check()?;
         super::projects::files(&self.rules, secret, project, path, false).await
@@ -416,10 +415,7 @@ impl Sessions for BackgroundSessions {
     async fn project_file(&self, project: &str, path: &str) -> Result<Value, StartError> {
         #[cfg(feature = "serve")]
         let mut file = if let Some((machine, root)) = crate::serve::machines::parse_project(project) {
-            self.machine_registry()?
-                .fs(&machine, "file", &root, path)
-                .await
-                .map_err(StartError::Invalid)?
+            self.machine_registry()?.fs(&machine, "file", &root, path).await?
         } else {
             let secret = self.secret_check()?;
             super::projects::files(&self.rules, secret, project, path, true).await?

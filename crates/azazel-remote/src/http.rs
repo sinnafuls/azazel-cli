@@ -663,6 +663,7 @@ fn start_error(why: StartError) -> Res {
         StartError::Refused(why) => error(403, &why),
         StartError::NeedsTrust(why) => json_reply(409, json!({ "error": why, "needs_trust": true })),
         StartError::Failed(why) => error(500, &why),
+        StartError::Unavailable(why) => error(503, &why),
     }
 }
 

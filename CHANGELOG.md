@@ -23,6 +23,8 @@ GitHub are its section here.
 
 - **Files** no longer lists or opens a project's `.azazel` folder (its settings and commands), as it already did not for `.git`.
 
+- **Files** of a PC that is not connected now fail at once with "<PC> is offline" (HTTP 503) instead of waiting for it.
+
 ## [0.42.0] - 2026-12-05
 
 ### Added

@@ -500,10 +500,7 @@ impl Machines {
             .map(|r| r.folders.clone())
             .ok_or_else(|| StartError::Invalid("no such machine".to_string()))?;
         if let Some(under) = under {
-            let listed = self
-                .fs(id, "dirs", "", under)
-                .await
-                .map_err(StartError::Invalid)?;
+            let listed = self.fs(id, "dirs", "", under).await?;
             return serde_json::from_value(listed)
                 .map_err(|e| StartError::Failed(format!("unexpected answer from the machine: {e}")));
         }
@@ -526,16 +523,17 @@ impl Machines {
 
     /// Asks the machine to look into its shared folders (`dirs`, `list`, `file`); the connector
     /// confines every path and hides secrets. The error is the machine's own words.
-    pub async fn fs(&self, id: &str, op: &str, root: &str, path: &str) -> Result<Value, String> {
+    pub async fn fs(&self, id: &str, op: &str, root: &str, path: &str) -> Result<Value, StartError> {
         let name = self.name_of(id);
-        if !self.ready(id, self.wait).await {
-            return Err(format!("{name} is offline"));
+        // No waiting for a PC to come back: a page that asks for files wants an answer now.
+        if !self.ready(id, Duration::ZERO).await {
+            return Err(StartError::Unavailable(format!("{name} is offline")));
         }
         let request = format!("f{:016x}", rand::random::<u64>());
         let (tx, rx) = oneshot::channel();
         match lock(&self.inner).online.get_mut(id) {
             Some(online) => online.requests.insert(request.clone(), tx),
-            None => return Err(format!("{name} is offline")),
+            None => return Err(StartError::Unavailable(format!("{name} is offline"))),
         };
         let asked = ToConnector::Fs {
             v: MACHINE_WIRE,
@@ -556,10 +554,10 @@ impl Machines {
             if let Some(online) = lock(&self.inner).online.get_mut(id) {
                 online.requests.remove(&request);
             }
-            return Err(format!("{name} did not answer"));
+            return Err(StartError::Unavailable(format!("{name} did not answer")));
         };
         match answer["error"].as_str() {
-            Some(error) => Err(error.to_string()),
+            Some(error) => Err(StartError::Invalid(error.to_string())),
             None => Ok(answer["ok"].clone()),
         }
     }
@@ -1017,6 +1015,19 @@ mod tests {
             }
         }
         assert!(seen, "the PC never got the close");
+    }
+
+    #[tokio::test]
+    async fn files_of_an_offline_pc_fail_at_once_as_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Machines::open(dir.path().to_path_buf(), Duration::from_secs(60));
+        let started = Instant::now();
+        let err = hub.fs("pcnone", "list", "/shared", "").await.unwrap_err();
+        assert!(
+            matches!(&err, StartError::Unavailable(why) if why.contains("offline")),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

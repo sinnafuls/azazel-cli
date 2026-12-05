@@ -211,6 +211,8 @@ pub enum StartError {
     NeedsTrust(String),
     /// It was allowed but could not be started.
     Failed(String),
+    /// The machine that has to answer is not connected, or did not answer in time.
+    Unavailable(String),
 }
 
 /// What a session can be started in.
