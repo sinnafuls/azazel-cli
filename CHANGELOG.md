@@ -21,6 +21,8 @@ GitHub are its section here.
 
 - On Windows, a refused write to an alternate data stream name (`file.txt:stream`) no longer leaves an empty temporary file in the folder.
 
+- **Files** no longer lists or opens a project's `.azazel` folder (its settings and commands), as it already did not for `.git`.
+
 ## [0.42.0] - 2026-12-05
 
 ### Added

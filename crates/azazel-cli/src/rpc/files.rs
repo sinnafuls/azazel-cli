@@ -24,8 +24,13 @@ const SNIFF_BYTES: usize = 8 * 1024;
 /// for `write_file`, a protected one (`PermissionState::is_protected`).
 pub(crate) type IsSecret<'a> = &'a (dyn Fn(&Path) -> bool + Sync);
 
+/// `.git` and `.azazel` (the project's own settings and commands), in any case: Files shows neither.
+fn reserved(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".azazel")
+}
+
 /// `relative` below `root`, as the file it names. Refused: anything but plain names (so no
-/// absolute, drive-relative or UNC path, no `..`, no `:` for a stream on Windows, no `.git`), a path that does not
+/// absolute, drive-relative or UNC path, no `..`, no `:` for a stream on Windows, no `.git` or `.azazel`), a path that does not
 /// exist, one whose real file is outside `root` (a symlink or junction out of it) and a secret,
 /// as written and as resolved.
 fn resolve(root: &Path, relative: &str, is_secret: IsSecret<'_>) -> Result<PathBuf, String> {
@@ -36,10 +41,7 @@ fn resolve(root: &Path, relative: &str, is_secret: IsSecret<'_>) -> Result<PathB
         return Err(outside());
     };
     // A link to the repository's own data is as refused as its name.
-    if inside
-        .components()
-        .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
-    {
+    if inside.components().any(|c| reserved(c.as_os_str())) {
         return Err(outside());
     }
     if is_secret(&written) || is_secret(&real) {
@@ -57,7 +59,7 @@ pub(super) fn written_path(root: &Path, relative: &str) -> Result<PathBuf, Strin
     let mut written = root.to_path_buf();
     for part in Path::new(relative).components() {
         match part {
-            Component::Normal(name) if name.eq_ignore_ascii_case(".git") => return Err(outside()),
+            Component::Normal(name) if reserved(name) => return Err(outside()),
             Component::Normal(name) => written.push(name),
             Component::CurDir => {}
             _ => return Err(outside()),
@@ -78,11 +80,9 @@ fn is_deleted_in_place(root: &Path, relative: &str, is_secret: IsSecret<'_>) -> 
     let Some(parent) = written.parent().map(canonical) else {
         return false;
     };
-    parent.strip_prefix(canonical(root)).is_ok_and(|inside| {
-        !inside
-            .components()
-            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
-    })
+    parent
+        .strip_prefix(canonical(root))
+        .is_ok_and(|inside| !inside.components().any(|c| reserved(c.as_os_str())))
 }
 
 fn show(root: &Path, path: &Path) -> String {
@@ -105,7 +105,7 @@ pub(crate) fn list_tree(root: &Path, relative: &str, is_secret: IsSecret<'_>) ->
         .hidden(false)
         .require_git(false)
         .follow_links(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
+        .filter_entry(|entry| !reserved(entry.file_name()))
         .build();
     for entry in walk.flatten().filter(|entry| entry.depth() == 1) {
         if is_secret(entry.path()) {
@@ -168,7 +168,7 @@ fn searchable(
         .hidden(false)
         .require_git(false)
         .follow_links(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
+        .filter_entry(|entry| !reserved(entry.file_name()))
         .build()
         .flatten()
         .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
@@ -597,7 +597,7 @@ pub(crate) async fn session_diff(
                 || is_secret(&real)
                 || real
                     .strip_prefix(&root_real)
-                    .is_ok_and(|r| r.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")))
+                    .is_ok_and(|r| r.components().any(|c| reserved(c.as_os_str())))
         });
         if leaves || is_secret(&written) {
             continue;
@@ -673,6 +673,24 @@ mod tests {
             &|_| false,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn the_project_settings_folder_is_refused_like_git_in_any_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(dir.path());
+        std::fs::create_dir_all(root.join(".azazel")).unwrap();
+        std::fs::write(root.join(".azazel/config.toml"), "x").unwrap();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        let none = |_: &Path| false;
+        for bad in [".azazel", ".azazel/config.toml", ".AZAZEL/config.toml"] {
+            assert!(read_file(&root, bad, None, None, true, &none).is_err(), "{bad}");
+        }
+        let listed = serde_json::to_string(&list_tree(&root, "", &none).unwrap()).unwrap();
+        assert!(
+            listed.contains("a.txt") && !listed.contains(".azazel"),
+            "{listed}"
+        );
     }
 
     #[test]
