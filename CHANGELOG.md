@@ -15,6 +15,8 @@ GitHub are its section here.
 
 - Sharing a folder that contains azazel's own home on a PC no longer lets the server read it: reading, searching, listing and opening a terminal in the home are refused at every access level, and the home is left out of listings.
 
+- A session started on a connected PC can no longer begin in a folder outside its shares (`..`, `.git` or a link pointing out); the PC checks the folder itself.
+
 ## [0.42.0] - 2026-12-05
 
 ### Added

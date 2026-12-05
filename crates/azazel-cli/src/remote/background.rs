@@ -131,6 +131,12 @@ impl BackgroundSessions {
         }
         let registry = self.machine_registry()?;
         registry.check_start(machine, new.cwd.trim())?;
+        // The PC judges the folder itself, as it does for the folder picker: through links, not
+        // protected, not its home. The text check above cannot see `..` or a link out.
+        registry
+            .fs(machine, "dirs", "", new.cwd.trim())
+            .await
+            .map_err(StartError::Refused)?;
         let home = &self.paths.home;
         let dir = home.join("machines").join(machine);
         std::fs::create_dir_all(dir.join(".azazel")).map_err(|e| StartError::Failed(e.to_string()))?;

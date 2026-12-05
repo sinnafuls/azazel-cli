@@ -993,6 +993,27 @@ mod tests {
         assert!(text.contains("public") && !text.contains("hunter2"), "{text}");
     }
 
+    #[test]
+    fn a_session_folder_must_resolve_to_a_plain_folder_of_a_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path(), Allow::Edit);
+        let shared = canonical(&dir.path().join("shared"));
+        std::fs::create_dir_all(shared.join(".git")).unwrap();
+        std::fs::create_dir_all(shared.join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("outside")).unwrap();
+        link_dir(&shared.join("out"), &dir.path().join("outside"));
+        let asks = |p: &Path| state.fs("dirs", "", &p.display().to_string());
+        assert!(asks(&shared.join("src")).get("ok").is_some());
+        for bad in [
+            shared.join(".."),
+            shared.join(".git"),
+            shared.join("out"),
+            shared.join("src").join("..").join(".."),
+        ] {
+            assert!(asks(&bad).get("error").is_some(), "{bad:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_share_that_contains_the_home_never_shows_it() {
         let dir = tempfile::tempdir().unwrap();
