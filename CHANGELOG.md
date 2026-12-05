@@ -19,6 +19,8 @@ GitHub are its section here.
 
 - On macOS and Linux the terminal of `azazel serve` and of a connected PC starts your own shell (`$SHELL`) instead of the first `bash` on `PATH`.
 
+- On Windows, a refused write to an alternate data stream name (`file.txt:stream`) no longer leaves an empty temporary file in the folder.
+
 ## [0.42.0] - 2026-12-05
 
 ### Added

@@ -178,21 +178,33 @@ fn write_atomic_with(path: &Path, bytes: &[u8], private: bool) -> io::Result<()>
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.azazel-tmp"));
-    if private {
-        use std::io::Write;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options.open(&tmp)?.write_all(bytes)?;
-    } else {
-        std::fs::write(&tmp, bytes)?;
-        if let Ok(meta) = std::fs::metadata(path) {
-            let _ = std::fs::set_permissions(&tmp, meta.permissions());
-        }
+    // A `:` in the name is an alternate data stream on Windows: the temporary file would be a
+    // stream of a new empty file, which a failed write leaves behind.
+    if cfg!(windows) && name.contains(':') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name}: a file name cannot contain `:`"),
+        ));
     }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    let tmp = path.with_file_name(format!(".{name}.azazel-tmp"));
+    let written = (|| {
+        if private {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            options.open(&tmp)?.write_all(bytes)?;
+        } else {
+            std::fs::write(&tmp, bytes)?;
+            if let Ok(meta) = std::fs::metadata(path) {
+                let _ = std::fs::set_permissions(&tmp, meta.permissions());
+            }
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    // Whatever failed, no temporary file stays in the folder.
+    written.inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
 }
@@ -246,5 +258,17 @@ mod tests {
             resolve_path(Path::new("elsewhere"), &absolute.to_string_lossy()),
             absolute
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod ads_tests {
+    use super::*;
+
+    #[test]
+    fn a_write_to_a_stream_name_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(write_atomic(&dir.path().join("ads.txt:hid2"), b"x").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
