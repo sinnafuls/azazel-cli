@@ -5,6 +5,10 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Added
+
+- The Providers pane of `azazel serve` and `azazel remote` signs in to GitHub Copilot, xAI and ChatGPT (Codex, **Get a code**) with a device code: the page shows the code with a copy button, a link and a countdown while the server waits for the provider, then shows the provider as signed in (`POST /api/providers/{id}/login`, `GET /api/providers/{id}/login/status`).
+
 ## [0.44.0] - 2026-12-06
 
 ### Added
