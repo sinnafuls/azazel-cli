@@ -677,11 +677,14 @@ impl State {
             // `..` and `C:` are resolved by the tool in ways this check cannot follow: refuse them.
             if let Some(p) = paths.iter().find(|p| {
                 let path = Path::new(p.as_str());
-                path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+                path.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
                     || (!path.has_root()
                         && matches!(path.components().next(), Some(std::path::Component::Prefix(_))))
             }) {
-                return Err(format!("{p}: ast_grep paths cannot use `..` or a drive without a folder"));
+                return Err(format!(
+                    "{p}: ast_grep paths cannot use `..` or a drive without a folder"
+                ));
             }
             let roots: Vec<PathBuf> = if paths.is_empty() {
                 vec![canonical(cwd)]
