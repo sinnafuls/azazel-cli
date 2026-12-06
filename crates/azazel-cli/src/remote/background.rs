@@ -45,6 +45,8 @@ pub struct BackgroundSessions {
     /// The connected machines, when this is a hosted server.
     #[cfg(feature = "serve")]
     machines: std::sync::OnceLock<Arc<crate::serve::machines::Machines>>,
+    /// Whether the daily check for a newer release may run.
+    update_check: bool,
     /// Held while a session is gone on with, so that two requests for one session start one host.
     resuming: tokio::sync::Mutex<()>,
     /// Held from counting the running sessions until the new one is started, so that parallel starts
@@ -237,7 +239,11 @@ impl BackgroundSessions {
         let speech = azazel_core::config::Config::load(&paths, &load)
             .ok()
             .map(|loaded| (loaded.config, crate::app::credentials(&paths, false)));
+        let update_check = azazel_core::config::Config::load(&paths, &load)
+            .map(|loaded| crate::update::checks_enabled(loaded.config.update.check))
+            .unwrap_or(false);
         Arc::new(BackgroundSessions {
+            update_check,
             paths,
             redact,
             carried,
@@ -338,7 +344,7 @@ impl BackgroundSessions {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        running::list(&self.paths.home)
+        running::list_with(&self.paths.home, true)
             .into_iter()
             .filter(|entry| started.contains(&entry.id) && entry.alive(&self.paths.home))
             .collect()
@@ -500,7 +506,8 @@ impl Sessions for BackgroundSessions {
 
     async fn list(&self) -> Vec<SessionInfo> {
         let home = self.paths.home.clone();
-        let entries = tokio::task::spawn_blocking(move || running::list(&home))
+        // Entries whose process is gone show as `lost`, for a resume.
+        let entries = tokio::task::spawn_blocking(move || running::list_with(&home, true))
             .await
             .unwrap_or_default();
         entries
@@ -529,10 +536,13 @@ impl Sessions for BackgroundSessions {
         let home = self.paths.home.clone();
         let wanted = id.to_string();
         let found =
-            tokio::task::spawn_blocking(move || running::list(&home).into_iter().find(|e| e.id == wanted))
+            tokio::task::spawn_blocking(move || running::list_with(&home, true).into_iter().find(|e| e.id == wanted))
                 .await
                 .map_err(|e| e.to_string())?;
         let mut entry = found.ok_or_else(|| format!("no background session {id}"))?;
+        if entry.state == running::LOST {
+            return Err(format!("the background session {id} was lost: resume it"));
+        }
         if entry.interrupted() {
             // Its process died in the middle of a run: it starts again where it stopped.
             let _starting = self.starting.lock().await;
@@ -580,6 +590,43 @@ impl Sessions for BackgroundSessions {
             }
         });
         Ok(Conn { frames, commands })
+    }
+
+    fn newer_release(&self) -> Option<(String, bool)> {
+        if !self.update_check {
+            return None;
+        }
+        crate::update::check_in_background(&self.paths, false);
+        let latest = crate::update::newer(&self.paths)?;
+        Some((latest, std::env::var_os("AZAZEL_IN_CONTAINER").is_some()))
+    }
+
+    async fn resume(&self, id: &str) -> Result<String, StartError> {
+        let home = self.paths.home.clone();
+        let wanted = id.to_string();
+        let found = tokio::task::spawn_blocking(move || {
+            running::list_with(&home, true)
+                .into_iter()
+                .find(|e| e.id == wanted && e.state == running::LOST)
+        })
+        .await
+        .map_err(|e| StartError::Failed(e.to_string()))?;
+        let entry = found.ok_or_else(|| StartError::Invalid(format!("no lost session {id}")))?;
+        // The same rules as a start decide whether the session may be gone on with. The dead
+        // host's files go first; its session lock stays, as the new host takes it over.
+        let new = NewSession {
+            resume: Some(entry.session_id.clone()),
+            ..NewSession::default()
+        };
+        let _ = std::fs::remove_file(running::entry_file(&self.paths.home, &entry.id));
+        let _ = std::fs::remove_file(running::host_lock(&self.paths.home, &entry.id));
+        match self.start(new).await {
+            Ok(started) => Ok(started),
+            Err(e) => {
+                let _ = entry.write(&self.paths.home);
+                Err(e)
+            }
+        }
     }
 
     fn can_start(&self) -> bool {

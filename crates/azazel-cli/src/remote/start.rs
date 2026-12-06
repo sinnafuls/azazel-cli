@@ -118,7 +118,7 @@ impl Rules {
     /// The folders sessions have worked in, most recently used first: the background sessions
     /// running now, then the saved sessions of every project.
     fn projects(&self) -> Vec<PathBuf> {
-        let mut found: Vec<PathBuf> = running::list(&self.home)
+        let mut found: Vec<PathBuf> = running::list_with(&self.home, true)
             .into_iter()
             .map(|entry| entry.cwd)
             .collect();

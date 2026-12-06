@@ -265,6 +265,18 @@ pub trait Sessions: Send + Sync + 'static {
     fn can_start(&self) -> bool {
         false
     }
+    /// The version of a newer release than this one, when the server knows of one (checked at
+    /// most daily, on the server), and whether it runs in a container image.
+    fn newer_release(&self) -> Option<(String, bool)> {
+        None
+    }
+    /// Starts the background session `id` again when it is `lost` (its process is gone and its
+    /// entry is not); answers with the id to open.
+    async fn resume(&self, _id: &str) -> Result<String, StartError> {
+        Err(StartError::Refused(
+            "sessions cannot be resumed from here".to_string(),
+        ))
+    }
     /// The folders a session may be started in, or with `under` the folders inside that one.
     async fn folders(&self, _under: Option<&str>) -> Result<Folders, StartError> {
         Err(StartError::Refused(

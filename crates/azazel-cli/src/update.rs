@@ -421,6 +421,12 @@ pub fn notice(paths: &Paths) -> Option<String> {
     })
 }
 
+/// The newer release a previous check found, when there is one: its version.
+pub fn newer(paths: &Paths) -> Option<String> {
+    let cached = read_cache(paths);
+    is_newer(&cached.latest).then_some(cached.latest)
+}
+
 /// Asks GitHub for the newest release when the last check is more than a day old, without
 /// blocking; the answer is shown the next time the UI opens. With `auto` (`update.auto`) a newer
 /// release is also downloaded and verified, for [`apply_staged`] to install when the UI exits.

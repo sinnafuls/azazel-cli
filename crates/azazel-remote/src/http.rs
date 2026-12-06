@@ -271,6 +271,7 @@ async fn route(shared: &Arc<Shared>, peer: IpAddr, place: Arc<Place>, mut req: R
                     "can_start": device.access == Access::Control && shared.sessions.can_start(),
                     "protocol": azazel_protocol::PROTOCOL,
                     "version": env!("CARGO_PKG_VERSION"),
+                    "update": shared.sessions.newer_release().map(|(latest, container)| json!({ "latest": latest, "container": container })),
                 }),
             ),
             Err(res) => *res,
@@ -322,6 +323,14 @@ async fn route(shared: &Arc<Shared>, peer: IpAddr, place: Arc<Place>, mut req: R
         (Method::POST, "/api/uploads") => upload(shared, req).await,
         (Method::POST, "/api/transcribe") => transcribe(shared, req).await,
         (Method::POST, "/api/sessions") => start(shared, req).await,
+        (Method::POST, p)
+            if p.strip_prefix("/api/sessions/")
+                .and_then(|r| r.strip_suffix("/resume"))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+        {
+            let id = p["/api/sessions/".len()..p.len() - "/resume".len()].to_string();
+            resume(shared, req, &id).await
+        }
         (Method::POST, "/api/preview") => crate::preview::mint(shared, req).await,
         (Method::GET, "/api/push") => push_state(shared, &req).await,
         (Method::POST, "/api/push") => push_subscribe(shared, req).await,
@@ -1275,6 +1284,22 @@ async fn start(shared: &Arc<Shared>, req: Request<Incoming>) -> Res {
         return res;
     }
     match shared.sessions.start(new).await {
+        Ok(id) => json_reply(200, json!({ "id": id })),
+        Err(why) => start_error(why),
+    }
+}
+
+async fn resume(shared: &Arc<Shared>, req: Request<Incoming>, id: &str) -> Res {
+    let device = match controller(shared, &req).await {
+        Ok(device) => device,
+        Err(res) => return *res,
+    };
+    if !shared.may_start(&device.id) {
+        let mut res = error(429, "too many sessions started: wait a minute");
+        res.headers_mut().insert(RETRY_AFTER, value("60"));
+        return res;
+    }
+    match shared.sessions.resume(id).await {
         Ok(id) => json_reply(200, json!({ "id": id })),
         Err(why) => start_error(why),
     }

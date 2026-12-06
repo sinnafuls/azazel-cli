@@ -426,7 +426,7 @@ fn cut(text: &str, max: usize) -> String {
 
 /// Whether a background session that works in `path` is in the middle of a run.
 fn working_in(home: &Path, path: &Path) -> bool {
-    crate::running::list(home)
+    crate::running::list_with(home, true)
         .iter()
         .any(|e| e.state == "working" && azazel_core::paths::canonical(&e.cwd).starts_with(path))
 }

@@ -30,6 +30,10 @@ const KEEP_LOGS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// The state of a session whose process is gone while its last run was cut short.
 pub const INTERRUPTED: &str = "interrupted";
 
+/// The state of a session whose process is gone with its entry still there: it did not end
+/// by itself (a crash, a container restart), as a host that ends removes its entry.
+pub const LOST: &str = "lost";
+
 /// What a background session says about itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -130,16 +134,20 @@ impl Entry {
         self.state == INTERRUPTED
     }
 
+    /// Whether the entry was written within [`KEEP_LOGS`].
+    fn recent(&self, home: &Path) -> bool {
+        std::fs::metadata(entry_file(home, &self.id))
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age <= KEEP_LOGS)
+    }
+
     /// Looks at the session of an entry whose process is gone. `Some` with the entry as it is
     /// listed when the session's last run was cut short, nobody else has the session open, and
     /// the process has not been gone for too long.
     fn left_unfinished(mut self, home: &Path) -> Option<Entry> {
-        let recent = std::fs::metadata(entry_file(home, &self.id))
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .is_some_and(|age| age <= KEEP_LOGS);
-        if !recent || Lock::held(&session_lock(home, &self.session_id)) {
+        if !self.recent(home) || Lock::held(&session_lock(home, &self.session_id)) {
             return None;
         }
         let size = std::fs::metadata(&self.session_file).ok()?.len();
@@ -310,6 +318,13 @@ pub fn forget(home: &Path, entry: &Entry) {
 /// died in the middle of a run (state `interrupted`). Entries of other processes that have
 /// gone are removed on the way.
 pub fn list(home: &Path) -> Vec<Entry> {
+    list_with(home, false)
+}
+
+/// [`list`]; with `lost` the entries of processes that are gone without a run cut short are
+/// listed in state `lost` (and kept, for a resume) instead of being removed, for as long as
+/// logs are kept.
+pub fn list_with(home: &Path, lost: bool) -> Vec<Entry> {
     let (mut listed, dead): (Vec<Entry>, Vec<Entry>) = read_entries(home)
         .into_iter()
         .partition(|entry| entry.alive(home));
@@ -317,6 +332,11 @@ pub fn list(home: &Path) -> Vec<Entry> {
     for entry in dead {
         match entry.clone().left_unfinished(home) {
             Some(unfinished) => listed.push(unfinished),
+            None if lost && entry.recent(home) && !Lock::held(&session_lock(home, &entry.session_id)) => {
+                let mut entry = entry;
+                entry.state = LOST.to_string();
+                listed.push(entry);
+            }
             None => gone.push(entry),
         }
     }
