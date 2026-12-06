@@ -133,13 +133,15 @@ impl BackgroundSessions {
         registry.check_start(machine, new.cwd.trim())?;
         // The PC judges the folder itself, as it does for the folder picker: through links, not
         // protected, not its home. The text check above cannot see `..` or a link out.
-        registry
+        let listed = registry
             .fs(machine, "dirs", "", new.cwd.trim(), registry.wait())
             .await
             .map_err(|e| match e {
                 StartError::Invalid(why) => StartError::Refused(why),
                 other => other,
             })?;
+        // The folder as the PC resolved it, not as the page spelled it.
+        let cwd = listed["at"].as_str().unwrap_or(new.cwd.trim()).to_string();
         let home = &self.paths.home;
         let dir = home.join("machines").join(machine);
         std::fs::create_dir_all(dir.join(".azazel")).map_err(|e| StartError::Failed(e.to_string()))?;
@@ -154,7 +156,7 @@ impl BackgroundSessions {
         let mut args = host_args(&self.carried, &dir, &new, false, &id, None);
         // After the global flags, before `host`.
         let at = args.iter().position(|a| a == "host").unwrap_or(args.len());
-        let extra = ["--machine", machine, "--machine-cwd", new.cwd.trim()].map(OsString::from);
+        let extra = ["--machine", machine, "--machine-cwd", cwd.as_str()].map(OsString::from);
         args.splice(at..at, extra);
         // What proves to the hub that this process is the session it names (see `Machines::bound`).
         let secret = registry.secret_for(&id);

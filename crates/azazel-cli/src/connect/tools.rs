@@ -404,13 +404,13 @@ impl State {
             if azazel_core::permissions::pc_protected(&name) {
                 continue;
             }
-            if canonical(&entry.path()) == canonical(&self.home.home) {
-                continue;
-            }
-            // A link out of the shared folders is not shown.
+            // A link out of the shared folders is not shown, nor is the home or a link into it.
             let Some(real) = self.inside(&entry.path()) else {
                 continue;
             };
+            if real.starts_with(canonical(&self.home.home)) {
+                continue;
+            }
             if real.is_dir()
                 && !self.permissions.is_secret(&entry.path())
                 && !self.permissions.is_secret(&real)
@@ -1116,6 +1116,48 @@ mod tests {
         let input = serde_json::json!({ "paths": ["."] });
         assert!(state.confine("ast_grep", &input, &src).is_ok());
         assert!(open_error_of(&state, &cwd.join("home")).await);
+    }
+
+    #[tokio::test]
+    async fn a_link_in_the_share_to_the_home_is_refused_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("connect.json"), "TOKEN-xyz").unwrap();
+        std::fs::write(shared.join("a.txt"), "plain").unwrap();
+        link_dir(&shared.join("h"), &home);
+        let paths = Paths::discover(dir.path(), Some(&home.display().to_string()));
+        let state = Arc::new(State::new(
+            &paths,
+            &Config::default(),
+            folders_of(&[shared.display().to_string()]),
+            Allow::Full,
+        ));
+        let cwd = canonical(&shared);
+        let at = cwd.display().to_string();
+        let read = serde_json::json!({ "path": "h/connect.json" });
+        assert!(state.confine("read", &read, &cwd).is_err());
+        let grep = serde_json::json!({ "pattern": "TOKEN", "path": "h" });
+        assert!(state.confine("grep", &grep, &cwd).is_err());
+        assert!(state.fs("file", &at, "h/connect.json").get("error").is_some());
+        assert!(state.fs("list", &at, "h").get("error").is_some());
+        assert!(
+            state
+                .fs("dirs", "", &cwd.join("h").display().to_string())
+                .get("error")
+                .is_some()
+        );
+        let listing = state.fs("list", &at, "").to_string();
+        assert!(
+            !listing.contains("connect.json") && !listing.contains("\"h\""),
+            "{listing}"
+        );
+        let dirs = state.fs("dirs", "", &at).to_string();
+        assert!(!dirs.contains("\"h\""), "{dirs}");
+        let config = serde_json::json!({ "path": "h/connect.json" });
+        assert!(state.confine("grep", &config, &cwd).is_err());
     }
 
     async fn open_error_of(state: &Arc<State>, cwd: &Path) -> bool {
