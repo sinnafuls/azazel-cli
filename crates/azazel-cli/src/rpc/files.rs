@@ -24,13 +24,36 @@ const SNIFF_BYTES: usize = 8 * 1024;
 /// for `write_file`, a protected one (`PermissionState::is_protected`).
 pub(crate) type IsSecret<'a> = &'a (dyn Fn(&Path) -> bool + Sync);
 
-/// `.git` and `.azazel` (the project's own settings and commands), in any case: Files shows neither.
+/// `.git`, in any case: Files shows no repository data.
 fn reserved(name: &std::ffi::OsStr) -> bool {
-    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".azazel")
+    name.eq_ignore_ascii_case(".git")
+}
+
+/// `.azazel` (the project's own settings and commands), in any case: the web Files panel of a
+/// project shows it no more than `.git`. The RPC file commands leave it to the permission rules.
+fn settings(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case(".azazel")
+}
+
+/// Refuses `relative` when it names, or is a link into, the project's `.azazel` folder.
+#[cfg(any(feature = "remote", feature = "connect"))]
+fn refuse_settings(root: &Path, relative: &str) -> Result<(), String> {
+    let outside = || format!("`{relative}` is not inside the session's folder");
+    if Path::new(relative)
+        .components()
+        .any(|c| matches!(c, Component::Normal(name) if settings(name)))
+    {
+        return Err(outside());
+    }
+    let real = azazel_core::paths::resolve(&root.join(relative));
+    match real.as_ref().map(|r| r.strip_prefix(canonical(root))) {
+        Ok(Ok(inside)) if inside.components().any(|c| settings(c.as_os_str())) => Err(outside()),
+        _ => Ok(()),
+    }
 }
 
 /// `relative` below `root`, as the file it names. Refused: anything but plain names (so no
-/// absolute, drive-relative or UNC path, no `..`, no `:` for a stream on Windows, no `.git` or `.azazel`), a path that does not
+/// absolute, drive-relative or UNC path, no `..`, no `:` for a stream on Windows, no `.git`), a path that does not
 /// exist, one whose real file is outside `root` (a symlink or junction out of it) and a secret,
 /// as written and as resolved.
 fn resolve(root: &Path, relative: &str, is_secret: IsSecret<'_>) -> Result<PathBuf, String> {
@@ -94,6 +117,15 @@ fn show(root: &Path, path: &Path) -> String {
 
 /// One level of the folder `relative` (empty for `root`).
 pub(crate) fn list_tree(root: &Path, relative: &str, is_secret: IsSecret<'_>) -> Result<TreeList, String> {
+    list_tree_of(root, relative, is_secret, false)
+}
+
+fn list_tree_of(
+    root: &Path,
+    relative: &str,
+    is_secret: IsSecret<'_>,
+    hide_settings: bool,
+) -> Result<TreeList, String> {
     let dir = resolve(root, relative, is_secret)?;
     if !dir.is_dir() {
         return Err(format!("`{relative}` is not a folder"));
@@ -105,7 +137,9 @@ pub(crate) fn list_tree(root: &Path, relative: &str, is_secret: IsSecret<'_>) ->
         .hidden(false)
         .require_git(false)
         .follow_links(false)
-        .filter_entry(|entry| !reserved(entry.file_name()))
+        .filter_entry(move |entry| {
+            !reserved(entry.file_name()) && !(hide_settings && settings(entry.file_name()))
+        })
         .build();
     for entry in walk.flatten().filter(|entry| entry.depth() == 1) {
         if is_secret(entry.path()) {
@@ -337,7 +371,8 @@ pub(crate) fn project_list(
     relative: &str,
     is_secret: IsSecret<'_>,
 ) -> Result<serde_json::Value, String> {
-    serde_json::to_value(list_tree(root, relative, is_secret)?).map_err(|e| e.to_string())
+    refuse_settings(root, relative)?;
+    serde_json::to_value(list_tree_of(root, relative, is_secret, true)?).map_err(|e| e.to_string())
 }
 
 /// A text file of a project as the page's file panel has it: at most 1 MiB, never a binary file.
@@ -347,6 +382,7 @@ pub(crate) fn project_read(
     relative: &str,
     is_secret: IsSecret<'_>,
 ) -> Result<serde_json::Value, String> {
+    refuse_settings(root, relative)?;
     if file_size(root, relative, is_secret)? > MAX_RANGE_BYTES {
         return Err(format!("`{relative}` is larger than 1 MiB"));
     }
@@ -675,6 +711,7 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(any(feature = "remote", feature = "connect"))]
     #[test]
     fn the_project_settings_folder_is_refused_like_git_in_any_case() {
         let dir = tempfile::tempdir().unwrap();
@@ -684,9 +721,9 @@ mod tests {
         std::fs::write(root.join("a.txt"), "a").unwrap();
         let none = |_: &Path| false;
         for bad in [".azazel", ".azazel/config.toml", ".AZAZEL/config.toml"] {
-            assert!(read_file(&root, bad, None, None, true, &none).is_err(), "{bad}");
+            assert!(project_read(&root, bad, &none).is_err(), "{bad}");
         }
-        let listed = serde_json::to_string(&list_tree(&root, "", &none).unwrap()).unwrap();
+        let listed = serde_json::to_string(&project_list(&root, "", &none).unwrap()).unwrap();
         assert!(
             listed.contains("a.txt") && !listed.contains(".azazel"),
             "{listed}"
