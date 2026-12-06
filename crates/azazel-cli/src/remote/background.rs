@@ -616,6 +616,9 @@ impl Sessions for BackgroundSessions {
         // host's files go first; its session lock stays, as the new host takes it over.
         let new = NewSession {
             resume: Some(entry.session_id.clone()),
+            // The folder was admitted when this session first started; the answer to a trust
+            // question was for that run only.
+            trust: true,
             ..NewSession::default()
         };
         let _ = std::fs::remove_file(running::entry_file(&self.paths.home, &entry.id));

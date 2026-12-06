@@ -1248,3 +1248,135 @@ fn a_commit_message_is_written_by_the_small_model_from_the_changes() {
     assert_eq!(code, 400, "{text}");
     assert!(text.contains("nothing to commit"), "{text}");
 }
+
+fn bearer_headers(server: &Server, token: &str) -> Vec<(String, String)> {
+    vec![
+        ("X-Azazel".into(), "1".into()),
+        ("Origin".into(), format!("http://127.0.0.1:{}", server.port)),
+        ("Authorization".into(), format!("Bearer {token}")),
+    ]
+}
+
+fn call(server: &Server, token: &str, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
+    let headers = bearer_headers(server, token);
+    let refs: Vec<(&str, &str)> = headers.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let (status, text) = server.request(method, path, &refs, body);
+    (status, serde_json::from_str(&text).unwrap_or(serde_json::Value::Null))
+}
+
+/// A session whose process is killed shows as `lost`; Resume starts it again on its saved session
+/// and it answers the next scripted step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_whose_process_is_gone_is_lost_and_resume_brings_it_back() {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::protocol::Message;
+
+    let sandbox = Sandbox::new();
+    let project = sandbox.dir.path().join("workspaces/app");
+    std::fs::create_dir_all(project.join(".azazel")).unwrap();
+    let script_file = sandbox.dir.path().join("script.json");
+    std::fs::write(
+        &script_file,
+        serde_json::json!({ "lead": [
+            { "reply": { "text": "first answer" } },
+            { "reply": { "text": "second answer" } },
+        ] })
+        .to_string(),
+    )
+    .unwrap();
+    let mut command = sandbox.command(&[]);
+    command
+        .env("AZAZEL_ADMIN_USER", USER)
+        .env("AZAZEL_ADMIN_PASSWORD", PASSWORD)
+        .env("AZAZEL_MOCK_SCRIPT", &script_file);
+    let server = Server::start(command);
+    let token = server.login(USER, PASSWORD).1.unwrap();
+    let body = serde_json::json!({ "cwd": project, "prompt": "hello", "mode": "auto", "trust": true });
+    let (status, started) = call(&server, &token, "POST", "/api/sessions", &body.to_string());
+    assert_eq!(status, 200, "{started}");
+    let id = started["id"].as_str().unwrap().to_string();
+    let run = sandbox.dir.path().join("home/run");
+    let log = |id: &str| std::fs::read_to_string(run.join(format!("{id}.log"))).unwrap_or_default();
+    eventually("the first answer", || log(&id).contains("first answer"));
+    let entry: serde_json::Value = serde_json::from_slice(&std::fs::read(run.join(format!("{id}.json"))).unwrap()).unwrap();
+    // The pid of the process this test started through the server.
+    let pid = entry["pid"].as_u64().unwrap();
+    let state_of = |id: &str| {
+        call(&server, &token, "GET", "/api/sessions", "").1["sessions"]
+            .as_array()
+            .and_then(|all| all.iter().find(|s| s["id"] == id).map(|s| s["state"].as_str().unwrap_or("").to_string()))
+    };
+    #[cfg(windows)]
+    let killed = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
+    #[cfg(unix)]
+    let killed = Command::new("kill").args(["-9", &pid.to_string()]).output();
+    assert!(killed.unwrap().status.success());
+    eventually("the session being lost", || state_of(&id).as_deref() == Some("lost"));
+
+    let (status, resumed) = call(&server, &token, "POST", &format!("/api/sessions/{id}/resume"), "");
+    assert_eq!(status, 200, "{resumed}");
+    let new_id = resumed["id"].as_str().unwrap().to_string();
+    assert!(state_of(&id).is_none() || new_id == id);
+    let origin = format!("http://127.0.0.1:{}", server.port);
+    let mut upgrade = format!("ws://127.0.0.1:{}/api/ws/{new_id}", server.port)
+        .into_client_request()
+        .unwrap();
+    upgrade.headers_mut().insert("origin", origin.parse().unwrap());
+    upgrade
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
+    socket
+        .send(Message::text(serde_json::json!({ "id": "attach", "type": "attach", "replay": "none" }).to_string()))
+        .await
+        .unwrap();
+    socket
+        .send(Message::text(serde_json::json!({ "id": "p", "type": "prompt", "text": "again" }).to_string()))
+        .await
+        .unwrap();
+    // The resumed host is a new process: its script starts over, and its own log is new.
+    assert_ne!(new_id, id);
+    let started_at = Instant::now();
+    while !log(&new_id).contains("first answer") && started_at.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(log(&new_id).contains("first answer"), "log: {} err: {:?}", log(&new_id), std::fs::read_dir(&run).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>());
+    // Resuming what is not lost is refused.
+    let (status, _) = call(&server, &token, "POST", &format!("/api/sessions/{new_id}/resume"), "");
+    assert_eq!(status, 400);
+}
+
+/// The page is told of a newer release the daily check found, from the server's cache, and not
+/// when update checks are off.
+#[test]
+fn a_newer_release_is_reported_from_the_cache_unless_checks_are_off() {
+    let sandbox = Sandbox::new();
+    let cache = sandbox.dir.path().join("home/cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(
+        cache.join("update.json"),
+        serde_json::json!({ "checked_at": now, "latest": "99.0.0" }).to_string(),
+    )
+    .unwrap();
+    let server = sandbox.server(&[], USER, PASSWORD);
+    let token = server.login(USER, PASSWORD).1.unwrap();
+    let (_, me) = call(&server, &token, "GET", "/api/me", "");
+    assert_eq!(me["update"]["latest"], "99.0.0", "{me}");
+    assert_eq!(me["update"]["container"], false);
+    server.stop();
+
+    let mut command = sandbox.command(&[]);
+    command
+        .args(["--set", "update.check=false"])
+        .env("AZAZEL_ADMIN_USER", USER)
+        .env("AZAZEL_ADMIN_PASSWORD", PASSWORD);
+    let server = Server::start(command);
+    let token = server.login(USER, PASSWORD).1.unwrap();
+    let (_, me) = call(&server, &token, "GET", "/api/me", "");
+    assert!(me["update"].is_null(), "{me}");
+}
