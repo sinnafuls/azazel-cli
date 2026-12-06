@@ -100,7 +100,7 @@ impl Shell {
     /// as a literal: single quotes on POSIX, a PowerShell single-quoted string otherwise.
     ///
     /// On Unix a terminal is the user's own shell (`$SHELL`) when that is an absolute path to an
-    /// executable file; otherwise, and on Windows, the shell azazel resolved.
+    /// executable file and the shell azazel resolved is a POSIX one; otherwise, and on Windows, that shell.
     pub fn interactive_command(&self) -> String {
         let env = std::env::var("SHELL").ok();
         self.interactive_command_for(env.as_deref())
@@ -108,7 +108,7 @@ impl Shell {
 
     /// `interactive_command` with the user's shell (`$SHELL`) given, so that it can be tested.
     fn interactive_command_for(&self, user_shell_env: Option<&str>) -> String {
-        let user = if cfg!(windows) {
+        let user = if cfg!(windows) || !self.is_posix() {
             None
         } else {
             user_shell(user_shell_env)
@@ -995,6 +995,9 @@ mod tests {
         let posix = shell("/opt/it's $HOME/`x`/bash", ShellKind::Bash).interactive_command_for(None);
         assert_eq!(posix, r"exec '/opt/it'\''s $HOME/`x`/bash' -i");
         let ps = shell(r"C:\it's $x\pwsh.exe", ShellKind::Pwsh).interactive_command_for(None);
+        // A PowerShell on Unix keeps its own line, whatever `$SHELL` is.
+        let pwsh = shell("/usr/bin/pwsh", ShellKind::Pwsh).interactive_command_for(Some("/bin/sh"));
+        assert_eq!(pwsh, "& '/usr/bin/pwsh' -NoLogo");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
