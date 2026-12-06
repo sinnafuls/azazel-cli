@@ -147,6 +147,12 @@ pub async fn launch_on(binary: &Path, profile: &Path, headless: bool, url: &str)
         if headless {
             c.arg("--headless=new");
         }
+        // A test machine has no unlocked login keychain, where Chrome on macOS keeps the key that
+        // encrypts cookies: without this a cookie does not survive a restart. Real runs keep the
+        // keychain.
+        if cfg!(test) {
+            c.arg("--use-mock-keychain");
+        }
         c.arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
