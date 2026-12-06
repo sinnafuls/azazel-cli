@@ -688,6 +688,10 @@ pub const NOT_EDITABLE: &[(&str, &str)] = &[
         "Settings of `azazel serve`, a server that is started from the command line: set in the config file or with `--set`.",
     ),
     (
+        "serve.max_sessions",
+        "Settings of `azazel serve`, a server that is started from the command line: set in the config file or with `--set`.",
+    ),
+    (
         "serve.machine_wait_secs",
         "Settings of `azazel serve`, a server that is started from the command line: set in the config file or with `--set`.",
     ),

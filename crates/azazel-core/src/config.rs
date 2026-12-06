@@ -479,6 +479,8 @@ config_table!(ServeConfig {
     /// Seconds a tool call for a connected PC that is offline waits for it to reconnect before it
     /// fails.
     machine_wait_secs: u64 = 60,
+    /// Background sessions that may run at once; starting another is refused until one ends.
+    max_sessions: usize = 8,
 });
 config_table!(ConnectConfig {
     /// The folders a server's sessions may work in on this PC; none connects nothing. `~` is the

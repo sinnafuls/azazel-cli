@@ -8,6 +8,9 @@ GitHub are its section here.
 ### Fixed
 
 - `ast_grep` on a connected PC works again with `paths` naming a subfolder when the shared folder holds the PC's azazel home; only the folders it searches are checked, and the refusal says to name a subfolder.
+### Added
+
+- `[serve] max_sessions` (default 8) limits how many background sessions `azazel serve` runs at once; starting another from the page is refused with a 429 until one ends.
 
 ## [0.43.0] - 2026-12-06
 

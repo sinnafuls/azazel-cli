@@ -1040,3 +1040,55 @@ async fn a_project_has_a_terminal_that_replays_and_files_confined_to_it() {
     let mut again = connect().await;
     until(&mut again, "h1i").await;
 }
+
+/// With `max_sessions = 1` the second session a browser starts is refused with a 429 and a text that
+/// names the setting.
+#[test]
+fn a_server_at_max_sessions_refuses_another_session() {
+    let sandbox = Sandbox::new();
+    for name in ["a", "b"] {
+        std::fs::create_dir_all(sandbox.dir.path().join("workspaces").join(name).join(".azazel")).unwrap();
+    }
+    let script_file = sandbox.dir.path().join("script.json");
+    // The first session waits in a tool call, so it is still running when the second is asked for.
+    std::fs::write(
+        &script_file,
+        r#"{ "lead": [ { "reply": { "tool_calls": [{ "id": "c1", "name": "test_wait", "input": { "ms": 600000 } }] } } ] }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        sandbox.dir.path().join("home/config.toml"),
+        "[serve]
+max_sessions = 1
+",
+    )
+    .unwrap();
+    let mut command = sandbox.command(&[]);
+    command
+        .env("AZAZEL_MOCK_TOOLS", "1")
+        .env("AZAZEL_ADMIN_USER", USER)
+        .env("AZAZEL_ADMIN_PASSWORD", PASSWORD)
+        .env("AZAZEL_MOCK_SCRIPT", &script_file);
+    let server = Server::start(command);
+    let token = server.login(USER, PASSWORD).1.unwrap();
+    let origin = format!("http://127.0.0.1:{}", server.port);
+    let bearer = format!("Bearer {token}");
+    let headers = [
+        ("X-Azazel", "1"),
+        ("Origin", origin.as_str()),
+        ("Authorization", bearer.as_str()),
+    ];
+    let start = |name: &str| {
+        let cwd = sandbox.dir.path().join("workspaces").join(name);
+        let wanted = serde_json::json!({ "cwd": cwd, "prompt": "hi", "mode": "auto", "trust": true });
+        server.request("POST", "/api/sessions", &headers, &wanted.to_string())
+    };
+    let (status, body) = start("a");
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = start("b");
+    assert_eq!(status, 429, "{body}");
+    assert!(
+        body.contains("1 sessions are running; stop one or raise [serve] max_sessions"),
+        "{body}"
+    );
+}

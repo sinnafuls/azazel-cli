@@ -213,6 +213,8 @@ pub enum StartError {
     Failed(String),
     /// The machine that has to answer is not connected, or did not answer in time.
     Unavailable(String),
+    /// The server already runs as many sessions as it is set to.
+    TooMany(String),
 }
 
 /// What a session can be started in.

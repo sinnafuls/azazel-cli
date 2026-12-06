@@ -37,6 +37,8 @@ pub struct BackgroundSessions {
     asks: Option<mpsc::Sender<Ask>>,
     /// The background sessions browsers started through this server, for the note on quitting.
     started: std::sync::Mutex<Vec<String>>,
+    /// How many background sessions may run at once.
+    max_sessions: std::sync::atomic::AtomicUsize,
     /// The ids of the saved sessions browsers started or went on with through this server: they
     /// may be gone on with again wherever they work.
     owned: std::sync::Mutex<Vec<String>>,
@@ -145,6 +147,7 @@ impl BackgroundSessions {
         let home = &self.paths.home;
         let dir = home.join("machines").join(machine);
         std::fs::create_dir_all(dir.join(".azazel")).map_err(|e| StartError::Failed(e.to_string()))?;
+        self.room().await?;
         let id = crate::detach::new_id(home);
         if let Some(request) = &new.request_id {
             match running::claim_request(home, request, &id) {
@@ -233,6 +236,7 @@ impl BackgroundSessions {
             rules,
             asks,
             started: std::sync::Mutex::default(),
+            max_sessions: std::sync::atomic::AtomicUsize::new(usize::MAX),
             owned: std::sync::Mutex::default(),
             #[cfg(feature = "serve")]
             machines: std::sync::OnceLock::new(),
@@ -244,6 +248,28 @@ impl BackgroundSessions {
             #[cfg(feature = "voice")]
             speech,
         })
+    }
+
+    /// Limits how many background sessions may run at once (`[serve] max_sessions`).
+    pub fn set_max_sessions(&self, max: usize) {
+        self.max_sessions.store(max, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Refuses with `TooMany` when `[serve] max_sessions` background sessions are running.
+    async fn room(&self) -> Result<(), StartError> {
+        let max = self.max_sessions.load(std::sync::atomic::Ordering::Relaxed);
+        let home = self.paths.home.clone();
+        let running = tokio::task::spawn_blocking(move || {
+            running::list(&home).iter().filter(|e| !e.interrupted()).count()
+        })
+        .await
+        .map_err(|e| StartError::Failed(e.to_string()))?;
+        if running >= max {
+            return Err(StartError::TooMany(format!(
+                "{running} sessions are running; stop one or raise [serve] max_sessions"
+            )));
+        }
+        Ok(())
     }
 
     /// Makes the connected machines part of what this server offers.
@@ -862,6 +888,7 @@ impl Sessions for BackgroundSessions {
                 return Ok(host);
             }
         }
+        self.room().await?;
         let id = crate::detach::new_id(home);
         if let Some(request) = &new.request_id {
             match running::claim_request(home, request, &id) {

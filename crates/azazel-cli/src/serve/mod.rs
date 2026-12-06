@@ -284,6 +284,7 @@ async fn start(
         None,
         crate::remote::load_options(cli, paths),
     );
+    sessions.set_max_sessions(serve.max_sessions);
     sessions.set_machines(machines::Machines::open(
         paths.home.clone(),
         Duration::from_secs(serve.machine_wait_secs),

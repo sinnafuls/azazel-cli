@@ -310,6 +310,7 @@ Hook events: `pre_tool_use`, `post_tool_use`, `post_tool_use_failure`, `user_pro
 | `[serve]` | `bind` | `"127.0.0.1"` | The address `azazel serve` listens on. Anything but a loopback address needs TLS, an `https://` `public_url`, or `--insecure-http`; see [hosted](hosted.md) |
 | | `port` | `7420` | The port `azazel serve` listens on; 0 lets the system choose |
 | | `machine_wait_secs` | `60` | Seconds a tool call for a [connected PC](hosted.md#connecting-your-pcs) that is offline waits for it to reconnect before it fails |
+| | `max_sessions` | `8` | Background sessions that may run at once; starting another from the page is refused with a 429 until one ends |
 | | `public_url` | `""` | The address people reach the server at (`https://azazel.example.com`): the host and origin it accepts, and what makes the sign-in cookie `Secure`. Needed behind a reverse proxy |
 | | `trusted_proxies` | `[]` | Addresses and ranges (`172.18.0.0/16`) of the reverse proxies in front of the server; `X-Forwarded-For` and `X-Forwarded-Proto` are believed only from these |
 | | `tls_cert` | `""` | A PEM certificate chain; with `tls_key` the server speaks HTTPS itself |
