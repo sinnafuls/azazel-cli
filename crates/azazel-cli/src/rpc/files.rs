@@ -38,7 +38,7 @@ fn settings(name: &std::ffi::OsStr) -> bool {
 /// Refuses `relative` when it names, or is a link into, the project's `.azazel` folder.
 #[cfg(any(feature = "remote", feature = "connect"))]
 fn refuse_settings(root: &Path, relative: &str) -> Result<(), String> {
-    let outside = || format!("`{relative}` is not inside the session's folder");
+    let outside = || format!("`{relative}`: the project's `.azazel` folder (its settings) is not shown in Files");
     if Path::new(relative)
         .components()
         .any(|c| matches!(c, Component::Normal(name) if settings(name)))
@@ -770,6 +770,20 @@ mod tests {
                 "no"
             );
         }
+    }
+
+    #[cfg(any(feature = "remote", feature = "connect"))]
+    #[test]
+    fn the_settings_folder_is_refused_as_not_shown() {
+        let (_tmp, root) = folder();
+        std::fs::create_dir_all(root.join(".azazel")).unwrap();
+        std::fs::write(root.join(".azazel/config.toml"), "x").unwrap();
+        for rel in [".azazel", ".azazel/config.toml"] {
+            let err = project_list(&root, rel, &|_: &Path| false).unwrap_err();
+            assert!(err.contains(".azazel") && err.contains("not shown"), "{err}");
+        }
+        let err = project_read(&root, ".azazel/config.toml", &|_: &Path| false).unwrap_err();
+        assert!(err.contains("not shown"), "{err}");
     }
 
     #[cfg(unix)]
