@@ -292,10 +292,17 @@ folders = ["~/projects"]</code
 
 	{#snippet footer()}
 		{#if joined?.online}
-			<Button onclick={close}>Done</Button>
+			<Button class="pointer-coarse:max-md:h-(--control-touch)" onclick={close}>Done</Button>
 		{:else}
-			<Button variant="outline" disabled={minting} onclick={() => void mint()}>New code</Button>
-			<Button variant="ghost" onclick={close}>Cancel</Button>
+			<Button
+				variant="outline"
+				class="pointer-coarse:max-md:h-(--control-touch)"
+				disabled={minting}
+				onclick={() => void mint()}>New code</Button
+			>
+			<Button variant="ghost" class="pointer-coarse:max-md:h-(--control-touch)" onclick={close}
+				>Cancel</Button
+			>
 		{/if}
 	{/snippet}
 </Sheet>

@@ -4152,3 +4152,177 @@ for (const view of VIEWS)
 			const report = [...where].map(([f, states]) => `${f}  [${states.join(', ')}]`).sort();
 			expect(report.join('\n'), `${basename(dir)}: ${report.length} findings`).toBe('');
 		});
+
+// The hosted pages (`azazel serve`): Projects, Settings > Machines with its Connect a PC sheet, and
+// the Git panel of a project. Boxes are measured, not pictures compared: the page does not scroll
+// sideways, every control lies inside the pane that holds it, a phone's controls are 44px tall, a
+// label is not cut, and the sheet and the panel lie inside the window.
+/** What is wrong with the boxes under `scope`, as lines of text; `scope` must match one element. */
+async function hostedBoxes(page: Page, scope: string, phone: boolean, inWindow = false) {
+	return page.evaluate(
+		([sel, touch, window_]) => {
+			const out: string[] = [];
+			const root = document.querySelector(sel as string);
+			if (!root) return [`${sel}: not on the page`];
+			const name = (el: Element) =>
+				`${el.tagName.toLowerCase()}${el.getAttribute('aria-label') ? `[${el.getAttribute('aria-label')}]` : ''} "${(el.textContent ?? '').trim().slice(0, 30)}"`;
+			const shown = (el: Element) => {
+				const r = el.getBoundingClientRect();
+				const s = getComputedStyle(el);
+				return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.opacity !== '0';
+			};
+			const doc = document.documentElement;
+			if (doc.scrollWidth > doc.clientWidth)
+				out.push(`page scrolls sideways: ${doc.scrollWidth} > ${doc.clientWidth}`);
+			const box = root.getBoundingClientRect();
+			if (
+				window_ &&
+				(box.left < -0.5 ||
+					box.top < -0.5 ||
+					box.right > innerWidth + 0.5 ||
+					box.bottom > innerHeight + 0.5)
+			)
+				out.push(
+					`${sel} leaves the window: ${JSON.stringify(box)} in ${innerWidth}x${innerHeight}`
+				);
+			const controls = root.querySelectorAll(
+				'button, input, select, textarea, [role=tab], [role=radio], [role=menuitem], a[href]'
+			);
+			for (const el of controls) {
+				if (
+					!shown(el) ||
+					el.closest('[aria-hidden=true], .sr-only, [data-slot=input-group]') ||
+					el.matches('[role=checkbox]')
+				)
+					continue;
+				const r = el.getBoundingClientRect();
+				// A scrolling box (the page, a list) may hold controls below its fold; the sideways edge is
+				// what is held, and the vertical one when the root does not scroll.
+				if (r.left < box.left - 1 || r.right > box.right + 1)
+					out.push(
+						`${name(el)} sticks out of ${sel}: ${Math.round(r.left)}..${Math.round(r.right)} vs ${Math.round(box.left)}..${Math.round(box.right)}`
+					);
+				if (r.left < -0.5 || r.right > innerWidth + 0.5)
+					out.push(
+						`${name(el)} is outside the window: ${Math.round(r.left)}..${Math.round(r.right)}`
+					);
+				const sr = getComputedStyle(el);
+				if (
+					touch &&
+					el.tagName !== 'A' &&
+					!el.matches('input[type=checkbox], input[type=radio]') &&
+					r.height < 43.5
+				)
+					out.push(`${name(el)} is ${Math.round(r.height)}px tall, under 44 on a phone`);
+				void sr;
+			}
+			// A label that is not meant to be cut (a button, a tab, a badge, a heading) shows all of itself.
+			for (const el of root.querySelectorAll(
+				'button, [role=tab], [role=radio], h1, h2, h3, [data-slot=badge], label'
+			)) {
+				if (!shown(el) || el.matches('[role=checkbox]') || el.closest('[role=tablist]')) continue;
+				if (el.scrollWidth > el.clientWidth + 1)
+					out.push(
+						`${name(el)} is cut: scrollWidth ${el.scrollWidth} > clientWidth ${el.clientWidth}`
+					);
+			}
+			return out;
+		},
+		[scope, phone, inWindow] as const
+	);
+}
+
+for (const view of VIEWS.filter((v) => [390, 1024, 1440, 1920].includes(v.width) && v.scale === 1))
+	for (const theme of THEMES)
+		at(
+			view,
+			`the hosted pages hold at ${view.name}, ${theme}`,
+			async ({ page, hostedGitHub: hosted }) => {
+				test.setTimeout(180_000);
+				const phone = view.width === 390;
+				const findings: string[] = [];
+				const check = async (state: string, scope: string, inWindow = false) => {
+					await settle(page);
+					for (const f of await hostedBoxes(page, scope, phone, inWindow))
+						findings.push(`${state}: ${f}`);
+				};
+				const api = <T>(path: string, body: unknown, method = 'POST') =>
+					page.evaluate(
+						async ([p, b, m]) => {
+							const r = await fetch(p as string, {
+								method: m as string,
+								headers: { 'X-Azazel': '1', 'Content-Type': 'application/json' },
+								body: JSON.stringify(b)
+							});
+							const text = await r.text();
+							if (!r.ok) throw new Error(`${r.status} ${text}`);
+							return text ? JSON.parse(text) : null;
+						},
+						[path, body, method] as const
+					) as Promise<T>;
+
+				await page.addInitScript((t) => localStorage.setItem('azazel-theme', t), theme);
+				await page.setViewportSize({ width: view.width, height: view.height });
+				await page.goto(`${hosted.url}/login`);
+				await page.getByLabel('User name').fill(hosted.user);
+				await page.getByLabel('Password').fill(hosted.password);
+				await page.getByRole('button', { name: 'Sign in' }).click();
+				await expect(page).not.toHaveURL(/\/login/);
+				await expect(page.locator('html')).toHaveClass(new RegExp(`\\b${theme}\\b`));
+
+				await api(
+					'/api/github/token',
+					{ token: 'ghp_0123456789abcdefghijklmnopqrstuvwxyz' },
+					'PUT'
+				);
+				await api('/api/projects/clone', { repo: 'octo/hello' });
+				const made = await api<{ code: string }>('/api/machines/code', {});
+				hosted.connectPc(made.code, 'full');
+				await expect
+					.poll(
+						async () =>
+							JSON.stringify(await (await page.request.get(`${hosted.url}/api/machines`)).json()),
+						{ timeout: 30_000 }
+					)
+					.toContain('"online":true');
+
+				// Projects, with a card of the clone and one of the PC's folders.
+				await page.goto(`${hosted.url}/projects`);
+				await expect(page.locator('[data-project="octo/hello"]')).toBeVisible();
+				await check('projects', 'main');
+
+				// Settings > Machines, then the Connect a PC sheet over it.
+				await page.keyboard.press('Control+.');
+				const win = page.locator('[role=dialog][data-settings]');
+				await expect(win).toBeVisible();
+				await win.getByRole('tab', { name: 'Machines', exact: true }).click();
+				await expect(win.locator('[data-machine]')).toHaveCount(1);
+				await check('machines', '[role=dialog][data-settings]', true);
+				await win.getByRole('button', { name: 'Connect a PC' }).click();
+				const sheet = page.getByRole('dialog', { name: 'Connect a PC' });
+				await expect(sheet.locator('[data-connect-command]')).toBeVisible();
+				await check('connect sheet', '[data-connect-sheet]', true);
+				await page.keyboard.press('Escape');
+				await page.keyboard.press('Escape');
+				await expect(page.locator('[role=dialog]')).toHaveCount(0);
+
+				// The Git panel of the project, on a branch with a change and a remote.
+				const dir = join(hosted.dir, 'workspaces', 'octo', 'hello');
+				writeFileSync(join(dir, 'greet.txt'), 'hi\n');
+				const { id } = await api<{ id: string }>('/api/sessions', { cwd: dir, trust: true });
+				await page.goto(`${hosted.url}/s/${encodeURIComponent(id)}`);
+				await openPane(page, 'Code');
+				const controls = page.locator('[data-code] [data-git-controls]');
+				await expect(controls.locator('[data-branch-switcher]')).toContainText('main');
+				await check('git panel', '[data-code]', true);
+				await expect(controls).toBeVisible();
+				const c = (await controls.boundingBox())!;
+				const p = (await page.locator('[data-code]').boundingBox())!;
+				if (c.x < p.x - 1 || c.x + c.width > p.x + p.width + 1 || c.x + c.width > view.width + 1)
+					findings.push(
+						`git controls leave their pane: ${JSON.stringify(c)} in ${JSON.stringify(p)}`
+					);
+
+				expect(findings.join('\n'), `hosted pages: ${findings.length} findings`).toBe('');
+			}
+		);

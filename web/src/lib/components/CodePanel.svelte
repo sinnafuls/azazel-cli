@@ -477,7 +477,7 @@
 			<Button
 				variant="ghost"
 				size="icon-sm"
-				class="ml-auto"
+				class="ml-auto pointer-coarse:max-md:size-(--control-touch)"
 				aria-label="Quick open"
 				onclick={() => (quick = true)}><FileSearch /></Button
 			>

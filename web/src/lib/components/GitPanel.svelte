@@ -394,6 +394,7 @@ ${shown.body}`
 							{#if canStage(filesOf(node.path))}<Button
 									variant="outline"
 									size="icon-sm"
+									class="pointer-coarse:max-md:size-(--control-touch)"
 									disabled={working || planMode}
 									aria-label="Stage {node.path}"
 									onclick={() => act(() => session.gitStage([node.path]))}
@@ -402,6 +403,7 @@ ${shown.body}`
 							{#if canUnstage(filesOf(node.path))}<Button
 									variant="outline"
 									size="icon-sm"
+									class="pointer-coarse:max-md:size-(--control-touch)"
 									disabled={working || planMode}
 									aria-label="Unstage {node.path}"
 									onclick={() => act(() => session.gitUnstage([node.path]))}
@@ -410,6 +412,7 @@ ${shown.body}`
 							{#if canStage(filesOf(node.path))}<Button
 									variant="outline"
 									size="icon-sm"
+									class="pointer-coarse:max-md:size-(--control-touch)"
 									disabled={working || planMode || session.busy}
 									aria-label="Discard {node.path}"
 									onclick={() => (discarding = filesOf(node.path))}
@@ -486,7 +489,7 @@ ${shown.body}`
 					<Button
 						type="submit"
 						size="sm"
-						class="min-w-32 flex-1 bg-primary text-primary-foreground hover:bg-primary/85"
+						class="min-w-32 flex-1 pointer-coarse:max-md:h-(--control-touch) bg-primary text-primary-foreground hover:bg-primary/85"
 						disabled={working || planMode || !canCommit(message, stagedN, amend)}
 						>Commit{stagedN ? ` ${stagedN} file${stagedN === 1 ? '' : 's'}` : ''}</Button
 					>
@@ -563,6 +566,7 @@ ${shown.body}`
 		<Button
 			variant="ghost"
 			size="icon-sm"
+			class="pointer-coarse:max-md:size-(--control-touch)"
 			aria-label="Back to the history"
 			onclick={() => (detail = null)}><ArrowLeft /></Button
 		>

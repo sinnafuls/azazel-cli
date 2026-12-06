@@ -44,7 +44,7 @@
 			class={cn(
 				// Each segment starts from the width of its label and they share what is left, so a long
 				// label ("Follow terminal") is not squeezed into a third of the row.
-				'min-w-0 flex-auto text-muted-foreground data-[state=on]:text-foreground',
+				'min-w-0 flex-auto pointer-coarse:max-md:h-(--control-touch) text-muted-foreground data-[state=on]:text-foreground',
 				o.class
 			)}
 		>

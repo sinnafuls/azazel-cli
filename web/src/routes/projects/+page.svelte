@@ -210,7 +210,7 @@
 											<Button
 												variant="ghost"
 												size="sm"
-												class="flex-1"
+												class="flex-1 pointer-coarse:max-md:h-(--control-touch)"
 												data-project-files={p.name}
 												onclick={() => (tools = { kind: 'files', p })}><FileText />Files</Button
 											>
@@ -218,7 +218,7 @@
 												<Button
 													variant="ghost"
 													size="sm"
-													class="flex-1"
+													class="flex-1 pointer-coarse:max-md:h-(--control-touch)"
 													data-project-terminal={p.name}
 													onclick={() => (tools = { kind: 'terminal', p })}
 													><SquareTerminal />Terminal</Button
