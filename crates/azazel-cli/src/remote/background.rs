@@ -134,7 +134,7 @@ impl BackgroundSessions {
         // The PC judges the folder itself, as it does for the folder picker: through links, not
         // protected, not its home. The text check above cannot see `..` or a link out.
         registry
-            .fs(machine, "dirs", "", new.cwd.trim())
+            .fs(machine, "dirs", "", new.cwd.trim(), registry.wait())
             .await
             .map_err(|e| match e {
                 StartError::Invalid(why) => StartError::Refused(why),
@@ -406,7 +406,10 @@ impl Sessions for BackgroundSessions {
     async fn project_files(&self, project: &str, path: &str) -> Result<Value, StartError> {
         #[cfg(feature = "serve")]
         if let Some((machine, root)) = crate::serve::machines::parse_project(project) {
-            return self.machine_registry()?.fs(&machine, "list", &root, path).await;
+            return self
+                .machine_registry()?
+                .fs(&machine, "list", &root, path, std::time::Duration::ZERO)
+                .await;
         }
         let secret = self.secret_check()?;
         super::projects::files(&self.rules, secret, project, path, false).await
@@ -415,7 +418,9 @@ impl Sessions for BackgroundSessions {
     async fn project_file(&self, project: &str, path: &str) -> Result<Value, StartError> {
         #[cfg(feature = "serve")]
         let mut file = if let Some((machine, root)) = crate::serve::machines::parse_project(project) {
-            self.machine_registry()?.fs(&machine, "file", &root, path).await?
+            self.machine_registry()?
+                .fs(&machine, "file", &root, path, std::time::Duration::ZERO)
+                .await?
         } else {
             let secret = self.secret_check()?;
             super::projects::files(&self.rules, secret, project, path, true).await?

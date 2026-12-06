@@ -484,6 +484,11 @@ impl Machines {
         }
     }
 
+    /// How long starting a session waits for its machine (`serve.machine_wait_secs`).
+    pub fn wait(&self) -> Duration {
+        self.wait
+    }
+
     async fn send(&self, id: &str, message: &ToConnector) -> bool {
         let tx = lock(&self.inner).online.get(id).map(|o| o.tx.clone());
         let (Some(tx), Ok(line)) = (tx, serde_json::to_string(message)) else {
@@ -500,7 +505,7 @@ impl Machines {
             .map(|r| r.folders.clone())
             .ok_or_else(|| StartError::Invalid("no such machine".to_string()))?;
         if let Some(under) = under {
-            let listed = self.fs(id, "dirs", "", under).await?;
+            let listed = self.fs(id, "dirs", "", under, Duration::ZERO).await?;
             return serde_json::from_value(listed)
                 .map_err(|e| StartError::Failed(format!("unexpected answer from the machine: {e}")));
         }
@@ -523,10 +528,18 @@ impl Machines {
 
     /// Asks the machine to look into its shared folders (`dirs`, `list`, `file`); the connector
     /// confines every path and hides secrets. The error is the machine's own words.
-    pub async fn fs(&self, id: &str, op: &str, root: &str, path: &str) -> Result<Value, StartError> {
+    /// Waits up to `wait` for an offline machine to connect: a page that asks for files passes
+    /// zero and wants an answer now; starting a session passes [`wait`](Self::wait).
+    pub async fn fs(
+        &self,
+        id: &str,
+        op: &str,
+        root: &str,
+        path: &str,
+        wait: Duration,
+    ) -> Result<Value, StartError> {
         let name = self.name_of(id);
-        // No waiting for a PC to come back: a page that asks for files wants an answer now.
-        if !self.ready(id, Duration::ZERO).await {
+        if !self.ready(id, wait).await {
             return Err(StartError::Unavailable(format!("{name} is offline")));
         }
         let request = format!("f{:016x}", rand::random::<u64>());
@@ -1022,12 +1035,58 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = Machines::open(dir.path().to_path_buf(), Duration::from_secs(60));
         let started = Instant::now();
-        let err = hub.fs("pcnone", "list", "/shared", "").await.unwrap_err();
+        let err = hub
+            .fs("pcnone", "list", "/shared", "", Duration::ZERO)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&err, StartError::Unavailable(why) if why.contains("offline")),
             "{err:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_start_waits_for_an_offline_pc_to_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Machines::open(dir.path().to_path_buf(), Duration::from_secs(10));
+        let code = hub.code().code;
+        let paired = hub.pair(&code, "pc", "linux").unwrap();
+        let asking = {
+            let (hub, id) = (hub.clone(), paired.id.clone());
+            tokio::spawn(async move { hub.fs(&id, "dirs", "", "/shared", hub.wait()).await })
+        };
+        let mut link = hub.attach(&paired.token).unwrap();
+        let hello = ToServer::Hello {
+            v: MACHINE_WIRE,
+            version: "x".into(),
+            os: "linux".into(),
+            name: "pc".into(),
+            folders: vec!["/shared".into()],
+            allow: Allow::Full,
+            tools: Vec::new(),
+        };
+        link.from_machine
+            .send(serde_json::to_string(&hello).unwrap())
+            .await
+            .unwrap();
+        let request = loop {
+            let line = link.to_machine.recv().await.unwrap();
+            if let Ok(ToConnector::Fs { request, .. }) = serde_json::from_str(&line) {
+                break request;
+            }
+        };
+        let answer = ToServer::FsResult {
+            v: MACHINE_WIRE,
+            request,
+            result: serde_json::json!({ "ok": { "at": "/shared" } }),
+        };
+        link.from_machine
+            .send(serde_json::to_string(&answer).unwrap())
+            .await
+            .unwrap();
+        let got = asking.await.unwrap().unwrap();
+        assert_eq!(got["at"], "/shared");
     }
 
     #[test]
