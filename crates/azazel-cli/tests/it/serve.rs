@@ -1092,3 +1092,58 @@ max_sessions = 1
         "{body}"
     );
 }
+
+/// Parallel starts with `max_sessions = 1`: exactly one gets through.
+#[test]
+fn parallel_starts_at_max_sessions_let_exactly_one_through() {
+    let sandbox = Sandbox::new();
+    for n in 0..4 {
+        std::fs::create_dir_all(sandbox.dir.path().join(format!("workspaces/p{n}/.azazel"))).unwrap();
+    }
+    let script_file = sandbox.dir.path().join("script.json");
+    std::fs::write(
+        &script_file,
+        r#"{ "lead": [ { "reply": { "tool_calls": [{ "id": "c1", "name": "test_wait", "input": { "ms": 600000 } }] } } ] }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        sandbox.dir.path().join("home/config.toml"),
+        "[serve]
+max_sessions = 1
+",
+    )
+    .unwrap();
+    let mut command = sandbox.command(&[]);
+    command
+        .env("AZAZEL_MOCK_TOOLS", "1")
+        .env("AZAZEL_ADMIN_USER", USER)
+        .env("AZAZEL_ADMIN_PASSWORD", PASSWORD)
+        .env("AZAZEL_MOCK_SCRIPT", &script_file);
+    let server = Server::start(command);
+    let token = server.login(USER, PASSWORD).1.unwrap();
+    let origin = format!("http://127.0.0.1:{}", server.port);
+    let bearer = format!("Bearer {token}");
+    let statuses: Vec<u16> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|n| {
+                let (server, origin, bearer) = (&server, &origin, &bearer);
+                let cwd = sandbox.dir.path().join(format!("workspaces/p{n}"));
+                scope.spawn(move || {
+                    let headers = [
+                        ("X-Azazel", "1"),
+                        ("Origin", origin.as_str()),
+                        ("Authorization", bearer.as_str()),
+                    ];
+                    let wanted =
+                        serde_json::json!({ "cwd": cwd, "prompt": "hi", "mode": "auto", "trust": true });
+                    server
+                        .request("POST", "/api/sessions", &headers, &wanted.to_string())
+                        .0
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(statuses.iter().filter(|s| **s == 200).count(), 1, "{statuses:?}");
+    assert_eq!(statuses.iter().filter(|s| **s == 429).count(), 3, "{statuses:?}");
+}

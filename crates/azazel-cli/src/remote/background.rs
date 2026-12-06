@@ -47,6 +47,9 @@ pub struct BackgroundSessions {
     machines: std::sync::OnceLock<Arc<crate::serve::machines::Machines>>,
     /// Held while a session is gone on with, so that two requests for one session start one host.
     resuming: tokio::sync::Mutex<()>,
+    /// Held from counting the running sessions until the new one is started, so that parallel starts
+    /// cannot pass `max_sessions` together.
+    starting: tokio::sync::Mutex<()>,
     /// Held while the key bindings are read, changed and written.
     keys_file: tokio::sync::Mutex<()>,
     /// Browser sign-ins that wait for their code.
@@ -147,7 +150,7 @@ impl BackgroundSessions {
         let home = &self.paths.home;
         let dir = home.join("machines").join(machine);
         std::fs::create_dir_all(dir.join(".azazel")).map_err(|e| StartError::Failed(e.to_string()))?;
-        self.room().await?;
+        let _starting = self.starting.lock().await;
         let id = crate::detach::new_id(home);
         if let Some(request) = &new.request_id {
             match running::claim_request(home, request, &id) {
@@ -155,6 +158,12 @@ impl BackgroundSessions {
                 Ok(Err(started)) => return Ok(started),
                 Err(e) => return Err(StartError::Failed(format!("cannot note the request: {e}"))),
             }
+        }
+        if let Err(e) = self.room().await {
+            if let Some(request) = &new.request_id {
+                running::release_request(home, request);
+            }
+            return Err(e);
         }
         let mut args = host_args(&self.carried, &dir, &new, false, &id, None);
         // After the global flags, before `host`.
@@ -241,6 +250,7 @@ impl BackgroundSessions {
             #[cfg(feature = "serve")]
             machines: std::sync::OnceLock::new(),
             resuming: tokio::sync::Mutex::new(()),
+            starting: tokio::sync::Mutex::new(()),
             keys_file: tokio::sync::Mutex::new(()),
             logins: crate::login::PendingLogins::default(),
             projects: super::projects::State::default(),
@@ -525,6 +535,11 @@ impl Sessions for BackgroundSessions {
         let mut entry = found.ok_or_else(|| format!("no background session {id}"))?;
         if entry.interrupted() {
             // Its process died in the middle of a run: it starts again where it stopped.
+            let _starting = self.starting.lock().await;
+            self.room().await.map_err(|e| match e {
+                StartError::TooMany(why) => why,
+                _ => "the sessions could not be counted".to_string(),
+            })?;
             let cli = Cli::parse_from(["azazel"]);
             entry = revive(&cli, &self.paths, &entry).await?;
         }
@@ -888,7 +903,7 @@ impl Sessions for BackgroundSessions {
                 return Ok(host);
             }
         }
-        self.room().await?;
+        let _starting = self.starting.lock().await;
         let id = crate::detach::new_id(home);
         if let Some(request) = &new.request_id {
             match running::claim_request(home, request, &id) {
@@ -897,6 +912,12 @@ impl Sessions for BackgroundSessions {
                 Ok(Err(started)) => return Ok(started),
                 Err(e) => return Err(StartError::Failed(format!("cannot note the request: {e}"))),
             }
+        }
+        if let Err(e) = self.room().await {
+            if let Some(request) = &new.request_id {
+                running::release_request(home, request);
+            }
+            return Err(e);
         }
         let args = host_args(&self.carried, &dir, &new, trust, &id, resume.as_deref());
         match crate::detach::start(home, args, &id).await {
