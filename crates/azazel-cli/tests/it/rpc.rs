@@ -496,6 +496,61 @@ fn commands_change_the_session_and_mistakes_are_answered() {
 }
 
 #[test]
+fn a_todo_frame_carries_the_whole_list_each_time_it_changes() {
+    let mut client = Client::start("todo.json");
+    let todos = |lines: &[Value]| -> Vec<Value> {
+        lines
+            .iter()
+            .filter(|line| line["type"] == "todo")
+            .cloned()
+            .collect()
+    };
+
+    // A session starts with no list, so nothing is sent for it.
+    let (_, state) = client.ask(1, json!({ "type": "get_state" }));
+    assert_eq!(state["data"]["todo"], json!([]));
+
+    // Each `todo` call ends, and the frame that follows it is the list the call made.
+    client.ask(2, json!({ "type": "prompt", "text": "fix it" }));
+    let (run, _) = client.until(|line| line["type"] == "idle");
+    let kinds = kinds(&run);
+    let after_tool_end = |n: usize| {
+        let ends: Vec<usize> = kinds
+            .iter()
+            .enumerate()
+            .filter(|(_, kind)| **kind == "tool_end")
+            .map(|(at, _)| at)
+            .collect();
+        kinds[ends[n] + 1]
+    };
+    assert_eq!((after_tool_end(0), after_tool_end(1)), ("todo", "todo"));
+    let sent = todos(&run);
+    assert_eq!(
+        sent,
+        [
+            json!({ "type": "todo", "items": [
+                { "text": "find the bug", "status": "in_progress" },
+                { "text": "fix it", "status": "pending" }
+            ] }),
+            json!({ "type": "todo", "items": [
+                { "text": "find the bug", "status": "done" },
+                { "text": "fix it", "status": "done" }
+            ] }),
+        ]
+    );
+
+    // The user's own change through `/todo` is a frame too; reading the list is not.
+    let (listed, _) = client.ask(3, json!({ "type": "run_command", "name": "todo", "args": "" }));
+    assert!(todos(&listed).is_empty(), "{listed:?}");
+    let (changed, _) = client.ask(
+        4,
+        json!({ "type": "run_command", "name": "todo", "args": "clear" }),
+    );
+    assert_eq!(todos(&changed), [json!({ "type": "todo", "items": [] })]);
+    assert_eq!(client.finish(), Some(0));
+}
+
+#[test]
 fn set_profile_switches_the_roles_and_says_so() {
     let config = "[profiles.mine.roles]
 default = [\"mock/lead\"]

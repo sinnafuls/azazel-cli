@@ -222,6 +222,25 @@ pub(crate) fn roster_of(team: Option<&Team>) -> Vec<Member> {
 
 /// Where a session stands: what `get_state` answers. `busy` is the caller's: a prompt handed to
 /// the lead is work before the lead's own status says so.
+/// The lead's task list as clients see it: what `get_state` reports and the `todo` frame carries.
+pub(crate) fn todo_of(services: &azazel_agent::Services, lead: &str) -> Vec<Todo> {
+    services
+        .get::<TodoStore>()
+        .map(|store| store.get(lead))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|item| Todo {
+            text: item.text,
+            status: match item.status {
+                TodoStatus::Pending => "pending",
+                TodoStatus::InProgress => "in_progress",
+                TodoStatus::Done => "done",
+            }
+            .to_string(),
+        })
+        .collect()
+}
+
 pub(crate) fn state_of(
     app: &App,
     lead: &AgentHandle,
@@ -279,21 +298,7 @@ pub(crate) fn state_of(
             .and_then(|goals| goals.current())
             .filter(|goal| goal.status.is_open())
             .map(|goal| format!("goal {}, attempt {}", goal.status.label(), goal.iteration + 1)),
-        todo: services
-            .get::<TodoStore>()
-            .map(|store| store.get(&lead.id))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|item| Todo {
-                text: item.text,
-                status: match item.status {
-                    TodoStatus::Pending => "pending",
-                    TodoStatus::InProgress => "in_progress",
-                    TodoStatus::Done => "done",
-                }
-                .to_string(),
-            })
-            .collect(),
+        todo: todo_of(services, &lead.id),
         roles: router
             .roles()
             .keys()

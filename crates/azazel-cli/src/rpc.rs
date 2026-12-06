@@ -29,7 +29,7 @@ use azazel_core::{
 };
 use azazel_protocol::{
     BtwAnswer, Command, CommandOrigin, CommandResult, Decision, Frame, Models, PROTOCOL, Request, Response,
-    RunState, ShellResult, UiRequest,
+    RunState, ShellResult, Todo, UiRequest,
 };
 use azazel_team::{Team, TeamEvent};
 use futures::StreamExt;
@@ -598,6 +598,8 @@ struct Session {
     /// How many pictures of the browser wait to be written to the client: it is sent no more
     /// until the writer has caught up.
     pictures: Arc<browser::Pictures>,
+    /// The lead's task list as the client was last told it.
+    todo: Vec<Todo>,
 }
 
 impl Session {
@@ -634,6 +636,19 @@ impl Session {
                 self.active.lead.send(AgentCmd::SetModel(chain));
             }
             self.offer_handoff();
+        }
+        if matches!(event, AgentEvent::ToolEnd { .. }) {
+            self.tell_todo();
+        }
+    }
+
+    /// Tells the client the lead's whole task list when it is not the one it was last told, so
+    /// that a change by the `todo` tool, by `/todo` or by opening another session is a frame.
+    fn tell_todo(&mut self) {
+        let items = session::todo_of(&self.app.registry.services, &self.active.lead.id);
+        if items != self.todo {
+            self.todo = items.clone();
+            self.out.line(&Frame::Todo { items });
         }
     }
 
@@ -1487,6 +1502,7 @@ impl Session {
             Ok(command) => self.run(&id, command).await,
             Err(error) => Err(error),
         };
+        self.tell_todo();
         match outcome {
             Ok(Some(data)) => self.out.respond(id, Ok(data)),
             Ok(None) => {}
@@ -1617,7 +1633,9 @@ pub(crate) async fn serve_lines(
         browser: browser::Browser::of(&app_services),
         browser_pump: None,
         pictures,
+        todo: Vec::new(),
     };
+    session.tell_todo();
 
     let mut input = std::pin::pin!(input);
     loop {

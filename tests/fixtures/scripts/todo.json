@@ -1,0 +1,37 @@
+{
+  "lead": [
+    {
+      "reply": {
+        "tool_calls": [
+          {
+            "id": "c1",
+            "name": "todo",
+            "input": {
+              "items": [
+                { "text": "find the bug", "status": "in_progress" },
+                { "text": "fix it", "status": "pending" }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "reply": {
+        "tool_calls": [
+          {
+            "id": "c2",
+            "name": "todo",
+            "input": {
+              "items": [
+                { "text": "find the bug", "status": "done" },
+                { "text": "fix it", "status": "done" }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    { "reply": { "text": "Fixed." } }
+  ]
+}

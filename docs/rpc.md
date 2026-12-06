@@ -324,7 +324,7 @@ any `tool_start` / `tool_update` / `tool_end`, `turn_end`, and finally `idle` or
 rule withdrew has `rule` where `message_end` would be. Stream deltas are for display; `message_end` carries the
 authoritative message.
 
-Eight more frame types come from the session rather than an agent.
+Nine more frame types come from the session rather than an agent.
 
 ### `roster`
 
@@ -341,6 +341,17 @@ Sent whenever a sub-agent appears or changes state:
 
 `state` is `queued`, `running`, `waiting for approval`, `idle`, `done`, `failed` or `stopped`. A running member
 also carries `activity`: what it is doing, in a few words. See [team](team.md).
+
+### `todo`
+
+Sent when the lead's task list changes (the `todo` tool, `/todo`, a session opened or switched to), and once when a session opens with a list. It carries the whole list, in the shape of `todo` in `get_state`, and it is logged, so the latest one in a replay is the list. Sub-agents' lists are not sent.
+
+```json
+{"type": "todo", "items": [
+  {"text": "write the test", "status": "done"},
+  {"text": "update the docs", "status": "in_progress"}
+]}
+```
 
 ### `approval_request`
 

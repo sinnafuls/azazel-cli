@@ -1067,6 +1067,11 @@ pub enum Frame {
     Roster {
         members: Vec<Member>,
     },
+    /// The lead's whole task list, sent whenever it changes and once when a session opens with
+    /// one; the latest is the list.
+    Todo {
+        items: Vec<Todo>,
+    },
     /// A tool call needs the user's permission. The agent waits for the matching
     /// `approval_response`.
     ApprovalRequest {

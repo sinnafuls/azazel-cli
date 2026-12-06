@@ -2649,6 +2649,26 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "todo"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Todo"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "items"
+          ],
+          "description": "The lead's whole task list, sent whenever it changes and once when a session opens with\none; the latest is the list."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "approval_request"
             },
             "request_id": {
@@ -3337,6 +3357,23 @@
       ],
       "description": "One agent of the roster."
     },
+    "Todo": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "description": "`pending`, `in_progress` or `done`."
+        }
+      },
+      "required": [
+        "text",
+        "status"
+      ],
+      "description": "One item of the lead's task list."
+    },
     "AskKind": {
       "oneOf": [
         {
@@ -3821,23 +3858,6 @@
         "description"
       ],
       "description": "A primary agent: a persona the lead can be."
-    },
-    "Todo": {
-      "type": "object",
-      "properties": {
-        "text": {
-          "type": "string"
-        },
-        "status": {
-          "type": "string",
-          "description": "`pending`, `in_progress` or `done`."
-        }
-      },
-      "required": [
-        "text",
-        "status"
-      ],
-      "description": "One item of the lead's task list."
     },
     "ProfileInfo": {
       "type": "object",
