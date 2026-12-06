@@ -1147,7 +1147,12 @@ mod tests {
         // With `paths`, only those are judged: a subfolder without the home is fine.
         let input = serde_json::json!({ "paths": ["src"] });
         assert!(state.confine("ast_grep", &input, &cwd).is_ok());
-        for bad in [serde_json::json!(["C:"]), serde_json::json!(["src/../home"])] {
+        // `C:` is a drive-relative path only on Windows; elsewhere it is a plain file name.
+        let mut bads = vec![serde_json::json!(["src/../home"])];
+        if cfg!(windows) {
+            bads.push(serde_json::json!(["C:"]));
+        }
+        for bad in bads {
             let input = serde_json::json!({ "paths": bad });
             assert!(state.confine("ast_grep", &input, &cwd).is_err(), "{input}");
         }
