@@ -230,10 +230,14 @@ they need. The Docker socket is never mounted.
 `bash tests/docker/smoke.sh <image>` is what CI runs against every build of the image: it starts a container with a
 throwaway account, waits for it to be healthy, signs in over HTTP and checks `/api/me`.
 
+## Lost sessions
+
+Sessions are background processes. When the container restarts or a process crashes, the session's entry stays on the volume and the page lists it as **Lost**, with a **Resume** button that starts it again from its saved session. Nothing restarts by itself.
+
 ## Updating
 
 `azazel update` is refused when `AZAZEL_IN_CONTAINER` is set. Rebuild the image (no image is published) and start
-it again with `docker compose up -d --build`; `/data` keeps everything.
+it again with `docker compose up -d --build`; `/data` keeps everything. The page shows a notice when a newer release exists (the server asks GitHub at most once a day; off with `update.check = false` or `AZAZEL_NO_UPDATE_CHECK`). In a container it says to pull the new image; elsewhere, to run `azazel update`.
 
 ## Model providers
 

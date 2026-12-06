@@ -84,7 +84,15 @@
 	/** The words at the end of a row: what it asks for, else how old it is (a dot needs none). */
 	const tagOf = (s: SessionInfo) => {
 		const m = markFor(s);
-		return m === 'error' ? 'Failed' : m === 'waiting' ? 'Needs you' : m ? '' : since(s.started);
+		return s.state === 'lost'
+			? 'Lost'
+			: m === 'error'
+				? 'Failed'
+				: m === 'waiting'
+					? 'Needs you'
+					: m
+						? ''
+						: since(s.started);
 	};
 	// Beside the row where there is a page beside the sidebar; on a narrow screen the sidebar is a
 	// sheet with no room at its side, and the tip goes under the row.

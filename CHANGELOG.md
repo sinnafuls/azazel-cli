@@ -13,6 +13,8 @@ GitHub are its section here.
 ### Fixed
 
 - `ast_grep` on a connected PC works again with `paths` naming a subfolder when the shared folder holds the PC's azazel home; only the folders it searches are checked, and the refusal says to name a subfolder.
+- On `azazel serve` and `azazel remote`, a background session whose process is gone (a container restart, a crash) shows as **Lost** on the page, with a **Resume** button that starts it again from its saved session (`POST /api/sessions/{id}/resume`).
+- The page shows a notice when a newer azazel release exists, checked by the server at most daily (not with `update.check = false`): in a container it says to pull the new image, otherwise to run `azazel update`.
 
 ## [0.43.0] - 2026-12-06
 

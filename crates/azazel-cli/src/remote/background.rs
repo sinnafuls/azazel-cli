@@ -535,10 +535,13 @@ impl Sessions for BackgroundSessions {
     async fn open(&self, id: &str) -> Result<Conn, String> {
         let home = self.paths.home.clone();
         let wanted = id.to_string();
-        let found =
-            tokio::task::spawn_blocking(move || running::list_with(&home, true).into_iter().find(|e| e.id == wanted))
-                .await
-                .map_err(|e| e.to_string())?;
+        let found = tokio::task::spawn_blocking(move || {
+            running::list_with(&home, true)
+                .into_iter()
+                .find(|e| e.id == wanted)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
         let mut entry = found.ok_or_else(|| format!("no background session {id}"))?;
         if entry.state == running::LOST {
             return Err(format!("the background session {id} was lost: resume it"));

@@ -60,5 +60,6 @@ export const STATE_LABEL: Record<string, string> = {
 	working: 'Working',
 	'waiting for you': 'Needs you',
 	idle: 'Idle',
-	interrupted: 'Interrupted'
+	interrupted: 'Interrupted',
+	lost: 'Lost'
 };

@@ -6,6 +6,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { app } from '$lib/app.svelte';
+	import { api } from '$lib/api';
 	import { ui, type RightPane } from '$lib/ui.svelte';
 	import { Session } from '$lib/session/session.svelte';
 	import { setSession } from '$lib/context';
@@ -311,7 +312,29 @@
 			{/if}
 			<Button variant="link" size="xs" class="px-0" href="/">Back to the list</Button>
 		{:else if session.status === 'missing'}
-			<span>This session is not running any more.</span>
+			<span
+				>{info?.state === 'lost'
+					? 'This session was lost: its process is gone.'
+					: 'This session is not running any more.'}</span
+			>
+			{#if info?.state === 'lost'}
+				<Button
+					variant="link"
+					size="xs"
+					class="px-0"
+					data-resume-lost
+					onclick={() =>
+						api
+							.resumeLost(id)
+							.then((to) => {
+								void sessions.refresh();
+								return goto(`/s/${to}`);
+							})
+							.catch((e) => toasts.push(e instanceof Error ? e.message : String(e), 'error'))}
+					>Resume</Button
+				>
+				<span>or</span>
+			{/if}
 			{#if resume.available}
 				<Button variant="link" size="xs" class="px-0" onclick={() => resume.show()}
 					>Resume a session</Button

@@ -387,6 +387,13 @@ export const api = {
 		call<Folders>(
 			`/api/folders?machine=${encodeURIComponent(id)}${path ? `&path=${encodeURIComponent(path)}` : ''}`
 		),
+	/** Starts a lost session again from its saved session; answers with the id to open. */
+	resumeLost: async (id: string) =>
+		(
+			await call<{ id: string }>(`/api/sessions/${encodeURIComponent(id)}/resume`, {
+				method: 'POST'
+			})
+		).id,
 	start: async (body: NewSession) =>
 		(await call<{ id: string }>('/api/sessions', { method: 'POST', body: JSON.stringify(body) })).id
 };

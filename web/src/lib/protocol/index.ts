@@ -119,6 +119,8 @@ export interface Me {
 	can_start?: boolean;
 	/** The server has speech-to-text set up (`POST /api/transcribe`). */
 	transcribe?: boolean;
+	/** A newer release than this server, found by its daily check; `container`: pull the new image. */
+	update?: { latest: string; container: boolean } | null;
 	protocol: number;
 	version: string;
 }

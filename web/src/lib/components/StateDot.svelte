@@ -11,7 +11,7 @@
 			? 'working'
 			: state === 'waiting for you' || state === 'waiting for approval'
 				? 'waiting'
-				: state === 'interrupted' || state === 'failed'
+				: state === 'interrupted' || state === 'lost' || state === 'failed'
 					? 'failed'
 					: state === 'done'
 						? 'done'

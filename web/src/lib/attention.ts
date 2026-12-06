@@ -25,7 +25,12 @@ export function markOf(
 	s: Pick<SessionInfo, 'state' | 'error' | 'agents'>,
 	extra: Extra = {}
 ): Mark | null {
-	if (s.state === 'interrupted' || s.state === 'failed' || (s.state === 'idle' && s.error))
+	if (
+		s.state === 'interrupted' ||
+		s.state === 'lost' ||
+		s.state === 'failed' ||
+		(s.state === 'idle' && s.error)
+	)
 		return 'error';
 	if (s.state === 'waiting for you') return 'waiting';
 	if (s.state === 'working') return (extra.agents ?? s.agents) ? 'agents' : 'running';

@@ -257,6 +257,7 @@ page does goes through the routes below.
 | `GET /api/me` | a device | Who this device is and what it may do. |
 | `GET /api/sessions` | a device | The sessions this server can reach. |
 | `POST /api/sessions` | a control device | Starts a session in a folder. |
+| `POST /api/sessions/{id}/resume` | a control device | Starts a `lost` session again from its saved session, with the limits of starting one; answers `{"id": "<new id>"}`. Another state is `400`. |
 | `POST /api/folders` | a control device | The folders a session may be started in, or those inside one. |
 | `POST /api/links` | a device | Makes a new pairing link. |
 | `POST /api/logout` | a device | Signs this device out. |
@@ -323,6 +324,8 @@ attempts failed (see [limits](#limits)).
 
 #### `GET /api/me`
 
+When the server's daily check found a newer release, the answer also has `update`: `{"latest": "x.y.z", "container": bool}` (`null` otherwise; never set when `update.check` is off or `AZAZEL_NO_UPDATE_CHECK` is set). The page shows it as a small notice.
+
 Answer `200`:
 
 ```json
@@ -357,7 +360,7 @@ Answer `200`: `{"sessions": [ … ]}`, newest first. Each session:
 | `id` | What goes into `/api/ws/{id}`. |
 | `name` | The session's name, or `null`. |
 | `kind` | `background` for a background session (`terminal` is for the session of a terminal UI that shares itself). |
-| `state` | `working`, `waiting for you`, `idle` or `interrupted`. |
+| `state` | `working`, `waiting for you`, `idle`, `interrupted` or `lost` (its process is gone and its entry is not, as after a container restart; `POST /api/sessions/{id}/resume` starts it again). |
 | `cwd` | The project directory. |
 | `cost_usd` | The cost so far, or `null`. |
 | `mode` | The permission mode, or `null`. |

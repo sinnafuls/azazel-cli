@@ -196,6 +196,18 @@
 						<span>Full access: this browser can do anything on this computer</span>
 					</div>
 				{/if}
+				{#if app.me?.update}
+					<div
+						class="flex shrink-0 items-center justify-center gap-2 border-b bg-muted/50 px-4 py-1 text-center text-xs text-muted-foreground"
+						role="note"
+						data-update-notice
+					>
+						Azazel {app.me.update.latest} is out.
+						{app.me.update.container
+							? 'Pull the new image and start it again.'
+							: 'Run `azazel update` on the server.'}
+					</div>
+				{/if}
 				<div class="flex min-h-0 min-w-0 flex-1 flex-col">
 					{#key page.params.id}{@render children()}{/key}
 				</div>

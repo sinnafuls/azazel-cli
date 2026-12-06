@@ -1261,7 +1261,10 @@ fn call(server: &Server, token: &str, method: &str, path: &str, body: &str) -> (
     let headers = bearer_headers(server, token);
     let refs: Vec<(&str, &str)> = headers.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let (status, text) = server.request(method, path, &refs, body);
-    (status, serde_json::from_str(&text).unwrap_or(serde_json::Value::Null))
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+    )
 }
 
 /// A session whose process is killed shows as `lost`; Resume starts it again on its saved session
@@ -1299,20 +1302,29 @@ async fn a_session_whose_process_is_gone_is_lost_and_resume_brings_it_back() {
     let run = sandbox.dir.path().join("home/run");
     let log = |id: &str| std::fs::read_to_string(run.join(format!("{id}.log"))).unwrap_or_default();
     eventually("the first answer", || log(&id).contains("first answer"));
-    let entry: serde_json::Value = serde_json::from_slice(&std::fs::read(run.join(format!("{id}.json"))).unwrap()).unwrap();
+    let entry: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(run.join(format!("{id}.json"))).unwrap()).unwrap();
     // The pid of the process this test started through the server.
     let pid = entry["pid"].as_u64().unwrap();
     let state_of = |id: &str| {
         call(&server, &token, "GET", "/api/sessions", "").1["sessions"]
             .as_array()
-            .and_then(|all| all.iter().find(|s| s["id"] == id).map(|s| s["state"].as_str().unwrap_or("").to_string()))
+            .and_then(|all| {
+                all.iter()
+                    .find(|s| s["id"] == id)
+                    .map(|s| s["state"].as_str().unwrap_or("").to_string())
+            })
     };
     #[cfg(windows)]
-    let killed = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
+    let killed = Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .output();
     #[cfg(unix)]
     let killed = Command::new("kill").args(["-9", &pid.to_string()]).output();
     assert!(killed.unwrap().status.success());
-    eventually("the session being lost", || state_of(&id).as_deref() == Some("lost"));
+    eventually("the session being lost", || {
+        state_of(&id).as_deref() == Some("lost")
+    });
 
     let (status, resumed) = call(&server, &token, "POST", &format!("/api/sessions/{id}/resume"), "");
     assert_eq!(status, 200, "{resumed}");
@@ -1328,11 +1340,15 @@ async fn a_session_whose_process_is_gone_is_lost_and_resume_brings_it_back() {
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
     let (mut socket, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
     socket
-        .send(Message::text(serde_json::json!({ "id": "attach", "type": "attach", "replay": "none" }).to_string()))
+        .send(Message::text(
+            serde_json::json!({ "id": "attach", "type": "attach", "replay": "none" }).to_string(),
+        ))
         .await
         .unwrap();
     socket
-        .send(Message::text(serde_json::json!({ "id": "p", "type": "prompt", "text": "again" }).to_string()))
+        .send(Message::text(
+            serde_json::json!({ "id": "p", "type": "prompt", "text": "again" }).to_string(),
+        ))
         .await
         .unwrap();
     // The resumed host is a new process: its script starts over, and its own log is new.
@@ -1341,9 +1357,24 @@ async fn a_session_whose_process_is_gone_is_lost_and_resume_brings_it_back() {
     while !log(&new_id).contains("first answer") && started_at.elapsed() < Duration::from_secs(15) {
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(log(&new_id).contains("first answer"), "log: {} err: {:?}", log(&new_id), std::fs::read_dir(&run).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>());
+    assert!(
+        log(&new_id).contains("first answer"),
+        "log: {} err: {:?}",
+        log(&new_id),
+        std::fs::read_dir(&run)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect::<Vec<_>>()
+    );
     // Resuming what is not lost is refused.
-    let (status, _) = call(&server, &token, "POST", &format!("/api/sessions/{new_id}/resume"), "");
+    let (status, _) = call(
+        &server,
+        &token,
+        "POST",
+        &format!("/api/sessions/{new_id}/resume"),
+        "",
+    );
     assert_eq!(status, 400);
 }
 
