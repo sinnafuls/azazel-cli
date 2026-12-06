@@ -196,6 +196,7 @@ jobs:
           code=$(curl -ks -o /dev/null -w '%{http_code}' -X POST -H 'X-Azazel: 1' -H 'Origin: https://localhost' \
             -H 'Content-Type: application/json' -d '{"user":"ci","password":"ci-password-123"}' https://localhost/api/login)
           test "$code" = 200
+          bash tests/docker/caddy-forwarded.sh https://localhost ci ci-password-123
       - name: Check the compose files
         run: |
           printf '%s\n' AZAZEL_ADMIN_USER=ci AZAZEL_ADMIN_PASSWORD=ci-password-123 AZAZEL_DOMAIN=azazel.example.com ACME_EMAIL=ci@example.com > .env
