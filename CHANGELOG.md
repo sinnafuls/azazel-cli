@@ -7,6 +7,7 @@ GitHub are its section here.
 
 ### Added
 
+- The lead's `message_end` frame carries `context_tokens` and `context_window`, the figures `get_state` reports, so a client reading frames (or a replay of them) has the context size at the reply that made it.
 - Projects on a connected PC now have **Files** and **Terminal** on `azazel serve`, and the **Where** picker in New chat opens a PC's shared folders to pick a subfolder (`GET /api/folders?machine=<id>&path=<folder>`). Files are read through the PC with the usual limits (1 MiB, no binary or secret files); the terminal runs on the PC and needs that PC's `allow = "full"`.
 
 ### Fixed

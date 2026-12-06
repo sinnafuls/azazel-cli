@@ -2218,14 +2218,32 @@
             "agent": {
               "type": "string"
             },
-            "message": true
+            "message": true,
+            "context_tokens": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0,
+              "description": "Tokens in the lead's context once this message is in it."
+            },
+            "context_window": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0,
+              "description": "The model's context window."
+            }
           },
           "required": [
             "type",
             "agent",
             "message"
           ],
-          "description": "The complete assistant message: `role`, `content` blocks and `meta`."
+          "description": "The complete assistant message: `role`, `content` blocks and `meta`. The lead's carries\nthe context figures `get_state` reports at that moment; a sub-agent's leaves them out."
         },
         {
           "type": "object",

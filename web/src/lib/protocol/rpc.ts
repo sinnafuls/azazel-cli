@@ -530,6 +530,14 @@ export type Frame =
 			type: 'message_end';
 			agent: string;
 			message: unknown;
+			/**
+			 * Tokens in the lead's context once this message is in it.
+			 */
+			context_tokens?: number | null;
+			/**
+			 * The model's context window.
+			 */
+			context_window?: number | null;
 	  }
 	| {
 			type: 'tool_start';

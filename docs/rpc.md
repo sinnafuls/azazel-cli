@@ -304,7 +304,7 @@ agent, `<definition>-<n>` for sub-agents).
 | `turn_start` | `turn` (counts from 1 within each prompt) |
 | `message_start` | |
 | `stream` | `event`: one of `start`, `text_delta` (`index`, `delta`), `thinking_delta` (`index`, `delta`), `tool_call_start` (`index`, `id`, `name`), `tool_call_delta` (`index`, `delta`), `block_end` (`index`, `block`) |
-| `message_end` | `message`: the complete assistant message |
+| `message_end` | `message`: the complete assistant message. The lead's also has `context_tokens` and `context_window`, what `get_state` reports at that moment (the context once this message is in it, and the model's window); a sub-agent's leaves them out |
 | `tool_start` | `call_id`, `name`, `input` |
 | `tool_update` | `call_id`, `text` (progress output), `replace` (when true, `text` is the last lines the tool printed and replaces what was shown; otherwise it is one more line; omitted when false) |
 | `tool_end` | `call_id`, `output` (`content`, `is_error`, `details?`, `truncated_bytes?`: set by `azazel remote` when it cut the text for a page, the full size in bytes), `duration_ms` |

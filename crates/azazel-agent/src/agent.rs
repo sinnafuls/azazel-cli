@@ -963,6 +963,7 @@ impl Actor {
                 .hooks
                 .response(&self.core.info, &request, &chain, &message);
             self.core.push(message.clone());
+            self.core.keep_context();
             self.core.emit(AgentEvent::MessageEnd { message });
 
             if calls.is_empty() || final_report {
@@ -1079,6 +1080,7 @@ impl Actor {
                             meta.stop = StopReason::Aborted;
                         }
                         self.core.push(message.clone());
+                        self.core.keep_context();
                         self.core.emit(AgentEvent::MessageEnd { message });
                     }
                     return Err(AiError::Aborted);
@@ -1135,6 +1137,12 @@ impl Core {
         if let Some(entry) = self.entries.last() {
             self.notes.insert(entry.id.clone());
         }
+    }
+
+    /// Brings the status's context figure up to the context as it stands, so that a client
+    /// reading the reply's `message_end` is told what `get_state` says at that moment.
+    fn keep_context(&self) {
+        locked(&self.status).context_tokens = self.estimate();
     }
 
     fn push(&mut self, message: Message) {

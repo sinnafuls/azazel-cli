@@ -952,10 +952,17 @@ pub enum Frame {
         agent: String,
         event: StreamEvent,
     },
-    /// The complete assistant message: `role`, `content` blocks and `meta`.
+    /// The complete assistant message: `role`, `content` blocks and `meta`. The lead's carries
+    /// the context figures `get_state` reports at that moment; a sub-agent's leaves them out.
     MessageEnd {
         agent: String,
         message: Value,
+        /// Tokens in the lead's context once this message is in it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_tokens: Option<u64>,
+        /// The model's context window.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_window: Option<u64>,
     },
     ToolStart {
         agent: String,

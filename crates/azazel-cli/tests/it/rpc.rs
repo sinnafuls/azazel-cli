@@ -398,6 +398,40 @@ fn a_mention_starts_an_agent_or_messages_it_and_what_it_is_handed_is_told() {
         .filter_map(|line| line["message"]["content"][0]["text"].as_str())
         .collect();
     assert_eq!(said, ["It is also read in src/net.rs."]);
+    // The context figures are the lead's: a sub-agent's reply has none.
+    let scout_replies = second
+        .iter()
+        .filter(|line| line["type"] == "message_end" && line["agent"] == "scout-1");
+    for reply in scout_replies {
+        assert!(reply.get("context_tokens").is_none() && reply.get("context_window").is_none());
+    }
+    assert_eq!(client.finish(), Some(0));
+}
+
+#[test]
+fn the_leads_message_end_carries_the_context_get_state_reports() {
+    let mut client = Client::start("write_read.json");
+    client.ask(1, json!({ "type": "set_mode", "mode": "auto" }));
+    client.ask(2, json!({ "type": "prompt", "text": "create hello" }));
+    let (lines, _) = client.until(|line| line["type"] == "idle");
+
+    let replies: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["type"] == "message_end" && line["agent"] == "lead")
+        .collect();
+    assert_eq!(replies.len(), 3, "{lines:?}");
+    for reply in &replies {
+        assert!(reply["context_tokens"].as_u64().unwrap() > 0, "{reply}");
+        assert!(reply["context_window"].as_u64().unwrap() > 0, "{reply}");
+    }
+    // The figure follows the context: each reply comes after the results of the calls before it.
+    assert!(replies[2]["context_tokens"].as_u64() > replies[0]["context_tokens"].as_u64());
+
+    // At the last reply the figure is the one `get_state` gives once the run has ended.
+    let (_, state) = client.ask(3, json!({ "type": "get_state" }));
+    let last = replies[2];
+    assert_eq!(last["context_tokens"], state["data"]["context_tokens"], "{state}");
+    assert_eq!(last["context_window"], state["data"]["context_window"], "{state}");
     assert_eq!(client.finish(), Some(0));
 }
 

@@ -113,7 +113,7 @@ impl<W: Write> Printer<W> {
                 self.streamed = true;
                 self.mid_line = !delta.ends_with('\n');
             }
-            Frame::MessageEnd { agent, message } => {
+            Frame::MessageEnd { agent, message, .. } => {
                 let text = message_text(message);
                 if agent != LEAD {
                     if !text.trim().is_empty() {

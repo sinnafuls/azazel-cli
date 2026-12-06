@@ -160,7 +160,7 @@ pub(crate) fn agent_event(frame: Frame) -> Option<(String, AgentEvent)> {
             let event = serde_json::to_value(event).ok()?;
             (agent, AgentEvent::Stream(serde_json::from_value(event).ok()?))
         }
-        Frame::MessageEnd { agent, message } => (
+        Frame::MessageEnd { agent, message, .. } => (
             agent,
             AgentEvent::MessageEnd {
                 message: serde_json::from_value(message).ok()?,

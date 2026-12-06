@@ -345,7 +345,7 @@ impl Client {
                 self.send(command).await?;
             }
             match frame {
-                Frame::MessageEnd { agent, message } if agent == LEAD => answer = message_text(&message),
+                Frame::MessageEnd { agent, message, .. } if agent == LEAD => answer = message_text(&message),
                 Frame::Roster { members } => {
                     agents_at_work = members.iter().any(|member| {
                         member.id != LEAD
