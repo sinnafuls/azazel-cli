@@ -189,7 +189,7 @@ jobs:
         run: |
           docker tag azazel:ci azazel:local
           printf '%s\n' AZAZEL_ADMIN_USER=ci AZAZEL_ADMIN_PASSWORD=ci-password-123 AZAZEL_DOMAIN=localhost ACME_EMAIL=ci@example.com > deploy/caddy/.env
-          docker compose -f deploy/caddy/compose.yaml up -d --no-build
+          AZAZEL_IMAGE=azazel:local docker compose -f deploy/caddy/compose.yaml up -d --no-build
           trap 'docker compose -f deploy/caddy/compose.yaml logs; docker compose -f deploy/caddy/compose.yaml down -v' EXIT
           for _ in $(seq 1 60); do curl -ksf https://localhost/health && break; sleep 1; done
           curl -ksf https://localhost/health | grep -q '"ok":true'

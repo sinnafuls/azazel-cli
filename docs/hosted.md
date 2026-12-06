@@ -11,7 +11,7 @@ A program can sign in with `POST /api/login` ([routes](remote.md#routes)).
 
 ```sh
 AZAZEL_ADMIN_USER=owner AZAZEL_ADMIN_PASSWORD='a long password' azazel serve   # http://127.0.0.1:7420
-docker compose up -d --build                                                   # or: the container, see below
+docker compose up -d                                                           # or: the container, see below
 ```
 
 ## First sign-in and the security page
@@ -87,7 +87,7 @@ Each folder under `deploy/` is a compose project: azazel with no published port 
 proxy at `172.30.0.2`, HTTPS from Let's Encrypt, `AZAZEL_SERVE__PUBLIC_URL=https://$AZAZEL_DOMAIN` and
 `AZAZEL_SERVE__TRUSTED_PROXIES=["172.30.0.2"]`. Copy `.env.example` to `.env` in the folder, set
 `AZAZEL_ADMIN_USER`, `AZAZEL_ADMIN_PASSWORD`, `AZAZEL_DOMAIN` and (Caddy, Traefik) `ACME_EMAIL`, point the domain's
-DNS at the machine, and run `docker compose up -d --build`. Ports 80 and 443 must reach it. Azazel sends HSTS
+DNS at the machine, and run `docker compose up -d`. Ports 80 and 443 must reach it. Azazel sends HSTS
 itself, so leave it off in the proxy.
 
 - **Caddy** (`deploy/caddy`): a 13-line Caddyfile. WebSockets, the `Host` header and the redirect from http need no
@@ -178,7 +178,10 @@ token needs none), and so must every WebSocket upgrade.
 
 ## Run it with Docker
 
-The repository has a `Dockerfile` and a `compose.yaml`. The image builds the web page and `azazel serve` itself, on
+Each release publishes the image `ghcr.io/sinnafuls/azazel` for linux/amd64 and linux/arm64, tagged `<version>`,
+`<major>.<minor>` and `latest` (a pre-release only gets its version tag). It is made from the release's own Linux
+archive, so it holds the binary the archive ships. The repository's `compose.yaml` pulls it; to build the image
+yourself, the `Dockerfile` builds the web page and `azazel serve`, on
 Debian 12, and runs as an unprivileged user (uid 1000). It has `git`, `gh`, `ssh`, `rg` and `fd`, which agents use;
 `--build-arg VARIANT=full` adds Chromium, Python, Node.js and a C toolchain. Everything azazel, git and `gh` keep
 is under `/data`, a volume: sessions, sign-ins, the account, `gh` and git settings and the workspaces in
@@ -188,7 +191,7 @@ starts.
 ```sh
 cp .env.example .env
 # edit .env: AZAZEL_ADMIN_USER, AZAZEL_ADMIN_PASSWORD and AZAZEL_SERVE__PUBLIC_URL
-docker compose up -d --build
+docker compose up -d
 docker compose ps
 ```
 
@@ -210,7 +213,7 @@ Set `AZAZEL_ADMIN_PASSWORD` in your shell first (`read -rs AZAZEL_ADMIN_PASSWORD
 `-e` without a value passes it on without putting it in the command line.
 
 ```sh
-docker build -t azazel .
+docker build -t azazel .   # or skip this and use ghcr.io/sinnafuls/azazel:latest below
 docker run -d --name azazel -p 127.0.0.1:7420:7420 \
   -v azazel-data:/data \
   -e AZAZEL_ADMIN_USER=owner -e AZAZEL_ADMIN_PASSWORD \
@@ -236,8 +239,8 @@ Sessions are background processes. When the container restarts or a process cras
 
 ## Updating
 
-`azazel update` is refused when `AZAZEL_IN_CONTAINER` is set. Rebuild the image (no image is published) and start
-it again with `docker compose up -d --build`; `/data` keeps everything. The page shows a notice when a newer release exists (the server asks GitHub at most once a day; off with `update.check = false` or `AZAZEL_NO_UPDATE_CHECK`). In a container it says to pull the new image; elsewhere, to run `azazel update`.
+`azazel update` is refused when `AZAZEL_IN_CONTAINER` is set. Pull the new image and start
+it again with `docker compose pull && docker compose up -d` (to build your own, `docker build -t azazel:local .` and set `AZAZEL_IMAGE=azazel:local`); `/data` keeps everything. The page shows a notice when a newer release exists (the server asks GitHub at most once a day; off with `update.check = false` or `AZAZEL_NO_UPDATE_CHECK`). In a container it says to pull the new image; elsewhere, to run `azazel update`.
 
 ## Model providers
 

@@ -7,6 +7,7 @@ GitHub are its section here.
 
 ### Added
 
+- Each release now publishes the Docker image `ghcr.io/sinnafuls/azazel` (`<version>`, `<major>.<minor>`, `latest`; linux/amd64 and linux/arm64), built from the release's Linux archives. `compose.yaml` and the `deploy/` stacks pull it (`AZAZEL_IMAGE` overrides it); see docs/hosted.md.
 - `[serve] max_sessions` (default 8) limits how many background sessions `azazel serve` runs at once; starting another from the page is refused with a 429 until one ends.
 - The Git panel on `azazel serve` has a **Write message** button that asks the small model (`roles.smol`, else `default`) for a commit message from the staged or all changes; it asks before replacing text you typed.
 - On `azazel serve` and `azazel remote`, a background session whose process is gone (a container restart, a crash) shows as **Lost** on the page, with a **Resume** button that starts it again from its saved session (`POST /api/sessions/{id}/resume`).

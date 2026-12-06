@@ -4,8 +4,9 @@
 name: azazel
 services:
   azazel:
+    image: ${AZAZEL_IMAGE:-ghcr.io/sinnafuls/azazel:latest}
+    # To build from this checkout instead: AZAZEL_IMAGE=azazel:local docker compose up -d --build
     build: ../..
-    image: azazel:local
     restart: unless-stopped
     # No `ports`: the proxy is the only way in.
     environment:

@@ -5,6 +5,12 @@
 #   docker build -t azazel .                          # the slim image
 #   docker build --build-arg VARIANT=full -t azazel . # adds chromium, python, node and a C toolchain
 #
+# The release workflow does not compile: it takes the binary from the release's own Linux archives
+# (`cargo xtask dist` output, dist/azazel-linux-<x86_64|aarch64>.tar.gz) so the image holds the very
+# binary the archive ships. The same works by hand:
+#
+#   docker build --build-arg BINARY_SOURCE=prebuilt --build-context archives=dist -t azazel .
+#
 # Nothing secret is built in: the account comes from AZAZEL_ADMIN_USER and AZAZEL_ADMIN_PASSWORD
 # (or AZAZEL_ADMIN_PASSWORD_FILE) when the container starts.
 
@@ -12,6 +18,8 @@
 ARG BUN_VERSION=1.4.4
 ARG RUST_VERSION=1.99.1
 ARG VARIANT=slim
+# `build` compiles in this file; `prebuilt` unpacks the archive of the platform from the build context `archives`.
+ARG BINARY_SOURCE=build
 
 FROM oven/bun:${BUN_VERSION} AS web
 WORKDIR /web
@@ -40,6 +48,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --locked --profile dist -p azazel-cli --no-default-features --features "$FEATURES" \
     && install -D target/dist/azazel /out/azazel
+
+FROM debian:bookworm-slim AS prebuilt
+ARG TARGETARCH
+RUN --mount=from=archives,target=/archives set -eux; \
+    case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) echo "no archive for $TARGETARCH" >&2; exit 1 ;; esac; \
+    tar -xzf "/archives/azazel-linux-$arch.tar.gz" -C /tmp; \
+    install -D "/tmp/azazel-linux-$arch/azazel" /out/azazel
+
+FROM ${BINARY_SOURCE} AS binary
 
 FROM debian:bookworm-slim AS runtime
 ARG VARIANT
@@ -71,7 +88,7 @@ RUN set -eux; \
     mkdir -p /data/azazel /data/home /data/gh /data/git /data/workspaces; \
     chown -R azazel:azazel /data
 
-COPY --from=build /out/azazel /usr/local/bin/azazel
+COPY --from=binary /out/azazel /usr/local/bin/azazel
 
 # Everything azazel, git and gh keep is under /data, so one volume holds all of it.
 ENV AZAZEL_HOME=/data/azazel \

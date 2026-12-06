@@ -9,6 +9,8 @@ name: release
 # re-running the failed jobs (`gh run rerun <run id> --failed`): every step can run again on an
 # existing release.
 #
+# After the release is public, the `image` job pushes the Docker image to ghcr.io from the Linux archives.
+#
 # Two other ways to run it publish nothing:
 # - By hand (`gh workflow run release --ref <branch> -f dry_run=true`): builds every platform and
 #   keeps the archives as workflow artifacts. Use it to try a change to this file or to the build.
@@ -164,3 +166,66 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+  # The container image (docs/hosted.md) for linux/amd64 and linux/arm64, made from the Linux
+  # archives this release just published, so the image holds the binary the archive ships and
+  # nothing is compiled again. Separate from `publish` so that a failed push leaves the release as
+  # it is; re-run this job alone to push again. Only this job may write packages.
+  image:
+    needs: [publish]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the Linux archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir archives
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir archives \
+            --pattern 'azazel-linux-x86_64.tar.gz' --pattern 'azazel-linux-aarch64.tar.gz' \
+            --pattern 'azazel-linux-*.sha256'
+          (cd archives && sha256sum --check azazel-linux-x86_64.tar.gz.sha256 azazel-linux-aarch64.tar.gz.sha256)
+      - name: Name the image
+        id: name
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/azazel"
+          tags="$image:$version"
+          # A pre-release (0.44.0-rc.1) gets its own tag only.
+          case "$version" in
+            *-*) ;;
+            *) tags="$tags"$'\n'"$image:${version%.*}"$'\n'"$image:latest" ;;
+          esac
+          {
+            echo "version=$version"
+            echo "tags<<EOF"
+            echo "$tags"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+      # The runtime stage installs packages, which runs under emulation for the arm64 image.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: BINARY_SOURCE=prebuilt
+          build-contexts: archives=archives
+          tags: ${{ steps.name.outputs.tags }}
+          labels: |
+            org.opencontainers.image.title=azazel
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.name.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}

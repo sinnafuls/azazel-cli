@@ -1,6 +1,6 @@
 # azazel behind Nginx Proxy Manager
 
-`docker compose up -d --build` in this folder starts azazel (no published port) and Nginx Proxy Manager at
+`docker compose up -d` in this folder starts azazel (no published port) and Nginx Proxy Manager at
 `172.30.0.2` on the network `azazel-edge`. azazel trusts that one address for `X-Forwarded-For` and
 `X-Forwarded-Proto`. The proxy host is made in the admin page.
 

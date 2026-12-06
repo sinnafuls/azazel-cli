@@ -1,14 +1,15 @@
 # azazel as a server. Copy .env.example to .env, set the account and the address, then:
 #
-#   docker compose up -d --build
+#   docker compose up -d
 #
 # This file publishes the page on 127.0.0.1 only, over plain HTTP, which is why the command has
 # `--insecure-http`. To serve it to others, put a reverse proxy with HTTPS in front (see deploy/) and read docs/hosted.md first.
 name: azazel
 services:
   azazel:
+    image: ${AZAZEL_IMAGE:-ghcr.io/sinnafuls/azazel:latest}
+    # To build from this checkout instead: AZAZEL_IMAGE=azazel:local docker compose up -d --build
     build: .
-    image: azazel:local
     restart: unless-stopped
     command: ["azazel", "serve", "--insecure-http"]
     environment:
