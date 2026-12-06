@@ -1326,6 +1326,28 @@ async fn a_session_whose_process_is_gone_is_lost_and_resume_brings_it_back() {
         state_of(&id).as_deref() == Some("lost")
     });
 
+    let entry_path = run.join(format!("{id}.json"));
+    let saved = std::fs::read(&entry_path).unwrap();
+    let edit = |change: &dyn Fn(&mut Vec<serde_json::Value>)| {
+        let mut json: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        let mut args = json["args"].as_array().cloned().unwrap_or_default();
+        change(&mut args);
+        json["args"] = args.into();
+        std::fs::write(&entry_path, json.to_string()).unwrap();
+    };
+    // A session on a PC is not resumed yet.
+    edit(&|args| args.extend(["--machine".into(), "pc1".into()]));
+    let (status, refused) = call(&server, &token, "POST", &format!("/api/sessions/{id}/resume"), "");
+    assert_eq!(status, 403, "{refused}");
+    // A run that was not trusted is asked about again.
+    edit(&|args| args.retain(|a| a != "--trust"));
+    let (status, asked) = call(&server, &token, "POST", &format!("/api/sessions/{id}/resume"), "");
+    assert_eq!(
+        (status, &asked["needs_trust"]),
+        (409, &serde_json::Value::Bool(true)),
+        "{asked}"
+    );
+    std::fs::write(&entry_path, &saved).unwrap();
     let (status, resumed) = call(&server, &token, "POST", &format!("/api/sessions/{id}/resume"), "");
     assert_eq!(status, 200, "{resumed}");
     let new_id = resumed["id"].as_str().unwrap().to_string();

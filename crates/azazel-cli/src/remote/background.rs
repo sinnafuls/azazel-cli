@@ -47,6 +47,9 @@ pub struct BackgroundSessions {
     machines: std::sync::OnceLock<Arc<crate::serve::machines::Machines>>,
     /// Whether the daily check for a newer release may run.
     update_check: bool,
+    /// Unix seconds of the last time this server started the update check, so that a burst of
+    /// page loads starts one.
+    update_asked: std::sync::atomic::AtomicU64,
     /// Held while a session is gone on with, so that two requests for one session start one host.
     resuming: tokio::sync::Mutex<()>,
     /// Held from counting the running sessions until the new one is started, so that parallel starts
@@ -244,6 +247,7 @@ impl BackgroundSessions {
             .unwrap_or(false);
         Arc::new(BackgroundSessions {
             update_check,
+            update_asked: std::sync::atomic::AtomicU64::new(0),
             paths,
             redact,
             carried,
@@ -599,7 +603,24 @@ impl Sessions for BackgroundSessions {
         if !self.update_check {
             return None;
         }
-        crate::update::check_in_background(&self.paths, false);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
+        let last = self.update_asked.load(std::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(last) >= 24 * 60 * 60
+            && self
+                .update_asked
+                .compare_exchange(
+                    last,
+                    now,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            crate::update::check_in_background(&self.paths, false);
+        }
         let latest = crate::update::newer(&self.paths)?;
         Some((latest, std::env::var_os("AZAZEL_IN_CONTAINER").is_some()))
     }
@@ -615,13 +636,18 @@ impl Sessions for BackgroundSessions {
         .await
         .map_err(|e| StartError::Failed(e.to_string()))?;
         let entry = found.ok_or_else(|| StartError::Invalid(format!("no lost session {id}")))?;
-        // The same rules as a start decide whether the session may be gone on with. The dead
-        // host's files go first; its session lock stays, as the new host takes it over.
+        if entry.args.iter().any(|arg| arg == "--machine") {
+            return Err(StartError::Refused(
+                "a session on a PC cannot be resumed yet".to_string(),
+            ));
+        }
+        // The same rules as a start decide whether the session may be gone on with, with the
+        // trust and mode of the run that was lost: an untrusted one is asked about again. The
+        // dead host's files go first; its session lock stays, as the new host takes it over.
         let new = NewSession {
             resume: Some(entry.session_id.clone()),
-            // The folder was admitted when this session first started; the answer to a trust
-            // question was for that run only.
-            trust: true,
+            trust: entry.args.iter().any(|arg| arg == "--trust"),
+            mode: entry.mode.clone(),
             ..NewSession::default()
         };
         let _ = std::fs::remove_file(running::entry_file(&self.paths.home, &entry.id));

@@ -322,8 +322,7 @@ pub fn list(home: &Path) -> Vec<Entry> {
 }
 
 /// [`list`]; with `lost` the entries of processes that are gone without a run cut short are
-/// listed in state `lost` (and kept, for a resume) instead of being removed, for as long as
-/// logs are kept.
+/// listed in state `lost`. Either way they are kept for a resume for as long as logs are kept.
 pub fn list_with(home: &Path, lost: bool) -> Vec<Entry> {
     let (mut listed, dead): (Vec<Entry>, Vec<Entry>) = read_entries(home)
         .into_iter()
@@ -332,10 +331,13 @@ pub fn list_with(home: &Path, lost: bool) -> Vec<Entry> {
     for entry in dead {
         match entry.clone().left_unfinished(home) {
             Some(unfinished) => listed.push(unfinished),
-            None if lost && entry.recent(home) && !Lock::held(&session_lock(home, &entry.session_id)) => {
-                let mut entry = entry;
-                entry.state = LOST.to_string();
-                listed.push(entry);
+            None if entry.recent(home) && !Lock::held(&session_lock(home, &entry.session_id)) => {
+                // Kept for a resume even when this caller does not list it; it is not running.
+                if lost {
+                    let mut entry = entry;
+                    entry.state = LOST.to_string();
+                    listed.push(entry);
+                }
             }
             None => gone.push(entry),
         }
@@ -465,6 +467,18 @@ mod tests {
     }
 
     #[test]
+    fn a_dead_entry_is_kept_by_plain_listings_and_shows_as_lost_when_asked() {
+        let home = tempfile::tempdir().unwrap();
+        create_run_dir(home.path()).unwrap();
+        entry("ab12", "s-1", None).write(home.path()).unwrap();
+        assert!(list(home.path()).is_empty());
+        assert!(list(home.path()).is_empty());
+        let lost = list_with(home.path(), true);
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].state, LOST);
+    }
+
+    #[test]
     fn a_session_open_in_the_background_names_who_has_it() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
@@ -496,7 +510,8 @@ mod tests {
 
         let ids: Vec<String> = list(home).into_iter().map(|entry| entry.id).collect();
         assert_eq!(ids, ["ab12", "ab345"]);
-        assert!(!entry_file(home, "dead").exists());
+        // A recent dead entry is kept for a resume, though it is not listed as running.
+        assert!(entry_file(home, "dead").exists());
         // The log of a session that ended stays for `azazel logs`.
         assert!(log_file(home, "dead").exists());
 
@@ -560,7 +575,7 @@ mod tests {
             store.run_ended(&run.run_id, "stop");
         }
         assert!(list(home).is_empty());
-        assert!(!entry_file(home, "dead").exists());
+        assert!(entry_file(home, "dead").exists());
     }
 
     #[test]

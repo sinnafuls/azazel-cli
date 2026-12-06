@@ -317,7 +317,7 @@
 					? 'This session was lost: its process is gone.'
 					: 'This session is not running any more.'}</span
 			>
-			{#if info?.state === 'lost'}
+			{#if info?.state === 'lost' && !info.machine}
 				<Button
 					variant="link"
 					size="xs"
