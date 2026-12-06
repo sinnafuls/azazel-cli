@@ -661,13 +661,18 @@ impl State {
         // ast-grep walks whole directories itself, so a root that contains the home would show it.
         if tool == "ast_grep" {
             let home = canonical(&self.home.home);
-            let roots = std::iter::once(canonical(cwd)).chain(
+            // Without paths it searches the cwd; with paths, only those (`.` resolves to the cwd).
+            let roots: Vec<PathBuf> = if paths.is_empty() {
+                vec![canonical(cwd)]
+            } else {
                 paths
                     .iter()
-                    .map(|p| canonical(&azazel_tools::util::resolve_path(cwd, p))),
-            );
-            if roots.into_iter().any(|root| home.starts_with(&root)) {
-                return Err("ast_grep cannot search a folder that holds this PC's azazel home".to_string());
+                    .map(|p| canonical(&azazel_tools::util::resolve_path(cwd, p)))
+                    .collect()
+            };
+            if roots.iter().any(|root| home.starts_with(root)) {
+                return Err("ast_grep cannot search a folder that holds this PC's azazel home.                      Give `paths` naming a subfolder that does not, such as [\"src\"]"
+                    .to_string());
             }
         }
         let mut written: Vec<PathBuf> = Vec::new();
@@ -1115,6 +1120,11 @@ mod tests {
         std::fs::create_dir_all(&src).unwrap();
         let input = serde_json::json!({ "paths": ["."] });
         assert!(state.confine("ast_grep", &input, &src).is_ok());
+        // With `paths`, only those are judged: a subfolder without the home is fine.
+        let input = serde_json::json!({ "paths": ["src"] });
+        assert!(state.confine("ast_grep", &input, &cwd).is_ok());
+        let input = serde_json::json!({ "paths": ["src", "home"] });
+        assert!(state.confine("ast_grep", &input, &cwd).is_err());
         assert!(open_error_of(&state, &cwd.join("home")).await);
     }
 
