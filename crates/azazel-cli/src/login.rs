@@ -403,15 +403,18 @@ pub(crate) async fn finish_login(
 /// The device sign-ins the server polls for, one per provider: beginning again for the same
 /// provider cancels the earlier one. A finished one stays until it is replaced, so that the page
 /// can read how it ended.
+#[cfg(feature = "remote")]
 #[derive(Default)]
 pub(crate) struct DeviceLogins(Mutex<BTreeMap<String, DeviceLogin>>);
 
+#[cfg(feature = "remote")]
 struct DeviceLogin {
     id: String,
     state: Arc<Mutex<DeviceState>>,
     cancel: CancellationToken,
 }
 
+#[cfg(feature = "remote")]
 #[derive(Clone)]
 enum DeviceState {
     Pending,
@@ -420,6 +423,7 @@ enum DeviceState {
     Failed(String),
 }
 
+#[cfg(feature = "remote")]
 impl DeviceLogins {
     /// Starts the device sign-in of `provider` and a task that polls the provider and keeps the
     /// login as `azazel login` does. `None` when the provider's sign-in is a browser one.
