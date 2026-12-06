@@ -409,7 +409,11 @@ pub trait Sessions: Send + Sync + 'static {
         Ok(None)
     }
     /// Where the device sign-in `id` of `provider` stands: `{status: "pending" | "done" | "expired" | "error", error?}`.
-    async fn provider_device_status(&self, _provider: &str, _id: &str) -> Result<serde_json::Value, StartError> {
+    async fn provider_device_status(
+        &self,
+        _provider: &str,
+        _id: &str,
+    ) -> Result<serde_json::Value, StartError> {
         Err(StartError::Refused(
             "providers cannot be set up from here".to_string(),
         ))

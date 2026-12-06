@@ -1220,12 +1220,20 @@ impl Sessions for TerminalSessions {
         enterprise: Option<&str>,
     ) -> Result<Option<serde_json::Value>, StartError> {
         match &self.background {
-            Some(background) => background.provider_device_login(provider, device, enterprise).await,
+            Some(background) => {
+                background
+                    .provider_device_login(provider, device, enterprise)
+                    .await
+            }
             None => Err(providers_here()),
         }
     }
 
-    async fn provider_device_status(&self, provider: &str, id: &str) -> Result<serde_json::Value, StartError> {
+    async fn provider_device_status(
+        &self,
+        provider: &str,
+        id: &str,
+    ) -> Result<serde_json::Value, StartError> {
         match &self.background {
             Some(background) => background.provider_device_status(provider, id).await,
             None => Err(providers_here()),

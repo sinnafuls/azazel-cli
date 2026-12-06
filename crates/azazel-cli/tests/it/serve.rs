@@ -1433,3 +1433,128 @@ fn a_newer_release_is_reported_from_the_cache_unless_checks_are_off() {
     let (_, me) = call(&server, &token, "GET", "/api/me", "");
     assert!(me["update"].is_null(), "{me}");
 }
+
+/// A device sign-in from the page: the server polls a stand-in GitHub itself and keeps the login;
+/// an expired code and a refusal end as fixed text; no token is in any answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_sign_in_is_polled_by_the_server_and_ends_done_expired_or_refused() {
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let auth = MockServer::start().await;
+    for (code, user, expires) in [
+        ("dc-done", "AAAA-1111", 900),
+        ("dc-expired", "BBBB-2222", 1),
+        ("dc-denied", "CCCC-3333", 900),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/login/device/code"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "device_code": code, "user_code": user, "expires_in": expires, "interval": 0,
+                "verification_uri": "https://github.example/login/device"
+            })))
+            .up_to_n_times(1)
+            .mount(&auth)
+            .await;
+    }
+    let token = |code: &str, status: u16, body: serde_json::Value| {
+        Mock::given(method("POST"))
+            .and(path("/login/oauth/access_token"))
+            .and(body_string_contains(code.to_string()))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+    };
+    token(
+        "dc-done",
+        200,
+        serde_json::json!({"access_token": "gho-secret", "token_type": "bearer"}),
+    )
+    .mount(&auth)
+    .await;
+    token(
+        "dc-expired",
+        200,
+        serde_json::json!({"error": "authorization_pending"}),
+    )
+    .mount(&auth)
+    .await;
+    token(
+        "dc-denied",
+        200,
+        serde_json::json!({"error": "access_denied", "error_description": "tok-leak"}),
+    )
+    .mount(&auth)
+    .await;
+
+    let sandbox = Sandbox::new();
+    let mut command = sandbox.command(&[]);
+    command
+        .env("AZAZEL_ADMIN_USER", USER)
+        .env("AZAZEL_ADMIN_PASSWORD", PASSWORD)
+        .env("AZAZEL_TEST_OAUTH_BASE", auth.uri());
+    let server = Server::start(command);
+    let origin = format!("http://127.0.0.1:{}", server.port);
+    let bearer = format!("Bearer {}", server.login(USER, PASSWORD).1.unwrap());
+    let headers = [
+        ("X-Azazel", "1"),
+        ("Origin", origin.as_str()),
+        ("Authorization", bearer.as_str()),
+    ];
+    let signed = [("Authorization", bearer.as_str())];
+    let auth_file = sandbox.dir.path().join("home/auth.json");
+
+    let begin = || {
+        let (status, text) = server.request("POST", "/api/providers/github-copilot/login", &headers, "");
+        assert_eq!(status, 200, "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+    let state = |id: &str| {
+        let (status, text) = server.request(
+            "GET",
+            &format!("/api/providers/github-copilot/login/status?id={id}"),
+            &signed,
+            "",
+        );
+        assert_eq!(status, 200, "{text}");
+        assert!(!text.contains("secret") && !text.contains("tok-leak"), "{text}");
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+    let ended = |id: &str| {
+        let mut last = serde_json::Value::Null;
+        eventually("the sign-in ends", || {
+            last = state(id);
+            last["status"] != "pending"
+        });
+        last
+    };
+
+    let first = begin();
+    assert_eq!(
+        (first["kind"].as_str(), first["user_code"].as_str()),
+        (Some("device"), Some("AAAA-1111"))
+    );
+    assert_eq!(first["verification_uri"], "https://github.example/login/device");
+    assert_eq!(ended(first["id"].as_str().unwrap())["status"], "done");
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&auth_file).unwrap()).unwrap();
+    assert!(stored["github-copilot"].to_string().contains("gho-secret"));
+
+    let second = begin();
+    assert_eq!(ended(second["id"].as_str().unwrap())["status"], "expired");
+
+    let third = begin();
+    let end = ended(third["id"].as_str().unwrap());
+    assert_eq!(end["status"], "error");
+    assert!(end["error"].as_str().unwrap().contains("refused"), "{end}");
+    // An id that is not the current one is unknown.
+    assert_eq!(
+        server
+            .request(
+                "GET",
+                "/api/providers/github-copilot/login/status?id=nope",
+                &signed,
+                ""
+            )
+            .0,
+        400
+    );
+}

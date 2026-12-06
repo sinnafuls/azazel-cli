@@ -1091,7 +1091,24 @@ pub async fn begin_device(
 ) -> Result<DeviceBegun, OAuthError> {
     settings.check().map_err(OAuthError::Config)?;
     let answers = answers(settings, given, &Nobody).await?;
-    let settings = settings.filled(&answers);
+    #[allow(unused_mut)]
+    let mut settings = settings.filled(&answers);
+    #[cfg(feature = "test-support")]
+    if let Ok(base) = std::env::var("AZAZEL_TEST_OAUTH_BASE") {
+        // Tests point the endpoints at a stand-in server: keep each path, replace the origin.
+        let moved = |url: &str| match url
+            .find("://")
+            .and_then(|at| url[at + 3..].find('/').map(|p| at + 3 + p))
+        {
+            Some(path) => format!("{}{}", base.trim_end_matches('/'), &url[path..]),
+            None => url.to_string(),
+        };
+        settings.device_url = moved(&settings.device_url);
+        settings.token_url = moved(&settings.token_url);
+        settings.device_poll_url = moved(&settings.device_poll_url);
+        settings.discovery_url = settings.discovery_url.as_deref().map(moved);
+        settings.userinfo = None;
+    }
     let (token_url, device_url) = discover(http, &settings).await?;
     let (code, user_code, page, expires_in, interval) = match settings.flow {
         OAuthFlow::Device => {
@@ -1104,13 +1121,25 @@ pub async fn begin_device(
                 code.expires_in.unwrap_or(device::DEFAULT_EXPIRES_SECS),
                 code.interval.unwrap_or(device::DEFAULT_INTERVAL_SECS),
             );
-            (DeviceCode::Standard(code.clone()), code.user_code, page, numbers.0, numbers.1)
+            (
+                DeviceCode::Standard(code.clone()),
+                code.user_code,
+                page,
+                numbers.0,
+                numbers.1,
+            )
         }
         OAuthFlow::DeviceAuthCode => {
             let code = device::auth_code_start(http, &settings).await?;
             let page = settings.verification_url.clone().unwrap_or_default();
             let (user_code, interval) = (code.user_code.clone(), code.interval_secs());
-            (DeviceCode::AuthCode(code), user_code, page, device::DEFAULT_EXPIRES_SECS, interval)
+            (
+                DeviceCode::AuthCode(code),
+                user_code,
+                page,
+                device::DEFAULT_EXPIRES_SECS,
+                interval,
+            )
         }
         _ => {
             return Err(OAuthError::Config(
@@ -1119,7 +1148,9 @@ pub async fn begin_device(
         }
     };
     if !(page.starts_with("https://") || page.starts_with("http://")) {
-        return Err(OAuthError::Protocol("device endpoint: no page to enter the code on".to_string()));
+        return Err(OAuthError::Protocol(
+            "device endpoint: no page to enter the code on".to_string(),
+        ));
     }
     Ok(DeviceBegun {
         user_code,
@@ -1143,7 +1174,15 @@ pub async fn finish_device(
     let settings = &begun.settings;
     let tokens = match &begun.code {
         DeviceCode::Standard(code) => {
-            device::poll(http, settings, &begun.token_url, code, device::SLOW_DOWN_STEP, cancel).await?
+            device::poll(
+                http,
+                settings,
+                &begun.token_url,
+                code,
+                device::SLOW_DOWN_STEP,
+                cancel,
+            )
+            .await?
         }
         DeviceCode::AuthCode(code) => {
             device::auth_code_poll(http, settings, &begun.token_url, code, cancel).await?
