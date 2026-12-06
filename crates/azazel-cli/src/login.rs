@@ -477,6 +477,7 @@ impl DeviceLogins {
         let credentials = Arc::clone(credentials);
         tokio::spawn(async move {
             let ended = match azazel_ai::oauth::finish_device(&http, &begun, &cancel).await {
+                Ok(_) if cancel.is_cancelled() => return,
                 Ok(login) => {
                     let name = provider.id.clone();
                     let kept =

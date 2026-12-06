@@ -798,18 +798,12 @@ async fn providers(shared: &Arc<Shared>, req: Request<Incoming>, rest: &str) -> 
                 Err(res) => return *res,
             };
             let Some(options) = json_object(&bytes) else {
-                return error(
-                    400,
-                    "send {} or {\"device\": true} or {\"enterprise\": \"domain\"}",
-                );
+                return error(400, "send {} or {\"device\": true}");
             };
             let device = options["device"].as_bool().unwrap_or(false);
-            let enterprise = options["enterprise"]
-                .as_str()
-                .filter(|domain| !domain.is_empty() && domain.len() <= 253);
             match shared
                 .sessions
-                .provider_device_login(id, device, enterprise)
+                .provider_device_login(id, device, None)
                 .await
             {
                 Ok(Some(begun)) => return json_reply(200, begun),

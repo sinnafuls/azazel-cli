@@ -1546,6 +1546,29 @@ async fn a_device_sign_in_is_polled_by_the_server_and_ends_done_expired_or_refus
     let end = ended(third["id"].as_str().unwrap());
     assert_eq!(end["status"], "error");
     assert!(end["error"].as_str().unwrap().contains("refused"), "{end}");
+    // The page cannot name a GitHub Enterprise: the field is ignored and the public flow starts.
+    let (status, text) = server.request(
+        "POST",
+        "/api/providers/github-copilot/login",
+        &headers,
+        r#"{"enterprise":"evil.example"}"#,
+    );
+    assert_eq!(status, 200, "{text}");
+    let earlier: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(earlier["user_code"], "DDDD-4444");
+    // A second begin replaces the first: its id is unknown now.
+    let latest = begin();
+    assert_eq!(latest["user_code"], "EEEE-5555");
+    let (status, _) = server.request(
+        "GET",
+        &format!(
+            "/api/providers/github-copilot/login/status?id={}",
+            earlier["id"].as_str().unwrap()
+        ),
+        &signed,
+        "",
+    );
+    assert_eq!(status, 400);
     // An id that is not the current one is unknown.
     assert_eq!(
         server

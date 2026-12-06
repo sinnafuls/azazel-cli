@@ -59,13 +59,14 @@ async fn start(full_access: bool) -> (Server, Arc<Stub>) {
 
 const FINISH: &str = r#"{"login_id":"a","code_or_url":"b"}"#;
 
-fn routes() -> [(&'static str, &'static str, &'static str); 5] {
+fn routes() -> [(&'static str, &'static str, &'static str); 6] {
     [
         ("GET", "/api/providers", ""),
         ("PUT", "/api/providers/openai/key", r#"{"key":"k"}"#),
         ("DELETE", "/api/providers/openai", ""),
         ("POST", "/api/providers/openai/login", ""),
         ("POST", "/api/providers/openai/login/finish", FINISH),
+        ("GET", "/api/providers/openai/login/status?id=a", ""),
     ]
 }
 
@@ -103,7 +104,10 @@ async fn a_change_needs_the_header_and_a_cookie_one_needs_the_servers_origin() {
         .unwrap()
         .to_string();
     let own = format!("http://127.0.0.1:{}", server.port());
-    for (method, path, body) in routes().into_iter().skip(1) {
+    for (method, path, body) in routes()
+        .into_iter()
+        .filter(|(method, ..)| *method != "GET")
+    {
         let no_header = [("Cookie", cookie.as_str()), ("Origin", own.as_str())];
         assert_eq!(
             request(server.port(), method, path, &no_header, body)

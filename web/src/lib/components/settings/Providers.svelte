@@ -4,7 +4,7 @@
 	// address pasted here. Both need a control device with full access.
 	import { untrack } from 'svelte';
 	import { app } from '$lib/app.svelte';
-	import { api, type ProviderRow } from '$lib/api';
+	import { ApiError, api, type ProviderRow } from '$lib/api';
 	import { toasts } from '$lib/toasts.svelte';
 	import Sheet from '$lib/components/Sheet.svelte';
 	import * as AlertDialog from '$lib/components/ui/alert-dialog';
@@ -56,8 +56,23 @@
 		const poll = setInterval(async () => {
 			const p = target;
 			if (!p || p.id !== d.provider) return;
+			// The code is dead at 0:00; the server answers for it only until then.
+			if (Date.now() >= d.expires) {
+				device = null;
+				error = 'The code expired. Get a new one.';
+				return;
+			}
 			const ticket = turns.ticket();
-			const r = await checkDevice(d).catch(() => null);
+			let replaced = false;
+			const r = await checkDevice(d).catch((e) => {
+				replaced = e instanceof ApiError && e.status === 400;
+				return null;
+			});
+			if (replaced && turns.current(ticket) && device === d) {
+				device = null;
+				error = 'This sign-in was replaced; get a new code.';
+				return;
+			}
 			if (!r || r.status === 'pending' || !turns.current(ticket) || device !== d) return;
 			if (r.status === 'done') {
 				close();
