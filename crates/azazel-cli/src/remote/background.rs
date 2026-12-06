@@ -59,6 +59,8 @@ pub struct BackgroundSessions {
     keys_file: tokio::sync::Mutex<()>,
     /// Browser sign-ins that wait for their code.
     logins: crate::login::PendingLogins,
+    /// Device sign-ins the server polls for.
+    devices: crate::login::DeviceLogins,
     /// Locks of projects and the repository list of GitHub.
     projects: super::projects::State,
     /// The shells of browsers' terminals; apart from the agents' own, so that they share no cap.
@@ -263,6 +265,7 @@ impl BackgroundSessions {
             starting: tokio::sync::Mutex::new(()),
             keys_file: tokio::sync::Mutex::new(()),
             logins: crate::login::PendingLogins::default(),
+            devices: crate::login::DeviceLogins::default(),
             projects: super::projects::State::default(),
             terminals: Arc::new(azazel_tools::Terminals::new(logs).for_browser()),
             #[cfg(feature = "voice")]
@@ -741,6 +744,23 @@ impl Sessions for BackgroundSessions {
         )
         .await
         .map_err(login_error)
+    }
+
+    async fn provider_device_login(
+        &self,
+        provider: &str,
+        device: bool,
+        enterprise: Option<&str>,
+    ) -> Result<Option<Value>, StartError> {
+        let (providers, credentials) = self.provider_setup().await?;
+        self.devices
+            .begin(&Arc::new(credentials), &providers, provider, device, enterprise)
+            .await
+            .map_err(login_error)
+    }
+
+    async fn provider_device_status(&self, provider: &str, id: &str) -> Result<Value, StartError> {
+        self.devices.status(provider, id).map_err(login_error)
     }
 
     async fn provider_login_finish(

@@ -1060,6 +1060,98 @@ pub async fn finish(http: &reqwest::Client, begun: &Begun, pasted: &str) -> Resu
     complete(http, settings, &begun.answers, tokens).await
 }
 
+/// A device sign-in that has been started and waits for the user to enter its code somewhere
+/// else: [`begin_device`] makes it, [`finish_device`] waits for the end of it.
+pub struct DeviceBegun {
+    /// The code the user enters.
+    pub user_code: String,
+    /// The page to enter it on.
+    pub verification_uri: String,
+    /// Seconds until the code stops working.
+    pub expires_in: u64,
+    /// Seconds between the provider's polls.
+    pub interval: u64,
+    settings: OAuthSettings,
+    answers: Vec<(String, String)>,
+    token_url: String,
+    code: DeviceCode,
+}
+
+enum DeviceCode {
+    Standard(device::DeviceCode),
+    AuthCode(device::AuthCodeDevice),
+}
+
+/// Starts the device sign-in `settings` describes without waiting for the user: only the `device`
+/// and `device-auth-code` flows can be driven this way.
+pub async fn begin_device(
+    http: &reqwest::Client,
+    settings: &OAuthSettings,
+    given: &BTreeMap<String, String>,
+) -> Result<DeviceBegun, OAuthError> {
+    settings.check().map_err(OAuthError::Config)?;
+    let answers = answers(settings, given, &Nobody).await?;
+    let settings = settings.filled(&answers);
+    let (token_url, device_url) = discover(http, &settings).await?;
+    let (code, user_code, page, expires_in, interval) = match settings.flow {
+        OAuthFlow::Device => {
+            let code = device::start(http, &settings, &device_url).await?;
+            let page = code
+                .verification_uri_complete
+                .clone()
+                .unwrap_or_else(|| code.verification_uri.clone());
+            let numbers = (
+                code.expires_in.unwrap_or(device::DEFAULT_EXPIRES_SECS),
+                code.interval.unwrap_or(device::DEFAULT_INTERVAL_SECS),
+            );
+            (DeviceCode::Standard(code.clone()), code.user_code, page, numbers.0, numbers.1)
+        }
+        OAuthFlow::DeviceAuthCode => {
+            let code = device::auth_code_start(http, &settings).await?;
+            let page = settings.verification_url.clone().unwrap_or_default();
+            let (user_code, interval) = (code.user_code.clone(), code.interval_secs());
+            (DeviceCode::AuthCode(code), user_code, page, device::DEFAULT_EXPIRES_SECS, interval)
+        }
+        _ => {
+            return Err(OAuthError::Config(
+                "this sign-in does not use a code entered on another page".to_string(),
+            ));
+        }
+    };
+    if !(page.starts_with("https://") || page.starts_with("http://")) {
+        return Err(OAuthError::Protocol("device endpoint: no page to enter the code on".to_string()));
+    }
+    Ok(DeviceBegun {
+        user_code,
+        verification_uri: page,
+        expires_in,
+        interval,
+        settings,
+        answers,
+        token_url,
+        code,
+    })
+}
+
+/// Waits until the user has entered the code of a sign-in [`begin_device`] started, the code
+/// expires (`TimedOut`) or `cancel` fires, and returns the entry to keep in `auth.json`.
+pub async fn finish_device(
+    http: &reqwest::Client,
+    begun: &DeviceBegun,
+    cancel: &CancellationToken,
+) -> Result<Credential, OAuthError> {
+    let settings = &begun.settings;
+    let tokens = match &begun.code {
+        DeviceCode::Standard(code) => {
+            device::poll(http, settings, &begun.token_url, code, device::SLOW_DOWN_STEP, cancel).await?
+        }
+        DeviceCode::AuthCode(code) => {
+            device::auth_code_poll(http, settings, &begun.token_url, code, cancel).await?
+        }
+    };
+    complete(http, settings, &begun.answers, tokens).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

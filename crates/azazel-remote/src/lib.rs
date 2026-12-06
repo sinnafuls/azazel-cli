@@ -396,6 +396,24 @@ pub trait Sessions: Send + Sync + 'static {
             "providers cannot be set up from here".to_string(),
         ))
     }
+    /// Starts a device sign-in of `provider` (a code the person enters on another page; `device`
+    /// and `enterprise` pick the variant of a provider that has one) and answers with
+    /// `{kind: "device", id, user_code, verification_uri, expires_in, interval}`. `None` when the
+    /// provider signs in with a browser code instead. The server polls the provider itself.
+    async fn provider_device_login(
+        &self,
+        _provider: &str,
+        _device: bool,
+        _enterprise: Option<&str>,
+    ) -> Result<Option<serde_json::Value>, StartError> {
+        Ok(None)
+    }
+    /// Where the device sign-in `id` of `provider` stands: `{status: "pending" | "done" | "expired" | "error", error?}`.
+    async fn provider_device_status(&self, _provider: &str, _id: &str) -> Result<serde_json::Value, StartError> {
+        Err(StartError::Refused(
+            "providers cannot be set up from here".to_string(),
+        ))
+    }
     /// The folders of the server's workspaces that can be worked in, as `{"projects": [...]}`.
     async fn projects(&self) -> Result<serde_json::Value, StartError> {
         Err(StartError::Refused(

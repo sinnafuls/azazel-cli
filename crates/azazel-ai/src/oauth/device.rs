@@ -14,8 +14,8 @@ use super::{
 
 /// How much longer to wait between requests each time the server says `slow_down`.
 pub const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
-const DEFAULT_INTERVAL_SECS: u64 = 5;
-const DEFAULT_EXPIRES_SECS: u64 = 900;
+pub(super) const DEFAULT_INTERVAL_SECS: u64 = 5;
+pub(super) const DEFAULT_EXPIRES_SECS: u64 = 900;
 const GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// What the device endpoint answers.
@@ -106,9 +106,9 @@ pub async fn poll(
 
 /// What the device endpoint of a `device-auth-code` login answers.
 #[derive(Debug, Deserialize)]
-struct AuthCodeDevice {
+pub(super) struct AuthCodeDevice {
     device_auth_id: String,
-    user_code: String,
+    pub(super) user_code: String,
     /// Seconds between polls, as a number or as text.
     #[serde(default)]
     interval: Option<serde_json::Value>,
@@ -132,6 +132,21 @@ pub(super) async fn login_auth_code(
     ui: &dyn LoginUi,
     cancel: &CancellationToken,
 ) -> Result<Tokens, OAuthError> {
+    let device = auth_code_start(http, settings).await?;
+    let page = settings.verification_url.as_deref().unwrap_or_default();
+    if let Some(instructions) = &settings.instructions {
+        ui.show(&fill(instructions, &[("user_code", device.user_code.as_str())]));
+    }
+    ui.show(&format!("Open {page} and enter the code {}", device.user_code));
+    ui.open(page);
+    auth_code_poll(http, settings, token_url, &device, cancel).await
+}
+
+/// Asks a `device-auth-code` server for the code the user enters.
+pub(super) async fn auth_code_start(
+    http: &reqwest::Client,
+    settings: &OAuthSettings,
+) -> Result<AuthCodeDevice, OAuthError> {
     let client = settings.client()?;
     let call = Call {
         url: &settings.device_url,
@@ -139,20 +154,29 @@ pub(super) async fn login_auth_code(
         params: vec![("client_id".to_string(), client.0.clone())],
         headers: &settings.device_headers,
     };
-    let device: AuthCodeDevice = serde_json::from_value(post(http, &call).await?)
-        .map_err(|e| OAuthError::Protocol(format!("device endpoint: {e}")))?;
-    let page = settings.verification_url.as_deref().unwrap_or_default();
-    if let Some(instructions) = &settings.instructions {
-        ui.show(&fill(instructions, &[("user_code", device.user_code.as_str())]));
+    serde_json::from_value(post(http, &call).await?)
+        .map_err(|e| OAuthError::Protocol(format!("device endpoint: {e}")))
+}
+
+impl AuthCodeDevice {
+    pub(super) fn interval_secs(&self) -> u64 {
+        self.interval
+            .as_ref()
+            .and_then(|value| value.as_u64().or_else(|| value.as_str()?.trim().parse().ok()))
+            .unwrap_or(DEFAULT_INTERVAL_SECS)
     }
-    ui.show(&format!("Open {page} and enter the code {}", device.user_code));
-    ui.open(page);
-    let seconds = device
-        .interval
-        .as_ref()
-        .and_then(|value| value.as_u64().or_else(|| value.as_str()?.trim().parse().ok()))
-        .unwrap_or(DEFAULT_INTERVAL_SECS);
-    let interval = Duration::from_secs(seconds);
+}
+
+/// Polls until the user has entered the code, then exchanges what the server hands over.
+pub(super) async fn auth_code_poll(
+    http: &reqwest::Client,
+    settings: &OAuthSettings,
+    token_url: &str,
+    device: &AuthCodeDevice,
+    cancel: &CancellationToken,
+) -> Result<Tokens, OAuthError> {
+    let client = settings.client()?;
+    let interval = Duration::from_secs(device.interval_secs());
     let deadline = Instant::now() + Duration::from_secs(DEFAULT_EXPIRES_SECS);
     let approved = loop {
         tokio::select! {

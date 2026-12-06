@@ -400,6 +400,122 @@ pub(crate) async fn finish_login(
     Ok(row)
 }
 
+/// The device sign-ins the server polls for, one per provider: beginning again for the same
+/// provider cancels the earlier one. A finished one stays until it is replaced, so that the page
+/// can read how it ended.
+#[derive(Default)]
+pub(crate) struct DeviceLogins(Mutex<BTreeMap<String, DeviceLogin>>);
+
+struct DeviceLogin {
+    id: String,
+    state: Arc<Mutex<DeviceState>>,
+    cancel: CancellationToken,
+}
+
+#[derive(Clone)]
+enum DeviceState {
+    Pending,
+    Done,
+    Expired,
+    Failed(String),
+}
+
+impl DeviceLogins {
+    /// Starts the device sign-in of `provider` and a task that polls the provider and keeps the
+    /// login as `azazel login` does. `None` when the provider's sign-in is a browser one.
+    pub(crate) async fn begin(
+        &self,
+        credentials: &Arc<Credentials>,
+        providers: &[ProviderConfig],
+        provider: &str,
+        device: bool,
+        enterprise: Option<&str>,
+    ) -> Result<Option<serde_json::Value>, LoginError> {
+        use azazel_ai::oauth::{OAuthError, OAuthFlow};
+        let provider = find(providers, provider).map_err(LoginError::Invalid)?.clone();
+        let Some((settings, given)) =
+            chosen_sign_in(&provider, device, enterprise).map_err(LoginError::Invalid)?
+        else {
+            return Err(LoginError::Invalid(format!(
+                "{} takes an API key, not a sign-in",
+                provider.id
+            )));
+        };
+        if !matches!(settings.flow, OAuthFlow::Device | OAuthFlow::DeviceAuthCode) {
+            return Ok(None);
+        }
+        let http = http_client();
+        let begun = azazel_ai::oauth::begin_device(&http, &settings, &given)
+            .await
+            .map_err(|e| oauth_text(&provider.id, "login to", &e))?;
+        let id = azazel_ai::oauth::pkce::random_token();
+        let state = Arc::new(Mutex::new(DeviceState::Pending));
+        let cancel = CancellationToken::new();
+        let shown = serde_json::json!({
+            "kind": "device",
+            "id": id,
+            "user_code": begun.user_code,
+            "verification_uri": begun.verification_uri,
+            "expires_in": begun.expires_in,
+            "interval": begun.interval,
+        });
+        let previous = crate::rpc::locked(&self.0).insert(
+            provider.id.clone(),
+            DeviceLogin {
+                id,
+                state: state.clone(),
+                cancel: cancel.clone(),
+            },
+        );
+        if let Some(previous) = previous {
+            previous.cancel.cancel();
+        }
+        let credentials = Arc::clone(credentials);
+        tokio::spawn(async move {
+            let ended = match azazel_ai::oauth::finish_device(&http, &begun, &cancel).await {
+                Ok(login) => {
+                    let name = provider.id.clone();
+                    let kept =
+                        tokio::task::spawn_blocking(move || keep(&credentials, &provider, login, None))
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|kept| kept);
+                    match kept {
+                        Ok(_) => DeviceState::Done,
+                        Err(e) => {
+                            tracing::warn!("keeping the login to {name} failed: {e}");
+                            DeviceState::Failed("the login could not be kept".to_string())
+                        }
+                    }
+                }
+                Err(OAuthError::Cancelled) => return,
+                Err(OAuthError::TimedOut) => DeviceState::Expired,
+                Err(e) => DeviceState::Failed(oauth_text(&provider.id, "login to", &e).into_text()),
+            };
+            *crate::rpc::locked(&state) = ended;
+        });
+        Ok(Some(shown))
+    }
+
+    /// How the sign-in `id` of `provider` stands; the text of a failure is fixed, never the
+    /// server's answer.
+    pub(crate) fn status(&self, provider: &str, id: &str) -> Result<serde_json::Value, LoginError> {
+        let open = crate::rpc::locked(&self.0);
+        let device = open
+            .get(provider)
+            .filter(|device| device.id == id)
+            .ok_or_else(|| {
+                LoginError::Invalid("no device sign-in is waiting under that id: begin it again".to_string())
+            })?;
+        let state = crate::rpc::locked(&device.state).clone();
+        Ok(match state {
+            DeviceState::Pending => serde_json::json!({ "status": "pending" }),
+            DeviceState::Done => serde_json::json!({ "status": "done" }),
+            DeviceState::Expired => serde_json::json!({ "status": "expired" }),
+            DeviceState::Failed(text) => serde_json::json!({ "status": "error", "error": text }),
+        })
+    }
+}
 /// The person at the terminal.
 struct Terminal;
 

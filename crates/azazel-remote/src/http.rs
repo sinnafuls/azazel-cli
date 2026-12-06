@@ -792,10 +792,36 @@ async fn providers(shared: &Arc<Shared>, req: Request<Incoming>, rest: &str) -> 
             Ok(()) => reply(204, "application/json", Bytes::new()),
             Err(why) => start_error(why),
         },
-        (Method::POST, [_, "login"]) => match shared.sessions.provider_login(id).await {
-            Ok(begun) => json_reply(200, json!(begun)),
-            Err(why) => start_error(why),
-        },
+        (Method::POST, [_, "login"]) => {
+            let bytes = match body(req).await {
+                Ok(bytes) => bytes,
+                Err(res) => return *res,
+            };
+            let Some(options) = json_object(&bytes) else {
+                return error(400, "send {} or {\"device\": true} or {\"enterprise\": \"domain\"}");
+            };
+            let device = options["device"].as_bool().unwrap_or(false);
+            let enterprise = options["enterprise"]
+                .as_str()
+                .filter(|domain| !domain.is_empty() && domain.len() <= 253);
+            match shared.sessions.provider_device_login(id, device, enterprise).await {
+                Ok(Some(begun)) => return json_reply(200, begun),
+                Ok(None) => {}
+                Err(why) => return start_error(why),
+            }
+            match shared.sessions.provider_login(id).await {
+                Ok(begun) => json_reply(200, json!(begun)),
+                Err(why) => start_error(why),
+            }
+        }
+        (Method::GET, [_, "login", "status"]) => {
+            let query = query_pairs(req.uri().query());
+            let login_id = query["id"].as_str().unwrap_or_default();
+            match shared.sessions.provider_device_status(id, login_id).await {
+                Ok(state) => json_reply(200, state),
+                Err(why) => start_error(why),
+            }
+        }
         (Method::POST, [_, "login", "finish"]) => {
             let bytes = match body(req).await {
                 Ok(bytes) => bytes,

@@ -1213,6 +1213,25 @@ impl Sessions for TerminalSessions {
         }
     }
 
+    async fn provider_device_login(
+        &self,
+        provider: &str,
+        device: bool,
+        enterprise: Option<&str>,
+    ) -> Result<Option<serde_json::Value>, StartError> {
+        match &self.background {
+            Some(background) => background.provider_device_login(provider, device, enterprise).await,
+            None => Err(providers_here()),
+        }
+    }
+
+    async fn provider_device_status(&self, provider: &str, id: &str) -> Result<serde_json::Value, StartError> {
+        match &self.background {
+            Some(background) => background.provider_device_status(provider, id).await,
+            None => Err(providers_here()),
+        }
+    }
+
     #[cfg(feature = "voice")]
     fn can_transcribe(&self) -> bool {
         match (self.source.app(), &self.background) {
