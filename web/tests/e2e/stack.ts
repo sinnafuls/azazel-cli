@@ -477,12 +477,17 @@ export class ServeStack {
 
 	/**
 	 * Answers the sessions started from now on with `script` (the scripted provider, as `mock/lead`),
-	 * and offers them `test_wait`. Call before `start`.
+	 * and offers them `test_wait`. A `scout` queue answers the `smol` role (Write message). The server
+	 * reads the script afresh for each request, so a queue's first step answers every such request.
+	 * Call before `start`.
 	 */
 	script(script: object) {
 		mkdirSync(join(this.dir, 'home'), { recursive: true });
 		writeFileSync(join(this.dir, 'script.json'), JSON.stringify(script));
-		writeFileSync(join(this.dir, 'home', 'config.toml'), '[roles]\ndefault = ["mock/lead"]\n');
+		writeFileSync(
+			join(this.dir, 'home', 'config.toml'),
+			`[roles]\ndefault = ["mock/lead"]\n${'scout' in script ? 'smol = ["mock/scout"]\n' : ''}`
+		);
 		this.extraEnv = {
 			...this.extraEnv,
 			AZAZEL_MOCK_SCRIPT: join(this.dir, 'script.json'),
@@ -680,7 +685,8 @@ export const test = base.extend<{
 							tool_calls: [{ id: 'w1', name: 'test_wait', input: { ms: 600_000 } }]
 						}
 					}
-				]
+				],
+				scout: [{ reply: { text: 'Add greeting file\n\nSay hi from greet.txt.' } }]
 			});
 			await stack.start();
 			await use(stack);

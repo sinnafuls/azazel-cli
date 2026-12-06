@@ -357,7 +357,7 @@ export const api = {
 	/** A git operation of a project that changes something. */
 	projectGit: <T = Record<string, unknown>>(
 		id: string,
-		op: 'branch' | 'switch' | 'fetch' | 'pull' | 'push' | 'pr',
+		op: 'message' | 'branch' | 'switch' | 'fetch' | 'pull' | 'push' | 'pr',
 		args: Record<string, unknown> = {}
 	) =>
 		call<T>(`/api/projects/${encodeURIComponent(id)}/git/${op}`, {

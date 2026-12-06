@@ -363,7 +363,7 @@ pub async fn file_against_head(top: &Path, relative: &str) -> Result<Option<File
     // Only the file asked for: a spec that names a folder matches everything below it.
     let found = split(&tracked)
         .into_iter()
-        .find(|d| d.path.rsplit(" → ").next() == Some(relative));
+        .find(|d| d.path.rsplit(" -> ").next() == Some(relative));
     if found.is_some() {
         return Ok(found);
     }
@@ -477,10 +477,28 @@ pub struct Changes {
 
 /// The changes waiting to be committed; `None` when the working tree is clean.
 pub async fn changes(top: &Path) -> Result<Option<Changes>, String> {
+    changes_without(top, |_| false).await
+}
+
+/// Like [`changes`], leaving out the files `is_secret` names (their diffs and status rows), for
+/// text that goes to a model.
+pub async fn changes_without(
+    top: &Path,
+    is_secret: impl Fn(&Path) -> bool,
+) -> Result<Option<Changes>, String> {
+    let hidden = |path: &str| {
+        path.split(" -> ")
+            .any(|p| is_secret(Path::new(p.trim_matches('"'))))
+    };
     let status = run(top, &["status", "--short"]).await?;
     if status.trim().is_empty() {
         return Ok(None);
     }
+    let status = status
+        .lines()
+        .filter(|line| !hidden(line.get(3..).unwrap_or_default()))
+        .collect::<Vec<_>>()
+        .join("\n");
     let staged_diff = run(
         top,
         &["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv"],
@@ -488,11 +506,26 @@ pub async fn changes(top: &Path) -> Result<Option<Changes>, String> {
     .await?;
     let staged = !staged_diff.trim().is_empty();
     let diff = if staged {
-        staged_diff
+        // One block per file, each starting at its `diff --git a/<path> b/<path>` line.
+        let mut kept = String::new();
+        let mut skipping = false;
+        for line in staged_diff.split_inclusive('\n') {
+            if let Some(head) = line.strip_prefix("diff --git ") {
+                skipping = head
+                    .trim_end()
+                    .split(" b/")
+                    .any(|p| hidden(p.trim_start_matches("a/")));
+            }
+            if !skipping {
+                kept.push_str(line);
+            }
+        }
+        kept
     } else {
         working_tree(top)
             .await?
             .iter()
+            .filter(|file| !hidden(&file.path))
             .map(|file| format!("{}\n{}", file.file, file.text))
             .collect::<Vec<_>>()
             .join("\n\n")
@@ -538,6 +571,7 @@ pub fn message_request(changes: &Changes, hint: &str) -> String {
     }
     let mut diff = changes.diff.clone();
     cut(&mut diff, MAX_DRAFT_DIFF_BYTES);
+    let diff = azazel_tui::text::redact(&diff);
     out.push_str(&format!(
         "\ngit status --short:\n{}\n\n{}:\n{diff}\n",
         changes.status,

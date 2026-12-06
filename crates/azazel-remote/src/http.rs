@@ -858,8 +858,8 @@ fn query_pairs(query: Option<&str>) -> Value {
 
 /// The git operations that only read, and those that change the repository or GitHub.
 const GIT_READS: [&str; 3] = ["status", "diff", "branches"];
-const GIT_CHANGES: [&str; 9] = [
-    "stage", "unstage", "commit", "branch", "switch", "fetch", "pull", "push", "pr",
+const GIT_CHANGES: [&str; 10] = [
+    "message", "stage", "unstage", "commit", "branch", "switch", "fetch", "pull", "push", "pr",
 ];
 
 /// Projects: the folders of the workspaces, cloning into them, new folders, and the git panel's

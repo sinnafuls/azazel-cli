@@ -36,6 +36,10 @@
 	import Undo2 from '@lucide/svelte/icons/undo-2';
 	import GitBranch from '@lucide/svelte/icons/git-branch';
 	import { app } from '$lib/app.svelte';
+	import { viewport } from '$lib/media.svelte';
+	import { api } from '$lib/api';
+	import { projectFor } from '$lib/projects';
+	import Sparkles from '@lucide/svelte/icons/sparkles';
 
 	let {
 		session,
@@ -171,6 +175,30 @@ ${shown.body}`
 		}
 	}
 	let message = $state('');
+	// Write message: the server's small model drafts it from the staged (else all) changes. Only
+	// on `azazel serve`, for a folder that is a project; typed text is replaced after asking.
+	const canDraft = $derived(canWrite && app.accounts && app.fullAccess && !!session.state?.cwd);
+	let drafting = $state(false);
+	let replacing = $state<string | null>(null);
+	async function draftMessage() {
+		const cwd = session.state?.cwd;
+		if (!cwd || drafting) return;
+		drafting = true;
+		writeError = null;
+		try {
+			const [rows, listing] = await Promise.all([api.projects(), api.folders()]);
+			const root = listing.folders.find((f) => f.kind === 'root')?.path;
+			const project = root ? projectFor(cwd, root, rows) : null;
+			if (!project?.git) throw new Error('This folder is not a project of the workspaces.');
+			const r = await api.projectGit<{ message: string }>(project.id, 'message');
+			if (message.trim() && message.trim() !== r.message) replacing = r.message;
+			else message = r.message;
+		} catch (e) {
+			writeError = e instanceof Error ? e.message : String(e);
+		} finally {
+			drafting = false;
+		}
+	}
 	let amend = $state(false);
 	async function commit() {
 		await act(async () => {
@@ -443,6 +471,18 @@ ${shown.body}`
 							<Label for="git-amend">Amend the last commit</Label>
 						</div>
 					{/if}
+					{#if canDraft}
+						<Button
+							type="button"
+							variant="outline"
+							size={viewport.coarse ? 'lg' : 'sm'}
+							data-git-draft
+							disabled={drafting || working || planMode}
+							onclick={() => void draftMessage()}
+						>
+							<Sparkles />{drafting ? 'Writing…' : 'Write message'}
+						</Button>
+					{/if}
 					<Button
 						type="submit"
 						size="sm"
@@ -452,6 +492,30 @@ ${shown.body}`
 					>
 				</div>
 			</form>
+			<AlertDialog.Root
+				open={replacing !== null}
+				onOpenChange={(o) => {
+					if (!o) replacing = null;
+				}}
+			>
+				<AlertDialog.Content>
+					<AlertDialog.Header>
+						<AlertDialog.Title>Replace your message?</AlertDialog.Title>
+						<AlertDialog.Description>
+							The written message replaces the text in the box.
+						</AlertDialog.Description>
+					</AlertDialog.Header>
+					<AlertDialog.Footer>
+						<AlertDialog.Cancel>Keep mine</AlertDialog.Cancel>
+						<AlertDialog.Action
+							onclick={() => {
+								if (replacing !== null) message = replacing;
+								replacing = null;
+							}}>Replace</AlertDialog.Action
+						>
+					</AlertDialog.Footer>
+				</AlertDialog.Content>
+			</AlertDialog.Root>
 			<AlertDialog.Root
 				open={discarding !== null}
 				onOpenChange={(o) => {

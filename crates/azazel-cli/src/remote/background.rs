@@ -714,7 +714,18 @@ impl Sessions for BackgroundSessions {
     }
 
     async fn project_git(&self, project: &str, op: &str, args: Value) -> Result<Value, StartError> {
-        super::projects::run_git(&self.projects, &self.rules, project, op, args).await
+        super::projects::run_git(
+            &self.projects,
+            &self.rules,
+            project,
+            op,
+            args,
+            &super::projects::Models {
+                paths: &self.paths,
+                load: &self.load,
+            },
+        )
+        .await
     }
 
     async fn github(&self) -> Result<Value, StartError> {

@@ -482,7 +482,7 @@ fn text_or_file(flag: &str, value: &str, cwd: &std::path::Path) -> Result<String
 
 /// The scripted provider, when this is a test build and a script is given.
 #[cfg(feature = "test-support")]
-fn mock_provider(config: &mut Config) -> Result<Option<Arc<dyn Provider>>> {
+pub(crate) fn mock_provider(config: &mut Config) -> Result<Option<Arc<dyn Provider>>> {
     let Some(script) = std::env::var_os("AZAZEL_MOCK_SCRIPT") else {
         return Ok(None);
     };
@@ -500,7 +500,7 @@ fn mock_provider(config: &mut Config) -> Result<Option<Arc<dyn Provider>>> {
 }
 
 #[cfg(not(feature = "test-support"))]
-fn mock_provider(_: &mut Config) -> Result<Option<Arc<dyn Provider>>> {
+pub(crate) fn mock_provider(_: &mut Config) -> Result<Option<Arc<dyn Provider>>> {
     Ok(None)
 }
 

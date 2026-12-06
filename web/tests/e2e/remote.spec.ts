@@ -2765,7 +2765,21 @@ test('on azazel serve, the Git panel of a project makes and switches branches, p
 
 	// Commit through the panel's own Changes view.
 	await code.getByRole('button', { name: 'Stage greet.txt' }).click();
-	await code.getByRole('textbox', { name: 'Commit message' }).fill('Add a greeting');
+	// Write message: the small model fills the box; typed text is replaced only after asking.
+	const box = code.getByRole('textbox', { name: 'Commit message' });
+	await code.getByRole('button', { name: 'Write message' }).click();
+	await expect(box).toHaveValue('Add greeting file\n\nSay hi from greet.txt.');
+	await box.fill('my own words');
+	await code.getByRole('button', { name: 'Write message' }).click();
+	const replace = page.getByRole('alertdialog', { name: 'Replace your message?' });
+	await replace.getByRole('button', { name: 'Keep mine' }).click();
+	await expect(replace).toHaveCount(0);
+	await expect(box).toHaveValue('my own words');
+	await code.getByRole('button', { name: 'Write message' }).click();
+	await replace.getByRole('button', { name: 'Replace', exact: true }).click();
+	await expect(box).toHaveValue('Add greeting file\n\nSay hi from greet.txt.');
+
+	await box.fill('Add a greeting');
 	await code.getByRole('button', { name: /^Commit 1 file/ }).click();
 	await expect(code).toContainText('Nothing has changed yet.');
 

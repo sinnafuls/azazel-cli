@@ -5,12 +5,14 @@ GitHub are its section here.
 
 ## [Unreleased]
 
-### Fixed
-
-- `ast_grep` on a connected PC works again with `paths` naming a subfolder when the shared folder holds the PC's azazel home; only the folders it searches are checked, and the refusal says to name a subfolder.
 ### Added
 
 - `[serve] max_sessions` (default 8) limits how many background sessions `azazel serve` runs at once; starting another from the page is refused with a 429 until one ends.
+- The Git panel on `azazel serve` has a **Write message** button that asks the small model (`roles.smol`, else `default`) for a commit message from the staged or all changes; it asks before replacing text you typed.
+
+### Fixed
+
+- `ast_grep` on a connected PC works again with `paths` naming a subfolder when the shared folder holds the PC's azazel home; only the folders it searches are checked, and the refusal says to name a subfolder.
 
 ## [0.43.0] - 2026-12-06
 

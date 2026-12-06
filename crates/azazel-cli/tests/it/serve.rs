@@ -1147,3 +1147,104 @@ max_sessions = 1
     assert_eq!(statuses.iter().filter(|s| **s == 200).count(), 1, "{statuses:?}");
     assert_eq!(statuses.iter().filter(|s| **s == 429).count(), 3, "{statuses:?}");
 }
+
+/// The git panel's "Write message": the `smol` role is asked once, with the changes in the request,
+/// and its reply comes back as the message; a clean tree and a failing model are plain errors.
+#[test]
+fn a_commit_message_is_written_by_the_small_model_from_the_changes() {
+    use serde_json::{Value, json};
+    let sandbox = Sandbox::new();
+    let root = sandbox.dir.path();
+    let app = root.join("workspaces/app");
+    std::fs::create_dir_all(&app).unwrap();
+    git_in(&app, &["init", "-q", "-b", "main"]);
+    std::fs::write(app.join("a.txt"), "one\n").unwrap();
+    git_in(&app, &["add", "."]);
+    git_in(
+        &app,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "first",
+        ],
+    );
+    std::fs::write(app.join("a.txt"), "one\nneedle-line\n").unwrap();
+    std::fs::write(
+        root.join("home/config.toml"),
+        "[roles]\ndefault = [\"mock/lead\"]\nsmol = [\"mock/scout\"]\n",
+    )
+    .unwrap();
+    let script = root.join("script.json");
+    std::fs::write(
+        &script,
+        json!({ "scout": [
+            { "reply": { "text": "```\nChange a.txt\n\nAdd a line.\n```" } },
+            { "events": [{ "type": "error", "error": { "kind": "overloaded" } }] },
+            { "events": [{ "type": "error", "error": { "kind": "overloaded" } }] },
+            { "events": [{ "type": "error", "error": { "kind": "overloaded" } }] },
+        ] })
+        .to_string(),
+    )
+    .unwrap();
+    let requests = root.join("requests.jsonl");
+    let mut command = sandbox.command(&[]);
+    command
+        .env("AZAZEL_ADMIN_USER", USER)
+        .env("AZAZEL_ADMIN_PASSWORD", PASSWORD)
+        .env("AZAZEL_MOCK_SCRIPT", &script)
+        .env("AZAZEL_MOCK_REQUESTS", &requests);
+    let server = Server::start(command);
+    let origin = format!("http://127.0.0.1:{}", server.port);
+    let bearer = format!("Bearer {}", server.login(USER, PASSWORD).1.unwrap());
+    let headers = [
+        ("X-Azazel", "1"),
+        ("Origin", origin.as_str()),
+        ("Authorization", bearer.as_str()),
+    ];
+    let call = |method: &str, path: &str, body: Value| -> (u16, Value, String) {
+        let (status, text) = server.request(method, path, &headers, &body.to_string());
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null), text)
+    };
+    let (_, rows, text) = call("GET", "/api/projects", json!({}));
+    let id = rows["projects"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|r| r["name"].as_str().is_some_and(|n| n.contains("app")))
+        })
+        .and_then(|r| r["id"].as_str())
+        .unwrap_or_else(|| panic!("no project: {text}"))
+        .to_string();
+    let url = format!("/api/projects/{id}/git/message");
+
+    let (code, done, text) = call("POST", &url, json!({ "hint": "tiny change" }));
+    assert_eq!(code, 200, "{text}");
+    assert_eq!(done["message"], "Change a.txt\n\nAdd a line.");
+    let recorded = std::fs::read_to_string(&requests).unwrap();
+    assert!(
+        recorded.contains("needle-line") && recorded.contains("tiny change"),
+        "{recorded}"
+    );
+    assert_eq!(call("GET", &url, json!({})).0, 404);
+
+    // The server reads the script afresh for every request: a script of errors fails the next one.
+    // `usage_limit` is not retried, so the failure is quick.
+    std::fs::write(
+        &script,
+        json!({ "scout": [{ "usage_limit": { "resets_in_secs": 7200 } }] }).to_string(),
+    )
+    .unwrap();
+    let (code, _, text) = call("POST", &url, json!({}));
+    assert_ne!(code, 200, "{text}");
+    assert!(!text.is_empty(), "{text}");
+
+    git_in(&app, &["checkout", "--", "a.txt"]);
+    let (code, _, text) = call("POST", &url, json!({}));
+    assert_eq!(code, 400, "{text}");
+    assert!(text.contains("nothing to commit"), "{text}");
+}

@@ -16,6 +16,67 @@ use crate::git;
 use crate::rpc::gitview;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the model may take to draft a commit message.
+const DRAFT_LIMIT: Duration = Duration::from_secs(45);
+
+/// What the server needs to ask a model on its own: the settings it was started with.
+pub(crate) struct Models<'a> {
+    pub paths: &'a azazel_core::Paths,
+    pub load: &'a azazel_core::config::LoadOptions,
+}
+
+/// Asks the `smol` role (then `default`) one question and returns its text. The server has no
+/// session to borrow a router from, so this builds one from the configuration, never trusting
+/// the project's settings.
+async fn draft(models: &Models<'_>, question: String) -> Result<String, String> {
+    use azazel_ai::providers::http::{HttpProvider, http_client};
+    use azazel_ai::{Catalog, ModelSpec, Provider, RetryPolicy, Router, StreamEvent};
+    use futures::StreamExt;
+
+    let mut config = azazel_core::config::Config::load(models.paths, models.load)
+        .map_err(|e| format!("the configuration could not be read: {e}"))?
+        .config;
+    let credentials = Arc::new(crate::app::credentials(models.paths, false).configured(&config.providers));
+    let client = http_client();
+    let mut providers: Vec<Arc<dyn Provider>> = azazel_ai::providers::presets::resolve(&config.providers)?
+        .into_iter()
+        .map(|p| Arc::new(HttpProvider::new(p, client.clone(), credentials.clone())) as Arc<dyn Provider>)
+        .collect();
+    providers.extend(crate::app::mock_provider(&mut config).map_err(|e| e.to_string())?);
+    let catalog = Catalog::load(Some(&models.paths.models_cache()), &config.models);
+    let router = Router::new(providers, catalog, config.roles.clone(), RetryPolicy::default())
+        .with_accounts(credentials);
+    let chain = [
+        ModelSpec::Role("smol".to_string()),
+        ModelSpec::Role("default".to_string()),
+    ];
+    if router.resolve(&chain).is_empty() {
+        return Err("no model is configured for the smol or default role".to_string());
+    }
+    let request = azazel_ai::Request {
+        messages: vec![azazel_ai::Message::user(question)],
+        one_off: true,
+        origin: Some(azazel_ai::RequestOrigin::purpose("", "commit")),
+        ..Default::default()
+    };
+    let asked = async {
+        let (_, mut events) = router
+            .stream(&chain, &request, tokio_util::sync::CancellationToken::new())
+            .await
+            .map_err(|e| e.to_string())?;
+        while let Some(event) = events.next().await {
+            match event {
+                StreamEvent::Done { message } => return Ok(message.text()),
+                StreamEvent::Error { error, .. } => return Err(error.to_string()),
+                _ => {}
+            }
+        }
+        Err("the reply ended before it was complete".to_string())
+    };
+    tokio::time::timeout(DRAFT_LIMIT, asked)
+        .await
+        .unwrap_or_else(|_| Err("the model took too long".to_string()))
+}
 
 /// What the projects routes remember: a lock for each project or clone target, so that two requests
 /// never run git in one folder together, and the repository list of GitHub for 60 s.
@@ -376,6 +437,7 @@ pub(crate) async fn run_git(
     project: &str,
     op: &str,
     args: Value,
+    models: &Models<'_>,
 ) -> Result<Value, StartError> {
     let (listed, wanted) = (rules.clone(), project.to_string());
     let found = tokio::task::spawn_blocking(move || list(&listed).into_iter().find(|p| p.id == wanted))
@@ -401,7 +463,7 @@ pub(crate) async fn run_git(
         }
     }
     let config = crate::github::config_dir(&rules.home);
-    match tokio::time::timeout(GIT_TIMEOUT, git_op(&found.path, op, &args, &config)).await {
+    match tokio::time::timeout(GIT_TIMEOUT, git_op(&found.path, op, &args, &config, models)).await {
         Ok(done) => done,
         Err(_) => Err(StartError::Failed(format!(
             "git {op} did not finish in {} s",
@@ -410,7 +472,13 @@ pub(crate) async fn run_git(
     }
 }
 
-async fn git_op(root: &Path, op: &str, args: &Value, config: &Path) -> Result<Value, StartError> {
+async fn git_op(
+    root: &Path,
+    op: &str,
+    args: &Value,
+    config: &Path,
+    models: &Models<'_>,
+) -> Result<Value, StartError> {
     let what = format!("git {op}");
     let bad = |why: String| failed(&what, &why);
     let top = || async {
@@ -448,6 +516,24 @@ async fn git_op(root: &Path, op: &str, args: &Value, config: &Path) -> Result<Va
             let amend = args["amend"].as_bool().unwrap_or(false);
             let done = gitview::commit(root, message, amend, secret).await.map_err(bad)?;
             Ok(json!({ "hash": done.hash, "short": done.short }))
+        }
+        "message" => {
+            let hint = args["hint"].as_str().unwrap_or_default();
+            let hint: String = hint.chars().take(500).collect();
+            let changes = git::changes_without(&top().await?, secret)
+                .await
+                .map_err(bad)?
+                .ok_or_else(|| {
+                    StartError::Invalid("nothing to commit: the working tree is clean".to_string())
+                })?;
+            let reply = draft(models, git::message_request(&changes, &hint))
+                .await
+                .map_err(bad)?;
+            let message = git::clean_message(&reply);
+            if message.is_empty() {
+                return Err(StartError::Failed("the model wrote no message".to_string()));
+            }
+            Ok(json!({ "message": message }))
         }
         "branches" => {
             let (current, names) = git::branches(&top().await?).await.map_err(bad)?;
