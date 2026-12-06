@@ -279,12 +279,27 @@ export const api = {
 	/** Forgets the stored key or sign-in of a provider. */
 	removeProvider: (id: string) =>
 		call<void>(`/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-	/** Starts a browser sign-in: the address to open, and the id to finish it with. */
-	providerLogin: (id: string) =>
-		call<{ id: string; url: string }>(`/api/providers/${encodeURIComponent(id)}/login`, {
+	/** Starts a sign-in: a browser one (the address to open, and the id to finish it with) or a device one (a code to enter on another page; the computer polls the provider itself). */
+	providerLogin: (id: string, options: { device?: boolean } = {}) =>
+		call<
+			| { id: string; url: string; kind?: undefined }
+			| {
+					kind: 'device';
+					id: string;
+					user_code: string;
+					verification_uri: string;
+					expires_in: number;
+					interval: number;
+			  }
+		>(`/api/providers/${encodeURIComponent(id)}/login`, {
 			method: 'POST',
-			body: '{}'
+			body: JSON.stringify(options)
 		}),
+	/** How a device sign-in stands. */
+	providerLoginStatus: (id: string, login_id: string) =>
+		call<{ status: 'pending' | 'done' | 'expired' | 'error'; error?: string }>(
+			`/api/providers/${encodeURIComponent(id)}/login/status?id=${encodeURIComponent(login_id)}`
+		),
 	/** Finishes it with the code, or the address the browser ended up at. */
 	providerLoginFinish: (id: string, login_id: string, code_or_url: string) =>
 		call<unknown>(`/api/providers/${encodeURIComponent(id)}/login/finish`, {

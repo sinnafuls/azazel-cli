@@ -38,7 +38,11 @@ export interface SignIn {
 
 type Calls = Pick<
 	typeof api,
-	'setProviderKey' | 'removeProvider' | 'providerLogin' | 'providerLoginFinish'
+	| 'setProviderKey'
+	| 'removeProvider'
+	| 'providerLogin'
+	| 'providerLoginFinish'
+	| 'providerLoginStatus'
 >;
 
 /** Stores a key. The caller forgets what was typed whether or not this succeeds. */
@@ -54,6 +58,7 @@ export async function saveKey(id: string, text: string, calls: Calls = api): Pro
  */
 export async function beginSignIn(id: string, calls: Calls = api): Promise<SignIn> {
 	const begun = await calls.providerLogin(checkId(id));
+	if (begun.kind === 'device') throw new Error('This sign-in shows a code: use the code button.');
 	let url: URL;
 	try {
 		url = new URL(begun.url);
@@ -65,12 +70,60 @@ export async function beginSignIn(id: string, calls: Calls = api): Promise<SignI
 	return { provider: id, loginId: begun.id, url: url.href };
 }
 
+/** A device sign-in: the code to enter on `url`, until `expires` (ms since the epoch). */
+export interface DeviceSignIn {
+	provider: string;
+	loginId: string;
+	code: string;
+	url: string;
+	expires: number;
+	interval: number;
+}
+
+/** Starts a device sign-in; the page address is held to a web address like the browser one. */
+export async function beginDevice(
+	id: string,
+	device: boolean,
+	calls: Calls = api,
+	now = Date.now()
+): Promise<DeviceSignIn | SignIn> {
+	const begun = await calls.providerLogin(checkId(id), device ? { device: true } : {});
+	if (begun.kind !== 'device') return beginUrl(id, begun);
+	const url = webAddress(begun.verification_uri);
+	return {
+		provider: id,
+		loginId: begun.id,
+		code: begun.user_code,
+		url,
+		expires: now + begun.expires_in * 1000,
+		interval: Math.max(1, begun.interval)
+	};
+}
+
+function webAddress(text: string): string {
+	try {
+		const url = new URL(text);
+		if (url.protocol === 'https:' || url.protocol === 'http:') return url.href;
+	} catch {
+		/* falls through */
+	}
+	throw new Error('The computer sent a sign-in address that cannot be opened.');
+}
+
+function beginUrl(id: string, begun: { id: string; url: string }): SignIn {
+	return { provider: id, loginId: begun.id, url: webAddress(begun.url) };
+}
+
 /** Finishes it with what the browser ended up at: a code, or the whole address. */
 export async function finishSignIn(s: SignIn, text: string, calls: Calls = api): Promise<void> {
 	const code = text.trim();
 	if (!code) throw new Error('Paste the code, or the address the sign-in page ended at.');
 	await calls.providerLoginFinish(checkId(s.provider), s.loginId, code);
 }
+
+/** How a device sign-in stands; the page asks every `interval` seconds. */
+export const checkDevice = (d: DeviceSignIn, calls: Calls = api) =>
+	calls.providerLoginStatus(checkId(d.provider), d.loginId);
 
 export const signOut = async (id: string, calls: Calls = api): Promise<void> =>
 	calls.removeProvider(checkId(id));

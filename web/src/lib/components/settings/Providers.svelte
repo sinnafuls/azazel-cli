@@ -13,11 +13,13 @@
 	import { Loaded } from './load.svelte';
 	import {
 		Turns,
-		beginSignIn,
+		beginDevice,
+		checkDevice,
 		finishSignIn,
 		saveKey,
 		signOut,
 		status,
+		type DeviceSignIn,
 		type SignIn
 	} from './providers';
 	import Unavailable from './Unavailable.svelte';
@@ -26,6 +28,7 @@
 	import Note from './Note.svelte';
 	import GitHub from './GitHub.svelte';
 	import ExternalLink from '@lucide/svelte/icons/external-link';
+	import Copy from '@lucide/svelte/icons/copy';
 
 	const allowed = $derived(app.canControl && app.fullAccess);
 	const rows = new Loaded<ProviderRow[]>(() => api.providers());
@@ -41,6 +44,46 @@
 	let key = $state('');
 	let code = $state('');
 	let begun = $state<SignIn | null>(null);
+	let device = $state<DeviceSignIn | null>(null);
+	let now = $state(Date.now());
+	const left = $derived(device ? Math.max(0, Math.ceil((device.expires - now) / 1000)) : 0);
+	const clock = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+	// While a device code is shown the server polls the provider; the page asks it how that stands.
+	$effect(() => {
+		const d = device;
+		if (!d) return;
+		const tick = setInterval(() => (now = Date.now()), 1000);
+		const poll = setInterval(async () => {
+			const p = target;
+			if (!p || p.id !== d.provider) return;
+			const ticket = turns.ticket();
+			const r = await checkDevice(d).catch(() => null);
+			if (!r || r.status === 'pending' || !turns.current(ticket) || device !== d) return;
+			if (r.status === 'done') {
+				close();
+				toasts.push(`${p.name}: signed in.`, 'success', 2500);
+				void rows.load(true);
+			} else {
+				device = null;
+				error =
+					r.status === 'expired'
+						? 'The code expired. Get a new one.'
+						: (r.error ?? 'The sign-in failed.');
+			}
+		}, d.interval * 1000);
+		return () => {
+			clearInterval(tick);
+			clearInterval(poll);
+		};
+	});
+	async function copyCode(text: string) {
+		try {
+			await navigator.clipboard.writeText(text);
+			toasts.push('Code copied.', 'success', 1500);
+		} catch {
+			toasts.push('Copy the code by hand.', 'error');
+		}
+	}
 	let busy = $state(false);
 	let error = $state('');
 	let leaving = $state<ProviderRow | null>(null);
@@ -52,6 +95,7 @@
 		target = p;
 		key = code = error = '';
 		begun = null;
+		device = null;
 		busy = false;
 		open = true;
 	}
@@ -61,6 +105,7 @@
 		open = false;
 		key = code = error = '';
 		begun = null;
+		device = null;
 		busy = false;
 	}
 	/**
@@ -93,14 +138,19 @@
 		run(p, () => saveKey(p.id, key), `${p.name}: the key is saved on the computer.`);
 	const finish = (p: ProviderRow, s: SignIn) =>
 		run(p, () => finishSignIn(s, code), `${p.name}: signed in.`);
-	async function begin(p: ProviderRow) {
+	async function begin(p: ProviderRow, asDevice = false) {
 		if (busy) return;
 		const ticket = turns.ticket();
 		busy = true;
 		error = '';
 		try {
-			const s = await beginSignIn(p.id);
-			if (turns.current(ticket) && s.provider === target?.id) begun = s;
+			const s = await beginDevice(p.id, asDevice);
+			if (turns.current(ticket) && s.provider === target?.id) {
+				if ('code' in s) {
+					device = s;
+					now = Date.now();
+				} else begun = s;
+			}
 		} catch (e) {
 			if (turns.current(ticket)) error = said(e);
 		} finally {
@@ -206,14 +256,24 @@
 
 			<Section
 				title="Sign in with the browser"
-				foot="A sign-in stays open for 10 minutes. A provider that shows a device code is signed in with azazel login on the computer."
+				foot="A sign-in stays open for 10 minutes. Some providers show a code to enter on their page instead; the computer waits for it."
 			>
 				<Row
 					label="Open the sign-in page"
 					hint="Sign in there, on any device, then come back with what it ends at"
 					orientation="responsive"
 				>
-					{#if begun}
+					{#if device}
+						<Button
+							variant="outline"
+							size="sm"
+							class="min-h-11 shrink-0 md:min-h-0"
+							href={device.url}
+							target="_blank"
+							rel="noopener noreferrer"
+							data-provider-link>Open <ExternalLink /></Button
+						>
+					{:else if begun}
 						<Button
 							variant="outline"
 							size="sm"
@@ -233,6 +293,42 @@
 						>
 					{/if}
 				</Row>
+				{#if p.id === 'openai-codex' && !begun && !device}
+					<Row
+						label="No browser on the computer"
+						hint="Shows a code to enter on any device"
+						orientation="responsive"
+					>
+						<Button
+							variant="outline"
+							size="sm"
+							class="min-h-11 shrink-0 md:min-h-0"
+							disabled={busy}
+							onclick={() => begin(p, true)}>Get a code</Button
+						>
+					</Row>
+				{/if}
+				{#if device}
+					<Row
+						label="Enter this code"
+						hint="Waiting for you to finish. Expires in {clock(left)}."
+						orientation="vertical"
+					>
+						<div class="flex min-w-0 items-center gap-2">
+							<code
+								class="min-w-0 flex-1 rounded-md bg-sunken px-3 py-2 text-center font-mono text-2xl tracking-widest select-all"
+								data-device-code>{device.code}</code
+							>
+							<Button
+								variant="outline"
+								size="icon"
+								class="size-11 shrink-0 md:size-8"
+								aria-label="Copy the code"
+								onclick={() => copyCode(device!.code)}><Copy /></Button
+							>
+						</div>
+					</Row>
+				{/if}
 				{#if begun}
 					{@const s = begun}
 					<Row

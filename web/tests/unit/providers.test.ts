@@ -18,7 +18,11 @@ function server(url = 'https://example.test/authorize?state=1') {
 		setProviderKey: async (...a: unknown[]) => void sent.push(['key', ...a]),
 		removeProvider: async (...a: unknown[]) => void sent.push(['remove', ...a]),
 		providerLogin: async (...a: unknown[]) => (sent.push(['login', ...a]), { id: 'L1', url }),
-		providerLoginFinish: async (...a: unknown[]) => void sent.push(['finish', ...a])
+		providerLoginFinish: async (...a: unknown[]) => void sent.push(['finish', ...a]),
+		providerLoginStatus: async (...a: unknown[]) => (
+			sent.push(['status', ...a]),
+			{ status: 'pending' as const }
+		)
 	};
 }
 
