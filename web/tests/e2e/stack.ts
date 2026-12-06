@@ -385,6 +385,44 @@ export class ServeStack {
 	private extraEnv: Record<string, string> = {};
 	private pcs: ChildProcess[] = [];
 
+	/**
+	 * GitHub's device flow as a stand-in server plays it, which the server is pointed at
+	 * (AZAZEL_TEST_OAUTH_BASE): the code is handed out at once and the token only after `approve()`.
+	 * Call before `start`.
+	 */
+	async deviceStub() {
+		let approved = false;
+		const server = createServer((req, res) => {
+			res.writeHead(200, { 'content-type': 'application/json' });
+			if (req.url?.startsWith('/login/device/code'))
+				res.end(
+					JSON.stringify({
+						device_code: 'dc-e2e',
+						user_code: 'WDJB-MJHT',
+						verification_uri: 'https://github.example/login/device',
+						expires_in: 600,
+						interval: 1
+					})
+				);
+			else
+				res.end(
+					JSON.stringify(
+						approved
+							? { access_token: 'gho-e2e', token_type: 'bearer' }
+							: { error: 'authorization_pending' }
+					)
+				);
+		});
+		await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+		this.stub = server;
+		this.extraEnv = {
+			...this.extraEnv,
+			AZAZEL_TEST_OAUTH_BASE: `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+		};
+		return { approve: () => void (approved = true) };
+	}
+	private stub: ReturnType<typeof createServer> | null = null;
+
 	/** The folder the PC of `connectPc` shares. */
 	get pcShared() {
 		return join(this.dir, 'pc', 'shared');
@@ -567,6 +605,8 @@ export class ServeStack {
 	}
 
 	async stop() {
+		this.stub?.close();
+		this.stub?.closeAllConnections();
 		for (const pc of this.pcs) pc.kill();
 		this.child?.kill();
 		// The sessions a page started outlive the server; end them before their folder goes.

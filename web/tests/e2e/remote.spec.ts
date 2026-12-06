@@ -2829,3 +2829,45 @@ test('on azazel serve, the Git panel of a project makes and switches branches, p
 	await expect(controls.getByRole('alert')).toContainText('a session is working in this project');
 	expect(errors).toEqual([]);
 });
+
+test('a device code is shown on the Providers pane, and the pane turns signed in once it is entered', async ({
+	page
+}) => {
+	test.setTimeout(120_000);
+	const hosted = new ServeStack().script({ lead: [{ reply: { text: 'Done.' } }] });
+	try {
+		const github = await hosted.deviceStub();
+		await hosted.start();
+		await page.setViewportSize({ width: 390, height: 844 });
+		await signInServe(page, hosted);
+		const win = await openSettings(page);
+		await win.getByRole('tab', { name: 'Providers', exact: true }).click();
+		const row = win.locator('[data-provider="github-copilot"]');
+		await row.getByRole('button', { name: /^Sign in to/ }).click();
+		const sheet = page.locator('[data-provider-sheet]');
+		await sheet.getByRole('button', { name: 'Get a link' }).click();
+
+		const code = sheet.locator('[data-device-code]');
+		await expect(code).toHaveText('WDJB-MJHT');
+		await expect(sheet.locator('[data-provider-link]')).toHaveAttribute(
+			'href',
+			'https://github.example/login/device'
+		);
+		// At 390 the whole code is inside the screen, and the controls are 44px tall.
+		const box = (await code.boundingBox())!;
+		expect(box.x).toBeGreaterThanOrEqual(0);
+		expect(box.x + box.width).toBeLessThanOrEqual(390);
+		expect(await code.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+		for (const control of [
+			sheet.getByRole('button', { name: 'Copy the code' }),
+			sheet.locator('[data-provider-link]')
+		])
+			expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+
+		github.approve();
+		await expect(sheet).toBeHidden({ timeout: 30_000 });
+		await expect(row).toContainText('Signed in');
+	} finally {
+		await hosted.stop();
+	}
+});
