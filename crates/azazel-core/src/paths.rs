@@ -181,21 +181,52 @@ pub fn canonical(path: &Path) -> PathBuf {
 
 /// `dunce::canonicalize`, which keeps `\\?\` on a path over 260 characters; that form never
 /// compares equal to the plain one a share is kept in. Rust's file functions add the prefix again
-/// when a path needs it.
+/// when a path needs it. The prefix goes only when every component means the same in plain form:
+/// `\\?\C:\s\nul` or `x.` would name a device or another file without it.
 pub fn resolve(path: &Path) -> std::io::Result<PathBuf> {
     let found = dunce::canonicalize(path)?;
     if cfg!(windows) {
         let text = found.to_string_lossy();
         if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-            return Ok(PathBuf::from(format!(r"\\{rest}")));
-        }
-        if let Some(rest) = text.strip_prefix(r"\\?\")
+            if plain_form_is_safe(rest) {
+                return Ok(PathBuf::from(format!(r"\\{rest}")));
+            }
+        } else if let Some(rest) = text.strip_prefix(r"\\?\")
             && rest.as_bytes().get(1) == Some(&b':')
+            && plain_form_is_safe(rest)
         {
             return Ok(PathBuf::from(rest));
         }
     }
     Ok(found)
+}
+
+/// Whether no component of `rest` (a path without its `\\?\`) is a reserved device name or ends
+/// in a dot or a space, which Win32 drops or reads as a device when the prefix is absent.
+fn plain_form_is_safe(rest: &str) -> bool {
+    rest.split('\\').enumerate().all(|(i, part)| {
+        if part.is_empty() || (i == 0 && part.ends_with(':')) {
+            return true;
+        }
+        if part.ends_with('.') || part.ends_with(' ') {
+            return false;
+        }
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or(part)
+            .trim_end()
+            .to_ascii_uppercase();
+        let numbered = |p: &str| {
+            stem.strip_prefix(p)
+                .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+        };
+        !(matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || numbered("COM")
+            || numbered("LPT"))
+    })
 }
 
 fn absolute(path: &Path) -> PathBuf {
@@ -235,6 +266,29 @@ pub fn project_slug(root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_verbatim_prefix_goes_only_where_the_plain_form_means_the_same() {
+        assert!(plain_form_is_safe(r"C:\s\x.txt"));
+        assert!(plain_form_is_safe(r"C:\s\nullable\com10"));
+        assert!(!plain_form_is_safe(r"C:\s\x."));
+        assert!(!plain_form_is_safe(r"C:\s\x "));
+        assert!(!plain_form_is_safe(r"C:\s\nul"));
+        assert!(!plain_form_is_safe(r"C:\s\CON.txt"));
+        let tmp = tempfile::tempdir().unwrap();
+        let mut long = tmp.path().to_path_buf();
+        for _ in 0..6 {
+            long.push("d".repeat(60));
+        }
+        std::fs::create_dir_all(&long).unwrap();
+        let got = resolve(&long).unwrap();
+        assert!(!got.to_string_lossy().starts_with(r"\\?\"), "{got:?}");
+        // A name Win32 would rewrite keeps the prefix, so it still names the same file.
+        let odd = std::path::PathBuf::from(format!(r"\\?\{}", long.join("x.").display()));
+        std::fs::create_dir_all(&odd).unwrap();
+        assert!(resolve(&odd).unwrap().to_string_lossy().starts_with(r"\\?\"));
+    }
 
     #[test]
     fn project_root_is_nearest_marker_and_home_is_not_a_marker() {
