@@ -89,7 +89,13 @@ A page on `azazel serve` (or on `azazel remote` with `remote.full_access`) can s
 | `POST /api/providers/{id}/login` | Starts a browser sign-in as `login_begin` does: `{"id", "url"}`. Open `url`, sign in, and send what the browser ends up at. |
 | `POST /api/providers/{id}/login/finish` | Body `{"login_id", "code_or_url"}`; as `login_finish`: answers the sign-in's row (no tokens). A sign-in is finished once and stays open for 10 minutes; it must be finished under the provider it began for. Errors say only that the server refused, could not be reached or answered with an HTTP status: never what it sent. |
 
-Only sign-ins that end with a code or address brought back from the browser work here; a device-code sign-in needs `azazel login` on the machine. On `azazel remote` these routes answer `403` without `remote.full_access`, because a new sign-in replaces the one every session on the machine uses. See [hosted](hosted.md).
+Only the sign-ins that end with a code brought back from the browser (the authorisation-code flow) work here: `anthropic`, `openai-codex`, `google-gemini-cli`, `openrouter`, `poe` and `snowflake`. These cannot be done from the page; run `azazel login <id>` on the server, or `docker exec -it <container> azazel login <id>` in a container:
+
+- `github-copilot` and `xai-oauth` use a device flow, where you enter a code on another page while the command waits. `github-copilot --enterprise <domain>` is the same.
+- `digitalocean` hands its token back in the address the browser returns to, on `localhost:1456`, not as a code, so the page cannot finish it.
+- `openai-codex --device` (the ChatGPT sign-in without a browser) is a device flow and has no page equivalent; the page uses the browser sign-in of `openai-codex`.
+
+On `azazel remote` these routes answer `403` without `remote.full_access`, because a new sign-in replaces the one every session on the machine uses. See [hosted](hosted.md).
 
 ### Reading sign-ins from a program
 
