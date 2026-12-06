@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-06
+
 ### Added
 
 - Each release now publishes the Docker image `ghcr.io/sinnafuls/azazel` (`<version>`, `<major>.<minor>`, `latest`; linux/amd64 and linux/arm64), built from the release's Linux archives. `compose.yaml` and the `deploy/` stacks pull it (`AZAZEL_IMAGE` overrides it); see docs/hosted.md.
