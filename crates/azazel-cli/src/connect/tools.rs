@@ -658,6 +658,18 @@ impl State {
             }
             _ => {}
         }
+        // ast-grep walks whole directories itself, so a root that contains the home would show it.
+        if tool == "ast_grep" {
+            let home = canonical(&self.home.home);
+            let roots = std::iter::once(canonical(cwd)).chain(
+                paths
+                    .iter()
+                    .map(|p| canonical(&azazel_tools::util::resolve_path(cwd, p))),
+            );
+            if roots.into_iter().any(|root| home.starts_with(&root)) {
+                return Err("ast_grep cannot search a folder that holds this PC's azazel home".to_string());
+            }
+        }
         let mut written: Vec<PathBuf> = Vec::new();
         for p in paths {
             if p.contains("://") {
@@ -1094,6 +1106,15 @@ mod tests {
         );
         let dirs = state.fs("dirs", "", &cwd.display().to_string()).to_string();
         assert!(!dirs.contains("home"), "{dirs}");
+        // ast-grep walks the folder itself, so it is refused wherever the home would be inside it.
+        for paths in [serde_json::json!([]), serde_json::json!(["."])] {
+            let input = serde_json::json!({ "paths": paths });
+            assert!(state.confine("ast_grep", &input, &cwd).is_err(), "{input}");
+        }
+        let src = cwd.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let input = serde_json::json!({ "paths": ["."] });
+        assert!(state.confine("ast_grep", &input, &src).is_ok());
         assert!(open_error_of(&state, &cwd.join("home")).await);
     }
 
