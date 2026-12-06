@@ -580,6 +580,18 @@ impl State {
             eprintln!("azazel: refused {tool}: {why}");
             return WireOutput::error(why);
         }
+        // The tool gets the absolute paths that were judged, not the strings they came from.
+        let mut input = input;
+        if tool == "ast_grep"
+            && let Some(list) = input.get_mut("paths").and_then(Value::as_array_mut)
+        {
+            for p in list.iter_mut() {
+                if let Some(text) = p.as_str() {
+                    let full = canonical(&azazel_tools::util::resolve_path(&cwd, text));
+                    *p = Value::String(full.display().to_string());
+                }
+            }
+        }
         let registry = match self.registry(session, &cwd) {
             Ok(r) => r,
             Err(why) => return WireOutput::error(why),
@@ -662,6 +674,15 @@ impl State {
         if tool == "ast_grep" {
             let home = canonical(&self.home.home);
             // Without paths it searches the cwd; with paths, only those (`.` resolves to the cwd).
+            // `..` and `C:` are resolved by the tool in ways this check cannot follow: refuse them.
+            if let Some(p) = paths.iter().find(|p| {
+                let path = Path::new(p.as_str());
+                path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+                    || (!path.has_root()
+                        && matches!(path.components().next(), Some(std::path::Component::Prefix(_))))
+            }) {
+                return Err(format!("{p}: ast_grep paths cannot use `..` or a drive without a folder"));
+            }
             let roots: Vec<PathBuf> = if paths.is_empty() {
                 vec![canonical(cwd)]
             } else {
@@ -1123,6 +1144,13 @@ mod tests {
         // With `paths`, only those are judged: a subfolder without the home is fine.
         let input = serde_json::json!({ "paths": ["src"] });
         assert!(state.confine("ast_grep", &input, &cwd).is_ok());
+        for bad in [serde_json::json!(["C:"]), serde_json::json!(["src/../home"])] {
+            let input = serde_json::json!({ "paths": bad });
+            assert!(state.confine("ast_grep", &input, &cwd).is_err(), "{input}");
+        }
+        link_dir(&cwd.join("link"), &home);
+        let input = serde_json::json!({ "paths": ["link/.."] });
+        assert!(state.confine("ast_grep", &input, &cwd).is_err());
         let input = serde_json::json!({ "paths": ["src", "home"] });
         assert!(state.confine("ast_grep", &input, &cwd).is_err());
         assert!(open_error_of(&state, &cwd.join("home")).await);
