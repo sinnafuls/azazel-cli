@@ -1446,6 +1446,8 @@ async fn a_device_sign_in_is_polled_by_the_server_and_ends_done_expired_or_refus
         ("dc-done", "AAAA-1111", 900),
         ("dc-expired", "BBBB-2222", 1),
         ("dc-denied", "CCCC-3333", 900),
+        ("dc-more", "DDDD-4444", 900),
+        ("dc-last", "EEEE-5555", 900),
     ] {
         Mock::given(method("POST"))
             .and(path("/login/device/code"))

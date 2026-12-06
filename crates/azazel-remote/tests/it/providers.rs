@@ -104,10 +104,7 @@ async fn a_change_needs_the_header_and_a_cookie_one_needs_the_servers_origin() {
         .unwrap()
         .to_string();
     let own = format!("http://127.0.0.1:{}", server.port());
-    for (method, path, body) in routes()
-        .into_iter()
-        .filter(|(method, ..)| *method != "GET")
-    {
+    for (method, path, body) in routes().into_iter().filter(|(method, ..)| *method != "GET") {
         let no_header = [("Cookie", cookie.as_str()), ("Origin", own.as_str())];
         assert_eq!(
             request(server.port(), method, path, &no_header, body)

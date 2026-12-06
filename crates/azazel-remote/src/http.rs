@@ -801,11 +801,7 @@ async fn providers(shared: &Arc<Shared>, req: Request<Incoming>, rest: &str) -> 
                 return error(400, "send {} or {\"device\": true}");
             };
             let device = options["device"].as_bool().unwrap_or(false);
-            match shared
-                .sessions
-                .provider_device_login(id, device, None)
-                .await
-            {
+            match shared.sessions.provider_device_login(id, device, None).await {
                 Ok(Some(begun)) => return json_reply(200, begun),
                 Ok(None) => {}
                 Err(why) => return start_error(why),
