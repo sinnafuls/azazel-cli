@@ -9,12 +9,12 @@ GitHub are its section here.
 
 - `[serve] max_sessions` (default 8) limits how many background sessions `azazel serve` runs at once; starting another from the page is refused with a 429 until one ends.
 - The Git panel on `azazel serve` has a **Write message** button that asks the small model (`roles.smol`, else `default`) for a commit message from the staged or all changes; it asks before replacing text you typed.
+- On `azazel serve` and `azazel remote`, a background session whose process is gone (a container restart, a crash) shows as **Lost** on the page, with a **Resume** button that starts it again from its saved session (`POST /api/sessions/{id}/resume`).
+- The page shows a notice when a newer azazel release exists, checked by the server at most daily (not with `update.check = false`): in a container it says to pull the new image, otherwise to run `azazel update`.
 
 ### Fixed
 
 - `ast_grep` on a connected PC works again with `paths` naming a subfolder when the shared folder holds the PC's azazel home; only the folders it searches are checked, and the refusal says to name a subfolder.
-- On `azazel serve` and `azazel remote`, a background session whose process is gone (a container restart, a crash) shows as **Lost** on the page, with a **Resume** button that starts it again from its saved session (`POST /api/sessions/{id}/resume`).
-- The page shows a notice when a newer azazel release exists, checked by the server at most daily (not with `update.check = false`): in a container it says to pull the new image, otherwise to run `azazel update`.
 
 ## [0.43.0] - 2026-12-06
 
