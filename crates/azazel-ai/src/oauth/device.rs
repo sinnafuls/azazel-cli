@@ -104,7 +104,8 @@ pub async fn poll(
 ) -> Result<Tokens, OAuthError> {
     let (client_id, client_secret) = settings.client()?;
     let deadline = deadline_in(clamp_expires(code.expires_in.unwrap_or(DEFAULT_EXPIRES_SECS)));
-    let mut interval = Duration::from_secs(clamp_interval(code.interval.unwrap_or(DEFAULT_INTERVAL_SECS)));
+    // `start` already held the provider's interval to its bounds; a caller may shorten it on purpose.
+    let mut interval = Duration::from_secs(code.interval.unwrap_or(DEFAULT_INTERVAL_SECS));
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return Err(OAuthError::Cancelled),

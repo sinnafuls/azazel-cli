@@ -295,10 +295,12 @@ async fn the_device_flow_waits_longer_after_slow_down_and_stops_when_told() {
     let settings = settings(&server, OAuthFlow::Device);
     let http = azazel_ai::tls::client();
 
-    let code = device::start(&http, &settings, &settings.device_url)
+    let mut code = device::start(&http, &settings, &settings.device_url)
         .await
         .unwrap();
-    assert_eq!((code.user_code.as_str(), code.interval), ("WDJB-MJHT", Some(0)));
+    // The provider's zero interval is raised to the 5 s floor; the test then polls at once.
+    assert_eq!((code.user_code.as_str(), code.interval), ("WDJB-MJHT", Some(5)));
+    code.interval = Some(0);
     let step = Duration::from_millis(300);
     let begun = Instant::now();
     let tokens = device::poll(
