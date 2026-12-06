@@ -16,6 +16,37 @@ use super::{
 pub const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
 pub(super) const DEFAULT_INTERVAL_SECS: u64 = 5;
 pub(super) const DEFAULT_EXPIRES_SECS: u64 = 900;
+/// A provider's own numbers are not trusted: a zero interval would hammer it and a huge expiry
+/// would keep a task alive for good.
+const MAX_INTERVAL_SECS: u64 = 60;
+const MAX_EXPIRES_SECS: u64 = 1800;
+
+/// The wait between polls, 5 to 60 seconds. Tests of the server may lower the floor with
+/// `AZAZEL_TEST_OAUTH_MIN_INTERVAL`; no other build reads it.
+pub(super) fn clamp_interval(secs: u64) -> u64 {
+    #[allow(unused_mut)]
+    let mut floor = DEFAULT_INTERVAL_SECS;
+    #[cfg(feature = "test-support")]
+    if let Some(low) = std::env::var("AZAZEL_TEST_OAUTH_MIN_INTERVAL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        floor = low;
+    }
+    secs.clamp(floor, MAX_INTERVAL_SECS.max(floor))
+}
+
+pub(super) fn clamp_expires(secs: u64) -> u64 {
+    secs.min(MAX_EXPIRES_SECS)
+}
+
+/// The deadline `secs` from now; a sum that does not fit is the longest a code lives.
+fn deadline_in(secs: u64) -> Instant {
+    let now = Instant::now();
+    now.checked_add(Duration::from_secs(secs))
+        .unwrap_or_else(|| now + Duration::from_secs(MAX_EXPIRES_SECS))
+}
+
 const GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// What the device endpoint answers.
@@ -54,7 +85,11 @@ pub async fn start(
         headers: &settings.device_headers,
     };
     let body = post(http, &call).await?;
-    serde_json::from_value(body).map_err(|e| OAuthError::Protocol(format!("device endpoint: {e}")))
+    let mut code: DeviceCode =
+        serde_json::from_value(body).map_err(|e| OAuthError::Protocol(format!("device endpoint: {e}")))?;
+    code.expires_in = Some(clamp_expires(code.expires_in.unwrap_or(DEFAULT_EXPIRES_SECS)));
+    code.interval = Some(clamp_interval(code.interval.unwrap_or(DEFAULT_INTERVAL_SECS)));
+    Ok(code)
 }
 
 /// Asks the token endpoint until the user has finished, the codes expire or `cancel` fires.
@@ -68,8 +103,8 @@ pub async fn poll(
     cancel: &CancellationToken,
 ) -> Result<Tokens, OAuthError> {
     let (client_id, client_secret) = settings.client()?;
-    let deadline = Instant::now() + Duration::from_secs(code.expires_in.unwrap_or(DEFAULT_EXPIRES_SECS));
-    let mut interval = Duration::from_secs(code.interval.unwrap_or(DEFAULT_INTERVAL_SECS));
+    let deadline = deadline_in(clamp_expires(code.expires_in.unwrap_or(DEFAULT_EXPIRES_SECS)));
+    let mut interval = Duration::from_secs(clamp_interval(code.interval.unwrap_or(DEFAULT_INTERVAL_SECS)));
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return Err(OAuthError::Cancelled),
@@ -95,7 +130,9 @@ pub async fn poll(
         match token_request(http, &call, &settings.credential).await {
             Ok(tokens) => return Ok(tokens),
             Err(OAuthError::Refused { code, .. }) if code == "authorization_pending" => {}
-            Err(OAuthError::Refused { code, .. }) if code == "slow_down" => interval += step,
+            Err(OAuthError::Refused { code, .. }) if code == "slow_down" => {
+                interval = interval.saturating_add(step)
+            }
             Err(OAuthError::Refused { code, .. }) if code == "expired_token" => {
                 return Err(OAuthError::TimedOut);
             }
@@ -163,7 +200,7 @@ impl AuthCodeDevice {
         self.interval
             .as_ref()
             .and_then(|value| value.as_u64().or_else(|| value.as_str()?.trim().parse().ok()))
-            .unwrap_or(DEFAULT_INTERVAL_SECS)
+            .map_or(DEFAULT_INTERVAL_SECS, clamp_interval)
     }
 }
 
@@ -177,7 +214,7 @@ pub(super) async fn auth_code_poll(
 ) -> Result<Tokens, OAuthError> {
     let client = settings.client()?;
     let interval = Duration::from_secs(device.interval_secs());
-    let deadline = Instant::now() + Duration::from_secs(DEFAULT_EXPIRES_SECS);
+    let deadline = deadline_in(DEFAULT_EXPIRES_SECS);
     let approved = loop {
         tokio::select! {
             _ = cancel.cancelled() => return Err(OAuthError::Cancelled),
@@ -225,4 +262,22 @@ pub(super) async fn auth_code_poll(
         headers: &settings.token_headers,
     };
     token_request(http, &call, &settings.credential).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_providers_numbers_are_held_to_sane_bounds() {
+        assert_eq!(clamp_interval(0), 5);
+        assert_eq!(clamp_interval(10_000), 60);
+        assert_eq!(clamp_expires(u64::MAX), 1800);
+        // A sum that overflows the clock does not panic.
+        let _ = deadline_in(u64::MAX);
+        assert_eq!(
+            Duration::from_secs(5).saturating_add(Duration::MAX),
+            Duration::MAX
+        );
+    }
 }

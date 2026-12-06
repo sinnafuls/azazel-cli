@@ -1490,7 +1490,8 @@ async fn a_device_sign_in_is_polled_by_the_server_and_ends_done_expired_or_refus
     command
         .env("AZAZEL_ADMIN_USER", USER)
         .env("AZAZEL_ADMIN_PASSWORD", PASSWORD)
-        .env("AZAZEL_TEST_OAUTH_BASE", auth.uri());
+        .env("AZAZEL_TEST_OAUTH_BASE", auth.uri())
+        .env("AZAZEL_TEST_OAUTH_MIN_INTERVAL", "0");
     let server = Server::start(command);
     let origin = format!("http://127.0.0.1:{}", server.port);
     let bearer = format!("Bearer {}", server.login(USER, PASSWORD).1.unwrap());

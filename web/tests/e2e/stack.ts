@@ -417,6 +417,7 @@ export class ServeStack {
 		this.stub = server;
 		this.extraEnv = {
 			...this.extraEnv,
+			AZAZEL_TEST_OAUTH_MIN_INTERVAL: '1',
 			AZAZEL_TEST_OAUTH_BASE: `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 		};
 		return { approve: () => void (approved = true) };
