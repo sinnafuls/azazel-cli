@@ -1289,13 +1289,12 @@ fn interactive_in(
     std::thread::spawn(move || {
         let mut buffer = [0u8; 4096];
         while let Ok(read) = std::io::Read::read(&mut reader, &mut buffer) {
-            if read == 0
-                || sender
-                    .send(String::from_utf8_lossy(&buffer[..read]).into_owned())
-                    .is_err()
-            {
+            if read == 0 {
                 break;
             }
+            // Keeps draining after the test stopped listening: on macOS a process whose
+            // terminal output nobody reads cannot finish exiting, and `wait` would hang.
+            let _ = sender.send(String::from_utf8_lossy(&buffer[..read]).into_owned());
         }
     });
     let started = Instant::now();
@@ -1338,7 +1337,9 @@ fn the_interactive_ui_attaches_to_the_latest_session_when_it_runs_in_the_backgro
 
     // The full UI on the background session: its header names it. The console may put its own
     // sequences between the words of a line, so the notice is matched on its own.
-    let wanted = format!("background session {id}");
+    // A long folder name (a macOS temporary directory) wraps the header between "background" and
+    // "session", so the match starts at "session".
+    let wanted = format!("session {id}");
     let (shown, mut child) = interactive(&sandbox, &["fix it"], &wanted);
     assert!(shown.contains("attaching to"), "{shown:?}");
     assert!(
