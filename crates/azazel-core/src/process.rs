@@ -102,10 +102,16 @@ impl Shell {
     /// On Unix a terminal is the user's own shell (`$SHELL`) when that is an absolute path to an
     /// executable file; otherwise, and on Windows, the shell azazel resolved.
     pub fn interactive_command(&self) -> String {
+        let env = std::env::var("SHELL").ok();
+        self.interactive_command_for(env.as_deref())
+    }
+
+    /// `interactive_command` with the user's shell (`$SHELL`) given, so that it can be tested.
+    fn interactive_command_for(&self, user_shell_env: Option<&str>) -> String {
         let user = if cfg!(windows) {
             None
         } else {
-            user_shell(std::env::var("SHELL").ok().as_deref())
+            user_shell(user_shell_env)
         };
         let program = user.as_ref().unwrap_or(&self.program).display().to_string();
         if user.is_some() || self.is_posix() {
@@ -986,9 +992,25 @@ mod tests {
             program: program.into(),
             kind,
         };
-        let posix = shell("/opt/it's $HOME/`x`/bash", ShellKind::Bash).interactive_command();
+        let posix = shell("/opt/it's $HOME/`x`/bash", ShellKind::Bash).interactive_command_for(None);
         assert_eq!(posix, r"exec '/opt/it'\''s $HOME/`x`/bash' -i");
-        let ps = shell(r"C:\it's $x\pwsh.exe", ShellKind::Pwsh).interactive_command();
+        let ps = shell(r"C:\it's $x\pwsh.exe", ShellKind::Pwsh).interactive_command_for(None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join("it's zsh");
+            std::fs::write(
+                &exe,
+                "#!/bin/sh
+",
+            )
+            .unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let got = shell("/bin/sh", ShellKind::Bash).interactive_command_for(exe.to_str());
+            let quoted = exe.display().to_string().replace('\'', r"'\''");
+            assert_eq!(got, format!("exec '{quoted}' -i"));
+        }
         assert_eq!(ps, r"& 'C:\it''s $x\pwsh.exe' -NoLogo");
     }
 
@@ -1292,11 +1314,12 @@ mod tests {
 
     /// A program an agent starts must not share the user's terminal: one that opens `/dev/tty`
     /// (ssh asking for a password) would read the keys meant for the UI and write into its input.
+    /// `ps` has no `sid` on macOS, so a session leader is checked as the leader of its process group.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_agent_command_leads_a_session_of_its_own_with_no_terminal() {
         let shell = Shell::resolve("");
-        let script = "[ \"$(ps -o sid= -p $$ | tr -d ' ')\" = \"$$\" ] && echo leader; (: < /dev/tty) 2>/dev/null && echo tty || echo none";
+        let script = "[ \"$(ps -o pgid= -p $$ | tr -d ' ')\" = \"$$\" ] && echo leader; (: < /dev/tty) 2>/dev/null && echo tty || echo none";
         let mut options = RunOptions::new(std::env::temp_dir());
         options.priority = ProcessPriority::Normal;
         let result = run(&shell, script, options).await.unwrap();
@@ -1315,7 +1338,9 @@ mod tests {
         } else {
             // `nice -n` adds to the runner's own value, which may be negative (macOS CI: -10).
             let base: i32 = normal.parse().unwrap_or(0);
-            ((base + 10).min(19).to_string(), (base + 19).min(19).to_string())
+            // macOS allows 20 where Linux stops at 19.
+            let max = if cfg!(target_os = "macos") { 20 } else { 19 };
+            ((base + 10).min(max).to_string(), (base + 19).min(max).to_string())
         };
         for (priority, wanted) in [(ProcessPriority::Low, low), (ProcessPriority::Idle, idle)] {
             let Some(got) = own_priority(priority).await else {
