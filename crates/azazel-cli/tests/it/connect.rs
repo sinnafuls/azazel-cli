@@ -97,6 +97,7 @@ impl World {
             .env("AZAZEL_ADMIN_PASSWORD", PASSWORD)
             .env("AZAZEL_MOCK_SCRIPT", file)
             .env("AZAZEL_MOCK_REQUESTS", self.dir.path().join("requests.jsonl"))
+            .env("AZAZEL_MOCK_TOOLS", "1")
             .env_remove("OPENAI_API_KEY")
             .env_remove("ANTHROPIC_API_KEY")
             .arg("--cwd")
@@ -339,9 +340,30 @@ fn a_pc_that_allows_edit_offers_no_shell() {
 fn a_call_for_a_pc_that_went_away_fails_after_the_wait() {
     let world = World::new("full");
     let server = world.server(script(&[
+        crate::common::call("c0", "test_wait", json!({ "ms": 3000 })),
         crate::common::call("c1", "write", json!({ "path": "late.txt", "content": "x" })),
         crate::common::text("done"),
     ]));
+    let (mut pc, id) = world.connected(&server);
+    let shared = shared_folder(&server);
+    server.start_session(&id, &shared);
+    wait_requests(&world, &server, 1);
+    pc.kill().unwrap();
+    let _ = pc.wait();
+    eventually("the server noticing", || {
+        let (_, list) = server.send("GET", "/api/machines", json!(null));
+        list["machines"][0]["online"] == false
+    });
+    wait_requests(&world, &server, 3);
+    let last = last_request_text(&world);
+    assert!(last.contains("offline"), "{last}");
+    assert!(!shared.join("late.txt").exists());
+}
+
+#[test]
+fn starting_a_session_on_an_offline_pc_answers_503_after_the_wait() {
+    let world = World::new("full");
+    let server = world.server(script(&[crate::common::text("done")]));
     let (mut pc, id) = world.connected(&server);
     let shared = shared_folder(&server);
     pc.kill().unwrap();
@@ -350,11 +372,15 @@ fn a_call_for_a_pc_that_went_away_fails_after_the_wait() {
         let (_, list) = server.send("GET", "/api/machines", json!(null));
         list["machines"][0]["online"] == false
     });
-    server.start_session(&id, &shared);
-    wait_requests(&world, &server, 2);
-    let last = last_request_text(&world);
-    assert!(last.contains("offline"), "{last}");
-    assert!(!shared.join("late.txt").exists());
+    let started = Instant::now();
+    let (status, body) = server.send(
+        "POST",
+        "/api/sessions",
+        json!({ "cwd": shared, "machine": id, "prompt": "go", "mode": "auto", "trust": true }),
+    );
+    assert_eq!(status, 503, "{body}");
+    assert!(body.to_string().contains("offline"), "{body}");
+    assert!(started.elapsed() >= Duration::from_millis(900), "it did not wait");
 }
 
 #[test]
