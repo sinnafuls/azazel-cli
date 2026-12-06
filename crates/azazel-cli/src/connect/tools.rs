@@ -1160,6 +1160,35 @@ mod tests {
         assert!(state.confine("grep", &config, &cwd).is_err());
     }
 
+    /// macOS volumes fold case: the home reached through another spelling of the share is the home.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_home_is_refused_when_the_share_is_spelled_in_another_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("Share");
+        let home = shared.join("HOME");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("connect.json"), "TOKEN-xyz").unwrap();
+        let paths = Paths::discover(dir.path(), Some(&home.display().to_string()));
+        let state = Arc::new(State::new(
+            &paths,
+            &Config::default(),
+            folders_of(&[shared.display().to_string()]),
+            Allow::Full,
+        ));
+        let cwd = canonical(&shared);
+        let read = serde_json::json!({ "path": "home/connect.json" });
+        assert!(state.confine("read", &read, &cwd).is_err());
+        let lower = dir.path().join("share").display().to_string();
+        assert!(
+            state
+                .fs("file", &lower, "home/connect.json")
+                .get("error")
+                .is_some()
+        );
+        assert!(state.fs("list", &lower, "home").get("error").is_some());
+    }
+
     async fn open_error_of(state: &Arc<State>, cwd: &Path) -> bool {
         state
             .open_pty("p1", &cwd.display().to_string(), (24, 80))
