@@ -3211,7 +3211,12 @@ test.describe('loading earlier messages', () => {
 			await row.click();
 			const card = mine.locator('[data-tool-cards]');
 			await expect(card).toBeVisible();
-			await scroller.evaluate((el) => (el.scrollTop = 0));
+			// Only the reader's own input (a wheel within 350 ms) unpins the view, and only an unpinned
+			// view loads older turns at the top: scroll as a reader does, not by scrollTop alone.
+			await scroller.evaluate((el) => {
+				el.dispatchEvent(new WheelEvent('wheel', { deltaY: -5000, bubbles: true }));
+				el.scrollTop = 0;
+			});
 			const probe = mine.locator('[data-steps]');
 			const top = async () => (await probe.boundingBox())?.y ?? NaN;
 			const before = await top();
