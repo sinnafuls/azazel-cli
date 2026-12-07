@@ -584,6 +584,7 @@ test('taking over, what is typed and what an input method composes reaches the p
 		const elsewhere = await page.evaluate(() => {
 			const copy = document.body.cloneNode(true) as HTMLElement;
 			copy.querySelector('[data-browser-title]')?.remove();
+			copy.querySelector('[data-browser-tabs]')?.remove();
 			const fields = Array.from(document.querySelectorAll('input, textarea'));
 			return [copy.textContent, ...fields.map((f) => (f as HTMLInputElement).value)].join('\n');
 		});

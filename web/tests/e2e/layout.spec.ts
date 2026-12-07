@@ -2025,7 +2025,7 @@ function browserBoxes(): BrowserBoxes {
 		}
 		return found;
 	};
-	const parts = marked(['header', 'error', 'empty', 'address', 'picture', 'note']);
+	const parts = marked(['header', 'error', 'empty', 'tabs', 'address', 'picture', 'note']);
 	const opener = panel.querySelector('[data-browser-open]');
 	const head = marked(['heading', 'status', 'actions']);
 	const globe = panel.querySelector('[data-browser-header] > svg');
@@ -2259,7 +2259,14 @@ function browserHolds(b: BrowserBoxes, state: string, fill: boolean, fills = fal
 	expect(Math.abs(picture.height - tall), said(`the picture's room is ${tall} tall`)).toBeLessThan(
 		2
 	);
-	const over = b.parts.address ?? b.parts.error ?? b.parts.header;
+	if (b.parts.tabs) {
+		const above = b.parts.error ?? b.parts.header;
+		expect(
+			Math.abs(b.parts.tabs.top - above.bottom),
+			said('the tab strip stands right under the row above it')
+		).toBeLessThan(2);
+	}
+	const over = b.parts.address ?? b.parts.tabs ?? b.parts.error ?? b.parts.header;
 	expect(
 		Math.abs(picture.top - over.bottom),
 		said('the room starts under the row above it')
@@ -2418,11 +2425,12 @@ for (const view of [...VIEWS, ...TALL])
 					expect(watching.buttons.map((b) => b.name)).toEqual(['Take over', 'Sign in']);
 					expect(Object.keys(watching.parts), 'the header and the picture').toEqual([
 						'header',
+						'tabs',
 						'picture'
 					]);
 					expect(
-						Math.abs(watching.parts.picture.top - watching.parts.header.bottom),
-						'the picture starts under the header'
+						Math.abs(watching.parts.picture.top - watching.parts.tabs.bottom),
+						'the picture starts under the tab strip'
 					).toBeLessThan(0.5);
 					for (const line of ['title', 'url'] as const) {
 						expect(watching.cut[line].text, `the ${line} is longer than its line`).toBeGreaterThan(
@@ -2454,7 +2462,7 @@ for (const view of [...VIEWS, ...TALL])
 					expect(
 						Object.keys(holding.parts),
 						'the header, the address, the picture, the note'
-					).toEqual(['header', 'address', 'picture', 'note']);
+					).toEqual(['header', 'tabs', 'address', 'picture', 'note']);
 					// Back, Forward and Reload stand before the group (over it in a narrow panel), as
 					// tall as it; the address and Go are inside its border, in that order.
 					addressHolds(holding, 'holding');
@@ -2817,6 +2825,7 @@ for (const view of [...VIEWS, TALL[0]])
 						expect(blank.buttons.map((b) => b.name)).toEqual(['Take over', 'Sign in']);
 						expect(Object.keys(blank.parts), 'the header and the picture').toEqual([
 							'header',
+							'tabs',
 							'picture'
 						]);
 
@@ -2881,7 +2890,7 @@ for (const view of [...VIEWS, TALL[0]])
 						expect(
 							Object.keys(holding.parts),
 							'the header, the address, the picture, the note'
-						).toEqual(['header', 'address', 'picture', 'note']);
+						).toEqual(['header', 'tabs', 'address', 'picture', 'note']);
 
 						// The rings while holding: Hand back in the header, and the buttons of the address row.
 						await chooser.focus();
@@ -2896,7 +2905,7 @@ for (const view of [...VIEWS, TALL[0]])
 						expect(
 							Object.keys(failed.parts),
 							'the header, the alert, the address, the picture, the note'
-						).toEqual(['header', 'error', 'address', 'picture', 'note']);
+						).toEqual(['header', 'error', 'tabs', 'address', 'picture', 'note']);
 						// The next command that works takes the alert away.
 						await button('Reload').click();
 						await expect(alert).toHaveCount(0);
@@ -2928,6 +2937,7 @@ for (const view of [...VIEWS, TALL[0]])
 						expect(elsewhere.buttons.map((b) => b.name)).toEqual(['Take over', 'Sign in']);
 						expect(Object.keys(elsewhere.parts), 'the header, the picture, the note').toEqual([
 							'header',
+							'tabs',
 							'picture',
 							'note'
 						]);
@@ -2938,7 +2948,7 @@ for (const view of [...VIEWS, TALL[0]])
 						expect(
 							Object.keys(refused.parts),
 							'the header, the alert, the picture, the note'
-						).toEqual(['header', 'error', 'picture', 'note']);
+						).toEqual(['header', 'error', 'tabs', 'picture', 'note']);
 						await button('Hand back', theirs).click();
 						await expect(panel).toHaveAttribute('data-status', 'watching');
 					}
@@ -4376,6 +4386,7 @@ for (const view of [VIEWS[0], VIEWS[4]])
 				});
 				await page.addInitScript((t) => localStorage.setItem('azazel-theme', t), theme);
 				await page.goto(`${origin}#pair=ctl-demo`);
+				await expect(page.locator('[data-session-list]:visible a').first()).toBeVisible();
 				await page.goto(`${origin}s/showcase`);
 				await expect(page.locator('html')).toHaveClass(new RegExp(`\\b${theme}\\b`));
 				await openPane(page, 'Browser');
