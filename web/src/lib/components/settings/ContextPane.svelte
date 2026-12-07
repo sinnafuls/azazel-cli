@@ -21,8 +21,9 @@
 	);
 	onMount(() => void report.load());
 
-	// The chart colours of the design system: the accent, then its greys.
-	const TONES = ['bg-chart-1', 'bg-chart-2', 'bg-chart-3', 'bg-chart-4', 'bg-chart-5'];
+	// The chart colours of the design system: its greys and the accent. `chart-5` is the colour of
+	// an empty track (1.1:1 on a card), so no segment is drawn in it.
+	const TONES = ['bg-chart-1', 'bg-chart-2', 'bg-chart-3', 'bg-chart-4'];
 
 	const r = $derived(report.data);
 	const used = $derived(r ? r.tokens : 0);

@@ -98,7 +98,7 @@
 						text="Send"
 						variant="default"
 						size={viewport.coarse && !viewport.wide ? 'icon-lg' : 'icon-sm'}
-						class="shrink-0 bg-primary text-primary-foreground hover:bg-primary/85"
+						class="shrink-0 bg-primary text-primary-foreground hover:bg-[color-mix(in_oklab,var(--primary),var(--foreground)_12%)]"
 						aria-label="Send"
 						disabled={sending || !text.trim()}><ArrowUp /></Tip
 					>

@@ -2,10 +2,13 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+	ANSI,
 	builtin,
+	BUILTIN_PAIRS,
+	CHARTS,
+	composite,
 	contrast,
 	CONTROL_FLOOR,
-	EMBER_FLOOR,
 	failures,
 	lightness,
 	luminance,
@@ -19,10 +22,10 @@ import {
 	shift,
 	SURFACES,
 	SYNTAX,
+	TEXT,
 	TEXT_FLOOR,
 	toHex,
 	TOKENS,
-	WASH_FLOOR,
 	WASHES,
 	type Rgb,
 	type ThemeInput
@@ -154,61 +157,90 @@ describe('the built-in themes', () => {
 	it('keep every pair at its floor, dark and light', () => {
 		expect(TEXT_FLOOR).toBe(4.5);
 		expect(CONTROL_FLOOR).toBe(3);
-		expect(PAIRS.length).toBeGreaterThan(120);
-		expect(failures(builtin(false))).toEqual([]);
-		expect(failures(builtin(true))).toEqual([]);
+		expect(PAIRS.length).toBeGreaterThan(150);
+		expect(BUILTIN_PAIRS.length).toBe(47);
+		const all = [...PAIRS, ...BUILTIN_PAIRS];
+		// no pair is held under the two floors any more
+		for (const [fg, bg, floor] of all)
+			expect([TEXT_FLOOR, CONTROL_FLOOR], `${fg} on ${bg}`).toContain(floor);
+		expect(failures(builtin(false), all)).toEqual([]);
+		expect(failures(builtin(true), all)).toEqual([]);
 	});
 	it('hold body text and code to 4.5:1 on every surface they are drawn on', () => {
 		const has = (fg: string, bg: string) =>
-			PAIRS.some(([f, b, floor]) => f === fg && b === bg && floor === TEXT_FLOOR);
-		for (const s of SURFACES)
-			for (const t of ['foreground', 'muted-foreground', 'warning'])
-				expect(has(t, s), `${t} on ${s}`).toBe(true);
-		for (const s of PLAIN)
-			for (const t of ['label', 'success', 'destructive', 'primary-text'])
-				expect(has(t, s), `${t} on ${s}`).toBe(true);
+			[...PAIRS, ...BUILTIN_PAIRS].some(
+				([f, b, floor]) => f === fg && b === bg && floor === TEXT_FLOOR
+			);
+		expect(TEXT).toEqual([
+			'foreground',
+			'muted-foreground',
+			'label',
+			'primary-text',
+			'success',
+			'warning',
+			'destructive'
+		]);
+		expect(SURFACES).toEqual([...PLAIN, ...WASHES]);
+		for (const w of ['muted', 'secondary', 'accent', 'sidebar-accent', 'selected', 'sunken'])
+			expect(WASHES).toContain(w);
+		for (const s of [...SURFACES, 'selection'])
+			for (const t of TEXT) expect(has(t, s), `${t} on ${s}`).toBe(true);
 		expect(SYNTAX.length).toBe(8);
 		for (const t of SYNTAX)
 			for (const s of ['sunken', 'card', 'background', 'diff-added', 'diff-removed'])
 				expect(has(t, s), `${t} on ${s}`).toBe(true);
 	});
-	it('name exactly the pairs the handover leaves under 4.5:1 and 3:1', () => {
-		// What WASH_FLOOR and EMBER_FLOOR let through. A token that changes moves this list: a pair
-		// that leaves it is good news, a pair that joins it is a decision to make, not to miss.
-		const under = (light: boolean) => {
+	it('hold the accent, the focus ring and the charts to 3:1 on every surface', () => {
+		const has = (fg: string, bg: string) =>
+			[...PAIRS, ...BUILTIN_PAIRS].some(
+				([f, b, floor]) => f === fg && b === bg && floor >= CONTROL_FLOOR
+			);
+		expect(CHARTS).toEqual(['chart-1', 'chart-2', 'chart-3', 'chart-4']);
+		for (const s of SURFACES)
+			for (const t of ['primary', 'ring', ...CHARTS]) expect(has(t, s), `${t} on ${s}`).toBe(true);
+		for (const light of [false, true]) {
 			const p = builtin(light);
-			return PAIRS.filter(([fg, bg, floor]) => {
-				const strict =
-					floor === WASH_FLOOR ? TEXT_FLOOR : floor === EMBER_FLOOR ? CONTROL_FLOOR : floor;
-				return contrast(p[fg], p[bg]) < strict;
-			})
-				.map(([fg, bg]) => `${fg} on ${bg}`)
-				.sort();
-		};
-		expect({ dark: under(false), light: under(true) }).toMatchInlineSnapshot(`
-			{
-			  "dark": [],
-			  "light": [
-			    "destructive on accent",
-			    "destructive on muted",
-			    "destructive on secondary",
-			    "destructive on selected",
-			    "destructive on sidebar-accent",
-			    "destructive on sunken",
-			    "primary-text on accent",
-			    "primary-text on muted",
-			    "primary-text on secondary",
-			    "primary-text on selected",
-			    "primary-text on sidebar-accent",
-			    "primary-text on sunken",
-			    "success on accent",
-			    "success on secondary",
-			    "success on selected",
-			    "success on sidebar-accent",
-			  ],
+			// what is written on the accent fill reads as text
+			expect(contrast(p['primary-foreground'], p.primary)).toBeGreaterThanOrEqual(TEXT_FLOOR);
+		}
+	});
+	it('hold every colour of the terminal panel to 4.5:1 on its background', () => {
+		expect(ANSI.length).toBe(15);
+		expect(ANSI).toContain('ansi-bright-black');
+		for (const light of [false, true]) {
+			const p = builtin(light);
+			for (const t of ['terminal-foreground', ...ANSI])
+				expect(
+					contrast(p[t], p['terminal-background']),
+					`${t} ${light ? 'light' : 'dark'}`
+				).toBeGreaterThanOrEqual(TEXT_FLOOR);
+		}
+	});
+	it('keep the danger colour readable on its own tint, on every surface', () => {
+		// A failed badge and the destructive button: `bg-destructive/10 dark:bg-destructive/20`
+		// under `text-destructive`, on a row that may be hovered or chosen.
+		for (const [light, alpha] of [
+			[true, 0.1],
+			[false, 0.2]
+		] as [boolean, number][]) {
+			const p = builtin(light);
+			for (const s of SURFACES)
+				expect(
+					contrast(p.destructive, composite(p.destructive, alpha, p[s])),
+					`${light ? 'light' : 'dark'} on ${s}`
+				).toBeGreaterThanOrEqual(TEXT_FLOOR);
+		}
+	});
+	it('keep the emerald accent and the near-black page', () => {
+		expect(TOKENS.primary).toEqual(['#007f51', '#15ba81']);
+		expect(TOKENS.background[1]).toBe('#0a0a0a');
+		// the emerald family: green leads, then blue, then red
+		for (const name of ['primary', 'primary-text', 'ring', 'success', 'chart-4'])
+			for (const v of TOKENS[name]) {
+				const [r, g, b] = hex(v);
+				expect(g, `${name} ${v}`).toBeGreaterThan(b);
+				expect(b, `${name} ${v}`).toBeGreaterThan(r);
 			}
-		`);
-		for (const w of WASHES) expect(SURFACES).toContain(w);
 	});
 	it('notice a pair that is too faint', () => {
 		const bad = failures({ ...builtin(false), foreground: hex('#333333') });

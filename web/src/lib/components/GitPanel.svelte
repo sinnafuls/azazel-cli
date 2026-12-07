@@ -489,7 +489,7 @@ ${shown.body}`
 					<Button
 						type="submit"
 						size="sm"
-						class="min-w-32 flex-1 pointer-coarse:max-md:h-(--control-touch) bg-primary text-primary-foreground hover:bg-primary/85"
+						class="min-w-32 flex-1 pointer-coarse:max-md:h-(--control-touch) bg-primary text-primary-foreground hover:bg-[color-mix(in_oklab,var(--primary),var(--foreground)_12%)]"
 						disabled={working || planMode || !canCommit(message, stagedN, amend)}
 						>Commit{stagedN ? ` ${stagedN} file${stagedN === 1 ? '' : 's'}` : ''}</Button
 					>

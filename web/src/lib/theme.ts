@@ -106,7 +106,7 @@ export const TOKENS: Record<string, [string, string]> = {
 	'muted-foreground': ['#525252', '#a1a1a1'],
 	accent: ['#e8e8e8', '#222222'],
 	'accent-foreground': ['#171717', '#f2f2f2'],
-	destructive: ['#c93b3f', '#f2777a'],
+	destructive: ['#b4252e', '#fb7f81'],
 	border: ['#e2e2e2', '#1f1f1f'],
 	input: ['#d0d0d0', '#2a2a2a'],
 	ring: ['#007f51', '#15ba81'],
@@ -118,18 +118,18 @@ export const TOKENS: Record<string, [string, string]> = {
 	'sidebar-accent-foreground': ['#171717', '#f2f2f2'],
 	'sidebar-border': ['#e2e2e2', '#1f1f1f'],
 	'sidebar-ring': ['#007f51', '#15ba81'],
-	'chart-1': ['#8a8a8a', '#5c5c5c'],
+	'chart-1': ['#858585', '#6c6c6c'],
 	'chart-2': ['#5e5e5e', '#8f8f8f'],
 	'chart-3': ['#2e2e2e', '#d6d6d6'],
-	'chart-4': ['#009b64', '#15ba81'],
+	'chart-4': ['#009862', '#15ba81'],
 	'chart-5': ['#e2e2e2', '#1f1f1f'],
 	selected: ['#ebebeb', '#1b1b1b'],
 	sunken: ['#efefef', '#050505'],
 	label: ['#5e5e5e', '#949494'],
-	'primary-text': ['#007f51', '#15ba81'],
-	success: ['#177a4f', '#4cc38a'],
+	'primary-text': ['#00784b', '#15ba81'],
+	success: ['#12774d', '#4cc38a'],
 	warning: ['#8a6100', '#e5b454'],
-	selection: ['#c8eedc', '#0f3b2b'],
+	selection: ['#cbf1df', '#073425'],
 	'diff-added': ['#e3f3ea', '#0f1f18'],
 	'diff-added-foreground': ['#0f5c3a', '#8fddb8'],
 	'diff-removed': ['#fbe6e6', '#221313'],
@@ -148,14 +148,14 @@ export const TOKENS: Record<string, [string, string]> = {
 	'terminal-cursor': ['#171717', '#ededed'],
 	'terminal-selection': ['#d0d0d0', '#2a2a2a'],
 	'ansi-black': ['#171717', '#0a0a0a'],
-	'ansi-red': ['#c93b3f', '#f2777a'],
+	'ansi-red': ['#c6383d', '#f2777a'],
 	'ansi-green': ['#177a4f', '#4cc38a'],
 	'ansi-yellow': ['#8a6100', '#e5b454'],
 	'ansi-blue': ['#1f5fbf', '#6ca8ff'],
 	'ansi-magenta': ['#7a4fc4', '#c4a7f5'],
 	'ansi-cyan': ['#0f7482', '#5cc8d6'],
 	'ansi-white': ['#5c5c5c', '#c9c9c9'],
-	'ansi-bright-black': ['#8f8f8f', '#767676'],
+	'ansi-bright-black': ['#6c6c6c', '#777777'],
 	'ansi-bright-red': ['#a82c30', '#f7a1a3'],
 	'ansi-bright-green': ['#0f5c3a', '#7fddb0'],
 	'ansi-bright-yellow': ['#6b4b00', '#f0cb82'],
@@ -179,16 +179,6 @@ export function builtin(light: boolean): Palette {
 
 export const TEXT_FLOOR = 4.5;
 export const CONTROL_FLOOR = 3;
-/**
- * Where the handover's tokens stop short of the two floors above, held to what they do reach so
- * that nothing slips further:
- *   WASH_FLOOR   a status word (`success`, `destructive`, `primary-text`) or a `label` on a hovered
- *                or chosen row and on a sunken field: 4.1 to 4.4:1 in one theme or the other;
- *   EMBER_FLOOR  the accent fill against what is around it: 2.2 to 2.6:1 in the light theme. What is
- *                written on it (`primary-foreground`) reads at 7:1, and the focus ring is `ring`.
- */
-export const WASH_FLOOR = 4;
-export const EMBER_FLOOR = 2;
 
 /** The surfaces a row of text may sit on at rest. */
 export const PLAIN = ['background', 'card', 'popover', 'sidebar'];
@@ -198,16 +188,32 @@ export const WASHES = ['muted', 'secondary', 'accent', 'sidebar-accent', 'select
 export const SURFACES = [...PLAIN, ...WASHES];
 /** The colours of code: highlight.js, the editor and the diff. */
 export const SYNTAX = Object.keys(TOKENS).filter((t) => t.startsWith('syntax-'));
-const STATUS = ['success', 'destructive', 'primary-text'];
+/** Every colour words are written in. */
+export const TEXT = [
+	'foreground',
+	'muted-foreground',
+	'label',
+	'primary-text',
+	'success',
+	'warning',
+	'destructive'
+];
+/** The segments of the context bar and the lanes of the commit graph; `chart-5` is the empty track. */
+export const CHARTS = ['chart-1', 'chart-2', 'chart-3', 'chart-4'];
+/**
+ * The colours of the terminal panel, as text on its background. `ansi-black` is left out: in the
+ * dark theme it is the terminal's own black, as in every terminal.
+ */
+export const ANSI = Object.keys(TOKENS).filter((t) => t.startsWith('ansi-') && t !== 'ansi-black');
 
 const on = (fgs: string[], bgs: string[], floor: number) =>
 	fgs.flatMap((t) => bgs.map((s): [string, string, number] => [t, s, floor]));
 
+type Pair = [string, string, number];
+
 /** Every pair the page relies on: `[what is drawn, what it is drawn on, the floor]`. */
-export const PAIRS: [string, string, number][] = [
-	...on(['foreground', 'muted-foreground', 'warning'], SURFACES, TEXT_FLOOR),
-	...on(['label', ...STATUS], PLAIN, TEXT_FLOOR),
-	...on(['label', ...STATUS], WASHES, WASH_FLOOR),
+export const PAIRS: Pair[] = [
+	...on(TEXT, SURFACES, TEXT_FLOOR),
 	['secondary-foreground', 'secondary', TEXT_FLOOR],
 	['accent-foreground', 'accent', TEXT_FLOOR],
 	['primary-foreground', 'primary', TEXT_FLOOR],
@@ -217,17 +223,29 @@ export const PAIRS: [string, string, number][] = [
 	['diff-removed-foreground', 'diff-removed', TEXT_FLOOR],
 	['foreground', 'diff-changed', TEXT_FLOOR],
 	['foreground', 'selection', TEXT_FLOOR],
-	['terminal-foreground', 'terminal-background', TEXT_FLOOR],
-	// controls: the focus ring and a status mark against what is around them
-	...on(['ring'], PLAIN, CONTROL_FLOOR),
-	...on(['success', 'warning', 'destructive'], [...PLAIN, 'sidebar-accent'], CONTROL_FLOOR),
-	...on(['primary'], [...PLAIN, 'muted'], EMBER_FLOOR)
+	...on(['terminal-foreground', ...ANSI], ['terminal-background'], TEXT_FLOOR),
+	// what is not words: the focus ring and the accent as a fill or a mark, wherever a row may sit
+	...on(['ring', 'primary'], SURFACES, CONTROL_FLOOR)
+];
+
+/**
+ * Pairs with a side no terminal theme sets (the selection, the charts). The built-in themes are
+ * held to them; a matched theme is not, or it would give up a colour of its own for one of ours.
+ */
+export const BUILTIN_PAIRS: Pair[] = [
+	// every colour of words while it is selected
+	...on(TEXT, ['selection'], TEXT_FLOOR),
+	// a segment of the context bar, a lane of the commit graph across a hovered row
+	...on(CHARTS, SURFACES, CONTROL_FLOOR)
 ];
 
 /** The pairs of `p` under their floor. */
-export function failures(p: Palette): { fg: string; bg: string; ratio: number; floor: number }[] {
+export function failures(
+	p: Palette,
+	pairs: Pair[] = PAIRS
+): { fg: string; bg: string; ratio: number; floor: number }[] {
 	const out = [];
-	for (const [fg, bg, floor] of PAIRS) {
+	for (const [fg, bg, floor] of pairs) {
 		const ratio = contrast(p[fg], p[bg]);
 		if (ratio < floor) out.push({ fg, bg, ratio, floor });
 	}

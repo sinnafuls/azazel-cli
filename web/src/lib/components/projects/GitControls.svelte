@@ -139,7 +139,7 @@
 						<button
 							{...props}
 							type="button"
-							class="flex min-w-0 flex-1 items-center gap-2 rounded-lg border pr-2 pl-2.5 text-left outline-none hover:bg-accent focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 {tall}"
+							class="flex min-w-0 flex-1 items-center gap-2 rounded-lg border pr-2 pl-2.5 text-left outline-none hover:bg-accent focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 {tall}"
 							aria-label="Branch {label}, switch or make a branch"
 							disabled={!!busy}
 							data-branch-switcher

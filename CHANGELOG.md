@@ -19,6 +19,7 @@ GitHub are its section here.
 ### Changed
 
 - Reading or editing a 50 MB file is faster on Windows: `read` 204 to 186 ms and `edit` 312 to 297 ms (wall of `-p`, baseline 104-114 ms, median of 10): the file's fingerprint is hashed on several threads and `read` and `edit` make fewer whole-file copies.
+- The page of `azazel remote` and `azazel serve` is easier to read in both themes: every colour of text (status words, labels, links, the red of a failure, the terminal's dim grey) now reaches 4.5:1 on every surface it is drawn on, hovered, chosen and selected rows included, and switches, radio buttons, checkboxes, idle dots and chart segments reach 3:1. The accent and the dark page are unchanged.
 
 ## [0.44.0] - 2026-12-06
 

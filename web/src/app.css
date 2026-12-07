@@ -66,7 +66,7 @@
 	--muted-foreground: #525252;
 	--accent: #e8e8e8; /* hover, highlighted menu item */
 	--accent-foreground: #171717;
-	--destructive: #c93b3f;
+	--destructive: #b4252e;
 	--border: #e2e2e2;
 	--input: #d0d0d0;
 	--ring: #007f51;
@@ -82,20 +82,20 @@
 	--sidebar-ring: #007f51;
 
 	/* shadcn charts: the context bar segments */
-	--chart-1: #8a8a8a; /* system */
+	--chart-1: #858585; /* system */
 	--chart-2: #5e5e5e; /* tools */
 	--chart-3: #2e2e2e; /* memory and rules */
-	--chart-4: #009b64; /* messages */
+	--chart-4: #009862; /* messages */
 	--chart-5: #e2e2e2; /* free */
 
 	/* Azazel extras */
 	--selected: #ebebeb; /* active row, user bubble */
 	--sunken: #efefef; /* code, inputs, terminal */
 	--label: #5e5e5e; /* section labels */
-	--primary-text: #007f51; /* the accent as text or a 1px line that carries meaning */
-	--success: #177a4f;
+	--primary-text: #00784b; /* the accent as text or a 1px line that carries meaning */
+	--success: #12774d;
 	--warning: #8a6100;
-	--selection: #c8eedc;
+	--selection: #cbf1df;
 	--scrim: rgba(23, 23, 23, 0.4);
 
 	/* diff */
@@ -121,14 +121,14 @@
 	--terminal-cursor: #171717;
 	--terminal-selection: #d0d0d0;
 	--ansi-black: #171717;
-	--ansi-red: #c93b3f;
+	--ansi-red: #c6383d;
 	--ansi-green: #177a4f;
 	--ansi-yellow: #8a6100;
 	--ansi-blue: #1f5fbf;
 	--ansi-magenta: #7a4fc4;
 	--ansi-cyan: #0f7482;
 	--ansi-white: #5c5c5c;
-	--ansi-bright-black: #8f8f8f;
+	--ansi-bright-black: #6c6c6c;
 	--ansi-bright-red: #a82c30;
 	--ansi-bright-green: #0f5c3a;
 	--ansi-bright-yellow: #6b4b00;
@@ -184,7 +184,7 @@
 	--muted-foreground: #a1a1a1;
 	--accent: #222222;
 	--accent-foreground: #f2f2f2;
-	--destructive: #f2777a;
+	--destructive: #fb7f81;
 	--border: #1f1f1f;
 	--input: #2a2a2a;
 	--ring: #15ba81;
@@ -198,7 +198,7 @@
 	--sidebar-border: #1f1f1f;
 	--sidebar-ring: #15ba81;
 
-	--chart-1: #5c5c5c;
+	--chart-1: #6c6c6c;
 	--chart-2: #8f8f8f;
 	--chart-3: #d6d6d6;
 	--chart-4: #15ba81;
@@ -210,7 +210,7 @@
 	--primary-text: #15ba81;
 	--success: #4cc38a;
 	--warning: #e5b454;
-	--selection: #0f3b2b;
+	--selection: #073425;
 	--scrim: rgba(0, 0, 0, 0.6);
 
 	--diff-added: #0f1f18;
@@ -240,7 +240,7 @@
 	--ansi-magenta: #c4a7f5;
 	--ansi-cyan: #5cc8d6;
 	--ansi-white: #c9c9c9;
-	--ansi-bright-black: #767676;
+	--ansi-bright-black: #777777;
 	--ansi-bright-red: #f7a1a3;
 	--ansi-bright-green: #7fddb0;
 	--ansi-bright-yellow: #f0cb82;

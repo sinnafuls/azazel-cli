@@ -173,7 +173,7 @@
 									<li class="flex flex-col gap-1">
 										<button
 											type="button"
-											class="flex w-full flex-col gap-2.5 rounded-xl border bg-card p-4 text-left transition-colors outline-none hover:bg-accent focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-default disabled:hover:bg-card"
+											class="flex w-full flex-col gap-2.5 rounded-xl border bg-card p-4 text-left transition-colors outline-none hover:bg-accent focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-default disabled:hover:bg-card"
 											disabled={!newChat.available}
 											aria-label="Start a session in {p.name}"
 											data-project={p.name}

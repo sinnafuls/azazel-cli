@@ -95,7 +95,7 @@
 					<Badge variant="destructive">{one ? 'Failed' : `${failures} failed`}</Badge>
 				{/if}
 				<ChevronRight
-					class="opacity-60 transition-transform duration-(--duration-base) ease-(--ease-out) {open
+					class="opacity-80 transition-transform duration-(--duration-base) ease-(--ease-out) {open
 						? 'rotate-90'
 						: ''}"
 				/>

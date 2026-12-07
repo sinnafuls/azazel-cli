@@ -138,7 +138,7 @@
 		<div class="group/out relative border-t" data-tool-output>
 			<CodeBlock.Content
 				code={hidden ? undefined : body}
-				class="{TALL} pt-2.5! focus-visible:inset-ring-2 focus-visible:inset-ring-ring/50 {failed
+				class="{TALL} pt-2.5! focus-visible:inset-ring-2 focus-visible:inset-ring-ring {failed
 					? 'text-destructive'
 					: 'text-muted-foreground'}"
 				aria-label={failed ? 'Error' : tool.output ? 'Output' : 'Output so far'}

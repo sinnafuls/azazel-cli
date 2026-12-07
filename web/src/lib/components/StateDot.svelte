@@ -74,7 +74,7 @@
 		{:else if kind === 'queued'}
 			<span class="size-2 rounded-full border-[1.5px] border-muted-foreground"></span>
 		{:else}
-			<span class="size-2 rounded-full bg-muted-foreground/50"></span>
+			<span class="size-2 rounded-full bg-muted-foreground/70"></span>
 		{/if}
 	</span>
 {/if}

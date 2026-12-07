@@ -225,7 +225,7 @@
 			class="flex h-8 shrink-0 items-center gap-2 rounded-lg bg-selected px-3 text-sm font-medium"
 		>
 			<span
-				class="size-1.5 rounded-full {status === 'open' ? 'bg-primary' : 'bg-muted-foreground/50'}"
+				class="size-1.5 rounded-full {status === 'open' ? 'bg-primary' : 'bg-muted-foreground/70'}"
 				aria-hidden="true"
 			></span>
 			Shell

@@ -575,7 +575,7 @@
 						'relative w-full overflow-hidden shadow-[0_1px_0_0_var(--border)] outline-none',
 						fill ? 'min-h-40 flex-1' : 'h-[50svh] shrink-0',
 						holding &&
-							'touch-none after:pointer-events-none after:absolute after:inset-0 focus-within:after:ring-2 focus-within:after:ring-ring/60 focus-within:after:ring-inset'
+							'touch-none after:pointer-events-none after:absolute after:inset-0 focus-within:after:ring-2 focus-within:after:ring-ring focus-within:after:ring-inset'
 					)}
 					data-browser-picture
 					data-vaul-no-drag={holding ? '' : undefined}
