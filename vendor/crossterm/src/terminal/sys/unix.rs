@@ -242,7 +242,7 @@ fn query_keyboard_enhancement_flags_raw() -> io::Result<Option<KeyboardEnhanceme
 
     loop {
         match poll_internal(
-            Some(Duration::from_millis(2000)),
+            Some(Duration::from_millis(300)),
             &KeyboardEnhancementFlagsFilter,
         ) {
             Ok(true) => {
