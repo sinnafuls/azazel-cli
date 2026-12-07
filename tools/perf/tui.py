@@ -21,7 +21,10 @@ env.update(AZAZEL_HOME=home, TERM="xterm-256color")
 args = ["--no-memory", "--set", "session.auto_name=false", "--mode", "auto", "--cwd", proj]
 class Pty:
     def __init__(s, scr, cols=120, rows=40):
-        e = dict(env, AZAZEL_MOCK_SCRIPT=scr); s.buf = []; s.t0 = time.perf_counter(); s.cols, s.rows = cols, rows
+        e = dict(env, AZAZEL_MOCK_SCRIPT=scr)
+        if os.environ.get("FRESH_HOME"):  # an empty home per run: what a first start pays
+            import tempfile; e["AZAZEL_HOME"] = tempfile.mkdtemp(prefix="azhome")
+        s.buf = []; s.t0 = time.perf_counter(); s.cols, s.rows = cols, rows
         if os.name == "nt":
             import winpty; s.p = winpty.PtyProcess.spawn([exe] + args, env=e, dimensions=(rows, cols), cwd=proj)
             s.read = lambda: s.p.read(65536)
@@ -38,7 +41,7 @@ class Pty:
             while True:
                 d = s.read()
                 if not d: break
-                if os.name != 'nt' and '[c' in d: os.write(s.fd, b'[?62;c')  # a real terminal answers DA1; without it the UI waits 2 s
+                if os.name != 'nt' and '[c' in d and not os.environ.get('NO_DA1'): os.write(s.fd, b'[?62;c')  # a real terminal answers DA1; without it the UI waits 2 s
                 with s.lock: s.buf.append(d); s.bytes += len(d.encode()); s.evs.append((time.perf_counter(), len(d.encode())))
         except Exception: pass
     def text(s):
@@ -71,6 +74,7 @@ for _ in range(runs):
     if t: ff.append((t - p.t0) * 1000)
     p.close()
 stat("first frame", ff)
+if os.environ.get("FIRST_ONLY"): sys.exit()
 # 2 streaming + typing + resize
 for label, scr in (("200KB 1 delta", big), ("200KB 100B deltas", deltas)):
     walls, bs, cpus, frames = [], [], [], []
