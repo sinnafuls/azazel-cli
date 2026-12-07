@@ -273,8 +273,9 @@ pub(crate) fn render_text(
     if text.is_empty() {
         return (ToolOutput::text("(empty file)"), None);
     }
-    let lines: Vec<&str> = text.strip_suffix('\n').unwrap_or(text).split('\n').collect();
-    let total = lines.len();
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    // Counted on bytes and walked lazily: a window of a large file allocates nothing per line.
+    let total = body.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
     let first = offset.unwrap_or(1).max(1);
     if first > total {
         let past = format!("offset {first} is past the end of the file ({total} lines)");
@@ -283,7 +284,7 @@ pub(crate) fn render_text(
     let limit = limit.unwrap_or(DEFAULT_LIMIT).max(1);
     let mut out = String::new();
     let mut last = first - 1;
-    for (i, line) in lines.iter().enumerate().skip(first - 1).take(limit) {
+    for (i, line) in body.split('\n').enumerate().skip(first - 1).take(limit) {
         let line = line.strip_suffix('\r').unwrap_or(line);
         let shown = match line.char_indices().nth(MAX_LINE_CHARS) {
             Some((end, _)) => format!("{}… [line truncated]", &line[..end]),
@@ -370,6 +371,29 @@ mod tests {
         let (past, shown) = render_text(&body, Some(11), None);
         assert!(past.is_error && text(&past).contains("past the end of the file (10 lines)"));
         assert_eq!(shown, None);
+    }
+
+    #[test]
+    fn windows_match_a_full_listing_for_lf_crlf_and_a_missing_final_newline() {
+        for (sep, tail) in [("\n", "\n"), ("\r\n", "\r\n"), ("\n", ""), ("\r\n", "")] {
+            let body = (1..=57).map(|i| format!("row {i}")).collect::<Vec<_>>().join(sep) + tail;
+            for (offset, limit) in [(1, 57), (1, 5), (20, 7), (57, 3), (56, 100)] {
+                let (out, shown) = render_text(&body, Some(offset), Some(limit));
+                let last = (offset + limit - 1).min(57);
+                let mut want: String = (offset..=last).map(|i| format!("{i}\trow {i}\n")).collect();
+                if offset > 1 || last < 57 {
+                    want.push_str(&format!("[lines {offset}-{last} of 57"));
+                    if last < 57 {
+                        want.push_str(&format!("; continue with offset={}", last + 1));
+                    }
+                    want.push(']');
+                } else {
+                    want.pop();
+                }
+                assert_eq!(text(&out), want, "{sep:?} {tail:?} {offset} {limit}");
+                assert_eq!(shown, Some((offset, last)));
+            }
+        }
     }
 
     #[test]

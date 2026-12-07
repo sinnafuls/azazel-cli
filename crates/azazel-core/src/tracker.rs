@@ -241,9 +241,41 @@ impl Print {
     fn of(content: &[u8]) -> Print {
         Print {
             len: content.len() as u64,
-            hash: blake3::hash(content),
+            hash: digest(content),
         }
     }
+}
+
+/// Content at least this long is hashed in chunks on several threads.
+const PARALLEL_FROM: usize = 4 << 20;
+
+/// A hash of `content` for comparing contents in this process. Large content is cut into fixed
+/// chunks that are hashed side by side, and the chunk hashes are hashed in turn; the chunking
+/// does not depend on the thread count, so equal content always gives an equal hash.
+fn digest(content: &[u8]) -> blake3::Hash {
+    if content.len() < PARALLEL_FROM {
+        return blake3::hash(content);
+    }
+    let chunks: Vec<&[u8]> = content.chunks(PARALLEL_FROM).collect();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(chunks.len());
+    let per = chunks.len().div_ceil(threads);
+    let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        let workers: Vec<_> = chunks
+            .chunks(per)
+            .map(|group| scope.spawn(move || group.iter().map(|c| blake3::hash(c)).collect::<Vec<_>>()))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_default())
+            .collect()
+    });
+    let mut top = blake3::Hasher::new();
+    for hash in &hashes {
+        top.update(hash.as_bytes());
+    }
+    top.finalize()
 }
 
 /// A content of a file as an agent knows it.
@@ -291,13 +323,13 @@ impl FileTracker {
         agent: &str,
         path: PathBuf,
         content: &[u8],
-        cover: impl FnOnce(Option<Stamp>, Option<&[u64]>) -> Cover,
+        cover: impl FnOnce(Option<Stamp>, Option<&[u64]>, &Print) -> Cover,
     ) {
         let key = (agent.to_string(), path);
         let (print, lines, total) = (Print::of(content), line_hashes(content), line_count(content));
         let mut seen = locked(&self.seen);
         let before = seen.remove(&key);
-        let mut cover = cover(before, lines.as_deref());
+        let mut cover = cover(before, lines.as_deref(), &print);
         cover.settle(total);
         seen.insert(key, Stamp { print, cover, lines });
     }
@@ -320,7 +352,7 @@ impl FileTracker {
     /// Remembers `content` as what `agent` knows of `path`, all of it seen. Call after reading
     /// the whole file.
     pub fn record(&self, agent: &str, path: &Path, content: &[u8]) {
-        self.stamp(agent, canonical(path), content, |_, _| Cover::All);
+        self.stamp(agent, canonical(path), content, |_, _, _| Cover::All);
     }
 
     /// Remembers `content` as what `agent` knows of `path`, of which it has now seen lines
@@ -332,10 +364,9 @@ impl FileTracker {
 
     /// Like [`FileTracker::record_lines`] for several runs of lines seen at once.
     pub fn record_ranges(&self, agent: &str, path: &Path, content: &[u8], ranges: &[LineRange]) {
-        let print = Print::of(content);
-        self.stamp(agent, canonical(path), content, |before, now| {
+        self.stamp(agent, canonical(path), content, |before, now, print| {
             let mut cover = match before {
-                Some(before) if before.print == print => before.cover,
+                Some(before) if before.print == *print => before.cover,
                 Some(before) => before
                     .cover
                     .carried(before.lines.as_deref(), now, Changed::Unseen),
@@ -352,7 +383,7 @@ impl FileTracker {
     /// other agent that has read the file.
     pub fn record_write(&self, agent: &str, path: &Path, content: &[u8]) {
         let path = canonical(path);
-        self.stamp(agent, path.clone(), content, |_, _| Cover::All);
+        self.stamp(agent, path.clone(), content, |_, _, _| Cover::All);
         self.notify(agent, &path);
     }
 
@@ -363,7 +394,7 @@ impl FileTracker {
     pub fn record_edit(&self, agent: &str, path: &Path, old: &[u8], new: &[u8], splices: &[Splice]) {
         let path = canonical(path);
         let was = Print::of(old);
-        self.stamp(agent, path.clone(), new, |before, _| {
+        self.stamp(agent, path.clone(), new, |before, _, _| {
             let mut cover = match before {
                 Some(before) if before.print == was => before.cover,
                 _ => Cover::none(),
@@ -382,7 +413,7 @@ impl FileTracker {
     /// every other agent that has read the file.
     pub fn record_formatted(&self, agent: &str, path: &Path, content: &[u8]) {
         let path = canonical(path);
-        self.stamp(agent, path.clone(), content, |before, now| match before {
+        self.stamp(agent, path.clone(), content, |before, now, _| match before {
             Some(before) => before
                 .cover
                 .carried(before.lines.as_deref(), now, Changed::SeenIfReplacedWere),
@@ -406,7 +437,7 @@ impl FileTracker {
             _ => return Freshness::Changed,
         }
         match std::fs::read(&path) {
-            Ok(bytes) if blake3::hash(&bytes) == print.hash => Freshness::Fresh,
+            Ok(bytes) if digest(&bytes) == print.hash => Freshness::Fresh,
             _ => Freshness::Changed,
         }
     }
@@ -501,6 +532,15 @@ impl FileTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_content_hashes_by_content_alone() {
+        let big: Vec<u8> = (0..PARALLEL_FROM * 3 + 7).map(|i| (i % 251) as u8).collect();
+        let mut other = big.clone();
+        assert_eq!(digest(&big), digest(&other));
+        other[PARALLEL_FROM + 5] ^= 1;
+        assert_ne!(digest(&big), digest(&other));
+    }
 
     /// `count` lines `line 1` to `line <count>`.
     fn numbered(count: usize) -> String {

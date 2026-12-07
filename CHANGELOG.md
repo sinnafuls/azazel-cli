@@ -13,6 +13,10 @@ GitHub are its section here.
 
 - The Providers pane of `azazel serve` and `azazel remote` signs in to GitHub Copilot, xAI and ChatGPT (Codex, **Get a code**) with a device code: the page shows the code with a copy button, a link and a countdown while the server waits for the provider, then shows the provider as signed in (`POST /api/providers/{id}/login`, `GET /api/providers/{id}/login/status`).
 
+### Changed
+
+- Reading or editing a 50 MB file is faster on Windows: `read` 204 to 186 ms and `edit` 312 to 297 ms (wall of `-p`, baseline 104-114 ms, median of 10): the file's fingerprint is hashed on several threads and `read` and `edit` make fewer whole-file copies.
+
 ## [0.44.0] - 2026-12-06
 
 ### Added

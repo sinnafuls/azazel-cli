@@ -558,7 +558,8 @@ fn apply_edits(original: &str, edits: &[Replacement]) -> Result<Applied, String>
             text.to_string()
         }
     };
-    let mut work = to_lf(body);
+    // Borrowed until the first edit lands: an LF file is not copied just to be searched.
+    let mut work: std::borrow::Cow<'_, str> = if crlf { to_lf(body).into() } else { body.into() };
     let mut replaced = 0;
     let mut targets = Vec::new();
     let mut splices: Vec<Splice> = Vec::new();
@@ -586,11 +587,16 @@ fn apply_edits(original: &str, edits: &[Replacement]) -> Result<Applied, String>
         targets.extend(lines.into_iter().map(|lines| before_splices(&splices, lines)));
         // Lowest last: each run is counted in the text the runs below it have already changed.
         splices.extend(runs.into_iter().rev());
-        work = text;
+        work = text.into();
     }
-    let body = if crlf { work.replace('\n', "\r\n") } else { work };
+    let mut text = if crlf {
+        work.replace('\n', "\r\n")
+    } else {
+        work.into_owned()
+    };
+    text.insert_str(0, bom);
     Ok(Applied {
-        text: format!("{bom}{body}"),
+        text,
         replaced,
         targets,
         splices,
