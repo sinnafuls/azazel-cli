@@ -1161,3 +1161,118 @@ async fn write_refuses_names_windows_keeps_for_devices() {
         assert!(!written.is_error, "{name}: {}", written.text_content());
     }
 }
+
+/// A file past the window threshold, `count` lines of `line <n>` plus padding, ending in `end`.
+fn large(bench: &Bench, name: &str, eol: &str, end: &str) -> (usize, Vec<String>) {
+    let pad = "x".repeat(90);
+    let lines: Vec<String> = (1..=100_000).map(|n| format!("line {n} {pad}")).collect();
+    let mut text = lines.join(eol);
+    text.push_str(end);
+    assert!(text.len() > 8 << 20);
+    std::fs::write(bench.path(name), text).unwrap();
+    (lines.len(), lines)
+}
+
+#[tokio::test]
+async fn a_window_of_a_large_file_reads_the_same_lines_as_the_whole_file_would() {
+    let bench = bench();
+    for (name, eol, end) in [
+        ("lf.txt", "\n", "\n"),
+        ("crlf.txt", "\r\n", "\r\n"),
+        ("open.txt", "\n", ""),
+    ] {
+        let (total, lines) = large(&bench, name, eol, end);
+        for (offset, limit) in [(1, 3), (2, 5), (5000, 200), (99_998, 50), (total, 1)] {
+            let out = bench
+                .call("read", json!({"path": name, "offset": offset, "limit": limit}))
+                .await
+                .text_content();
+            let last = (offset + limit - 1).min(total);
+            let mut want: String = (offset..=last)
+                .map(|n| format!("{n}\t{}\n", lines[n - 1]))
+                .collect();
+            want.push_str(&format!("[lines {offset}-{last} of {total}"));
+            if last < total {
+                want.push_str(&format!("; continue with offset={}", last + 1));
+            }
+            want.push(']');
+            assert_eq!(out, want, "{name} offset {offset} limit {limit}");
+        }
+        let past = bench
+            .call("read", json!({"path": name, "offset": total + 1}))
+            .await
+            .text_content();
+        assert_eq!(
+            past,
+            format!("offset {} is past the end of the file ({total} lines)", total + 1)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_large_file_is_edited_after_a_window_but_not_after_an_outside_change() {
+    let bench = bench();
+    let (_, lines) = large(&bench, "big.rs", "\n", "\n");
+    bench
+        .call("read", json!({"path": "big.rs", "offset": 5000, "limit": 10}))
+        .await;
+    // Lines that were not in the window are refused; lines in it are edited.
+    let refused = bench.edit("big.rs", "line 90000 ", "x ").await;
+    assert!(refused.contains("not read"), "{refused}");
+    let done = bench.edit("big.rs", "line 5003 ", "five thousand three ").await;
+    assert!(!done.contains("read"), "{done}");
+    assert!(
+        std::fs::read_to_string(bench.path("big.rs"))
+            .unwrap()
+            .contains("five thousand three ")
+    );
+
+    // Changed by someone else with a new length or a new time: refused.
+    bench
+        .call("read", json!({"path": "big.rs", "offset": 5000, "limit": 10}))
+        .await;
+    let text = std::fs::read_to_string(bench.path("big.rs")).unwrap();
+    let before = std::fs::metadata(bench.path("big.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    std::fs::write(
+        bench.path("big.rs"),
+        text.replacen("line 5005 ", "LINE 5005 ", 1),
+    )
+    .unwrap();
+    assert!(
+        bench
+            .edit("big.rs", "line 5006 ", "y ")
+            .await
+            .contains("changed")
+    );
+
+    // Same size and the time put back: a windowed read cannot tell, so the edit goes through.
+    bench
+        .call("read", json!({"path": "big.rs", "offset": 5000, "limit": 10}))
+        .await;
+    let text = std::fs::read_to_string(bench.path("big.rs")).unwrap();
+    let stamp = std::fs::metadata(bench.path("big.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    std::fs::write(
+        bench.path("big.rs"),
+        text.replacen("line 5008 ", "LINE 5008 ", 1),
+    )
+    .unwrap();
+    let file = std::fs::File::options()
+        .write(true)
+        .open(bench.path("big.rs"))
+        .unwrap();
+    file.set_modified(stamp).unwrap();
+    drop(file);
+    let _ = (before, &lines);
+    assert!(
+        !bench
+            .edit("big.rs", "line 5006 ", "z ")
+            .await
+            .contains("changed")
+    );
+}

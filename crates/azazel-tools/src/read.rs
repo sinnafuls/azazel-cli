@@ -19,6 +19,10 @@ const MAX_LINE_CHARS: usize = 2000;
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DIR_ENTRIES: usize = 500;
+/// Files at least this long are read in a window: only the lines asked for are kept in memory.
+const WINDOW_FROM: u64 = 8 * 1024 * 1024;
+/// The start of a file that says what kind of file it is.
+const SNIFF_BYTES: usize = 64 * 1024;
 
 pub struct ReadTool {
     tracker: Arc<FileTracker>,
@@ -192,6 +196,15 @@ impl Tool for ReadTool {
                 meta.len()
             ));
         }
+        let notebook = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("ipynb"));
+        if meta.len() >= WINDOW_FROM
+            && !notebook
+            && let Some(output) = self.read_window(&path, &meta, &input, ctx).await
+        {
+            return output;
+        }
         let bytes = match tokio::fs::read(&path).await {
             Ok(bytes) => bytes,
             Err(e) => return ToolOutput::error(format!("{}: {e}", path.display())),
@@ -278,13 +291,26 @@ pub(crate) fn render_text(
     let total = body.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
     let first = offset.unwrap_or(1).max(1);
     if first > total {
-        let past = format!("offset {first} is past the end of the file ({total} lines)");
-        return (ToolOutput::error(past), None);
+        return past_the_end(first, total);
     }
     let limit = limit.unwrap_or(DEFAULT_LIMIT).max(1);
+    render_lines(body.split('\n').skip(first - 1).take(limit), first, total)
+}
+
+fn past_the_end(first: usize, total: usize) -> (ToolOutput, Option<(usize, usize)>) {
+    let past = format!("offset {first} is past the end of the file ({total} lines)");
+    (ToolOutput::error(past), None)
+}
+
+/// The numbered `lines`, which are lines `first` on of a file of `total` lines.
+fn render_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    first: usize,
+    total: usize,
+) -> (ToolOutput, Option<(usize, usize)>) {
     let mut out = String::new();
     let mut last = first - 1;
-    for (i, line) in body.split('\n').enumerate().skip(first - 1).take(limit) {
+    for (i, line) in lines.enumerate().map(|(i, line)| (i + first - 1, line)) {
         let line = line.strip_suffix('\r').unwrap_or(line);
         let shown = match line.char_indices().nth(MAX_LINE_CHARS) {
             Some((end, _)) => format!("{}… [line truncated]", &line[..end]),
@@ -306,6 +332,115 @@ pub(crate) fn render_text(
         out.pop();
     }
     (ToolOutput::text(out), Some((first, last)))
+}
+
+/// Where lines `first..first + limit` of a file lie, found by streaming it once in blocks that
+/// are counted and dropped: the byte range of those lines, and the number of lines in the file.
+fn scan_window(path: &Path, first: usize, limit: usize) -> std::io::Result<(Option<(u64, u64)>, usize)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut block = vec![0u8; 1 << 20];
+    let (skip, upto) = (first - 1, (first - 1).saturating_add(limit));
+    // The index in `chunk` of its `k`th (1-based) newline.
+    let nth = |chunk: &[u8], k: usize| {
+        chunk
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b == b'\n')
+            .nth(k - 1)
+            .map(|(i, _)| i)
+    };
+    let (mut seen, mut pos, mut last) = (0usize, 0u64, b'\n');
+    let mut start = (skip == 0).then_some(0u64);
+    let mut end = None;
+    loop {
+        let got = file.read(&mut block)?;
+        if got == 0 {
+            break;
+        }
+        let chunk = &block[..got];
+        let count = chunk.iter().filter(|&&b| b == b'\n').count();
+        if start.is_none() && seen + count >= skip {
+            start = nth(chunk, skip - seen).map(|i| pos + i as u64 + 1);
+        }
+        if end.is_none() && seen + count >= upto {
+            end = nth(chunk, upto - seen).map(|i| pos + i as u64 + 1);
+        }
+        seen += count;
+        pos += got as u64;
+        last = chunk[got - 1];
+    }
+    let total = if last == b'\n' { seen } else { seen + 1 };
+    Ok((start.map(|start| (start, end.unwrap_or(pos))), total))
+}
+
+impl ReadTool {
+    /// Reads lines of a large text file without loading it: `None` when the file is not plain
+    /// text (an image, a PDF, an Office file, binary), which the caller then reads whole.
+    async fn read_window(
+        &self,
+        path: &Path,
+        meta: &std::fs::Metadata,
+        input: &Input,
+        ctx: &ToolCtx,
+    ) -> Option<ToolOutput> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut head = Vec::with_capacity(SNIFF_BYTES);
+        std::fs::File::open(path)
+            .ok()?
+            .take(SNIFF_BYTES as u64)
+            .read_to_end(&mut head)
+            .ok()?;
+        let special = image_mime(&head).is_some()
+            || head.starts_with(b"%PDF-")
+            || head.iter().take(8192).any(|&b| b == 0);
+        #[cfg(feature = "office")]
+        let special = special || crate::office::kind(path, &head).is_some();
+        if special {
+            return None;
+        }
+        let first = input.offset.unwrap_or(1).max(1);
+        let limit = input.limit.unwrap_or(DEFAULT_LIMIT).max(1);
+        let target = path.to_path_buf();
+        let read = tokio::task::spawn_blocking(move || {
+            let (range, total) = scan_window(&target, first, limit)?;
+            let Some((start, end)) = range.filter(|_| first <= total) else {
+                return Ok((None, total));
+            };
+            let mut file = std::fs::File::open(&target)?;
+            file.seek(SeekFrom::Start(start))?;
+            let mut bytes = Vec::new();
+            file.take(end - start).read_to_end(&mut bytes)?;
+            Ok::<_, std::io::Error>((Some(bytes), total))
+        })
+        .await;
+        let (bytes, total) = match read {
+            Ok(Ok(found)) => found,
+            Ok(Err(e)) => return Some(ToolOutput::error(format!("{}: {e}", path.display()))),
+            Err(_) => return None,
+        };
+        let Some(bytes) = bytes else {
+            return Some(past_the_end(first, total).0);
+        };
+        #[cfg(feature = "lsp")]
+        if let Some(servers) = ctx.services.get::<crate::lsp::LspManager>() {
+            servers.touch(path);
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let text = if first == 1 {
+            text.strip_prefix('\u{feff}').unwrap_or(&text)
+        } else {
+            &text
+        };
+        let body = text.strip_suffix('\n').unwrap_or(text);
+        let (output, shown) = render_lines(body.split('\n').take(limit), first, total);
+        if let Some((first, last)) = shown {
+            let line = |number: usize| u32::try_from(number).unwrap_or(u32::MAX);
+            self.tracker
+                .record_window(&ctx.agent_id, path, meta, line(total), line(first), line(last));
+        }
+        Some(output)
+    }
 }
 
 fn list_dir(path: &Path, hidden: Option<&Path>) -> ToolOutput {

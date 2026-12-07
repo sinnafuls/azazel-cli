@@ -12,6 +12,7 @@ GitHub are its section here.
 
 ### Changed
 
+- Reading a window of a large file is faster: `read` with `offset` and `limit` on a file of 8 MiB or more streams the file once and keeps only the lines asked for, and no longer hashes it. At offset 400000 of a 50 MB file on Windows it takes 194 ms instead of 234 ms (wall of `-p`, baseline 125 ms, median of 11). An edit after such a read is still refused when the file changed, judged by its size, modification time and (on macOS and Linux) inode instead of a content hash, so a rewrite that keeps the size and sets the time back is not noticed.
 - Reading or editing a 50 MB file is faster on Windows: `read` 204 to 186 ms and `edit` 312 to 297 ms (wall of `-p`, baseline 104-114 ms, median of 10): the file's fingerprint is hashed on several threads and `read` and `edit` make fewer whole-file copies.
 - The page of `azazel remote` and `azazel serve` is easier to read in both themes: every colour of text (status words, labels, links, the red of a failure, the terminal's dim grey) now reaches 4.5:1 on every surface it is drawn on, hovered, chosen and selected rows included, and switches, radio buttons, checkboxes, idle dots and chart segments reach 3:1. The accent and the dark page are unchanged.
 - With thinking off, the thinking chip shows an empty meter instead of a single dot, and the message box no longer grows a second row of controls while the agent works on a wide window.
