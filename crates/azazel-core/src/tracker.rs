@@ -732,6 +732,22 @@ mod tests {
         let old = meta.modified().unwrap();
         // The time put back after a same-size rewrite: on Unix the change time gives it away.
         let changed = numbered(100).replace("line 45", "LINE 45");
+        // The change time ticks with the kernel's coarse clock (about 4 ms on Linux): rewrite
+        // until it has moved, so the test does not depend on how fast the two writes run.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let before = (meta.ctime(), meta.ctime_nsec());
+            loop {
+                rewrite(&path, &changed, old, 0);
+                let now = std::fs::metadata(&path).unwrap();
+                if (now.ctime(), now.ctime_nsec()) != before {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        #[cfg(not(unix))]
         rewrite(&path, &changed, old, 0);
         let expected = if cfg!(unix) {
             Freshness::Changed
