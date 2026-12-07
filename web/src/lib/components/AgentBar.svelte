@@ -3,12 +3,13 @@
 	// chip opens that agent's chat; the one being read is marked. Chips wrap to a second line rather
 	// than scroll sideways, and a long name ends in an ellipsis.
 	import type { Session } from '$lib/session/session.svelte';
+	import AgentStopAllDialog from './AgentStopAllDialog.svelte';
 	import AgentStopDialog from './AgentStopDialog.svelte';
 	import StateDot from './StateDot.svelte';
 	import { Button } from '$lib/components/ui/button';
 	import { duration } from '$lib/format';
 	import { viewport } from '$lib/media.svelte';
-	import { treeOrder } from '$lib/session/reduce';
+	import { liveAgents, treeOrder } from '$lib/session/reduce';
 	import { onMount } from 'svelte';
 
 	let { session, current, canControl }: { session: Session; current: string; canControl: boolean } =
@@ -17,6 +18,8 @@
 	const members = $derived(treeOrder(session.model.roster));
 	const member = $derived(members.find((m) => m.id === current));
 	let confirming = $state<string | null>(null);
+	const live = $derived(liveAgents(members).length);
+	let confirmingAll = $state(false);
 
 	let now = $state(Date.now());
 	onMount(() => {
@@ -66,6 +69,15 @@
 				</Button>
 			{/each}
 		</nav>
+		{#if canControl}
+			<Button
+				variant="outline"
+				size={touch ? 'lg' : 'sm'}
+				class="shrink-0 px-3"
+				disabled={live === 0}
+				onclick={() => (confirmingAll = true)}>Stop all</Button
+			>
+		{/if}
 		{#if canControl && stoppable}
 			<Button
 				variant="outline"
@@ -84,3 +96,4 @@
 </div>
 
 <AgentStopDialog {session} bind:id={confirming} />
+<AgentStopAllDialog {session} count={live} bind:open={confirmingAll} />

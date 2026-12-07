@@ -847,6 +847,15 @@ export function treeOrder(members: Member[]): Member[] {
 	return out;
 }
 
+/** The sub-agents that still work: running, queued or waiting for approval. The lead is not one. */
+export function liveAgents(members: Member[]): Member[] {
+	return members.filter(
+		(m) =>
+			m.id !== 'lead' &&
+			(m.state === 'running' || m.state === 'queued' || m.state === 'waiting for approval')
+	);
+}
+
 export function itemsFor(m: Model, agent: string): Item[] {
 	return m.items.filter((i) => i.agent === agent);
 }

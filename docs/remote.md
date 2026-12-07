@@ -128,7 +128,7 @@ While the session is shared, a line above the input says so and how many browser
 - An approval or a question is shown at the terminal and in the browsers at once: the first answer wins and the
   other side's request closes. A secret that an agent asks for is asked at the terminal only.
 - A browser can edit, move, remove or send now the follow-ups queued above the message box (`queue_edit`, `queue_remove`, `queue_move`, `queue_send_now`); view links see the queue but get no controls.
-- A browser can send prompts, steer, queue a follow-up, stop the run and change the mode, model and thinking level
+- A browser can send prompts, steer, queue a follow-up, stop the run (or every working sub-agent at once, with Stop all in the agent bar) and change the mode, model and thinking level
   of the shared session, and start or continue [background sessions](#starting-a-session-from-the-browser) beside
   it. Other commands for the shared session answer that they are not available from a shared terminal session.
 

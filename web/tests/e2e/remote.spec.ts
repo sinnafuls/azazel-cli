@@ -1711,6 +1711,70 @@ test('a session that finishes while another is open is marked unread in the list
 	}
 });
 
+test.describe('stopping every sub-agent at once', () => {
+	test.use({ viewport: { width: 1440, height: 900 } });
+
+	test('Stop all asks once, names the count and ends both agents', async ({ page }) => {
+		const stack = new Stack();
+		try {
+			await stack.start('auto', false);
+			stack.mockTools = true;
+			const wait = [
+				{ reply: { tool_calls: [{ id: 'w', name: 'test_wait', input: { ms: 600_000 } }] } }
+			];
+			const id = stack.session('two helpers', {
+				lead: [
+					{
+						reply: {
+							text: 'Two hands.',
+							tool_calls: [
+								{
+									id: 't1',
+									name: 'task',
+									input: {
+										agents: ['one', 'two'].map((name) => ({
+											agent: 'coder',
+											name,
+											model: `mock/${name}`,
+											prompt: 'Wait.'
+										}))
+									}
+								}
+							]
+						}
+					},
+					{ reply: { text: 'They were stopped.' } }
+				],
+				one: wait,
+				two: wait
+			});
+			await stack.until({ [id]: 'working' });
+			await page.goto(stack.pair);
+			await expect(page.locator('[data-session-list]:visible').first()).toBeVisible();
+			await page.goto(`${new URL(stack.pair).origin}/s/${id}`);
+			const bar = page.locator('[data-agent-bar]');
+			const all = bar.getByRole('button', { name: 'Stop all' });
+			await expect(all).toBeEnabled();
+			for (const n of ['one', 'two'])
+				await expect(bar.locator(`[data-agent-chip="${n}"] [data-slot=state-dot]`)).toHaveAttribute(
+					'data-state',
+					'working'
+				);
+			await all.click();
+			const sure = page.getByRole('alertdialog', { name: 'Stop 2 agents?' });
+			await sure.getByRole('button', { name: 'Stop all' }).click();
+			await expect(sure).toHaveCount(0);
+			await expect(all).toBeDisabled();
+			for (const n of ['one', 'two'])
+				await expect(
+					bar.locator(`[data-agent-chip="${n}"] [data-slot=state-dot]`)
+				).not.toHaveAttribute('data-state', 'working');
+		} finally {
+			await stack.stop();
+		}
+	});
+});
+
 test.describe('the queue of messages waiting for the agent', () => {
 	test.use({ viewport: { width: 1440, height: 900 } });
 

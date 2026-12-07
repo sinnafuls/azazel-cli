@@ -7,6 +7,7 @@ GitHub are its section here.
 
 ### Added
 
+- The agent bar of the page of `azazel remote` and `azazel serve` has a **Stop all** button that, after one question naming how many, stops every sub-agent of the session that is still working (it is off when none is, and the lead goes on).
 - The Providers pane of `azazel serve` and `azazel remote` signs in to GitHub Copilot, xAI and ChatGPT (Codex, **Get a code**) with a device code: the page shows the code with a copy button, a link and a countdown while the server waits for the provider, then shows the provider as signed in (`POST /api/providers/{id}/login`, `GET /api/providers/{id}/login/status`).
 
 ### Changed
