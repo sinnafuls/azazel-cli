@@ -20,7 +20,6 @@
 	import { toasts } from '$lib/toasts.svelte';
 	import ChevronDown from '@lucide/svelte/icons/chevron-down';
 	import ChevronRight from '@lucide/svelte/icons/chevron-right';
-	import SignalZero from '@lucide/svelte/icons/signal-zero';
 	import SignalLow from '@lucide/svelte/icons/signal-low';
 	import SignalMedium from '@lucide/svelte/icons/signal-medium';
 	import SignalHigh from '@lucide/svelte/icons/signal-high';
@@ -174,10 +173,11 @@
 			? [{ which: 'agent', label: 'Agent', value: st.agent, name: `Agent: ${st.agent}` }]
 			: [])
 	] as { which: Exclude<Which, null>; label: string; value: string; name: string }[]);
-	// The thinking chip draws its level as bars: none for off, all of them for the highest.
+	// The thinking chip draws its level as bars: all of them for the highest, and for off the whole
+	// meter dimmed (drawn below; lucide's own zero is one dot).
 	const bars = $derived.by(() => {
 		const level = st?.thinking ?? 'off';
-		if (level === 'off') return SignalZero;
+		if (level === 'off') return null;
 		const on = levels.filter((l) => l !== 'off');
 		const at = on.indexOf(level);
 		if (at < 0) return SignalMedium;
@@ -403,7 +403,22 @@
 					aria-label="Thinking: {st?.thinking ?? 'off'}"
 				>
 					{@const Bars = bars}
-					<Bars />
+					{#if Bars}
+						<Bars />
+					{:else}
+						<svg
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="2"
+							stroke-linecap="round"
+							aria-hidden="true"
+							data-thinking-off
+						>
+							<path d="M2 20h.01" />
+							<path d="M7 20v-4M12 20v-8M17 20V8M22 4v16" opacity="0.5" />
+						</svg>
+					{/if}
 					<span class="truncate">{st?.thinking ?? 'off'}</span>
 				</Button>
 			{/snippet}

@@ -769,7 +769,7 @@
 					class={canControl
 						? // Under 768px the text is 16px (iOS zooms into a smaller box) and the box gives up
 							// its width first, so the chip and Send stay on its line, as the phone boards draw it.
-							'scroll-thin max-h-50 min-h-0 min-w-0 flex-[1_1_160px] px-1.5 py-1.5 text-chat! max-md:flex-[1_1_0%] max-md:text-[1rem]! md:text-chat!'
+							'scroll-thin max-h-50 min-h-0 min-w-0 flex-[1_1_120px] px-1.5 py-1.5 text-chat! max-md:flex-[1_1_0%] max-md:text-[1rem]! md:text-chat!'
 						: // A view link has nothing to type into: the words beside it say so, and name it.
 							// The box's own width, height and padding beat sr-only's 1px: at full width, starting
 							// after the pill's padding, it reached 2px past the page's edge.

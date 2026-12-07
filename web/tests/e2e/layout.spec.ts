@@ -1497,6 +1497,16 @@ for (const view of VIEWS)
 				await expect(page.locator('[data-steps]').first()).toBeVisible();
 				await page.mouse.move(width - 2, 2);
 				await capture('running');
+				// Stop joins Send without pushing the controls onto a second row: it stays on the line of
+				// the text, so the box is as tall at work as at rest.
+				const [typed, held] = [
+					(await page.getByRole('combobox', { name: 'Message' }).boundingBox())!,
+					(await stop.boundingBox())!
+				];
+				expect(
+					Math.abs(typed.y + typed.height / 2 - (held.y + held.height / 2)),
+					'Stop is on the line of the message box'
+				).toBeLessThanOrEqual(2);
 
 				// Messages waiting for the agent: the queueDrawer above the box, then one in edit.
 				const queueBox = page.getByRole('combobox', { name: 'Message' });
