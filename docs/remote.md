@@ -667,11 +667,11 @@ shortcut ``Ctrl+` `` (action `tab-terminal`) opens it.
   (the page stops retrying and asks you to sign in again), `4403` not allowed, `4404` no such session, `4409`
   too many connections, `4429` too many terminals or too much input (for a limit of connections or terminals the
   page says the limit is reached and does not retry), `4500` the shell could not start. A dropped network connection is retried.
-- **Shells.** The pane has tabs titled Shell 1 to Shell 4; **+** opens another and the close button ends the one shown. `shell` is an id of 1 to 8 letters, digits, `-` or `_` (the page uses none for Shell 1 and `s2`, `s3`, `s4` for the others); another id is refused with `400`. Each shell has its own output, replay and 10-minute timer, and belongs to the device that opened it: another device naming the same id gets a shell of its own.
+- **Shells.** The pane has tabs titled Shell 1 to Shell 3; **+** opens another and the close button ends the one shown. `shell` is an id of 1 to 8 letters, digits, `-` or `_` (the page uses none for Shell 1 and `s2`, `s3` for the others); another id is refused with `400`. Each shell has its own output, replay and 10-minute timer, and belongs to the device that opened it: another device naming the same id gets a shell of its own.
 - **Reconnect.** The shell belongs to one device, one session and one shell id and survives the socket. The server keeps the
   last 256 KiB of its output, restarted from the redrawn screen at each resize, and replays it on reconnect so the
   screen is drawn again at the shell's width. A shell with no page attached for 10 minutes is ended.
-- **Limits.** 4 shells per device (a fifth is closed with `4429` and "this device already has 4 shells open"), 8 per server; 200 messages a second from the page, every frame counted, the
+- **Limits.** 3 shells per device (a fourth is closed with `4429` and "this device already has 3 shells open"), 8 per server (shells on a connected PC do not count; the PC has its own cap); 200 messages a second from the page, every frame counted, the
   `resize` and `close` text frames as well as input (64 KiB each; a larger one closes the socket with `1009`); a
   page that reads too slowly is sent the screen again instead of the output it missed.
 - **Ends.** The shell ends when the device's sign-in expires, when it signs out or is revoked, when the session

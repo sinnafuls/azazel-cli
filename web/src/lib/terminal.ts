@@ -19,7 +19,7 @@ export function applyCtrl(armed: boolean, data: string): { data: string; armed: 
 
 /**
  * What the panel does when the socket closes: show the end, show why it failed, send the user to
- * sign in again (4401), say a limit is reached (4409 connections, 4429 with "terminals" shells), or try again.
+ * sign in again (4401), say a limit is reached (4409 connections, 4429 with "shells"), or try again.
  */
 export function onClose(
 	code: number,
@@ -28,7 +28,7 @@ export function onClose(
 ): 'ended' | 'failed' | 'signin' | 'full' | 'retry' {
 	if (ended || code === 1000) return 'ended';
 	if (code === 4401) return 'signin';
-	if (code === 4409 || (code === 4429 && reason.includes('terminals'))) return 'full';
+	if (code === 4409 || (code === 4429 && reason.includes('shells'))) return 'full';
 	if ([4403, 4404, 4429, 4500].includes(code)) return 'failed';
 	return 'retry';
 }

@@ -22,7 +22,9 @@ describe('the terminal reconnect rule', () => {
 		expect(onClose(1006, false)).toBe('retry');
 		expect(onClose(4401, false)).toBe('signin');
 		expect(onClose(4409, false)).toBe('full');
-		expect(onClose(4429, false, 'too many terminals open')).toBe('full');
+		expect(onClose(4429, false, 'this device already has 3 shells open: close one first')).toBe(
+			'full'
+		);
 		expect(onClose(4429, false, 'too much input: slow down')).toBe('failed');
 		expect(onClose(1000, false)).toBe('ended');
 		expect(onClose(1006, true)).toBe('ended');

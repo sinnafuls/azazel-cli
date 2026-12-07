@@ -14,13 +14,13 @@
 		active = true
 	}: { id: string; project?: boolean; cwd?: string; active?: boolean } = $props();
 
-	const MAX = 4;
+	const MAX = 3;
 	const store = () => `shells:${project ? 'p' : 's'}:${id}`;
 	const saved = () => {
 		try {
 			const list = JSON.parse(sessionStorage.getItem(store()) ?? '[]');
 			return Array.isArray(list)
-				? list
+				? [...new Set(list)]
 						.filter((s): s is string => typeof s === 'string' && /^s\d$/.test(s))
 						.slice(0, MAX - 1)
 				: [];

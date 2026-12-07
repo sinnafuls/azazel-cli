@@ -2208,6 +2208,45 @@ test('two shells in the Terminal pane have separate output', async ({ page }) =>
 	}
 });
 
+test('three shell tabs each show their own output and the session page keeps working', async ({
+	page
+}) => {
+	const stack = new Stack();
+	stack.config = FULL;
+	try {
+		await stack.start('auto', false);
+		await page.goto(stack.pair);
+		await page.locator('[data-session-list]:visible').first().waitFor();
+		await page.locator('[data-session-list]:visible a').first().click();
+		await page.waitForURL(/\/s\/[^/]+$/);
+		await openPane(page, 'Terminal');
+		const screen = page.locator(`${TERMINAL}:visible`);
+		const answer = (word: string) =>
+			screen.locator('.xterm-rows > div').filter({ hasText: new RegExp(`^${word}$`) });
+		const words = ['alpha', 'bravo', 'charlie'];
+		for (const [i, word] of words.entries()) {
+			if (i > 0) await page.getByRole('button', { name: 'New shell' }).click();
+			await expect(page.getByRole('tab', { name: `Shell ${i + 1}` })).toHaveAttribute(
+				'aria-selected',
+				'true'
+			);
+			await expect(page.locator('[data-terminal-state]:visible')).toHaveCount(0);
+			await screen.locator('.xterm-helper-textarea').focus();
+			await page.keyboard.type(`echo ${word}`);
+			await page.keyboard.press('Enter');
+			await expect(answer(word)).toHaveCount(1);
+		}
+		for (const [i, word] of words.entries()) {
+			await page.getByRole('tab', { name: `Shell ${i + 1}` }).click();
+			await expect(answer(word)).toHaveCount(1);
+		}
+		await expect(page.getByRole('button', { name: 'New shell' })).toBeDisabled();
+		await expect(page.getByRole('combobox', { name: 'Message' })).toBeVisible();
+	} finally {
+		await stack.stop();
+	}
+});
+
 test('a view link, and a control link without full access, have no Terminal button', async ({
 	browser,
 	auto

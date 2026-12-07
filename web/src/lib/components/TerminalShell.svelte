@@ -38,6 +38,7 @@
 	let socket: WebSocket | undefined;
 	let observer: ResizeObserver | undefined;
 	let gone = false;
+	let parked = false;
 	// True from `ready` or `reset` until the replay is drawn: what the shell asked in it was answered
 	// long ago, and an answer typed now would reach the shell as input.
 	let replaying = false;
@@ -78,7 +79,7 @@
 	}
 
 	function connect() {
-		if (!term || gone) return;
+		if (!term || gone || !active) return;
 		status = 'connecting';
 		const url = termUrl(id, { rows: term.rows, cols: term.cols }, location, project, shell);
 		const ws = new WebSocket(url);
@@ -190,9 +191,20 @@
 		term?.dispose();
 	});
 	$effect(() => {
+		// Only the shown shell holds a socket (a device has few); the server keeps the others and
+		// replays their screen when they are shown again. An ended shell is not started anew.
 		if (active) {
 			refit();
 			term?.focus();
+			if (term && !socket && parked) {
+				parked = false;
+				connect();
+			}
+		} else if (socket && (status === 'open' || status === 'connecting')) {
+			const old = socket;
+			socket = undefined;
+			parked = true;
+			old.close();
 		}
 	});
 	// The theme changed (Settings > General, or the terminal's own arrived): the screen follows.
