@@ -903,4 +903,32 @@ mod tests {
         );
         assert_eq!(term.parser.screen().cursor_position(), (5, 0));
     }
+
+    #[test]
+    fn a_large_block_is_written_once() {
+        let mut term = Term::new();
+        let lines: Vec<String> = (0..3000).map(|n| format!("row {n} lorem ipsum")).collect();
+        let text: usize = lines.iter().map(|l| l.len() + 2).sum();
+        let history = lines.iter().cloned().map(HistoryItem::Line).collect();
+        let content: Vec<Line> = CHROME.iter().map(|row| (*row).to_string()).collect();
+        term.renderer
+            .render(Frame {
+                history,
+                viewport: content,
+                cursor: Some((1, 2)),
+            })
+            .expect("written");
+        let bytes = std::mem::take(term.renderer.get_mut());
+        // The text and its line ends, and a frame's few control sequences; no repaint of it.
+        assert!(
+            bytes.len() < text + 200,
+            "{} bytes for {text} of text",
+            bytes.len()
+        );
+        term.parser.process(&bytes);
+        assert_eq!(
+            term.screen()[4..],
+            ["row 2999 lorem ipsum", "rule", ">", "status"]
+        );
+    }
 }

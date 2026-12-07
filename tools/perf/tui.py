@@ -5,8 +5,8 @@ import os, sys, time, json, threading, statistics as st, subprocess
 exe = os.path.abspath(sys.argv[1]); runs = int(sys.argv[2]) if len(sys.argv) > 2 else 10
 root = os.path.join(os.getcwd(), "tmp", "tui"); home = os.path.join(root, "home"); proj = os.path.join(root, "p")
 os.makedirs(os.path.join(proj, ".azazel"), exist_ok=True); os.makedirs(home, exist_ok=True)
-words = ("lorem ipsum dolor sit amet " * 8).strip() + "\n"
-text = words * (200000 // len(words))
+# Distinct lines: a repeated line trips the runaway-reply rule, which stops the reply and retries it.
+text = "".join(f"line {i}: lorem ipsum dolor sit amet {i * 7919 % 10007} consectetur adipiscing elit sed do\n" for i in range(2300))
 def script(name, steps):
     p = os.path.join(root, name); json.dump({"lead": steps}, open(p, "w")); return p
 big = script("big.json", [{"event_ms": 0, "reply": {"text": text}}] * 3)
