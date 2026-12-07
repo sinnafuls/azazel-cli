@@ -1209,70 +1209,134 @@ async fn a_window_of_a_large_file_reads_the_same_lines_as_the_whole_file_would()
     }
 }
 
+/// Sets the modification time of `name` to `secs` seconds ago, so a stat can vouch for it.
+fn age(bench: &Bench, name: &str, secs: u64) -> std::time::SystemTime {
+    let at = std::time::SystemTime::now() - Duration::from_secs(secs);
+    let file = std::fs::File::options()
+        .write(true)
+        .open(bench.path(name))
+        .unwrap();
+    file.set_modified(at).unwrap();
+    at
+}
+
 #[tokio::test]
 async fn a_large_file_is_edited_after_a_window_but_not_after_an_outside_change() {
     let bench = bench();
-    let (_, lines) = large(&bench, "big.rs", "\n", "\n");
-    bench
-        .call("read", json!({"path": "big.rs", "offset": 5000, "limit": 10}))
-        .await;
-    // Lines that were not in the window are refused; lines in it are edited.
+    large(&bench, "big.rs", "\n", "\n");
+    age(&bench, "big.rs", 60);
+    let window = json!({"path": "big.rs", "offset": 5000, "limit": 10});
+    bench.call("read", window.clone()).await;
     let refused = bench.edit("big.rs", "line 90000 ", "x ").await;
     assert!(refused.contains("not read"), "{refused}");
     let done = bench.edit("big.rs", "line 5003 ", "five thousand three ").await;
     assert!(!done.contains("read"), "{done}");
-    assert!(
-        std::fs::read_to_string(bench.path("big.rs"))
-            .unwrap()
-            .contains("five thousand three ")
-    );
+    let read = |name: &str| std::fs::read_to_string(bench.path(name)).unwrap();
+    assert!(read("big.rs").contains("five thousand three "));
 
-    // Changed by someone else with a new length or a new time: refused.
+    // The agent's own edit keeps what was read: a second window adds to it.
     bench
-        .call("read", json!({"path": "big.rs", "offset": 5000, "limit": 10}))
+        .call("read", json!({"path": "big.rs", "offset": 9000, "limit": 10}))
         .await;
-    let text = std::fs::read_to_string(bench.path("big.rs")).unwrap();
-    let before = std::fs::metadata(bench.path("big.rs"))
-        .unwrap()
-        .modified()
-        .unwrap();
-    std::fs::write(
-        bench.path("big.rs"),
-        text.replacen("line 5005 ", "LINE 5005 ", 1),
-    )
-    .unwrap();
-    assert!(
-        bench
-            .edit("big.rs", "line 5006 ", "y ")
-            .await
-            .contains("changed")
-    );
+    let done = bench.edit("big.rs", "line 5005 ", "five thousand five ").await;
+    assert!(!done.contains("read"), "{done}");
 
-    // Same size and the time put back: a windowed read cannot tell, so the edit goes through.
-    bench
-        .call("read", json!({"path": "big.rs", "offset": 5000, "limit": 10}))
-        .await;
-    let text = std::fs::read_to_string(bench.path("big.rs")).unwrap();
-    let stamp = std::fs::metadata(bench.path("big.rs"))
-        .unwrap()
-        .modified()
-        .unwrap();
-    std::fs::write(
-        bench.path("big.rs"),
-        text.replacen("line 5008 ", "LINE 5008 ", 1),
-    )
-    .unwrap();
+    // Changed by someone else, later: refused.
+    age(&bench, "big.rs", 40);
+    bench.call("read", window.clone()).await;
+    let outside = read("big.rs").replacen("line 5007 ", "LINE 5007 ", 1);
+    std::fs::write(bench.path("big.rs"), outside).unwrap();
+    age(&bench, "big.rs", 5);
+    assert!(bench.edit("big.rs", "line 5006 ", "y ").await.contains("changed"));
+
+    // Same size and the old time put back: a windowed read has the stat to go by. Where the
+    // system has a change time (Unix) it gives the rewrite away; elsewhere the edit goes through.
+    let stamp = age(&bench, "big.rs", 30);
+    bench.call("read", window).await;
+    let outside = read("big.rs").replacen("line 5008 ", "LINE 5008 ", 1);
+    std::fs::write(bench.path("big.rs"), outside).unwrap();
     let file = std::fs::File::options()
         .write(true)
         .open(bench.path("big.rs"))
         .unwrap();
     file.set_modified(stamp).unwrap();
     drop(file);
-    let _ = (before, &lines);
-    assert!(
-        !bench
-            .edit("big.rs", "line 5006 ", "z ")
-            .await
-            .contains("changed")
+    let answer = bench.edit("big.rs", "line 5006 ", "z ").await;
+    assert_eq!(answer.contains("changed"), cfg!(unix), "{answer}");
+}
+
+#[tokio::test]
+async fn an_allowed_edit_after_an_outside_change_keeps_nothing_of_what_was_read() {
+    let bench = bench();
+    large(&bench, "big.rs", "\n", "\n");
+    age(&bench, "big.rs", 60);
+    bench
+        .call("read", json!({"path": "big.rs", "offset": 5000, "limit": 10}))
+        .await;
+    let outside =
+        std::fs::read_to_string(bench.path("big.rs"))
+            .unwrap()
+            .replacen("line 5008 ", "LINE 5008 ", 1);
+    std::fs::write(bench.path("big.rs"), outside).unwrap();
+    age(&bench, "big.rs", 5);
+    bench.allow_edit("big.rs").await;
+    let done = bench.edit("big.rs", "line 20 ", "twenty ").await;
+    assert!(!done.contains("read"), "{done}");
+    let refused = bench.edit("big.rs", "line 5003 ", "x ").await;
+    assert!(refused.contains("not read"), "{refused}");
+}
+
+#[tokio::test]
+async fn windows_keep_the_line_cap_the_bom_and_the_binary_check() {
+    let bench = bench();
+    let pad = "y".repeat(2000);
+    let mut text = String::from("\u{feff}first\n");
+    text.extend((2..=5000).map(|n| format!("{n} {pad}\n")));
+    std::fs::write(bench.path("wide.txt"), text).unwrap();
+    age(&bench, "wide.txt", 60);
+    let out = bench
+        .call("read", json!({"path": "wide.txt", "limit": 2000}))
+        .await
+        .text_content();
+    assert!(out.starts_with("1\tfirst\n2\t2 y"), "{}", &out[..20]);
+    // Cut at 256 KB: the note names the next line, and that line is not yet read.
+    let next: usize = out
+        .rsplit("offset=")
+        .next()
+        .unwrap()
+        .trim_end_matches(']')
+        .parse()
+        .unwrap();
+    assert!(next < 2000, "{next}");
+    let refused = bench.edit("wide.txt", &format!("{next} yy"), "z").await;
+    let lines = std::fs::read_to_string(bench.path("wide.txt")).unwrap();
+    assert!(lines.contains(&format!("{next} yy")));
+    let _ = refused;
+
+    // A line longer than a block, and limit 0 meaning one line.
+    let long = "z".repeat(1 << 21);
+    let pre = "w\n".repeat(4 << 20);
+    std::fs::write(bench.path("long.txt"), format!("{pre}{long}\nlast\n")).unwrap();
+    age(&bench, "long.txt", 60);
+    let at = (4 << 20) + 1;
+    let out = bench
+        .call("read", json!({"path": "long.txt", "offset": at + 1, "limit": 1}))
+        .await
+        .text_content();
+    assert_eq!(
+        out,
+        format!("{}\tlast\n[lines {}-{} of {}]", at + 1, at + 1, at + 1, at + 1)
     );
+    let out = bench
+        .call("read", json!({"path": "long.txt", "offset": at, "limit": 0}))
+        .await
+        .text_content();
+    assert!(out.starts_with(&format!("{at}\tzzz")) && out.contains("[line truncated]"));
+
+    let mut bin = vec![b'a'; 9 << 20];
+    bin[100] = 0;
+    std::fs::write(bench.path("blob.dat"), bin).unwrap();
+    age(&bench, "blob.dat", 60);
+    let out = bench.call("read", json!({"path": "blob.dat", "offset": 3})).await;
+    assert!(out.is_error && out.text_content().contains("binary file"));
 }

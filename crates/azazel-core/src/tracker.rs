@@ -230,47 +230,73 @@ fn line_hashes(content: &[u8]) -> Option<Box<[u64]>> {
     Some(hashes.into_boxed_slice())
 }
 
-/// What tells one content of a file from another.
+/// What a stat of a file says: all a windowed read of a large file knows of it without reading
+/// the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Meta {
+    modified: Option<std::time::SystemTime>,
+    /// Seconds and nanoseconds of the inode change time, where the system has one: it moves
+    /// when somebody sets the modification time back.
+    changed: Option<(i64, i64)>,
+    id: Option<u64>,
+}
+
+impl Meta {
+    fn of(meta: &std::fs::Metadata) -> Meta {
+        #[cfg(unix)]
+        let (changed, id) = {
+            use std::os::unix::fs::MetadataExt;
+            (Some((meta.ctime(), meta.ctime_nsec())), Some(meta.ino()))
+        };
+        #[cfg(not(unix))]
+        let (changed, id) = (None, None);
+        Meta {
+            modified: meta.modified().ok(),
+            changed,
+            id,
+        }
+    }
+
+    /// A file without a modification time cannot be told from a changed one.
+    fn same(&self, other: &Meta) -> bool {
+        self.modified.is_some() && self == other
+    }
+}
+
+/// What tells one content of a file from another: a hash of all of it, which decides when there
+/// is one, and a stat. A large file read in a window has only the stat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Print {
     len: u64,
-    how: How,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum How {
-    /// A hash of all the content.
-    Hash(blake3::Hash),
-    /// The file's modification time and, where the system has one, its inode: all a windowed
-    /// read of a large file knows without reading the rest.
-    Meta(Option<std::time::SystemTime>, Option<u64>),
+    hash: Option<blake3::Hash>,
+    meta: Option<Meta>,
 }
 
 impl Print {
     fn of(content: &[u8]) -> Print {
         Print {
             len: content.len() as u64,
-            how: How::Hash(digest(content)),
+            hash: Some(digest(content)),
+            meta: None,
         }
     }
 
     fn of_meta(meta: &std::fs::Metadata) -> Print {
-        #[cfg(unix)]
-        let id = std::os::unix::fs::MetadataExt::ino(meta);
-        #[cfg(not(unix))]
-        let id = 0;
         Print {
             len: meta.len(),
-            how: How::Meta(meta.modified().ok(), Some(id).filter(|id| *id != 0)),
+            hash: None,
+            meta: Some(Meta::of(meta)),
         }
     }
 
-    /// Whether `content` is what this print was made of. A metadata print has no hash to compare:
-    /// it is asked right after `check` found the file unchanged, so the length is what is left.
-    fn matches(&self, content: &[u8]) -> bool {
-        match self.how {
-            How::Hash(_) => *self == Print::of(content),
-            How::Meta(..) => self.len == content.len() as u64,
+    /// Whether `other` is the same content of the file: by hash when both have one, else by stat.
+    fn same_as(&self, other: &Print) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        match (self.hash, other.hash) {
+            (Some(a), Some(b)) => a == b,
+            _ => matches!((&self.meta, &other.meta), (Some(a), Some(b)) if a.same(b)),
         }
     }
 }
@@ -355,18 +381,8 @@ impl FileTracker {
         cover: impl FnOnce(Option<Stamp>, Option<&[u64]>, &Print) -> Cover,
     ) {
         let key = (agent.to_string(), path);
-        let (print, lines, total) = (Print::of(content), line_hashes(content), line_count(content));
-        self.stamp_as(key, print, lines, total, cover);
-    }
-
-    fn stamp_as(
-        &self,
-        key: (String, PathBuf),
-        print: Print,
-        lines: Option<Box<[u64]>>,
-        total: u32,
-        cover: impl FnOnce(Option<Stamp>, Option<&[u64]>, &Print) -> Cover,
-    ) {
+        let (mut print, lines, total) = (Print::of(content), line_hashes(content), line_count(content));
+        print.meta = std::fs::metadata(&key.1).ok().map(|meta| Meta::of(&meta));
         let mut seen = locked(&self.seen);
         let before = seen.remove(&key);
         let mut cover = cover(before, lines.as_deref(), &print);
@@ -406,7 +422,7 @@ impl FileTracker {
     pub fn record_ranges(&self, agent: &str, path: &Path, content: &[u8], ranges: &[LineRange]) {
         self.stamp(agent, canonical(path), content, |before, now, print| {
             let mut cover = match before {
-                Some(before) if before.print == *print => before.cover,
+                Some(before) if before.print.same_as(print) => before.cover,
                 Some(before) => before
                     .cover
                     .carried(before.lines.as_deref(), now, Changed::Unseen),
@@ -433,14 +449,29 @@ impl FileTracker {
         last: u32,
     ) {
         let key = (agent.to_string(), canonical(path));
-        self.stamp_as(key, Print::of_meta(meta), None, total, |before, _, print| {
-            let mut cover = match before {
-                Some(before) if before.print == *print => before.cover,
-                _ => Cover::none(),
-            };
-            cover.add((first, last));
-            cover
-        });
+        let now = Print::of_meta(meta);
+        let mut seen = locked(&self.seen);
+        // What was read keeps counting while the file is the same, and so does its hash.
+        let (mut cover, print) = match seen.remove(&key) {
+            Some(before) if before.print.same_as(&now) => (
+                before.cover,
+                Print {
+                    hash: before.print.hash,
+                    ..now
+                },
+            ),
+            _ => (Cover::none(), now),
+        };
+        cover.add((first, last));
+        cover.settle(total);
+        seen.insert(
+            key,
+            Stamp {
+                print,
+                cover,
+                lines: None,
+            },
+        );
     }
 
     /// Like [`FileTracker::record`] for a write of the whole file, and queues a note for every
@@ -457,9 +488,10 @@ impl FileTracker {
     /// every other agent that has read the file.
     pub fn record_edit(&self, agent: &str, path: &Path, old: &[u8], new: &[u8], splices: &[Splice]) {
         let path = canonical(path);
+        let was = Print::of(old).hash;
         self.stamp(agent, path.clone(), new, |before, _, _| {
             let mut cover = match before {
-                Some(before) if before.print.matches(old) => before.cover,
+                Some(before) if before.print.hash == was => before.cover,
                 _ => Cover::none(),
             };
             for splice in splices {
@@ -485,6 +517,23 @@ impl FileTracker {
         self.notify(agent, &path);
     }
 
+    /// Gives what `agent` knows of `path` the hash of `content`, which the caller has just read
+    /// from a file [`FileTracker::check`] found fresh, when it knew the file only by a stat. An
+    /// edit that holds the whole file then rewrites what the agent read, not what it guessed.
+    pub fn pin(&self, agent: &str, path: &Path, content: &[u8]) {
+        let key = (agent.to_string(), canonical(path));
+        let bare = |stamp: &Stamp| stamp.print.hash.is_none() && stamp.print.len == content.len() as u64;
+        if !locked(&self.seen).get(&key).is_some_and(bare) {
+            return;
+        }
+        let hash = digest(content);
+        if let Some(stamp) = locked(&self.seen).get_mut(&key)
+            && bare(stamp)
+        {
+            stamp.print.hash = Some(hash);
+        }
+    }
+
     /// Whether `agent` may overwrite `path` without reading it again.
     pub fn check(&self, agent: &str, path: &Path) -> Freshness {
         let path = canonical(path);
@@ -500,10 +549,10 @@ impl FileTracker {
         if meta.len() != print.len {
             return Freshness::Changed;
         }
-        // A large file read in a window has no hash: its modification time and inode decide.
-        // For the rest timestamps are too coarse to trust on some filesystems; the content decides.
-        let How::Hash(hash) = print.how else {
-            let same = Print::of_meta(&meta) == print;
+        // A large file read in a window has no hash: its stat decides. For the rest timestamps
+        // are too coarse to trust on some filesystems; the content decides.
+        let Some(hash) = print.hash else {
+            let same = print.meta.is_some_and(|stat| stat.same(&Meta::of(&meta)));
             return if same {
                 Freshness::Fresh
             } else {
@@ -644,6 +693,14 @@ mod tests {
         assert_eq!(tracker.check("lead", &path), Freshness::Changed);
     }
 
+    /// Rewrites `path` with `text`, its modification time `ahead` seconds after `old`.
+    fn rewrite(path: &Path, text: &str, old: std::time::SystemTime, ahead: u64) {
+        std::fs::write(path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(old + std::time::Duration::from_secs(ahead))
+            .unwrap();
+    }
+
     #[test]
     fn a_windowed_read_is_fresh_until_the_file_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -657,14 +714,81 @@ mod tests {
             tracker.unread("lead", &path, &[(45, 46), (60, 60)]),
             vec![(60, 60)]
         );
-        // Same size, new content: the time moved, so changed. With the time put back it is
-        // not noticed: a windowed read has only the metadata to go by.
+        // Same size, new content, a later time: changed.
         let old = meta.modified().unwrap();
-        std::fs::write(&path, numbered(100).replace("line 45", "LINE 45")).unwrap();
+        let changed = numbered(100).replace("line 45", "LINE 45");
+        rewrite(&path, &changed, old, 5);
         assert_eq!(tracker.check("lead", &path), Freshness::Changed);
-        let file = std::fs::File::options().write(true).open(&path).unwrap();
-        file.set_modified(old).unwrap();
-        assert_eq!(tracker.check("lead", &path), Freshness::Fresh);
+    }
+
+    #[test]
+    fn what_a_stat_cannot_vouch_for_counts_as_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.txt");
+        std::fs::write(&path, numbered(100)).unwrap();
+        let tracker = FileTracker::new();
+        let meta = std::fs::metadata(&path).unwrap();
+        tracker.record_window("lead", &path, &meta, 100, 40, 50);
+        let old = meta.modified().unwrap();
+        // The time put back after a same-size rewrite: on Unix the change time gives it away.
+        let changed = numbered(100).replace("line 45", "LINE 45");
+        rewrite(&path, &changed, old, 0);
+        let expected = if cfg!(unix) {
+            Freshness::Changed
+        } else {
+            Freshness::Fresh
+        };
+        assert_eq!(tracker.check("lead", &path), expected);
+    }
+
+    #[test]
+    fn an_edit_after_an_unseen_change_does_not_keep_what_was_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.txt");
+        let text = numbered(100);
+        std::fs::write(&path, &text).unwrap();
+        let tracker = FileTracker::new();
+        let meta = std::fs::metadata(&path).unwrap();
+        tracker.record_window("lead", &path, &meta, 100, 40, 50);
+        let old = meta.modified().unwrap();
+        let outside = text.replace("line 45", "LINE 45");
+        rewrite(&path, &outside, old, 5);
+        // An allowed edit or a language server's edit records over a file it never checked.
+        let splice = Splice {
+            first: 10,
+            old: 1,
+            new: 1,
+        };
+        tracker.record_edit("lead", &path, outside.as_bytes(), outside.as_bytes(), &[splice]);
+        assert_eq!(tracker.unread("lead", &path, &[(40, 50)]), vec![(40, 50)]);
+    }
+
+    #[test]
+    fn windows_read_in_turn_add_up_across_the_agents_own_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.txt");
+        let text = numbered(100);
+        std::fs::write(&path, &text).unwrap();
+        let tracker = FileTracker::new();
+        let meta = std::fs::metadata(&path).unwrap();
+        tracker.record_window("lead", &path, &meta, 100, 40, 50);
+        tracker.pin("lead", &path, text.as_bytes());
+        let edited = text.replace(
+            "line 43
+",
+            "line forty-three
+",
+        );
+        std::fs::write(&path, &edited).unwrap();
+        let splice = Splice {
+            first: 43,
+            old: 1,
+            new: 1,
+        };
+        tracker.record_edit("lead", &path, text.as_bytes(), edited.as_bytes(), &[splice]);
+        let meta = std::fs::metadata(&path).unwrap();
+        tracker.record_window("lead", &path, &meta, 100, 90, 95);
+        assert!(tracker.unread("lead", &path, &[(45, 45), (91, 91)]).is_empty());
     }
 
     #[test]

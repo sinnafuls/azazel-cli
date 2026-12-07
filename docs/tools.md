@@ -112,7 +112,7 @@ read the file before overwriting it
 file changed since you last read it; read it again
 ```
 
-The check compares content, not timestamps. Beyond that, `write` and `edit` are held to these rules:
+The check compares content, not timestamps. The one exception is a file of 8 MiB or more that `read` returned a window of (`offset` and `limit`): it is not hashed, so a later edit compares its size, modification time and, on macOS and Linux, inode and change time. A rewrite that keeps the size and sets the modification time back goes unnoticed on Windows; a file modified in the last two seconds is read and hashed whole instead. Beyond that, `write` and `edit` are held to these rules:
 
 - `edit` must be of lines the agent has read. A `read` with `offset` and `limit` counts for the lines it returned
   and no others, and several reads add up. An edit whose `old` text lies on other lines writes nothing and fails

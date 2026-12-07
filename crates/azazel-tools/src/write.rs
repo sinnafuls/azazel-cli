@@ -135,16 +135,25 @@ impl<'a> Guarded<'a> {
 
     /// The current content of the file when the agent has read it and it has not changed since.
     pub fn content(&mut self) -> Result<Vec<u8>, ToolOutput> {
+        let mut fresh = false;
         let refusal = match self.mode {
             ReadGuard::Off => None,
             _ => match self.tracker.check(self.agent, self.path) {
                 Freshness::NeverRead => Some(NEVER_READ),
                 Freshness::Changed => Some(CHANGED),
-                Freshness::Fresh => None,
+                Freshness::Fresh => {
+                    fresh = true;
+                    None
+                }
             },
         };
         self.pass(refusal.map(str::to_string))?;
-        std::fs::read(self.path).map_err(|e| ToolOutput::error(format!("{}: {e}", self.path.display())))
+        let bytes = std::fs::read(self.path)
+            .map_err(|e| ToolOutput::error(format!("{}: {e}", self.path.display())))?;
+        if fresh {
+            self.tracker.pin(self.agent, self.path, &bytes);
+        }
+        Ok(bytes)
     }
 
     /// Passes when the agent has read every line of the file, which replacing it takes.

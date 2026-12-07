@@ -385,39 +385,47 @@ impl ReadTool {
         ctx: &ToolCtx,
     ) -> Option<ToolOutput> {
         use std::io::{Read, Seek, SeekFrom};
-        let mut head = Vec::with_capacity(SNIFF_BYTES);
-        std::fs::File::open(path)
-            .ok()?
-            .take(SNIFF_BYTES as u64)
-            .read_to_end(&mut head)
-            .ok()?;
-        let special = image_mime(&head).is_some()
-            || head.starts_with(b"%PDF-")
-            || head.iter().take(8192).any(|&b| b == 0);
-        #[cfg(feature = "office")]
-        let special = special || crate::office::kind(path, &head).is_some();
-        if special {
+        // A stat is only evidence of a file's content when its time is not too fresh to move
+        // again unseen; otherwise the caller reads and hashes the whole file.
+        let settled = meta.modified().ok().is_some_and(|time| {
+            std::time::SystemTime::now()
+                .duration_since(time)
+                .is_ok_and(|age| age >= std::time::Duration::from_secs(2))
+        });
+        if !settled {
             return None;
         }
         let first = input.offset.unwrap_or(1).max(1);
         let limit = input.limit.unwrap_or(DEFAULT_LIMIT).max(1);
         let target = path.to_path_buf();
         let read = tokio::task::spawn_blocking(move || {
+            let mut head = Vec::with_capacity(SNIFF_BYTES);
+            std::fs::File::open(&target)?
+                .take(SNIFF_BYTES as u64)
+                .read_to_end(&mut head)?;
+            let special = image_mime(&head).is_some()
+                || head.starts_with(b"%PDF-")
+                || head.iter().take(8192).any(|&b| b == 0);
+            #[cfg(feature = "office")]
+            let special = special || crate::office::kind(&target, &head).is_some();
+            if special {
+                return Ok(None);
+            }
             let (range, total) = scan_window(&target, first, limit)?;
             let Some((start, end)) = range.filter(|_| first <= total) else {
-                return Ok((None, total));
+                return Ok(Some((None, total)));
             };
             let mut file = std::fs::File::open(&target)?;
             file.seek(SeekFrom::Start(start))?;
             let mut bytes = Vec::new();
             file.take(end - start).read_to_end(&mut bytes)?;
-            Ok::<_, std::io::Error>((Some(bytes), total))
+            Ok::<_, std::io::Error>(Some((Some(bytes), total)))
         })
         .await;
         let (bytes, total) = match read {
-            Ok(Ok(found)) => found,
+            Ok(Ok(Some(found))) => found,
+            Ok(Ok(None)) | Err(_) => return None,
             Ok(Err(e)) => return Some(ToolOutput::error(format!("{}: {e}", path.display()))),
-            Err(_) => return None,
         };
         let Some(bytes) = bytes else {
             return Some(past_the_end(first, total).0);
