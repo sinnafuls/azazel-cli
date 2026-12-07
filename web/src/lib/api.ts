@@ -424,12 +424,13 @@ export function termUrl(
 	id: string,
 	size: { rows: number; cols: number },
 	loc: Pick<Location, 'protocol' | 'host'> = location,
-	project = false
+	project = false,
+	shell = ''
 ): string {
 	const path = project
 		? `/api/projects/${encodeURIComponent(id)}/terminal`
 		: `/api/term/${encodeURIComponent(id)}`;
-	return `${loc.protocol === 'https:' ? 'wss:' : 'ws:'}//${loc.host}${path}?rows=${size.rows}&cols=${size.cols}`;
+	return `${loc.protocol === 'https:' ? 'wss:' : 'ws:'}//${loc.host}${path}?rows=${size.rows}&cols=${size.cols}${shell ? `&shell=${encodeURIComponent(shell)}` : ''}`;
 }
 
 export function wsUrl(id: string, loc: Pick<Location, 'protocol' | 'host'> = location): string {

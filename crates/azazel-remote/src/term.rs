@@ -3,7 +3,8 @@
 //! `resize`, `close`) is JSON text. It is not carried on the session's socket, whose lines are
 //! commands for the agent and pass the policy one by one.
 //!
-//! A shell belongs to one device and one session and outlives the socket, so that a reconnect
+//! A shell belongs to one device, one session (or project) and one shell id (`?shell=`; none is the
+//! first shell, as before) and outlives the socket, so that a reconnect
 //! attaches to it and is replayed the screen. It ends when the device signs out, expires or is
 //! revoked, when the session ends, when the server stops, when the browser closes it, or when no
 //! browser has been attached for [`DETACHED`].
@@ -27,7 +28,7 @@ use crate::limits::{Bucket, Connections, since_epoch};
 use crate::server::Shared;
 
 /// Shells one device may hold open, and all devices together.
-pub(crate) const PER_DEVICE: usize = 3;
+pub(crate) const PER_DEVICE: usize = 4;
 pub(crate) const IN_ALL: usize = 8;
 /// How long a shell lives with no browser attached.
 const DETACHED: Duration = Duration::from_secs(600);
@@ -37,7 +38,24 @@ const INPUT_LIMIT: usize = 64 * 1024;
 /// The longest control message (`resize`, `close`) taken.
 const CONTROL_LIMIT: usize = 1024;
 
-type Key = (String, String);
+/// (device, session or `project:<id>`, shell id).
+type Key = (String, String, String);
+
+/// What the page asked for when it opened the socket.
+pub(crate) struct Open {
+    pub size: (u16, u16),
+    /// The shell's id among the device's shells of this session; empty for the first.
+    pub shell: String,
+    pub project: bool,
+}
+
+/// Whether `shell` is an id the page may name: a few letters, digits, `-` or `_`.
+pub(crate) fn valid_shell(shell: &str) -> bool {
+    (1..=8).contains(&shell.len())
+        && shell
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 pub(crate) struct Entry {
     handle: Arc<dyn TermHandle>,
@@ -51,7 +69,7 @@ impl Entry {
     }
 }
 
-/// The open shells by (device, session).
+/// The open shells by (device, session, shell).
 #[derive(Default)]
 pub(crate) struct Terms(
     Mutex<HashMap<Key, Arc<Entry>>>,
@@ -90,16 +108,21 @@ impl Terms {
         entry.handle.close();
     }
 
-    /// The running shell of `key`; `Ok(None)` when a new one may be started; `Err` at the caps.
-    fn existing_or_room(&self, key: &Key) -> Result<Option<Arc<Entry>>, ()> {
+    /// The running shell of `key`; `Ok(None)` when a new one may be started; `Err` says which cap is reached.
+    fn existing_or_room(&self, key: &Key) -> Result<Option<Arc<Entry>>, String> {
         let all = self.lock();
         if let Some(entry) = all.get(key).filter(|entry| entry.handle.running()) {
             return Ok(Some(entry.clone()));
         }
         let replaces = usize::from(all.contains_key(key));
-        let mine = all.keys().filter(|(who, _)| *who == key.0).count();
-        if mine - replaces >= PER_DEVICE || all.len() - replaces >= IN_ALL {
-            return Err(());
+        let mine = all.keys().filter(|(who, ..)| *who == key.0).count();
+        if mine - replaces >= PER_DEVICE {
+            return Err(format!(
+                "this device already has {PER_DEVICE} shells open: close one first"
+            ));
+        }
+        if all.len() - replaces >= IN_ALL {
+            return Err("the server already has as many shells open as it allows".to_string());
         }
         Ok(None)
     }
@@ -150,12 +173,12 @@ pub(crate) async fn run<S>(
     mut socket: WebSocketStream<S>,
     device: Option<Device>,
     id: String,
-    size: (u16, u16),
+    open: Open,
     peer: std::net::IpAddr,
-    project: bool,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let Open { size, shell, project } = open;
     let Some(device) = device else {
         return close(&mut socket, 4401, "not signed in").await;
     };
@@ -193,10 +216,11 @@ pub(crate) async fn run<S>(
         } else {
             id.clone()
         },
+        shell,
     );
     let spawning = shared.terms.2.lock().await;
     let entry = match shared.terms.existing_or_room(&key) {
-        Err(()) => return close(&mut socket, 4429, "too many terminals open").await,
+        Err(why) => return close(&mut socket, 4429, &why).await,
         Ok(Some(entry)) => entry,
         Ok(None) => {
             let who = format!("device {}", device.id);

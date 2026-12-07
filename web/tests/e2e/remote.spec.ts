@@ -2170,6 +2170,44 @@ test('a control link with full access runs a command in the Terminal tab and see
 	}
 });
 
+test('two shells in the Terminal pane have separate output', async ({ page }) => {
+	const stack = new Stack();
+	stack.config = FULL;
+	try {
+		await stack.start('auto', false);
+		await page.goto(stack.pair);
+		await page.locator('[data-session-list]:visible').first().waitFor();
+		await page.locator('[data-session-list]:visible a').first().click();
+		await page.waitForURL(/\/s\/[^/]+$/);
+		await openPane(page, 'Terminal');
+		const screen = page.locator(`${TERMINAL}:visible`);
+		const answer = (word: string) =>
+			screen.locator('.xterm-rows > div').filter({ hasText: new RegExp(`^${word}$`) });
+		await expect(page.getByRole('tab', { name: 'Shell 1' })).toBeVisible();
+		await expect(page.locator('[data-terminal-state]:visible')).toHaveCount(0);
+		await screen.locator('.xterm-helper-textarea').focus();
+		await page.keyboard.type('echo one');
+		await page.keyboard.press('Enter');
+		await expect(answer('one')).toHaveCount(1);
+		await page.getByRole('button', { name: 'New shell' }).click();
+		await expect(page.getByRole('tab', { name: 'Shell 2' })).toHaveAttribute(
+			'aria-selected',
+			'true'
+		);
+		await expect(page.locator('[data-terminal-state]:visible')).toHaveCount(0);
+		await screen.locator('.xterm-helper-textarea').focus();
+		await page.keyboard.type('echo two');
+		await page.keyboard.press('Enter');
+		await expect(answer('two')).toHaveCount(1);
+		await expect(answer('one')).toHaveCount(0);
+		await page.getByRole('tab', { name: 'Shell 1' }).click();
+		await expect(answer('one')).toHaveCount(1);
+		await expect(answer('two')).toHaveCount(0);
+	} finally {
+		await stack.stop();
+	}
+});
+
 test('a view link, and a control link without full access, have no Terminal button', async ({
 	browser,
 	auto

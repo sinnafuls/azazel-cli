@@ -369,3 +369,80 @@ async fn input_over_64_kib_closes_and_resize_is_clamped() {
         .unwrap();
     assert_eq!(close_code(&mut socket).await, 1009);
 }
+
+#[tokio::test]
+async fn shells_of_one_device_are_separate_and_capped() {
+    let (server, fake) = full().await;
+    let token = pair(&server, Access::Control).await;
+    let port = server.port();
+    let mut first = connect_term(port, "s1", &token, "").await.unwrap();
+    let mut second = connect_term(port, "s1", &token, "?shell=2").await.unwrap();
+    next_json(&mut first).await;
+    next_json(&mut second).await;
+    assert_eq!(fake.shells.lock().unwrap().len(), 2);
+    first.send(Message::binary(b"one".to_vec())).await.unwrap();
+    assert_eq!(binary(&mut first).await, b"one");
+    second.send(Message::binary(b"two".to_vec())).await.unwrap();
+    assert_eq!(binary(&mut second).await, b"two");
+    // Closing one shell leaves the other.
+    second.send(Message::text(r#"{"type":"close"}"#)).await.unwrap();
+    assert_eq!(close_code(&mut second).await, 1000);
+    let (one, two) = {
+        let shells = fake.shells.lock().unwrap();
+        (shells[0].clone(), shells[1].clone())
+    };
+    assert!(closed(&two).await);
+    assert!(!one.closed.load(Ordering::Relaxed));
+    // The cap is 4 per device; the refusal says so.
+    let mut held = vec![first];
+    for n in 2..=4 {
+        let mut s = connect_term(port, "s1", &token, &format!("?shell=a{n}"))
+            .await
+            .unwrap();
+        next_json(&mut s).await;
+        held.push(s);
+    }
+    // The sockets are limited to 4 too, so detach the shells first; they stay open.
+    drop(held);
+    let mut code = 0;
+    for _ in 0..50 {
+        let mut fifth = connect_term(port, "s1", &token, "?shell=a5").await.unwrap();
+        code = close_code(&mut fifth).await;
+        if code != 4409 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(code, 4429);
+    // An open shell can still be attached at the cap.
+    let mut again = connect_term(port, "s1", &token, "?shell=a2").await.unwrap();
+    assert_eq!(next_json(&mut again).await["type"], "ready");
+}
+
+#[tokio::test]
+async fn another_device_does_not_reach_a_shell_and_a_bad_id_is_400() {
+    let (server, fake) = full().await;
+    let port = server.port();
+    let mine = pair(&server, Access::Control).await;
+    let other = pair(&server, Access::Control).await;
+    let mut socket = connect_term(port, "s1", &mine, "?shell=x1").await.unwrap();
+    next_json(&mut socket).await;
+    socket.send(Message::binary(b"secret".to_vec())).await.unwrap();
+    assert_eq!(binary(&mut socket).await, b"secret");
+    let mut theirs = connect_term(port, "s1", &other, "?shell=x1").await.unwrap();
+    assert_eq!(next_json(&mut theirs).await["type"], "ready");
+    // A second shell was started for the other device; it holds none of the first's output.
+    assert_eq!(fake.shells.lock().unwrap().len(), 2);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), binary(&mut theirs))
+            .await
+            .is_err()
+    );
+    for bad in ["?shell=", "?shell=../x", "?shell=waytoolongid", "?shell=a%20b"] {
+        assert_eq!(
+            connect_term(port, "s1", &mine, bad).await.err(),
+            Some(400),
+            "{bad}"
+        );
+    }
+}

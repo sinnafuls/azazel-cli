@@ -1497,6 +1497,7 @@ async fn socket(
         Err(res) => return *res,
     };
     let mut size = (24, 80);
+    let mut shell = String::new();
     if terminal {
         if let Some(device) = &device
             && let Err(why) = crate::policy::terminal_allowed(device.access, shared.grants)
@@ -1515,6 +1516,12 @@ async fn socket(
                 .map_or(default, |n| n.clamp(1, 500))
         };
         size = (number("rows", 24), number("cols", 80));
+        if let Some(named) = query.split('&').find_map(|pair| pair.strip_prefix("shell=")) {
+            if !crate::term::valid_shell(named) {
+                return error(400, "`shell` is one to eight letters, digits, `-` or `_`");
+            }
+            shell = named.to_string();
+        }
     }
     let wants = |name: &str, wanted: &str| {
         header(req, name).is_some_and(|v| v.split(',').any(|part| part.trim().eq_ignore_ascii_case(wanted)))
@@ -1541,7 +1548,8 @@ async fn socket(
         let socket =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
         if terminal {
-            crate::term::run(shared, socket, device, id, size, peer, project).await;
+            let open = crate::term::Open { size, shell, project };
+            crate::term::run(shared, socket, device, id, open, peer).await;
         } else {
             ws::run(shared, socket, device, id).await;
         }
