@@ -135,7 +135,8 @@
 
 	// Every chip is the same Button: ghost, 32px, its value in the text colour and medium weight.
 	// Under 768px only the one chip shows.
-	const chip = 'max-w-full min-w-0 gap-1 pr-1.5 pl-2.5 font-medium max-md:hidden';
+	const chip =
+		'max-w-full min-w-0 gap-1 pr-1.5 pl-2.5 font-medium max-md:hidden min-[1101px]:max-[1399px]:max-w-20';
 	// What each mode is for, in the words of the permissions page.
 	const MODE_NOTES: Record<string, string> = {
 		plan: 'Investigating and writing a plan',

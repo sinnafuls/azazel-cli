@@ -83,6 +83,7 @@ const VIEWS: View[] = [
 		[390, 844],
 		[768, 1024],
 		[1024, 768],
+		[1280, 800],
 		[1440, 900],
 		[1920, 1080]
 	].map(([width, height]) => ({ name: `${width}x${height}`, width, height, scale: 1 })),
@@ -984,6 +985,13 @@ for (const view of VIEWS)
 					await page.mouse.move(width - 2, height - 2);
 				};
 				const box = page.getByRole('combobox', { name: 'Message' });
+				/** The composer pill is 56px tall: the text, the chips and Send share one row. */
+				const oneRow = async (when: string) => {
+					// A phone gives the controls a line of their own, by design.
+					if (phone) return;
+					const pill = await page.locator('[data-composer] [data-slot=input-group]').boundingBox();
+					expect(pill!.height, `the composer is one row ${when}`).toBeLessThan(57);
+				};
 
 				// The sessions, before one is open.
 				await page.goto(stack.pair);
@@ -1002,6 +1010,7 @@ for (const view of VIEWS)
 				await expect(box).toBeVisible();
 				await page.mouse.move(width - 2, height - 2);
 				await capture('session');
+				await oneRow('at rest');
 
 				// The sidebar: long and short titles, folder lines, a row hovered, its menu, renaming.
 				await sidebar();
@@ -1497,6 +1506,7 @@ for (const view of VIEWS)
 				await expect(page.locator('[data-steps]').first()).toBeVisible();
 				await page.mouse.move(width - 2, 2);
 				await capture('running');
+				await oneRow('at work');
 				// Stop joins Send without pushing the controls onto a second row: it stays on the line of
 				// the text, so the box is as tall at work as at rest.
 				const [typed, held] = [
@@ -3336,7 +3346,7 @@ for (const theme of THEMES)
 
 // On a desktop a focused text field is no soft keyboard: the padding under the composer stays put.
 at(
-	VIEWS[3],
+	VIEWS.find((v) => v.width === 1440)!,
 	'the composer keeps its padding when a text field has focus at 1440x900',
 	async ({ page, auto }) => {
 		await page.goto(auto.pair);

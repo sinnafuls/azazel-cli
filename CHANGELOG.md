@@ -18,6 +18,7 @@ GitHub are its section here.
 
 ### Fixed
 
+- The message box of the web page is one row (56 px) in a 1280 px window with the sidebar open, as at 768, 1024, 1440 and 1920 px; it wrapped to 96 px tall, at rest and while the agent worked. Between 1101 and 1399 px the status chips are narrower (at most 80 px each) and the text field's minimum width is smaller.
 - The first screen no longer waits 2 s on Linux and macOS when the terminal or SSH link never answers the keyboard-protocol query; the wait is capped at 500 ms (a terminal that answers is unaffected). Measured on macOS with a terminal that answers nothing: first frame 2070 ms median before, 569 ms after (10 runs, fresh home each).
 
 ## [0.44.0] - 2026-12-06
