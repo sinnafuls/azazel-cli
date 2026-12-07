@@ -4357,8 +4357,9 @@ for (const view of VIEWS.filter((v) => [390, 1024, 1440, 1920].includes(v.width)
 for (const view of [VIEWS[0], VIEWS[4]])
 	for (const theme of THEMES)
 		at(view, `the browser tab strip holds at ${view.name}, ${theme}`, async ({ page }) => {
-			const { width } = view;
+			const { width, height } = view;
 			const phone = width === 390;
+			await page.setViewportSize({ width, height });
 			const host = spawn('bun', ['scripts/mock-host.ts', '0'], {
 				cwd: resolve(import.meta.dirname, '../..'),
 				env: { ...process.env, PORT: '0' }
@@ -4376,7 +4377,7 @@ for (const view of [VIEWS[0], VIEWS[4]])
 				await page.addInitScript((t) => localStorage.setItem('azazel-theme', t), theme);
 				await page.goto(`${origin}#pair=ctl-demo`);
 				await page.goto(`${origin}s/showcase`);
-				await expect(page.locator('html')).toHaveClass(new RegExp(`\b${theme}\b`));
+				await expect(page.locator('html')).toHaveClass(new RegExp(`\\b${theme}\\b`));
 				await openPane(page, 'Browser');
 				const panel = page.locator('[data-browser]:visible');
 				const strip = panel.locator('[data-browser-tabs]');
