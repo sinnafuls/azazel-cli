@@ -135,9 +135,19 @@ pub struct BrowserStateInfo {
     pub tab: Option<String>,
     pub url: Option<String>,
     pub title: Option<String>,
+    /// Every open tab, in the order they were opened.
+    pub tabs: Vec<TabInfo>,
     /// Whether a client has taken the browser over and the agents wait.
     pub held: bool,
     pub watchers: u32,
+}
+
+/// One open tab of the browser.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TabInfo {
+    pub name: String,
+    pub title: Option<String>,
+    pub url: Option<String>,
 }
 
 /// The button of a click.

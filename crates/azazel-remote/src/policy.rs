@@ -95,6 +95,7 @@ const CONTROL: &[&str] = &[
     "browser_input",
     "browser_sign_in",
     "browser_open",
+    "browser_tab",
     // The files of the session's folder; a view link reads them only with `Grants::view_files`.
     "list_tree",
     "read_file",
@@ -989,7 +990,13 @@ mod tests {
         assert!(check(Access::Control, &sized, bypass(false)).is_ok());
         // Taking over, typing, signing in and starting it are never a view link's, whatever it
         // may watch.
-        for kind in ["browser_take", "browser_input", "browser_sign_in", "browser_open"] {
+        for kind in [
+            "browser_take",
+            "browser_input",
+            "browser_sign_in",
+            "browser_open",
+            "browser_tab",
+        ] {
             let command = json!({ "type": kind });
             assert!(check(Access::View, &command, open).is_err(), "{kind}");
             assert!(check(Access::View, &command, full()).is_err(), "{kind}");

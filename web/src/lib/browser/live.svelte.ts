@@ -8,7 +8,13 @@ import type { BrowserInput, BrowserState, Command, FrameOf } from '$lib/protocol
 export type BrowserCommand = Extract<
 	Command,
 	{
-		type: 'browser_watch' | 'browser_take' | 'browser_input' | 'browser_sign_in' | 'browser_open';
+		type:
+			| 'browser_watch'
+			| 'browser_take'
+			| 'browser_input'
+			| 'browser_sign_in'
+			| 'browser_open'
+			| 'browser_tab';
 	}
 >;
 
@@ -228,6 +234,15 @@ export class BrowserLive {
 		} finally {
 			this.working = false;
 		}
+	}
+	/** Shows the tab `tab`, closes it, or opens a new one (on `url`, else a blank page). */
+	tab(action: 'switch' | 'close' | 'new', tab?: string, url?: string): Promise<boolean> {
+		return this.run({
+			type: 'browser_tab',
+			action,
+			...(tab ? { tab } : {}),
+			...(url ? { url } : {})
+		});
 	}
 	/** Shows the agents' browser profile in a window on the host. */
 	async signIn(url?: string): Promise<boolean> {

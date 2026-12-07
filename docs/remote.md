@@ -626,6 +626,10 @@ The Browser pane of the page shows the tab the agents' browser is on, live, and 
   shows it as **Blank page**.
   You can then take over and go to an address before the agent has opened anything. A view link has no such
   button, and the command is refused from one.
+- **Tabs.** A strip over the picture lists the browser's open tabs (title, else host) and follows the agent's
+  own tab switches live. A control device can switch to a tab, close it (**x**) or open a new one (**+**, on a
+  blank page; `browser_tab`); the agents' next action then acts on the tab shown. These are refused while another
+  device holds the browser, and a view link only sees the strip. The strip scrolls sideways when the tabs do not fit.
 - **Sign in.** Shows the agents' own browser profile in a visible window on the computer that runs azazel, so you
   can sign in to sites; see [signing in](web-and-browser.md#signing-in). The window stays until the session ends.
   When the agent had opened no page yet, the browser starts on a blank page, as with **Open**.

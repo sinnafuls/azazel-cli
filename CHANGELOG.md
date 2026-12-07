@@ -7,6 +7,7 @@ GitHub are its section here.
 
 ### Added
 
+- The Browser tab of the page of `azazel remote` and `azazel serve` has a strip of the agents' browser tabs (title, else host): a device that may control can switch to a tab, close it or open a new one, and a tab the agent opens or switches to shows there live. The strip scrolls sideways when the tabs do not fit. It uses a new command, `browser_tab`, with the same access as the other browser controls (control devices only).
 - The agent bar of the page of `azazel remote` and `azazel serve` has a **Stop all** button that, after one question naming how many, stops every sub-agent of the session that is still working (it is off when none is, and the lead goes on).
 - The Providers pane of `azazel serve` and `azazel remote` signs in to GitHub Copilot, xAI and ChatGPT (Codex, **Get a code**) with a device code: the page shows the code with a copy button, a link and a countdown while the server waits for the provider, then shows the provider as signed in (`POST /api/providers/{id}/login`, `GET /api/providers/{id}/login/status`).
 

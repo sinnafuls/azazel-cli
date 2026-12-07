@@ -31,6 +31,7 @@
 		keysFor,
 		pageTitle,
 		scaleOf,
+		tabLabel,
 		Scrolls,
 		statusOf,
 		Typing,
@@ -52,6 +53,8 @@
 	import Tip from './Tip.svelte';
 	import ArrowLeft from '@lucide/svelte/icons/arrow-left';
 	import ArrowRight from '@lucide/svelte/icons/arrow-right';
+	import Plus from '@lucide/svelte/icons/plus';
+	import X from '@lucide/svelte/icons/x';
 	import Globe from '@lucide/svelte/icons/globe';
 	import LogIn from '@lucide/svelte/icons/log-in';
 	import MousePointerClick from '@lucide/svelte/icons/mouse-pointer-click';
@@ -95,6 +98,8 @@
 	const headSize = $derived(touch ? 'icon-lg' : 'icon-sm');
 	const navSize = $derived(touch ? 'icon-lg' : 'icon');
 	const picture = $derived(live.picture);
+	const tabs = $derived(live.state?.tabs ?? []);
+	const shown = $derived(live.state?.tab);
 	// Short: the badge stands in the header beside the title, in a pane that may be narrow.
 	const LABEL: Record<BrowserStatus, string> = {
 		none: 'Not open',
@@ -484,6 +489,59 @@
 				{/if}
 			</Empty.Root>
 		{:else}
+			{#if tabs.length > 0}
+				<!-- One row of tabs that scrolls sideways when there are more than fit. -->
+				<div
+					class="flex shrink-0 items-center gap-1 overflow-x-auto border-b px-2.5 py-1.5"
+					role="tablist"
+					aria-label="Browser tabs"
+					data-browser-tabs
+				>
+					{#each tabs as t (t.name)}
+						<div
+							class={cn(
+								'flex shrink-0 items-center rounded-md border',
+								t.name === shown ? 'border-border bg-selected' : 'border-transparent'
+							)}
+							data-browser-tab={t.name}
+						>
+							<Button
+								variant="ghost"
+								size={touch ? 'lg' : 'sm'}
+								class="max-w-40 min-w-0 justify-start px-2 font-normal"
+								role="tab"
+								aria-selected={t.name === shown}
+								disabled={!canControl || live.working}
+								onclick={() => void live.tab('switch', t.name)}
+							>
+								<span class="truncate">{tabLabel(t)}</span>
+							</Button>
+							{#if canControl}
+								<Tip
+									text="Close tab"
+									side="bottom"
+									size={touch ? 'icon-lg' : 'icon-sm'}
+									aria-label="Close tab {tabLabel(t)}"
+									disabled={live.working}
+									onclick={() => void live.tab('close', t.name)}
+									data-browser-tab-close><X /></Tip
+								>
+							{/if}
+						</div>
+					{/each}
+					{#if canControl}
+						<Tip
+							text="New tab"
+							side="bottom"
+							size={touch ? 'icon-lg' : 'icon-sm'}
+							aria-label="New tab"
+							disabled={live.working}
+							onclick={() => void live.tab('new')}
+							data-browser-tab-new><Plus /></Tip
+						>
+					{/if}
+				</div>
+			{/if}
 			{#if holding}
 				<!-- As in a browser: back, forward and reload before the address they act on. They stand
 				     beside the group, not in it; in a narrow pane the group takes the line under them,

@@ -1,5 +1,5 @@
 //! The live view of the agents' browser, for the clients of a session: `browser_watch`,
-//! `browser_take`, `browser_input`, `browser_sign_in` and `browser_open`, and the `browser_frame` and
+//! `browser_take`, `browser_input`, `browser_sign_in`, `browser_open` and `browser_tab`, and the `browser_frame` and
 //! `browser_state` frames.
 //!
 //! Three places serve clients and share this: a direct RPC session (one client, [`HOLDER`]), a
@@ -29,7 +29,7 @@ pub(crate) type Reply = Box<dyn FnOnce(Result<Value, String>) + Send>;
 /// The holder of a direct RPC client, which is the only one.
 pub(crate) const HOLDER: &str = "rpc";
 
-/// Whether `command` is one of the five that are served here.
+/// Whether `command` is one of the six that are served here.
 pub(crate) fn is_browser(command: &Command) -> bool {
     matches!(
         command,
@@ -38,6 +38,7 @@ pub(crate) fn is_browser(command: &Command) -> bool {
             | Command::BrowserInput { .. }
             | Command::BrowserSignIn { .. }
             | Command::BrowserOpen { .. }
+            | Command::BrowserTab { .. }
     )
 }
 
@@ -171,7 +172,7 @@ mod real {
     use std::collections::{HashMap, HashSet};
 
     use azazel_browser::{BrowserSession, BrowserStateInfo, LiveButton, LiveInput, LiveViewport};
-    use azazel_protocol::{BrowserInput, MouseButton};
+    use azazel_protocol::{BrowserInput, BrowserTab, BrowserTabAction, MouseButton};
     use tokio::sync::{broadcast, mpsc};
 
     use super::*;
@@ -348,6 +349,15 @@ mod real {
             tab: info.tab.clone(),
             url: info.url.clone(),
             title: info.title.clone(),
+            tabs: info
+                .tabs
+                .iter()
+                .map(|tab| BrowserTab {
+                    name: tab.name.clone(),
+                    title: tab.title.clone(),
+                    url: tab.url.clone(),
+                })
+                .collect(),
             held: info.held,
             held_by_you,
             watchers: info.watchers,
@@ -476,6 +486,16 @@ mod real {
                         }
                         Command::BrowserSignIn { url } => session.sign_in(&holder, url.as_deref()).await,
                         Command::BrowserOpen { url } => session.open(&holder, url.as_deref()).await,
+                        Command::BrowserTab { action, tab, url } => {
+                            let action = match action {
+                                BrowserTabAction::Switch => "switch",
+                                BrowserTabAction::Close => "close",
+                                BrowserTabAction::New => "new",
+                            };
+                            session
+                                .tab_action(&holder, action, tab.as_deref(), url.as_deref())
+                                .await
+                        }
                         _ => Err("not a browser command".to_string()),
                     };
                     {
@@ -670,6 +690,44 @@ mod tests {
         assert!(session.holds("a"));
         // Another holder's queue does not hold it up.
         send("b", take(true)).await.unwrap().unwrap_err();
+    }
+
+    /// A tab command with no browser running is answered with why, not dropped.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_tab_command_without_a_running_browser_is_refused() {
+        use azazel_browser::{BrowserSession, LiveSettings, Settings};
+        use azazel_protocol::BrowserTabAction;
+
+        let session = Arc::new(BrowserSession::new(Settings {
+            path: String::new(),
+            headless: true,
+            profile: std::path::PathBuf::new(),
+            screenshot_scale: 1.0,
+            snapshot_diff: true,
+            live: LiveSettings::default(),
+        }));
+        let services = Services::new();
+        services.insert(session);
+        let browser = Browser::of(&services).expect("the session has a browser");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        browser.run(
+            "a".to_string(),
+            Command::BrowserTab {
+                action: BrowserTabAction::New,
+                tab: None,
+                url: Some("ftp://x".to_string()),
+            },
+            Box::new(move |outcome| {
+                let _ = tx.send(outcome);
+            }),
+        );
+        assert!(
+            rx.await
+                .unwrap()
+                .unwrap_err()
+                .contains("not an http or https URL")
+        );
     }
 
     #[test]

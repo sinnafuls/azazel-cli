@@ -596,6 +596,17 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
     },
+    /// Changes the tabs of the agents' browser: `switch` shows the tab named `tab` (the agents'
+    /// next action acts on it), `close` closes it, `new` opens a tab on `url` (http or https) or
+    /// on a blank page. Refused while another client holds the browser. Answers with
+    /// [`BrowserState`].
+    BrowserTab {
+        action: BrowserTabAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
     /// Background sessions only, and the first command on a connection to one: makes the
     /// connection a client of the session, beside any that are attached already. The frames
     /// `replay` asks for follow the response, then the requests that still wait for an answer,
@@ -2250,6 +2261,27 @@ pub enum MouseButton {
     Right,
 }
 
+/// What `browser_tab` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserTabAction {
+    Switch,
+    Close,
+    New,
+}
+
+/// One open tab of the agents' browser, in [`BrowserState`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct BrowserTab {
+    /// The name the agents and `browser_tab` use for it.
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
 /// The data of the browser commands and the `browser_state` frame.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -2265,6 +2297,9 @@ pub struct BrowserState {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Every open tab, in the order they were opened.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tabs: Vec<BrowserTab>,
     /// Whether a client has taken the browser over and the agents wait.
     pub held: bool,
     /// Whether that client is the one this state is sent to.

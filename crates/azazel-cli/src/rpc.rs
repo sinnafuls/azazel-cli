@@ -1173,7 +1173,8 @@ impl Session {
             | Command::BrowserTake { .. }
             | Command::BrowserInput { .. }
             | Command::BrowserSignIn { .. }
-            | Command::BrowserOpen { .. }) => {
+            | Command::BrowserOpen { .. }
+            | Command::BrowserTab { .. }) => {
                 self.browser_command(id.clone(), command);
                 Ok(None)
             }

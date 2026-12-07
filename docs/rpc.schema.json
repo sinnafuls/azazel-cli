@@ -1722,6 +1722,35 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "browser_tab"
+            },
+            "action": {
+              "$ref": "#/$defs/BrowserTabAction"
+            },
+            "tab": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "action"
+          ],
+          "description": "Changes the tabs of the agents' browser: `switch` shows the tab named `tab` (the agents'\nnext action acts on it), `close` closes it, `new` opens a tab on `url` (http or https) or\non a blank page. Refused while another client holds the browser. Answers with\n[`BrowserState`]."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "attach"
             },
             "pid": {
@@ -2074,6 +2103,15 @@
         "right"
       ],
       "description": "The button of a click in [`BrowserInput`]."
+    },
+    "BrowserTabAction": {
+      "type": "string",
+      "enum": [
+        "switch",
+        "close",
+        "new"
+      ],
+      "description": "What `browser_tab` does."
     },
     "Replay": {
       "oneOf": [
@@ -3483,6 +3521,29 @@
       ],
       "description": "The data of `get_theme` and the `theme` frame."
     },
+    "BrowserTab": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The name the agents and `browser_tab` use for it.",
+          "default": ""
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "description": "One open tab of the agents' browser, in [`BrowserState`]."
+    },
     "BrowserState": {
       "type": "object",
       "properties": {
@@ -3514,6 +3575,13 @@
             "string",
             "null"
           ]
+        },
+        "tabs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BrowserTab"
+          },
+          "description": "Every open tab, in the order they were opened."
         },
         "held": {
           "type": "boolean",

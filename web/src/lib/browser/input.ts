@@ -345,3 +345,20 @@ export function pageTitle(state: BrowserState | null): string {
 		return url;
 	}
 }
+
+/** The label of a tab of the strip: its title, else its host, else what the agents call it. */
+export function tabLabel(tab: {
+	name?: string;
+	title?: string | null;
+	url?: string | null;
+}): string {
+	const title = tab.title?.trim();
+	if (title) return title;
+	const url = tab.url?.trim() ?? '';
+	if (!url || url === 'about:blank') return tab.name ?? '';
+	try {
+		return new URL(url).host || (tab.name ?? '');
+	} catch {
+		return tab.name ?? '';
+	}
+}

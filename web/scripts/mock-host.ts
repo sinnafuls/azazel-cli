@@ -303,6 +303,11 @@ class MockBrowser {
 	holder: Client | null = null;
 	watchers = new Set<Client>();
 	seq = 0;
+	tabs: { name: string; url: string; title: string }[] = [
+		{ name: 'tab-1', url: 'https://example.com/', title: 'Example Domain' },
+		{ name: 'tab-2', url: 'https://example.com/docs', title: 'Docs' }
+	];
+	current = 0;
 	private history: string[] = [];
 	/** The pages `back` left, the last one first to come back with `forward`. */
 	private ahead: string[] = [];
@@ -321,7 +326,17 @@ class MockBrowser {
 			held_by_you: held && this.holder === c,
 			watchers: this.watchers.size
 		};
-		return this.running ? { ...base, tab: 't1', url: this.url, title: this.title } : base;
+		return this.running
+			? {
+					...base,
+					tab: this.tabs[this.current].name,
+					url: this.url,
+					title: this.title,
+					tabs: this.tabs.map((t, i) =>
+						i === this.current ? { ...t, url: this.url, title: this.title } : t
+					)
+				}
+			: base;
 	}
 	/** Every attached client is told, each with its own `held_by_you`. */
 	tell() {
@@ -389,6 +404,38 @@ class MockBrowser {
 			}
 		}
 		if (this.url !== before) this.tell();
+		this.frame();
+	}
+	/** `browser_tab`: the same rules as the host (not while another device holds it). */
+	tab(c: Client, msg: Frame): string | undefined {
+		if (!this.running) return 'no browser is running; the agent has not opened a page yet';
+		if (this.holder && this.holder !== c) return 'another device has the browser';
+		const at = this.tabs.findIndex((t) => t.name === msg.tab);
+		const keep = () => {
+			this.tabs[this.current] = { ...this.tabs[this.current], url: this.url, title: this.title };
+		};
+		if (msg.action === 'new') {
+			keep();
+			const url = typeof msg.url === 'string' && msg.url ? msg.url : 'about:blank';
+			this.tabs.push({ name: `tab-${Date.now() % 100000}`, url, title: '' });
+			this.current = this.tabs.length - 1;
+			this.url = url;
+			this.title = '';
+		} else if (at < 0) {
+			return `no tab named \`${msg.tab}\``;
+		} else if (msg.action === 'switch') {
+			keep();
+			this.current = at;
+			this.url = this.tabs[at].url;
+			this.title = this.tabs[at].title;
+		} else if (msg.action === 'close') {
+			this.tabs.splice(at, 1);
+			if (!this.tabs.length) this.tabs.push({ name: 'tab-1', url: 'about:blank', title: '' });
+			this.current = this.tabs.length - 1;
+			this.url = this.tabs[this.current].url;
+			this.title = this.tabs[this.current].title;
+		}
+		this.tell();
 		this.frame();
 	}
 	signIn() {
@@ -1405,6 +1452,10 @@ function handle(s: MockSession, c: Client, access: 'view' | 'control', full: boo
 		}
 		case 'browser_input': {
 			const why = s.browser.input(c, msg.input ?? {});
+			return why ? fail(c, id, why) : respond(c, id, s.browser.state(c));
+		}
+		case 'browser_tab': {
+			const why = s.browser.tab(c, msg);
 			return why ? fail(c, id, why) : respond(c, id, s.browser.state(c));
 		}
 		case 'browser_sign_in':

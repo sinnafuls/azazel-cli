@@ -396,6 +396,12 @@ export type Request1 =
 			url?: string | null;
 	  }
 	| {
+			type: 'browser_tab';
+			action: BrowserTabAction;
+			tab?: string | null;
+			url?: string | null;
+	  }
+	| {
 			type: 'attach';
 			pid?: number | null;
 			/**
@@ -479,6 +485,10 @@ export type BrowserInput =
 	| {
 			kind: 'reload';
 	  };
+/**
+ * What `browser_tab` does.
+ */
+export type BrowserTabAction = 'switch' | 'close' | 'new';
 /**
  * What `rewind` takes back.
  */
@@ -848,6 +858,7 @@ export interface Rpc {
 	CommandOrigin?: CommandOrigin;
 	BrowserInput?: BrowserInput;
 	MouseButton?: MouseButton;
+	BrowserTabAction?: BrowserTabAction;
 	Replay?: Replay;
 	Frame?: Frame;
 	Response?: Response;
@@ -859,6 +870,7 @@ export interface Rpc {
 	Question?: Question;
 	Queued?: Queued;
 	ThemeColors?: ThemeColors;
+	BrowserTab?: BrowserTab;
 	BrowserState?: BrowserState;
 	State?: State;
 	Usage?: Usage1;
@@ -1087,6 +1099,10 @@ export interface BrowserState {
 	url?: string | null;
 	title?: string | null;
 	/**
+	 * Every open tab, in the order they were opened.
+	 */
+	tabs?: BrowserTab[];
+	/**
 	 * Whether a client has taken the browser over and the agents wait.
 	 */
 	held?: boolean;
@@ -1098,6 +1114,17 @@ export interface BrowserState {
 	 * How many clients watch the browser.
 	 */
 	watchers?: number;
+}
+/**
+ * One open tab of the agents' browser, in [`BrowserState`].
+ */
+export interface BrowserTab {
+	/**
+	 * The name the agents and `browser_tab` use for it.
+	 */
+	name?: string;
+	title?: string | null;
+	url?: string | null;
 }
 /**
  * The session as `get_state` and the session commands report it.

@@ -367,15 +367,23 @@ impl Running {
             visible: !self.headless,
             ..BrowserStateInfo::default()
         };
-        if let Some(tab) = self.current_tab() {
-            info.tab = Some(tab.name.clone());
+        info.tab = self.current_tab().map(|tab| tab.name.clone());
+        for tab in &self.tabs {
+            let mut row = crate::live::TabInfo {
+                name: tab.name.clone(),
+                ..Default::default()
+            };
             if let Ok(Value::Array(parts)) = self
                 .evaluate(&tab.session, "[document.title, location.href]")
                 .await
             {
                 let part = |n: usize| parts.get(n).and_then(Value::as_str).map(str::to_string);
-                (info.title, info.url) = (part(0), part(1));
+                (row.title, row.url) = (part(0), part(1));
             }
+            if info.tab.as_ref() == Some(&row.name) {
+                (info.title, info.url) = (row.title.clone(), row.url.clone());
+            }
+            info.tabs.push(row);
         }
         info
     }
@@ -1749,6 +1757,61 @@ impl BrowserSession {
     /// when given. Refused while a client other than `holder` has the browser.
     pub async fn open(&self, holder: &str, url: Option<&str>) -> Result<(), String> {
         self.open_with(holder, url, self.settings.headless, false).await
+    }
+
+    /// Shows the tab `name` (`switch`), closes it (`close`) or opens a new one on `url`, or on a
+    /// blank page (`new`), for a client: the agents' next action then acts on it. Refused while a
+    /// client other than `holder` has the browser.
+    pub async fn tab_action(
+        &self,
+        holder: &str,
+        action: &str,
+        name: Option<&str>,
+        url: Option<&str>,
+    ) -> Result<(), String> {
+        self.renew(holder);
+        if let Some(url) = url
+            && page::host_of(url).is_none()
+            && url != "about:blank"
+        {
+            return Err(format!("`{url}` is not an http or https URL"));
+        }
+        let mut state = self.state.lock().await;
+        self.lapse_if_stale();
+        if self.held_by().is_some_and(|other| other != holder) {
+            return Err(ANOTHER_HOLDS.to_string());
+        }
+        let running = state
+            .as_mut()
+            .filter(|running| !running.cdp.is_closed())
+            .ok_or(NO_BROWSER)?;
+        match action {
+            "switch" => {
+                let index = running.tab(name)?;
+                let _ = running
+                    .call(&running.tabs[index].session, "Page.bringToFront", json!({}))
+                    .await;
+            }
+            "close" => {
+                let wanted = name.ok_or("`close` needs a tab")?;
+                running.tab(Some(wanted))?;
+                running
+                    .act(&action_input("close", None, Some(wanted)), None)
+                    .await?;
+            }
+            "new" => {
+                running.agent = String::new();
+                running
+                    .act(
+                        &action_input("open", Some(url.unwrap_or("about:blank")), None),
+                        None,
+                    )
+                    .await?;
+            }
+            other => return Err(format!("unknown tab action `{other}`")),
+        }
+        self.settle(state.as_mut()).await;
+        Ok(())
     }
 
     /// [`BrowserSession::sign_in`] (`window`) or [`BrowserSession::open`], with a browser that is

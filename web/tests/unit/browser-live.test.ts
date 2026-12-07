@@ -661,11 +661,41 @@ describe('what the panel shows', () => {
 		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
+	it('lists the tabs and switches, closes and opens them', async () => {
+		const tabs = [
+			{ name: 'tab-1', title: 'Docs', url: 'https://example.com/' },
+			{ name: 'tab-2', url: 'https://example.org/x' }
+		];
+		const h = await shown({ ...OPEN, tab: 'tab-1', tabs }, true);
+		expect(screen.getByRole('tab', { name: 'Docs' }).getAttribute('aria-selected')).toBe('true');
+		await fireEvent.click(screen.getByRole('tab', { name: 'example.org' }));
+		await vi.waitFor(() =>
+			expect(h.sent).toContainEqual({ type: 'browser_tab', action: 'switch', tab: 'tab-2' })
+		);
+		await fireEvent.click(screen.getByRole('button', { name: 'Close tab Docs' }));
+		await vi.waitFor(() =>
+			expect(h.sent).toContainEqual({ type: 'browser_tab', action: 'close', tab: 'tab-1' })
+		);
+		await fireEvent.click(screen.getByRole('button', { name: 'New tab' }));
+		await vi.waitFor(() => expect(h.sent).toContainEqual({ type: 'browser_tab', action: 'new' }));
+	});
+
 	it('opens the sign-in window on the host and says where it is', async () => {
 		const h = await shown(OPEN, true);
 		await fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
 		await vi.waitFor(() => expect(toasts.items).toHaveLength(1));
 		expect(h.sent).toContainEqual({ type: 'browser_sign_in' });
 		expect(toasts.items[0].text).toContain('window on the computer that runs azazel');
+	});
+});
+
+import { tabLabel } from '$lib/browser/input';
+describe('tabLabel', () => {
+	it('prefers the title, then the host, then the name', () => {
+		expect(tabLabel({ name: 'tab-1', title: ' Docs ' })).toBe('Docs');
+		expect(tabLabel({ name: 'tab-1', title: '', url: 'https://example.com/a' })).toBe(
+			'example.com'
+		);
+		expect(tabLabel({ name: 'tab-2', url: 'about:blank' })).toBe('tab-2');
 	});
 });
