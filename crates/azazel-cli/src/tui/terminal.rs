@@ -31,12 +31,13 @@ const DIAGRAM_ROWS: u16 = 30;
 pub(super) async fn capabilities(
     images: azazel_core::config::ImageMode,
     background: bool,
+    answers: bool,
 ) -> (Caps, Option<String>, Option<bool>) {
     use azazel_core::config::ImageMode;
     let mut caps = Caps::detect(&|name| std::env::var(name).ok());
     // Under tmux a picture needs a protocol chosen by hand, and the question about the cells
     // would be answered by tmux; without pictures there is nothing to ask about them.
-    let cells = cfg!(feature = "images") && images != ImageMode::Off && !caps.tmux;
+    let cells = answers && cfg!(feature = "images") && images != ImageMode::Off && !caps.tmux;
     let mut light = None;
     if cells || background {
         let replies = super::probe::ask(cells, background).await;

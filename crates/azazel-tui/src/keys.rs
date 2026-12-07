@@ -563,7 +563,8 @@ const POP_KEYBOARD_FLAGS: &[u8] = b"\x1b[<1u";
 /// be told apart) when it supports the kitty keyboard protocol. Returns whether it was enabled;
 /// call [`disable_enhanced_keys`] before exit only in that case.
 pub fn enable_enhanced_keys(out: &mut impl Write) -> io::Result<bool> {
-    if !matches!(crossterm::terminal::supports_keyboard_enhancement(), Ok(true)) {
+    // An error is a terminal that did not answer in time; the caller learns it.
+    if !crossterm::terminal::supports_keyboard_enhancement()? {
         return Ok(false);
     }
     out.write_all(PUSH_DISAMBIGUATE)?;

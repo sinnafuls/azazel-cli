@@ -114,6 +114,9 @@ pub(crate) const SHELL_NOTE: &str = "I ran `";
 /// whoever ends the UI, or hands the terminal to another program, leaves it through here.
 struct TerminalGuard {
     enhanced_keys: bool,
+    /// The terminal answered the startup query for its keyboard protocol. One that did not
+    /// (the query waits 500 ms) will not answer the later ones either.
+    answers: bool,
     /// The terminal is ours: raw mode, bracketed paste and enhanced keys are on.
     active: bool,
     /// The alternate screen is showing.
@@ -129,6 +132,7 @@ impl TerminalGuard {
     fn enter() -> io::Result<Self> {
         let mut guard = TerminalGuard {
             enhanced_keys: false,
+            answers: true,
             active: false,
             alt: false,
             mouse: MouseCapture::native(io::stdout()),
@@ -179,7 +183,9 @@ impl TerminalGuard {
         self.sizes = resize::hear_sizes();
         let mut out = io::stdout();
         crossterm::execute!(out, EnableBracketedPaste)?;
-        self.enhanced_keys = enable_enhanced_keys(&mut out).unwrap_or(false);
+        let enabled = enable_enhanced_keys(&mut out);
+        self.answers = enabled.is_ok();
+        self.enhanced_keys = enabled.unwrap_or(false);
         // The terminal says when its window gains and loses the focus.
         out.write_all(FOCUS_ON.as_bytes())?;
         out.flush()
@@ -649,8 +655,12 @@ async fn run_on(mut backend: Box<dyn Backend>, env: Env, first_prompt: Option<St
     let follow_background = Theme::follows_background(&env.config.tui.theme)
         && io::stdout().is_terminal()
         && io::stdin().is_terminal();
-    let (caps, images_problem, light_terminal) =
-        terminal::capabilities(env.config.tui.images, follow_background).await;
+    let (caps, images_problem, light_terminal) = terminal::capabilities(
+        env.config.tui.images,
+        follow_background && guard.answers,
+        guard.answers,
+    )
+    .await;
     let (theme, theme_problem) = load_theme(&env, light_terminal);
     let theme = theme.with_links(caps.links);
     let attention = Attention::new(caps.clone(), env.config.notify.clone());
