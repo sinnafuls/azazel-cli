@@ -404,6 +404,15 @@ impl Provider for MockProvider {
             partial: None,
         };
         let stream = futures::stream::once(async move {
+            // No timer for a step without a delay: on Windows even a zero sleep waits for the
+            // next clock tick.
+            if delay.is_zero() {
+                return if cancel.is_cancelled() {
+                    vec![aborted()]
+                } else {
+                    events
+                };
+            }
             tokio::select! {
                 _ = cancel.cancelled() => vec![aborted()],
                 _ = tokio::time::sleep(delay) => events,
@@ -444,6 +453,40 @@ mod tests {
             .stream(&info, &Request::default(), CancellationToken::new())
             .await?;
         Ok(stream.collect().await)
+    }
+
+    #[tokio::test]
+    async fn a_step_without_delay_answers_at_once_unless_already_cancelled() {
+        let provider = MockProvider::from_script_file(&{
+            let path = std::env::temp_dir().join(format!("mock-nodelay-{}.json", std::process::id()));
+            std::fs::write(
+                &path,
+                json!({"a": [{"reply": {"text": "x"}}, {"reply": {"text": "y"}}]}).to_string(),
+            )
+            .unwrap();
+            path
+        })
+        .unwrap();
+        assert!(matches!(
+            run(&provider, "a").await.unwrap().last(),
+            Some(StreamEvent::Done { .. })
+        ));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let info = ModelInfo::unknown(MOCK_PROVIDER_ID, "a");
+        let events: Vec<_> = provider
+            .stream(&info, &Request::default(), cancel)
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(matches!(
+            events.as_slice(),
+            [StreamEvent::Error {
+                error: AiError::Aborted,
+                ..
+            }]
+        ));
     }
 
     #[tokio::test]

@@ -5,6 +5,10 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Changed
+
+- The scripted test provider no longer starts a timer for a step without a delay; on Windows each timer waited for the next 15 ms clock tick, so a 300-turn scripted run took 4.9 s and now takes 1.2 s (`--continue` of it 4.8 s, now 1.3 s).
+
 ### Added
 
 - The Providers pane of `azazel serve` and `azazel remote` signs in to GitHub Copilot, xAI and ChatGPT (Codex, **Get a code**) with a device code: the page shows the code with a copy button, a link and a countdown while the server waits for the provider, then shows the provider as signed in (`POST /api/providers/{id}/login`, `GET /api/providers/{id}/login/status`).
