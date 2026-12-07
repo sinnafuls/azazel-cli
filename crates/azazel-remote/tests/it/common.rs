@@ -140,6 +140,15 @@ impl Sessions for Fake {
         Ok(shell)
     }
 
+    async fn project_terminal(
+        &self,
+        project: &str,
+        size: (u16, u16),
+        who: &str,
+    ) -> Result<Arc<dyn azazel_remote::TermHandle>, String> {
+        self.spawn_terminal(project, "/work", size, who).await
+    }
+
     async fn list(&self) -> Vec<SessionInfo> {
         vec![SessionInfo {
             id: "s1".into(),

@@ -393,9 +393,9 @@ async fn shells_of_one_device_are_separate_and_capped() {
     };
     assert!(closed(&two).await);
     assert!(!one.closed.load(Ordering::Relaxed));
-    // The cap is 4 per device; the refusal says so.
+    // The cap is 3 per device; the refusal says so.
     let mut held = vec![first];
-    for n in 2..=4 {
+    for n in 2..=3 {
         let mut s = connect_term(port, "s1", &token, &format!("?shell=a{n}"))
             .await
             .unwrap();
@@ -404,16 +404,16 @@ async fn shells_of_one_device_are_separate_and_capped() {
     }
     // The sockets are limited to 4 too, so detach the shells first; they stay open.
     drop(held);
-    let mut code = 0;
+    let mut reason = String::new();
     for _ in 0..50 {
-        let mut fifth = connect_term(port, "s1", &token, "?shell=a5").await.unwrap();
-        code = close_code(&mut fifth).await;
-        if code != 4409 {
+        let mut over = connect_term(port, "s1", &token, "?shell=a5").await.unwrap();
+        reason = close_reason(&mut over).await;
+        if !reason.contains("too many connections") {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_eq!(code, 4429);
+    assert!(reason.contains("this device already has 3 shells"), "{reason}");
     // An open shell can still be attached at the cap.
     let mut again = connect_term(port, "s1", &token, "?shell=a2").await.unwrap();
     assert_eq!(next_json(&mut again).await["type"], "ready");
@@ -445,4 +445,134 @@ async fn another_device_does_not_reach_a_shell_and_a_bad_id_is_400() {
             "{bad}"
         );
     }
+}
+
+async fn echoes(socket: &mut Socket, text: &str) {
+    socket
+        .send(Message::binary(text.as_bytes().to_vec()))
+        .await
+        .unwrap();
+    assert_eq!(binary(socket).await, text.as_bytes());
+}
+
+#[tokio::test]
+async fn signing_out_closes_every_shell_of_the_device() {
+    let (server, fake) = full().await;
+    let token = pair(&server, Access::Control).await;
+    let mut one = connect_term(server.port(), "s1", &token, "").await.unwrap();
+    let mut two = connect_term(server.port(), "s1", &token, "?shell=s2")
+        .await
+        .unwrap();
+    next_json(&mut one).await;
+    next_json(&mut two).await;
+    let out = request(
+        server.port(),
+        "POST",
+        "/api/logout",
+        &[("X-Azazel", "1"), ("Authorization", &format!("Bearer {token}"))],
+        "",
+    )
+    .await;
+    assert_eq!(out.status, 204);
+    assert_eq!(close_code(&mut one).await, 4401);
+    assert_eq!(close_code(&mut two).await, 4401);
+    let shells: Vec<_> = fake.shells.lock().unwrap().clone();
+    assert_eq!(shells.len(), 2);
+    for shell in shells {
+        assert!(closed(&shell).await, "a shell stayed open");
+    }
+}
+
+#[tokio::test]
+async fn two_devices_cannot_take_every_server_shell_and_the_refusal_says_so() {
+    let (server, _fake) = full().await;
+    let port = server.port();
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let token = pair(&server, Access::Control).await;
+        for n in 0..3 {
+            let mut s = connect_term(port, "s1", &token, &format!("?shell=a{n}"))
+                .await
+                .unwrap();
+            assert_eq!(next_json(&mut s).await["type"], "ready");
+            held.push(s);
+        }
+        // A fourth shell is the device's own cap, not the server's.
+        let mut over = connect_term(port, "s1", &token, "?shell=a9").await;
+        if let Ok(over) = over.as_mut() {
+            let reason = close_reason(over).await;
+            assert!(reason.contains("this device already has 3 shells"), "{reason}");
+        }
+    }
+    let third = pair(&server, Access::Control).await;
+    let mut s = connect_term(port, "s1", &third, "").await.unwrap();
+    assert_eq!(next_json(&mut s).await["type"], "ready");
+    held.push(s);
+    // Two more devices fill the server's 8; the next is refused with the server's message.
+    let fourth = pair(&server, Access::Control).await;
+    let mut s = connect_term(port, "s1", &fourth, "").await.unwrap();
+    assert_eq!(next_json(&mut s).await["type"], "ready");
+    held.push(s);
+    let fifth = pair(&server, Access::Control).await;
+    let mut over = connect_term(port, "s1", &fifth, "").await.unwrap();
+    let reason = close_reason(&mut over).await;
+    assert!(
+        reason.contains("the server already has as many shells"),
+        "{reason}"
+    );
+}
+
+async fn close_reason(socket: &mut Socket) -> String {
+    loop {
+        match tokio::time::timeout(WAIT, socket.next()).await.expect("a close") {
+            Some(Ok(Message::Close(Some(frame)))) => return frame.reason.to_string(),
+            Some(Ok(Message::Text(_) | Message::Ping(_) | Message::Pong(_))) => {}
+            other => panic!("expected a close, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_session_and_a_project_of_one_id_have_separate_shells() {
+    let (server, fake) = full().await;
+    let port = server.port();
+    let token = pair(&server, Access::Control).await;
+    let mut session = connect_term(port, "s1", &token, "?shell=a").await.unwrap();
+    next_json(&mut session).await;
+    echoes(&mut session, "session").await;
+    let mut request = format!("ws://127.0.0.1:{port}/api/projects/s1/terminal?shell=a");
+    request.push_str("");
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = request.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", format!("http://127.0.0.1:{port}").parse().unwrap());
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut project, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    next_json(&mut project).await;
+    echoes(&mut project, "project").await;
+    assert_eq!(fake.shells.lock().unwrap().len(), 2);
+    assert_eq!(
+        fake.shells.lock().unwrap()[0].written.lock().unwrap().as_slice(),
+        b"session"
+    );
+}
+
+#[tokio::test]
+async fn another_device_closing_its_shell_leaves_mine_open() {
+    let (server, fake) = full().await;
+    let port = server.port();
+    let mine = pair(&server, Access::Control).await;
+    let other = pair(&server, Access::Control).await;
+    let mut a = connect_term(port, "s1", &mine, "?shell=k").await.unwrap();
+    next_json(&mut a).await;
+    let mut b = connect_term(port, "s1", &other, "?shell=k").await.unwrap();
+    next_json(&mut b).await;
+    b.send(Message::text(r#"{"type":"close"}"#)).await.unwrap();
+    assert_eq!(close_code(&mut b).await, 1000);
+    let first = fake.shells.lock().unwrap()[0].clone();
+    assert!(!first.closed.load(Ordering::Relaxed));
+    echoes(&mut a, "still here").await;
 }

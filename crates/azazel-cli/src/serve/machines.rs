@@ -220,6 +220,9 @@ impl azazel_remote::TermHandle for PcTerm {
         self.close_on_machine();
         self.forget();
     }
+    fn on_machine(&self) -> bool {
+        true
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

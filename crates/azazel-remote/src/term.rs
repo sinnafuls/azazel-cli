@@ -9,7 +9,7 @@
 //! revoked, when the session ends, when the server stops, when the browser closes it, or when no
 //! browser has been attached for [`DETACHED`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,7 @@ use crate::limits::{Bucket, Connections, since_epoch};
 use crate::server::Shared;
 
 /// Shells one device may hold open, and all devices together.
-pub(crate) const PER_DEVICE: usize = 4;
+pub(crate) const PER_DEVICE: usize = 3;
 pub(crate) const IN_ALL: usize = 8;
 /// How long a shell lives with no browser attached.
 const DETACHED: Duration = Duration::from_secs(600);
@@ -38,8 +38,15 @@ const INPUT_LIMIT: usize = 64 * 1024;
 /// The longest control message (`resize`, `close`) taken.
 const CONTROL_LIMIT: usize = 1024;
 
-/// (device, session or `project:<id>`, shell id).
-type Key = (String, String, String);
+/// Whose folder a shell is in: a session's or a project's (the two id spaces are separate).
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Scope {
+    Session(String),
+    Project(String),
+}
+
+/// (device, scope, shell id).
+type Key = (String, Scope, String);
 
 /// What the page asked for when it opened the socket.
 pub(crate) struct Open {
@@ -74,10 +81,28 @@ impl Entry {
 pub(crate) struct Terms(
     Mutex<HashMap<Key, Arc<Entry>>>,
     Mutex<HashMap<String, (std::time::SystemTime, u32)>>,
-    /// Held from the check of the caps to the entry's insertion: one spawn at a time, so that
-    /// concurrent opens cannot pass the caps together or start two shells for one key.
-    tokio::sync::Mutex<()>,
+    /// Shells being started: counted against the caps and held from the check of the caps to the
+    /// entry's insertion, so that concurrent opens cannot pass the caps together or start two
+    /// shells for one key, while a slow start (a PC) blocks nobody else.
+    Mutex<HashSet<Key>>,
 );
+
+/// What a socket that wants a shell is told to do.
+enum Claim<'a> {
+    Have(Arc<Entry>),
+    /// Another socket is starting this very shell: look again shortly.
+    Busy,
+    /// Room was reserved; start the shell, then insert it before dropping this.
+    Reserved(Reservation<'a>),
+}
+
+struct Reservation<'a>(&'a Terms, Key);
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.0.2.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+    }
+}
 
 impl Terms {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Key, Arc<Entry>>> {
@@ -108,23 +133,32 @@ impl Terms {
         entry.handle.close();
     }
 
-    /// The running shell of `key`; `Ok(None)` when a new one may be started; `Err` says which cap is reached.
-    fn existing_or_room(&self, key: &Key) -> Result<Option<Arc<Entry>>, String> {
+    /// The running shell of `key`, or room reserved for a new one; `Err` says which cap is reached.
+    /// A shell on a PC has the PC's own cap and does not count against the server's.
+    fn claim(&self, key: &Key) -> Result<Claim<'_>, String> {
         let all = self.lock();
+        let mut pending = self.2.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = all.get(key).filter(|entry| entry.handle.running()) {
-            return Ok(Some(entry.clone()));
+            return Ok(Claim::Have(entry.clone()));
+        }
+        if pending.contains(key) {
+            return Ok(Claim::Busy);
         }
         let replaces = usize::from(all.contains_key(key));
-        let mine = all.keys().filter(|(who, ..)| *who == key.0).count();
+        let mine =
+            all.keys().filter(|k| k.0 == key.0).count() + pending.iter().filter(|k| k.0 == key.0).count();
         if mine - replaces >= PER_DEVICE {
             return Err(format!(
                 "this device already has {PER_DEVICE} shells open: close one first"
             ));
         }
-        if all.len() - replaces >= IN_ALL {
+        let replaced = usize::from(all.get(key).is_some_and(|e| !e.handle.on_machine()));
+        let here = all.values().filter(|e| !e.handle.on_machine()).count() + pending.len();
+        if here - replaced >= IN_ALL {
             return Err("the server already has as many shells open as it allows".to_string());
         }
-        Ok(None)
+        pending.insert(key.clone());
+        Ok(Claim::Reserved(Reservation(self, key.clone())))
     }
 }
 
@@ -212,66 +246,68 @@ pub(crate) async fn run<S>(
     let key = (
         device.id.clone(),
         if project {
-            format!("project:{id}")
+            Scope::Project(id.clone())
         } else {
-            id.clone()
+            Scope::Session(id.clone())
         },
         shell,
     );
-    let spawning = shared.terms.2.lock().await;
-    let entry = match shared.terms.existing_or_room(&key) {
-        Err(why) => return close(&mut socket, 4429, &why).await,
-        Ok(Some(entry)) => entry,
-        Ok(None) => {
-            let who = format!("device {}", device.id);
-            let spawned = if project {
-                shared.sessions.project_terminal(&id, size, &who).await
-            } else {
-                shared.sessions.spawn_terminal(&id, &cwd, size, &who).await
-            };
-            let handle = match spawned {
-                Ok(handle) => handle,
-                Err(why) => return close(&mut socket, 4500, &why).await,
-            };
-            shared.terms.note_opened(&device.id, shared.auth.now());
-            tracing::info!("terminal opened: device {} session {id} from {peer}", device.id);
-            // The owner at the server's own terminal sees it, as with pairing.
-            let what = if project { "project" } else { "session" };
-            eprintln!(
-                "A terminal was opened in {what} {id} by device {} from {peer}.",
-                device.id
-            );
-            let entry = Arc::new(Entry {
-                handle,
-                state: Mutex::new((0, None)),
-            });
-            if let Some(old) = shared.terms.lock().insert(key.clone(), entry.clone()) {
-                old.handle.close();
-            }
-            let (watched, cancel, server, key, owner) = (
-                entry.clone(),
-                device.cancel.clone(),
-                shared.clone(),
-                key.clone(),
-                device.clone(),
-            );
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = expired(&server, &owner) => break,
-                        _ = server.cancel.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                            let idle = watched.state().1.is_some_and(|since| since.elapsed() >= DETACHED);
-                            if !watched.handle.running() || idle {
-                                break;
+    let entry = loop {
+        match shared.terms.claim(&key) {
+            Err(why) => return close(&mut socket, 4429, &why).await,
+            Ok(Claim::Have(entry)) => break entry,
+            Ok(Claim::Busy) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Ok(Claim::Reserved(_hold)) => {
+                let who = format!("device {}", device.id);
+                let spawned = if project {
+                    shared.sessions.project_terminal(&id, size, &who).await
+                } else {
+                    shared.sessions.spawn_terminal(&id, &cwd, size, &who).await
+                };
+                let handle = match spawned {
+                    Ok(handle) => handle,
+                    Err(why) => return close(&mut socket, 4500, &why).await,
+                };
+                shared.terms.note_opened(&device.id, shared.auth.now());
+                tracing::info!("terminal opened: device {} session {id} from {peer}", device.id);
+                // The owner at the server's own terminal sees it, as with pairing.
+                let what = if project { "project" } else { "session" };
+                eprintln!(
+                    "A terminal was opened in {what} {id} by device {} from {peer}.",
+                    device.id
+                );
+                let entry = Arc::new(Entry {
+                    handle,
+                    state: Mutex::new((0, None)),
+                });
+                if let Some(old) = shared.terms.lock().insert(key.clone(), entry.clone()) {
+                    old.handle.close();
+                }
+                let (watched, cancel, server, key, owner) = (
+                    entry.clone(),
+                    device.cancel.clone(),
+                    shared.clone(),
+                    key.clone(),
+                    device.clone(),
+                );
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = expired(&server, &owner) => break,
+                            _ = server.cancel.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                                let idle = watched.state().1.is_some_and(|since| since.elapsed() >= DETACHED);
+                                if !watched.handle.running() || idle {
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                server.terms.remove(&key, &watched);
-            });
-            entry
+                    server.terms.remove(&key, &watched);
+                });
+                break entry;
+            }
         }
     };
     {
@@ -279,7 +315,6 @@ pub(crate) async fn run<S>(
         state.0 += 1;
         state.1 = None;
     }
-    drop(spawning);
     tracing::info!("terminal attached: device {} session {id} from {peer}", device.id);
     let ended = attached(&shared, &mut socket, &device, &entry, conn.as_mut()).await;
     {

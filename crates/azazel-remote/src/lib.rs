@@ -113,6 +113,10 @@ pub trait TermHandle: Send + Sync {
     fn running(&self) -> bool;
     /// Ends the shell.
     fn close(&self);
+    /// Whether the shell runs on another computer (a connected PC), which has its own cap.
+    fn on_machine(&self) -> bool {
+        false
+    }
 }
 
 /// A session a browser asks to start.
