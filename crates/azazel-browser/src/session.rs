@@ -1795,6 +1795,9 @@ impl BrowserSession {
             "close" => {
                 let wanted = name.ok_or("`close` needs a tab")?;
                 running.tab(Some(wanted))?;
+                if running.tabs.len() < 2 {
+                    return Err("the last tab cannot be closed".to_string());
+                }
                 running
                     .act(&action_input("close", None, Some(wanted)), None)
                     .await?;
@@ -2977,6 +2980,45 @@ mod tests {
         let state = states.borrow().clone();
         assert_eq!(state.title.as_deref(), Some("fixture"), "{state:?}");
         assert_eq!(state.url, Some(format!("{site}/start")), "{state:?}");
+        session.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_opens_switches_and_closes_tabs_but_never_the_last_one() {
+        if find_binary("", &|name| std::env::var(name).ok()).is_none() {
+            eprintln!("skipped: no Chromium-based browser on this machine");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let session = BrowserSession::new(Settings {
+            path: String::new(),
+            headless: true,
+            profile: dir.path().join("profile"),
+            screenshot_scale: 1.0,
+            snapshot_diff: true,
+            live: crate::live::LiveSettings::default(),
+        });
+        let states = session.states();
+        session.open_with("me", None, true, false).await.unwrap();
+        assert_eq!(states.borrow().tabs.len(), 1);
+        let only = states.borrow().tab.clone().unwrap();
+        let refused = session
+            .tab_action("me", "close", Some(&only), None)
+            .await
+            .unwrap_err();
+        assert_eq!(refused, "the last tab cannot be closed");
+        session.tab_action("me", "new", None, None).await.unwrap();
+        assert_eq!(states.borrow().tabs.len(), 2);
+        session
+            .tab_action("me", "switch", Some(&only), None)
+            .await
+            .unwrap();
+        assert_eq!(states.borrow().tab.as_deref(), Some(only.as_str()));
+        session
+            .tab_action("me", "close", Some(&only), None)
+            .await
+            .unwrap();
+        assert_eq!(states.borrow().tabs.len(), 1);
         session.shutdown().await;
     }
 

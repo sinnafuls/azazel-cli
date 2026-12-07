@@ -516,7 +516,7 @@
 							>
 								<span class="truncate">{tabLabel(t)}</span>
 							</Button>
-							{#if canControl}
+							{#if canControl && tabs.length > 1}
 								<Tip
 									text="Close tab"
 									side="bottom"
