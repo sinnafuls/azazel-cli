@@ -49,7 +49,7 @@
 // well: its picture has to fill the room under the header there too, which it does because the
 // host lays the agent's page out for that room. All but the first need a browser for the agent to open: without
 // one on the machine only the first is measured, and the test says so in an annotation.
-import { execSync } from 'node:child_process';
+import { execSync, spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import type { BrowserContext, Locator } from '@playwright/test';
@@ -4351,3 +4351,76 @@ for (const view of VIEWS.filter((v) => [390, 1024, 1440, 1920].includes(v.width)
 				expect(findings.join('\n'), `hosted pages: ${findings.length} findings`).toBe('');
 			}
 		);
+
+// The strip of browser tabs, against the mock host's browser (two tabs): inside the pane, touch
+// buttons 44px at 390, the picture keeps its room, and many tabs scroll instead of wrapping.
+for (const view of [VIEWS[0], VIEWS[4]])
+	for (const theme of THEMES)
+		at(view, `the browser tab strip holds at ${view.name}, ${theme}`, async ({ page }) => {
+			const { width } = view;
+			const phone = width === 390;
+			const host = spawn('bun', ['scripts/mock-host.ts', '0'], {
+				cwd: resolve(import.meta.dirname, '../..'),
+				env: { ...process.env, PORT: '0' }
+			});
+			try {
+				const origin = await new Promise<string>((ok, no) => {
+					let out = '';
+					host.stdout.on('data', (d) => {
+						out += d;
+						const m = out.match(/control link: (http:\/\/127\.0\.0\.1:\d+\/)#pair=ctl-demo/);
+						if (m) ok(m[1]);
+					});
+					host.on('exit', () => no(new Error(`the mock host stopped: ${out}`)));
+				});
+				await page.addInitScript((t) => localStorage.setItem('azazel-theme', t), theme);
+				await page.goto(`${origin}#pair=ctl-demo`);
+				await page.goto(`${origin}s/showcase`);
+				await expect(page.locator('html')).toHaveClass(new RegExp(`\b${theme}\b`));
+				await openPane(page, 'Browser');
+				const panel = page.locator('[data-browser]:visible');
+				const strip = panel.locator('[data-browser-tabs]');
+				await expect(strip.getByRole('tab')).toHaveCount(2);
+				const boxes = () =>
+					page.evaluate(() => {
+						const panel = document.querySelector('[data-browser]:not([hidden])') as HTMLElement;
+						const all = Array.from(document.querySelectorAll<HTMLElement>('[data-browser]'));
+						const el = all.find((e) => e.getBoundingClientRect().width > 0) ?? panel;
+						const r = (e: Element) => e.getBoundingClientRect();
+						const strip = el.querySelector<HTMLElement>('[data-browser-tabs]')!;
+						const pic = el.querySelector('[data-browser-picture]')!;
+						return {
+							panel: r(el).toJSON(),
+							strip: r(strip).toJSON(),
+							picture: r(pic).toJSON(),
+							scrolls: strip.scrollWidth > strip.clientWidth,
+							tabs: Array.from(strip.querySelectorAll('[role=tab]')).map((t) => r(t).height)
+						};
+					});
+				const inside = (inner: DOMRect, outer: DOMRect) => {
+					expect(inner.left).toBeGreaterThanOrEqual(outer.left - 0.5);
+					expect(inner.right).toBeLessThanOrEqual(outer.right + 0.5);
+					expect(inner.top).toBeGreaterThanOrEqual(outer.top - 0.5);
+				};
+				await settle(page);
+				const few = await boxes();
+				inside(few.strip as DOMRect, few.panel as DOMRect);
+				expect(few.scrolls, 'two tabs fit').toBe(false);
+				if (phone) {
+					for (const h of few.tabs) expect(h).toBeGreaterThanOrEqual(44);
+					expect(few.picture.height).toBeGreaterThanOrEqual(few.panel.height * 0.6);
+				}
+				for (let n = 0; n < 12; n++) {
+					await panel.getByRole('button', { name: 'New tab' }).click();
+					await expect(strip.getByRole('tab')).toHaveCount(3 + n);
+				}
+				await settle(page);
+				const many = await boxes();
+				inside(many.strip as DOMRect, many.panel as DOMRect);
+				expect(many.scrolls, 'many tabs scroll').toBe(true);
+				expect(many.strip.height, 'the strip keeps its height').toBe(few.strip.height);
+				if (phone) expect(many.picture.height).toBeGreaterThanOrEqual(many.panel.height * 0.6);
+			} finally {
+				host.kill();
+			}
+		});

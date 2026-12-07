@@ -308,6 +308,7 @@ class MockBrowser {
 		{ name: 'tab-2', url: 'https://example.com/docs', title: 'Docs' }
 	];
 	current = 0;
+	private opened = 2;
 	private history: string[] = [];
 	/** The pages `back` left, the last one first to come back with `forward`. */
 	private ahead: string[] = [];
@@ -417,7 +418,7 @@ class MockBrowser {
 		if (msg.action === 'new') {
 			keep();
 			const url = typeof msg.url === 'string' && msg.url ? msg.url : 'about:blank';
-			this.tabs.push({ name: `tab-${Date.now() % 100000}`, url, title: '' });
+			this.tabs.push({ name: `tab-${++this.opened}`, url, title: '' });
 			this.current = this.tabs.length - 1;
 			this.url = url;
 			this.title = '';
