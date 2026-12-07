@@ -241,8 +241,10 @@ fn query_keyboard_enhancement_flags_raw() -> io::Result<Option<KeyboardEnhanceme
     }
 
     loop {
+        // azazel patch: upstream waits 2000 ms, which a terminal or SSH link that never answers
+        // pays on every start; 500 ms still covers a slow link's round trip.
         match poll_internal(
-            Some(Duration::from_millis(300)),
+            Some(Duration::from_millis(500)),
             &KeyboardEnhancementFlagsFilter,
         ) {
             Ok(true) => {

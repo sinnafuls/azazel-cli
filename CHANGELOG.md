@@ -10,7 +10,7 @@ GitHub are its section here.
 - The scripted test provider no longer starts a timer for a step without a delay; on Windows each timer waited for the next 15 ms clock tick, so a 300-turn scripted run took 4.9 s and now takes 1.2 s (`--continue` of it 4.8 s, now 1.3 s).
 ### Fixed
 
-- The first screen no longer waits 2 s on Linux and macOS when the terminal or SSH link never answers the keyboard-protocol query; the wait is capped at 300 ms (a terminal that answers is unaffected).
+- The first screen no longer waits 2 s on Linux and macOS when the terminal or SSH link never answers the keyboard-protocol query; the wait is capped at 500 ms (a terminal that answers is unaffected).
 
 ### Added
 
