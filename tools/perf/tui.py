@@ -38,6 +38,7 @@ class Pty:
             while True:
                 d = s.read()
                 if not d: break
+                if os.name != 'nt' and '[c' in d: os.write(s.fd, b'[?62;c')  # a real terminal answers DA1; without it the UI waits 2 s
                 with s.lock: s.buf.append(d); s.bytes += len(d.encode()); s.evs.append((time.perf_counter(), len(d.encode())))
         except Exception: pass
     def text(s):
