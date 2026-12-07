@@ -82,7 +82,7 @@ for label, scr in (("200KB 1 delta", big), ("200KB 100B deltas", deltas)):
         while True:
             time.sleep(0.05)
             with p.lock: lt = p.evs[-1][0] if p.evs else 0
-            if time.perf_counter() - lt > 0.6 and lt > t + 0.3: break
+            if time.perf_counter() - lt > 0.6 and lt > t: break
             if time.perf_counter() - t > 60: break
         walls.append((lt - t - 0.2) * 1000); bs.append((p.bytes - n0) / 1024)
         with p.lock: ne = [e for e in p.evs if e[0] > t]
