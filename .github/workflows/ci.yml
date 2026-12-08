@@ -241,6 +241,13 @@ jobs:
             target/debug/fake-gh
           if-no-files-found: error
           retention-days: 1
+      # The mock host (web/scripts/mock-host.ts) serves the built page to the tests that start it.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: azazel-web-build
+          path: web/build
+          if-no-files-found: error
+          retention-days: 1
 
   # The browser tests: Chromium on Linux against a real `azazel remote` in front of a scripted
   # background session (tests/fixtures/scripts/web_session.json), split over four runners.
@@ -280,6 +287,10 @@ jobs:
         with:
           name: azazel-test-binary
           path: ${{ runner.temp }}/azazel-bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: azazel-web-build
+          path: web/build
       - run: chmod +x "$RUNNER_TEMP/azazel-bin/azazel" "$RUNNER_TEMP/azazel-bin/fake-gh"
       - uses: oven-sh/setup-bun@v2
         with:
