@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-12-08
+
 ### Added
 
 - The Browser tab of the page of `azazel remote` and `azazel serve` has a strip of the agents' browser tabs (title, else host): a device that may control can switch to a tab, close it or open a new one, and a tab the agent opens or switches to shows there live. The strip scrolls sideways when the tabs do not fit. It uses a new command, `browser_tab`, with the same access as the other browser controls (control devices only).
