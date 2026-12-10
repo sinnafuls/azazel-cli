@@ -207,8 +207,9 @@ pub fn classify_error(status: u16, body: &str) -> Option<AiError> {
     ErrorInfo::from_body(body).signal(Some(status))
 }
 /// The Codex CLI version the ChatGPT backend is told about when models are listed; it gates model
-/// availability, and an old one hides newer models.
-const CODEX_CLIENT_VERSION: &str = "0.159.0";
+/// availability (each model has a `minimal_client_version`), and an old one hides newer models:
+/// 0.159.0 hid gpt-6.2-sol and gpt-6.2-astra, which need 0.166.0. Keep it at a released Codex CLI.
+const CODEX_CLIENT_VERSION: &str = "0.176.0";
 
 pub fn models_request(
     client: &reqwest::Client,
