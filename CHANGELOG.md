@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.45.1] - 2026-12-10
+
 ### Fixed
 
 - The ChatGPT (Codex) login lists gpt-6.2-sol and gpt-6.2-astra: azazel told the backend it was an older Codex version, which hid models that need a newer one.
