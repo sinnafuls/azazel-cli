@@ -1136,10 +1136,15 @@ completion as well.
 When memory is turned off (`--no-memory`, `--bare`, `[memory] enabled = false`, or a build without it), `/memory`
 stays and says why memory is off and how to turn it on.
 
-`/copy` uses the system clipboard. Inside tmux it hands the text to tmux first (`tmux load-buffer -w`), which keeps
-it as its newest buffer and passes it on to the terminal's clipboard. Over SSH, or when the system clipboard fails,
-it asks the terminal to copy instead (OSC 52, passed through tmux when azazel runs inside it). The terminal must
-allow programs to set the clipboard.
+`/copy`, and `y` in the transcript and diff views, use the system clipboard. Inside tmux the text goes to tmux first
+(`tmux load-buffer -w`), which keeps it as its newest buffer and passes it on to the terminal's clipboard. Over SSH,
+or when the system clipboard fails, the terminal is asked to copy instead (OSC 52, passed through tmux when azazel
+runs inside it). The terminal must allow programs to set the clipboard.
+
+On Linux the text is handed to `wl-copy` under Wayland (install `wl-clipboard`) or `xclip` under X11, which go on
+serving it after azazel ends. Under X11 without `xclip`, azazel serves it itself: it stays while azazel runs, and
+after that only if a clipboard manager takes it over. Under Wayland without `wl-copy` the terminal is asked to copy
+(the X11 clipboard is set too), and the message says to install `wl-clipboard` if pasting finds nothing.
 
 ## The context inspector
 

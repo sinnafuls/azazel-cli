@@ -815,6 +815,7 @@ async fn run_on(mut backend: Box<dyn Backend>, env: Env, first_prompt: Option<St
     if let Some(sharing) = tui.sharing.take() {
         sharing.stop().await;
     }
+    clip::release();
     let _ = tui.renderer.suspend();
     let closing = tui.attention.close();
     tui.write_out(&closing);

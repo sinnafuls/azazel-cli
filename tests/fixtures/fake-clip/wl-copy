@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stands in for wl-copy: writes stdin to $FAKE_CLIP_OUT and leaves a child behind, as the real one
+# does to serve the clipboard. With FAKE_CLIP_HANG it neither reads nor ends.
+[ -n "$FAKE_CLIP_HANG" ] && exec sleep 30
+cat > "$FAKE_CLIP_OUT" || exit 1
+sleep 30 &

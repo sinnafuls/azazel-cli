@@ -12,6 +12,9 @@ GitHub are its section here.
 ### Fixed
 
 - A sign-in whose renewal worked but whose account could not be read afterwards is no longer lost: the new refresh token is saved, and the next use renews again and reads the account before sending anything.
+### Fixed
+
+- On Linux, `y` in the transcript and diff views and `/copy` now put the text where it can be pasted: through `wl-copy` under Wayland (Hyprland, Sway and others) or `xclip` under X11, and without them azazel keeps serving it while it runs. Under Wayland without `wl-clipboard` the terminal is asked to copy (OSC 52), and the message says so instead of claiming the system clipboard.
 
 ## [0.49.2] - 2026-12-20
 
