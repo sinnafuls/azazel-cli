@@ -2376,6 +2376,38 @@ mod tests {
     }
 
     #[test]
+    fn the_last_run_is_that_of_the_branch_the_session_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        store.message(&Message::user("first"));
+        let done = store.run_started(None);
+        let answered = store.message(&assistant("done"));
+        store.run_ended(&done, "stop");
+        let prompt = store.message(&Message::user("second"));
+        let stopped = store.run_started(None);
+        let half = store.message(&assistant("half"));
+        store.run_ended(&stopped, "aborted");
+        let aborted = LastRun::Stopped {
+            request_id: None,
+            aborted: true,
+        };
+
+        store.compaction("summary", &prompt, 10);
+        assert_eq!(store.last_run(), aborted);
+        // `/tree` back before the stopped run, and forth again.
+        assert!(store.set_leaf(Some(&answered)));
+        assert_eq!(store.last_run(), LastRun::Finished);
+        assert!(store.set_leaf(Some(&half)));
+        assert_eq!(store.last_run(), aborted);
+
+        store.message(&Message::user("third"));
+        let next = store.run_started(None);
+        store.message(&assistant("done"));
+        store.run_ended(&next, "stop");
+        assert_eq!(store.last_run(), LastRun::Finished);
+    }
+
+    #[test]
     fn the_journal_of_a_run_hangs_beside_the_conversation() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();

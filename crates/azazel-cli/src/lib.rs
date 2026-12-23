@@ -795,7 +795,7 @@ async fn run(cli: Cli, extensions: Vec<Box<dyn Extension>>) -> u8 {
         }
         code
     } else {
-        // Going on with an interrupted run is a command of the UI, sent as if typed.
+        // Going on with the last run is a command of the UI, sent as if typed.
         let first = match (cli.continue_run, open_picker) {
             (true, _) => Some("/continue".to_string()),
             (false, true) => Some("/open".to_string()),

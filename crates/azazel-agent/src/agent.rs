@@ -2254,10 +2254,11 @@ impl Core {
         );
     }
 
-    /// The text of the last message the user sent, as far as the context still has it.
+    /// The text of the last message the user sent, as far as the context still has it. What the
+    /// harness put in as a user message is not theirs.
     fn last_user_text(&self) -> Option<String> {
         self.entries.iter().rev().find_map(|entry| {
-            if entry.summary || entry.message.role != Role::User {
+            if entry.summary || entry.message.role != Role::User || self.notes.contains(&entry.id) {
                 return None;
             }
             let text: Vec<&str> = entry
@@ -2269,12 +2270,8 @@ impl Core {
                     _ => None,
                 })
                 .collect();
-            (!text.is_empty()).then(|| {
-                text.join(
-                    "
-",
-                )
-            })
+            // A resumed session has forgotten which entries were notes: their text still tells.
+            Some(text.join("\n")).filter(|text| !text.is_empty() && !compaction::is_harness_text(text))
         })
     }
 

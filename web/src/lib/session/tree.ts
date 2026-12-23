@@ -62,9 +62,14 @@ export function entryFor(tree: TreeEntry[], items: Item[], item: Item): string |
 }
 
 // How the notes start that the host writes into the conversation in the user's name: a shell
-// command the user ran, a rewind of the files, a branch that was left (`is_note` in
+// command the user ran, a rewind of the files, a branch that was left, a run gone on with (`is_note` in
 // crates/azazel-cli/src/tui/slash.rs).
-const HOST_NOTES = ['I ran `', 'I rewound the project files', BRANCH_NOTE];
+const HOST_NOTES = [
+	'I ran `',
+	'I rewound the project files',
+	BRANCH_NOTE,
+	'The run was stopped before it finished. Continue where you left off.'
+];
 
 /**
  * The prompts on the current branch a rewind can go back to, oldest first: the user messages a

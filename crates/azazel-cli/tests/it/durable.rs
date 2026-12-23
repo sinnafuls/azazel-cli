@@ -181,7 +181,7 @@ fn a_run_killed_before_the_model_answered_is_gone_on_with_in_print_mode() {
         .unwrap();
     assert_eq!(again.status.code(), Some(1));
     assert!(
-        text(&again).1.contains("was not interrupted, it finished"),
+        text(&again).1.contains("the last run of this session finished"),
         "{}",
         text(&again).1
     );
@@ -395,4 +395,139 @@ fn a_run_whose_request_failed_is_gone_on_with() {
     let requests = sandbox.requests();
     let messages = requests[0]["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 1, "{messages:?}");
+}
+
+/// `azazel rpc` in this sandbox, with what writes its commands and reads its frames.
+fn rpc(
+    sandbox: &Sandbox,
+    script: &Value,
+) -> (
+    Child,
+    std::process::ChildStdin,
+    std::io::Lines<BufReader<std::process::ChildStdout>>,
+) {
+    let mut child = sandbox
+        .azazel(script, &["--mode", "auto", "rpc"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let commands = child.stdin.take().unwrap();
+    let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    (child, commands, lines)
+}
+
+#[test]
+fn a_named_prompt_answers_with_the_run_that_went_on_from_it() {
+    let sandbox = Sandbox::new();
+    let wait = |id: &str| json!({ "reply": { "tool_calls": [{ "id": id, "name": "test_wait", "input": { "ms": 600_000 } }] } });
+    let script = json!({ "lead": [wait("c1"), wait("c2")] });
+    let (mut child, mut commands, mut lines) = rpc(&sandbox, &script);
+    let prompt = |id: u32| json!({ "id": id, "type": "prompt", "text": "work", "request_id": "job" });
+    let mut send = |command: Value, wanted: &dyn Fn(&Value) -> bool| {
+        exchange(&mut commands, &mut lines, Some(command), wanted)
+            .pop()
+            .unwrap()
+    };
+    let tool = |line: &Value| line["type"] == "tool_start";
+    let idle = |line: &Value| line["type"] == "idle";
+    let reply = |id: u32| move |line: &Value| line["id"] == id;
+
+    send(prompt(1), &tool);
+    send(json!({ "id": 2, "type": "abort" }), &idle);
+    let before = send(prompt(3), &reply(3))["data"].clone();
+    assert_eq!(before["state"], "ended", "{before}");
+    assert_eq!(before["stop"], "aborted", "{before}");
+
+    let went_on = send(json!({ "id": 4, "type": "continue_run" }), &reply(4))["data"].clone();
+    assert_eq!(went_on["request_id"], "job", "{went_on}");
+    assert_eq!(went_on.get("run_id"), None, "{went_on}");
+    // The lead has taken the run up once its tool starts.
+    send(json!({ "id": 5, "type": "get_state" }), &tool);
+    let during = send(prompt(6), &reply(6))["data"].clone();
+    assert_eq!(during["state"], "running", "{during}");
+    assert_ne!(during["run_id"], before["run_id"], "{during}");
+
+    send(json!({ "id": 7, "type": "abort" }), &idle);
+    let after = send(prompt(8), &reply(8))["data"].clone();
+    assert_eq!(after["state"], "ended", "{after}");
+    assert_eq!(after["run_id"], during["run_id"], "{after}");
+    drop(commands);
+    assert!(child.wait().unwrap().success());
+}
+
+/// A process that is ended when the test is, passed or not.
+#[cfg(feature = "detach")]
+struct Ended(Child);
+
+#[cfg(feature = "detach")]
+impl Drop for Ended {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A background session on one that was stopped must not take the run up, although it takes up
+/// those a killed process left.
+#[cfg(feature = "detach")]
+#[test]
+fn a_background_host_does_not_take_up_a_run_that_was_stopped() {
+    let sandbox = Sandbox::new();
+    let stuck = json!({ "lead": [{ "delay_ms": 600_000, "reply": { "text": "too late" } }] });
+    let (mut child, mut commands, mut lines) = rpc(&sandbox, &stuck);
+    let prompt = json!({ "id": 1, "type": "prompt", "text": "do the work" });
+    exchange(&mut commands, &mut lines, Some(prompt), &|line| {
+        line["type"] == "turn_start"
+    });
+    let abort = json!({ "id": 2, "type": "abort" });
+    exchange(&mut commands, &mut lines, Some(abort), &|line| {
+        line["type"] == "idle"
+    });
+    drop(commands);
+    assert!(child.wait().unwrap().success());
+
+    let id = "0badcafe";
+    let session = sandbox.session_file().unwrap();
+    let answering = json!({ "lead": [{ "reply": { "text": "Asked for." } }] });
+    // Building a command empties the record of requests, so the bridge's is built first.
+    let mut bridge = sandbox.azazel(&answering, &["rpc", "--attach", id]);
+    let mut host = Ended(
+        sandbox
+            .azazel(&answering, &["--set", "session.resume_runs=true", "--session"])
+            .arg(&session)
+            .args(["host", "--id", id])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let entry = sandbox.dir.path().join(format!("home/run/{id}.json"));
+    let started = Instant::now();
+    while !entry.exists() {
+        assert!(started.elapsed() < LIMIT, "the host never started");
+        assert!(host.0.try_wait().unwrap().is_none(), "the host ended");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // What the host sends itself on starting is ahead of anything a client sends.
+    let mut bridge = bridge.stdin(Stdio::piped()).spawn().unwrap();
+    let mut commands = bridge.stdin.take().unwrap();
+    let mut lines = BufReader::new(bridge.stdout.take().unwrap()).lines();
+    let attach = json!({ "id": 1, "type": "attach" });
+    exchange(&mut commands, &mut lines, Some(attach), &|line| line["id"] == 1);
+    let prompt = json!({ "id": 2, "type": "prompt", "text": "and now this" });
+    exchange(&mut commands, &mut lines, Some(prompt), &|line| {
+        line["type"] == "idle"
+    });
+    let runs = sandbox
+        .entries()
+        .iter()
+        .filter(|entry| entry["type"] == "run_started")
+        .count();
+    assert_eq!(runs, 2, "the stopped run and the one just asked for");
+    // The first thing the model heard from the host is what was just asked.
+    let requests = sandbox.requests();
+    let heard = requests[0]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(heard["content"][0]["text"], "and now this", "{heard}");
+    drop(commands);
+    bridge.wait().unwrap();
 }

@@ -3509,6 +3509,40 @@ async fn a_secret_on_a_long_line_is_hidden_in_the_cut_and_in_the_saved_copy() {
     assert_eq!(spills[0].1, 795 + "[redacted:password]".len() + 5000);
 }
 
+#[tokio::test]
+async fn a_shaper_is_told_what_the_user_asked_not_what_the_harness_put_in() {
+    struct Asked(Mutex<Vec<String>>);
+    #[async_trait]
+    impl azazel_agent::ResultShaper for Asked {
+        async fn shape(&self, request: azazel_agent::ShapeRequest<'_>, _: &mut ToolOutput) {
+            let asked = request.last_user.unwrap_or_default().to_string();
+            self.0.lock().unwrap().push(asked);
+        }
+    }
+    // The note as the run adds it, and one a resumed session finds in the file.
+    for found in [None, Some(Message::user(CONTINUE_TEXT))] {
+        let asked = Arc::new(Asked(Mutex::new(Vec::new())));
+        let mut before = vec![Message::user("go"), asking(&[])];
+        before.extend(found);
+        let mut session = start(Setup {
+            tools: vec![slow("wait", Access::Read, 0, 1)],
+            shaper: Some(asked.clone()),
+            initial: entries(before),
+            ..Setup::default()
+        });
+        session
+            .mock
+            .push("a", MockStep::tools("", &[("c1", "wait", json!({}))]));
+        session.mock.push("a", MockStep::text("ok"));
+        assert!(session.agent.send(AgentCmd::Continue {
+            request_id: None,
+            aborted: true,
+        }));
+        session.until_terminal().await;
+        assert_eq!(*asked.0.lock().unwrap(), ["go"]);
+    }
+}
+
 /// A digester stand-in: wants every result of `mcp_big` and records what it was given.
 struct Wants(Mutex<Vec<String>>);
 

@@ -538,7 +538,7 @@ pub fn identifiers(entries: &[ContextEntry], max: usize, redact: Option<&OutputR
 
 /// Whether `text` is something the harness put into the conversation as a user message (the turn
 /// limit, a stream rule's note) and not a word of the user's.
-fn is_harness_text(text: &str) -> bool {
+pub(crate) fn is_harness_text(text: &str) -> bool {
     text == crate::agent::TURN_LIMIT_TEXT
         || text == crate::agent::CONTINUE_TEXT
         || text.starts_with("<rule name=\"")

@@ -45,7 +45,7 @@ Every command has a `type` and should carry an `id` of your choosing; the respon
 | `type` | Members | Does | Response `data` |
 |---|---|---|---|
 | `prompt` | `text`, `images?`, `request_id?` | Starts work on the input. While the lead is busy it is queued. With a `request_id` the prompt can be sent again safely: see [named prompts](#named-prompts) | `null`; with a `request_id`, the run's state |
-| `continue_run` | | Goes on with the last run when it was stopped, failed, or was cut short by the end of the session's process (see [interrupted runs](sessions-and-checkpoints.md#interrupted-runs)). Refused when the last run finished, there is none, or the lead works | The run's state: `{"run_id?", "state": "running", "request_id?"}`. A stopped or failed run goes on as a new run, so there is no `run_id` yet |
+| `continue_run` | | Goes on with the last run when it was stopped, failed, or was cut short by the end of the session's process (see [interrupted runs](sessions-and-checkpoints.md#interrupted-runs)). Refused when the last run finished, there is none, the lead works, or a queued message is about to run | The run's state: `{"run_id?", "state": "running", "request_id?"}`. A stopped or failed run goes on as a new run, so there is no `run_id` yet |
 | `steer` | `text`, `images?`, `request_id?` | Hands the working lead input before its next model request. Input sent again with the same `request_id` is taken once | `null` |
 | `follow_up` | `text`, `request_id?` | Queues input for when the lead would go idle. A `request_id` works as on `steer`, and names the entry in the `queue` of the snapshot (the session makes one up when it is missing) | `null` |
 | `queue_edit` | `entry`, `text` | Changes the text of a queued follow-up. `entry` is the `id` of an entry of `queue`; an entry the lead has already taken up, or one that is not a follow-up, is an error | `null` |
@@ -280,6 +280,10 @@ The events of a run that is still going on arrive on the connection as they woul
 read from the response. The names are kept in the session file, so they hold for as long as the session does,
 across processes. `azazel bg --request-id <id>` and the `_meta.requestId` of an ACP prompt do the same for those
 two ways in (see [background sessions](background-and-remote.md) and [ACP](acp.md)).
+
+`continue_run` on a run that was stopped or failed starts a new run under the same `request_id`. Once the lead has
+taken it up, that name answers with the new run's `run_id`, `state`, `stop` and `text`, no longer with the stopped
+one's.
 
 ## Responses
 

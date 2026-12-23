@@ -809,7 +809,7 @@ impl Session {
             Command::ContinueRun => {
                 self.not_handing_off()?;
                 if self.busy() {
-                    return Err("the lead is working; there is no interrupted run to go on with".to_string());
+                    return Err("the lead is working; go on with the last run once it is idle".to_string());
                 }
                 let run = self.app.continue_run(&self.active)?;
                 self.working = true;

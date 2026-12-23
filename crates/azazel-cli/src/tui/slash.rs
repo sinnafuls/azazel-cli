@@ -520,11 +520,11 @@ impl Tui {
     /// Whether the lead is idle; says what cannot be done otherwise.
     /// `/continue`: goes on with a run that was stopped, failed or cut short.
     async fn continue_run(&mut self) {
-        if !self.idle_to("go on with an interrupted run") {
+        if !self.idle_to("go on with the last run") {
             return;
         }
         match self.backend.continue_run().await {
-            Ok(()) => self.info("going on with the interrupted run"),
+            Ok(()) => self.info("going on with the last run"),
             Err(why) => self.fail(&why),
         }
     }

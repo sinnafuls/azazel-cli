@@ -1869,6 +1869,8 @@ export interface RunState {
 	request_id?: string | null;
 	/**
 	 * The run as the session file names it; absent until the lead has taken the prompt up.
+	 * `continue_run` on a stopped or failed run starts a new run under the same `request_id`,
+	 * which then answers with that run's `run_id`, `stop` and `text`.
 	 */
 	run_id?: string | null;
 	/**

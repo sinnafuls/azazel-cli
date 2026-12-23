@@ -2220,11 +2220,15 @@ impl App {
     /// Goes on, at the user's word, with the last run of the open session: one that the end of
     /// a process cut short (calls without a result get one and the request nobody answered is
     /// sent again), or one that was stopped or failed. `Err` when the run finished, there is
-    /// none, or the lead is at work. Nothing that acts by itself may call this without having
+    /// none, the lead is at work or a queued message is about to start a run. Nothing that acts by itself may call this without having
     /// seen [`SessionStore::interrupted_run`].
     pub fn continue_run(&self, active: &Active) -> Result<Continued, String> {
         if active.lead.status().busy {
-            return Err("the lead is working; there is no interrupted run to go on with".to_string());
+            return Err("the lead is working; go on with the last run once it is idle".to_string());
+        }
+        // The lead takes a queued message first and then drops the command to go on.
+        if !active.lead.queued().is_empty() {
+            return Err("a queued message is about to run; try again once the lead is idle".to_string());
         }
         let (command, continued) = match active.session.last_run() {
             LastRun::CutShort(run) => (
@@ -2248,14 +2252,10 @@ impl App {
                 },
             ),
             LastRun::Finished => {
-                return Err(
-                    "the last run of this session was not interrupted, it finished; send a prompt to \
-                            go on"
-                        .to_string(),
-                );
+                return Err("the last run of this session finished; send a prompt to go on".to_string());
             }
             LastRun::None => {
-                return Err("no run of this session was interrupted; send a prompt to start one".to_string());
+                return Err("there is no run to go on with; send a prompt to start one".to_string());
             }
         };
         active.lead.send(command);

@@ -1360,6 +1360,8 @@ pub struct RunState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     /// The run as the session file names it; absent until the lead has taken the prompt up.
+    /// `continue_run` on a stopped or failed run starts a new run under the same `request_id`,
+    /// which then answers with that run's `run_id`, `stop` and `text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     /// `queued` (the lead has not taken it up yet), `running` or `ended`.

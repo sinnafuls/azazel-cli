@@ -4982,7 +4982,7 @@
             "string",
             "null"
           ],
-          "description": "The run as the session file names it; absent until the lead has taken the prompt up."
+          "description": "The run as the session file names it; absent until the lead has taken the prompt up.\n`continue_run` on a stopped or failed run starts a new run under the same `request_id`,\nwhich then answers with that run's `run_id`, `stop` and `text`."
         },
         "state": {
           "type": "string",
