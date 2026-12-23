@@ -268,10 +268,13 @@ async fn renew(
             Ok((token, _)) => token,
             Err(e) => {
                 note_failed(credentials, &mut entries, key, None);
-                return Err(AiError::Network(format!(
-                    "could not reach the login server of {id}: {}",
-                    why_text(&e, &[])
-                )));
+                // Nothing was sent to the token endpoint: the token in hand is as good as before.
+                return still_good.ok_or_else(|| {
+                    AiError::Network(format!(
+                        "could not reach the login server of {id}: {}",
+                        why_text(&e, &[])
+                    ))
+                });
             }
         },
         false => configured.to_string(),

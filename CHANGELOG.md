@@ -15,6 +15,8 @@ GitHub are its section here.
 - On Linux, `y` in the transcript and diff views and `/copy` now put the text where it can be pasted: through `wl-copy` under Wayland (Hyprland, Sway and others) or `xclip` under X11, and without them azazel keeps serving it while it runs. Under Wayland without `wl-clipboard` the terminal is asked to copy (OSC 52), and the message says so instead of claiming the system clipboard.
 - The remote page no longer pulls you back down when you scroll up in a conversation, on a phone least of all: the smallest move up lets go of the bottom, momentum and a streaming reply leave you where you are, and older messages that load while you scroll keep your place (#32). Scroll back to the bottom or press Latest to follow again.
 - `/continue` (also the RPC command `continue_run` and `azazel -c -p --continue-run`) now goes on with a run you stopped with `Esc` or one that failed, not only with one whose process was killed. A run you stopped still never restarts by itself.
+- A request no longer fails when a sign-in is due for renewal and the provider's discovery page is down while the current token still works; the token is used and the renewal is tried again.
+- A sign-in whose provider gives an absurdly long token lifetime is no longer stored as never expiring.
 
 ## [0.49.2] - 2026-12-20
 

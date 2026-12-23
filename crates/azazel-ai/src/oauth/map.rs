@@ -20,6 +20,9 @@ use crate::credentials::now_ms;
 pub const NEVER: u64 = u64::MAX / 4;
 /// Lifetime assumed for a token whose server does not say.
 pub const DEFAULT_EXPIRES_SECS: u64 = 3600;
+/// The longest lifetime a server's answer is believed to give, ten years: a larger number is a
+/// mistake, and must neither overflow the clock nor pass for [`NEVER`].
+const MAX_LIFETIME_MS: u64 = 10 * 365 * 24 * 60 * 60 * 1000;
 
 /// The value at a dotted path (`account.uuid`), if the answer has one. A key that contains dots
 /// itself is looked up whole first, because OpenID claims are named after URLs
@@ -157,24 +160,30 @@ impl Default for Expiry {
 impl Expiry {
     /// The unix millisecond the token stops being used at.
     fn at(&self, body: &Value, access: &str) -> u64 {
+        let now = now_ms();
+        let after = |ms: u64| now + ms.min(MAX_LIFETIME_MS);
         match self {
             Expiry::Never => NEVER,
             Expiry::SecondsIfGiven { path } => match at(body, path).and_then(seconds_of) {
-                Some(seconds) => now_ms() + seconds.saturating_mul(1000),
+                Some(seconds) => after(seconds.saturating_mul(1000)),
                 None => NEVER,
             },
             Expiry::Seconds { path, skew_ms } => {
                 let seconds = at(body, path)
                     .and_then(seconds_of)
                     .unwrap_or(DEFAULT_EXPIRES_SECS);
-                now_ms() + seconds.saturating_mul(1000).saturating_sub(*skew_ms)
+                after(seconds.saturating_mul(1000).saturating_sub(*skew_ms))
             }
             Expiry::Jwt { skew_ms, fallback_ms } => claims(access)
                 .as_ref()
                 .and_then(|claims| at(claims, "exp").and_then(seconds_of))
                 .map_or_else(
-                    || now_ms() + fallback_ms,
-                    |exp| exp.saturating_mul(1000).saturating_sub(*skew_ms),
+                    || after(*fallback_ms),
+                    |exp| {
+                        exp.saturating_mul(1000)
+                            .saturating_sub(*skew_ms)
+                            .min(now + MAX_LIFETIME_MS)
+                    },
                 ),
         }
     }
@@ -334,6 +343,30 @@ mod tests {
         assert!((DEFAULT_EXPIRES_SECS * 1000 - 1_000..=DEFAULT_EXPIRES_SECS * 1000).contains(&assumed));
         // A skew longer than the lifetime makes the token stale at once rather than eternal.
         assert_eq!(left(seconds(60_000), json!({ "expires_in": 10 })), 0);
+    }
+
+    #[test]
+    fn an_absurd_lifetime_is_capped_and_is_not_taken_for_never() {
+        let path = expires_in();
+        let jwt_expiry = Expiry::Jwt {
+            skew_ms: 0,
+            fallback_ms: u64::MAX,
+        };
+        for seconds in [u64::MAX, u64::MAX / 1000, NEVER / 1000] {
+            let body = json!({ "expires_in": seconds });
+            let access = jwt(json!({ "exp": seconds }));
+            for at in [
+                Expiry::default().at(&body, ""),
+                Expiry::SecondsIfGiven { path: path.clone() }.at(&body, ""),
+                jwt_expiry.at(&body, &access),
+                jwt_expiry.at(&body, "not-a-jwt"),
+            ] {
+                assert!(
+                    at > now_ms() && at <= now_ms() + MAX_LIFETIME_MS,
+                    "{seconds}: {at}"
+                );
+            }
+        }
     }
 
     #[test]

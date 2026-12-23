@@ -1274,6 +1274,33 @@ async fn a_renewal_that_stops_before_the_token_request_is_noted_as_failed_too() 
 }
 
 #[tokio::test]
+async fn a_login_server_that_cannot_be_found_does_not_stop_a_token_that_still_works() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/discovery"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let mut oauth = settings(&server, OAuthFlow::Pkce);
+    oauth.discovery_url = Some(format!("{}/discovery", server.uri()));
+    let provider = provider(Some(oauth));
+    let dir = tempfile::tempdir().unwrap();
+    // Inside the margin a request renews in, and not run out.
+    let credentials = store(dir.path(), Duration::from_secs(120));
+
+    assert_eq!(access(credentials.resolve(&provider).await), "at-1");
+    assert!(matches!(credentials.logins()[0].last_refresh, Some((_, false))));
+    // Whoever asks early is told that the renewal failed.
+    let error = refresh_login(&credentials, &provider, "gateway", Duration::from_secs(1800))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, AiError::Network(why) if why.starts_with("could not reach the login server")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn an_unreadable_account_after_an_exchange_keeps_the_new_refresh_token() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
