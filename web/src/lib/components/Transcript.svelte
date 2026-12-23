@@ -10,7 +10,7 @@
 		groupTurns,
 		isQuiet,
 		liveTailStart,
-		pinAfterScroll,
+		followScroll,
 		type Part,
 		type Turn
 	} from '$lib/transcript';
@@ -150,7 +150,7 @@
 				scroller &&
 				node.getBoundingClientRect().bottom - grew <= scroller.getBoundingClientRect().top
 			)
-				scroller.scrollTop += grew;
+				shift(grew);
 		});
 		watch.observe(node);
 		return { destroy: () => watch.disconnect() };
@@ -165,7 +165,7 @@
 			perLine = charsPerLine(entry.contentRect.width, parseFloat(getComputedStyle(node).fontSize));
 			// A turn that settles is skipped off screen and trades its height for an estimate at some
 			// later frame; a reader at the bottom is put back there whenever the column changes size.
-			if (pinned && scroller) scroller.scrollTop = scroller.scrollHeight;
+			stick();
 		});
 		watch.observe(node);
 		return { destroy: () => watch.disconnect() };
@@ -183,30 +183,53 @@
 	let scroller = $state<HTMLDivElement>();
 
 	// Older messages are added above the reader: the turn at the top of their view stays where it
-	// is, however the browser anchors (Safari does not). Turns that were skipped are drawn at their
-	// real height a frame later, so the place is put right again over two frames.
+	// is, however the browser anchors (Safari does not). Where it stands is read when the rows are
+	// about to be drawn, not when they were asked for: the reader may have scrolled on since. Turns
+	// that were skipped are drawn at their real height a frame later, so the place is put right again
+	// over two frames, unless the reader has moved in between.
 	let stalled = false;
-	async function earlier() {
-		if (!scroller) return;
+	let loading = false;
+	type Place = { at: Element; offset: number };
+	let place: Place | undefined;
+	$effect.pre(() => {
+		void items.length;
+		if (!loading || !scroller) return;
 		const top = scroller.getBoundingClientRect().top;
 		const at = Array.from(scroller.querySelectorAll('[data-turn]')).find(
 			(t) => t.getBoundingClientRect().bottom > top
 		);
-		const offset = at ? at.getBoundingClientRect().top - top : 0;
+		place = at && { at, offset: at.getBoundingClientRect().top - top };
+	});
+	async function earlier() {
+		if (!scroller) return;
 		const had = items.length;
-		await onEarlier?.();
-		await tick();
+		place = undefined;
+		loading = true;
+		try {
+			await onEarlier?.();
+			await tick();
+		} finally {
+			loading = false;
+		}
 		// A load that added nothing failed: scrolling at the top must not ask again until it leaves.
 		if (items.length === had) stalled = true;
+		// Set by the effect above while the rows were awaited, which the type checker cannot see.
+		const kept = place as Place | undefined;
 		const put = () => {
-			if (scroller && at?.isConnected)
-				scroller.scrollTop +=
-					at.getBoundingClientRect().top - scroller.getBoundingClientRect().top - offset;
+			if (scroller && kept?.at.isConnected)
+				shift(
+					kept.at.getBoundingClientRect().top - scroller.getBoundingClientRect().top - kept.offset
+				);
 		};
 		put();
+		const since = inputAt;
+		const settle = () => {
+			look();
+			if (!touching && inputAt === since) put();
+		};
 		requestAnimationFrame(() => {
-			put();
-			requestAnimationFrame(put);
+			settle();
+			requestAnimationFrame(settle);
 		});
 	}
 
@@ -352,10 +375,40 @@
 		return () => (gone = true);
 	});
 
-	const nearBottom = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-	// Only the reader's own scroll unpins: a wheel, a touch, a key or a pointer dragging the bar within 350 ms.
+	// Only the reader's own scroll unpins: a wheel, a touch, a key or a pointer dragging the bar.
+	// `followScroll` decides; `lastTop` also follows what the page writes itself, so that the page's
+	// own scrolls are not taken for the reader's.
 	let inputAt = -Infinity;
+	let lastTop = 0;
+	let touching = false;
 	const intent = () => (inputAt = performance.now());
+	function look() {
+		if (!scroller) return;
+		const next = followScroll(
+			{ pinned, top: lastTop, inputAt },
+			{
+				top: scroller.scrollTop,
+				gap: scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight,
+				touching,
+				now: performance.now()
+			}
+		);
+		({ pinned, top: lastTop, inputAt } = next);
+	}
+	function shift(by: number) {
+		if (!scroller) return;
+		look();
+		scroller.scrollTop += by;
+		lastTop = scroller.scrollTop;
+	}
+	// Puts a reader who is following back at the bottom; never under a finger. It looks first: the
+	// reader may have moved and the scroll event not have arrived yet.
+	function stick() {
+		look();
+		if (!scroller || touching || !pinned) return;
+		scroller.scrollTop = scroller.scrollHeight;
+		lastTop = scroller.scrollTop;
+	}
 	function reading(node: HTMLElement) {
 		const events = ['wheel', 'touchmove', 'pointerdown'] as const;
 		for (const e of events) node.addEventListener(e, intent, { passive: true });
@@ -370,8 +423,24 @@
 				intent();
 		};
 		window.addEventListener('keydown', key, { passive: true });
+		// The end of a touch is heard on what was touched: a streaming reply may have replaced that
+		// node since, and then the event never reaches this box.
+		const lift = (e: Event) => {
+			touching = (e as TouchEvent).touches.length > 0;
+			if (touching) return;
+			intent();
+			stick();
+		};
+		const touch = (e: TouchEvent) => {
+			touching = true;
+			intent();
+			e.target?.addEventListener('touchend', lift, { passive: true });
+			e.target?.addEventListener('touchcancel', lift, { passive: true });
+		};
+		node.addEventListener('touchstart', touch, { passive: true });
 		return {
 			destroy: () => {
+				node.removeEventListener('touchstart', touch);
 				window.removeEventListener('keydown', key);
 				events.forEach((e) => node.removeEventListener(e, intent));
 				node.removeEventListener('pointermove', drag);
@@ -380,7 +449,7 @@
 	}
 	function onscroll() {
 		if (!scroller) return;
-		pinned = pinAfterScroll(pinned, nearBottom(scroller), performance.now() - inputAt);
+		look();
 		// Older rows load as the reader nears the top, with their place kept.
 		if (scroller.scrollTop >= 240) stalled = false;
 		else if (canLoadEarlier && !loadingEarlier && !pinned && !stalled) void earlier();
@@ -389,19 +458,17 @@
 	// a reader at the bottom is kept there.
 	function follow(node: HTMLElement) {
 		if (typeof ResizeObserver === 'undefined') return;
-		const watch = new ResizeObserver(() => {
-			if (pinned) node.scrollTop = node.scrollHeight;
-		});
+		const watch = new ResizeObserver(stick);
 		watch.observe(node);
 		return { destroy: () => watch.disconnect() };
 	}
 
-	async function toBottom(smooth = false) {
-		await tick();
-		scroller?.scrollTo({ top: scroller.scrollHeight, behavior: smooth ? 'smooth' : 'instant' });
+	async function latest() {
 		pinned = true;
-		// Only the "Latest" button needs it (it leaves with the click); following the stream must not take focus from where the reader is.
-		if (smooth) scroller?.focus({ preventScroll: true });
+		await tick();
+		scroller?.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
+		// The button leaves with the click; focus goes to the conversation.
+		scroller?.focus({ preventScroll: true });
 	}
 
 	// Follow the stream while the reader is at the bottom; leave them alone when they scrolled up.
@@ -411,13 +478,13 @@
 		const sig = `${items.length}:${tail?.id}:${tail && 'blocks' in tail ? tail.blocks.map((b) => b.text.length).join(',') : ''}:${tail && 'live' in tail ? tail.live.length + tail.output.length : ''}`;
 		if (sig === last) return;
 		last = sig;
-		if (pinned) void toBottom();
+		void tick().then(stick);
 	});
 
 	// The soft keyboard shrinks the shell, and with it this box: a reader at the bottom stays there.
 	$effect(() => {
 		void keyboard.inset;
-		if (untrack(() => pinned)) void toBottom();
+		void tick().then(stick);
 	});
 
 	// A screen reader gets finished replies, not every delta.
@@ -794,7 +861,7 @@
 			class="absolute bottom-3 left-1/2 z-10 -translate-x-1/2"
 			aria-label="Scroll to the latest message"
 			data-to-bottom
-			onclick={() => toBottom(true)}
+			onclick={latest}
 		>
 			<ArrowDown /> Latest
 		</Button>

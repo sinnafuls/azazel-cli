@@ -140,13 +140,44 @@ export function isQuiet(turn: Turn): boolean {
 
 /** How long after a wheel, touch or pointer a scroll still counts as the reader's own. */
 export const INTENT_MS = 350;
+/**
+ * A reader who comes down to within this of the bottom follows it again: about a line, for what
+ * streamed in while they got there. More would take a finger's tremor for coming back.
+ */
+export const BOTTOM_PX = 24;
+
+export interface Follow {
+	/** Whether the view follows the bottom. */
+	pinned: boolean;
+	/** `scrollTop` as it was last seen or written. */
+	top: number;
+	/** When the reader last did something that scrolls. */
+	inputAt: number;
+}
+
+export interface View {
+	top: number;
+	/** How far the bottom of the view is from the end of the content. */
+	gap: number;
+	/** A finger is down. */
+	touching: boolean;
+	now: number;
+}
 
 /**
- * Whether a scroll event leaves the view pinned to the bottom: at the bottom it does; away from it
- * only the reader's own scroll (input within INTENT_MS) unpins, so content growing or a skipped turn
- * changing height never lets go of a reader who is following.
+ * What a new scroll position means. Any move of the reader's away from the bottom lets go of it at
+ * once; the view follows again when it comes back down. Content that shrinks moves `top` up too, but
+ * leaves no gap, and without input nothing lets go, so content changing height never unpins a reader
+ * who is following. Momentum scrolls on long after the last touch: as long as it keeps moving, it is
+ * still the reader's.
  */
-export function pinAfterScroll(pinned: boolean, nearBottom: boolean, sinceInput: number): boolean {
-	if (nearBottom) return true;
-	return sinceInput <= INTENT_MS ? false : pinned;
+export function followScroll(f: Follow, view: View): Follow {
+	// Past the end is the bounce of a touch screen: settling back from it is not a move up.
+	const top = view.top + Math.min(0, view.gap);
+	const moved = top - f.top;
+	const reading = view.touching || view.now - f.inputAt <= INTENT_MS;
+	let pinned = f.pinned;
+	if (reading && moved < 0 && view.gap > 1) pinned = false;
+	else if (moved > 0 && (view.gap <= 1 || (reading && view.gap < BOTTOM_PX))) pinned = true;
+	return { pinned, top, inputAt: reading && moved !== 0 ? view.now : f.inputAt };
 }

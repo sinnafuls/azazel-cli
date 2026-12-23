@@ -3,13 +3,16 @@ import type { AssistantItem, Item, ToolItem, UserItem } from '$lib/session/reduc
 import {
 	charsPerLine,
 	estimateTurnHeight,
+	followScroll,
 	groupParts,
 	groupTurns,
 	isQuiet,
 	liveTailStart,
 	turnWeight,
+	type Follow,
 	type Part,
-	type Turn
+	type Turn,
+	type View
 } from '$lib/transcript';
 
 const user = (id: string, text = id): UserItem => ({
@@ -178,11 +181,64 @@ describe('a turn that is not over', () => {
 });
 
 describe('pinning to the bottom', () => {
-	it("lets go only for the reader's own scroll", async () => {
-		const { pinAfterScroll } = await import('$lib/transcript');
-		expect(pinAfterScroll(true, false, 5000)).toBe(true);
-		expect(pinAfterScroll(true, false, 100)).toBe(false);
-		expect(pinAfterScroll(false, true, 5000)).toBe(true);
-		expect(pinAfterScroll(false, false, 5000)).toBe(false);
+	const at = (top: number, pinned = true, inputAt = -Infinity): Follow => ({
+		pinned,
+		top,
+		inputAt
+	});
+	/** Content 1000 px tall in a view of 400: the bottom is at `top` 600. */
+	const view = (top: number, now = 1000, touching = false, height = 1000): View => ({
+		top,
+		gap: height - top - 400,
+		touching,
+		now
+	});
+
+	it('lets go at the first move up of a slow drag, well within 80 px of the bottom', () => {
+		const f = followScroll(at(600), view(597, 1000, true));
+		expect(f.pinned).toBe(false);
+		// Going on up, or being held still, does not take it back.
+		expect(followScroll(f, view(590, 3000, true)).pinned).toBe(false);
+		expect(followScroll(f, view(597, 3000, true)).pinned).toBe(false);
+	});
+
+	it('takes momentum after the finger lifted as the reader, however long it runs', () => {
+		let f = at(600, true, 1000);
+		for (let i = 1; i <= 5; i++) f = followScroll(f, view(600, 1000 + i * 300));
+		// Nothing moved, so the window was not drawn out: a later move is not the reader's.
+		expect(followScroll(f, view(550, 2500)).pinned).toBe(true);
+		f = at(600, false, 1000);
+		for (let i = 1; i <= 10; i++) f = followScroll(f, view(600 - i * 5, 1000 + i * 300));
+		expect(f.pinned).toBe(false);
+		expect(followScroll({ ...f, pinned: true }, view(540, 4200)).pinned).toBe(false);
+	});
+
+	it('keeps following when content shrinks or grows without input', () => {
+		// Shrunk by 100: the browser clamps `top`, and there is no gap.
+		expect(followScroll(at(600), view(500, 1000, false, 900)).pinned).toBe(true);
+		// A skipped turn above trades its height while the reply grows: up, with a gap.
+		expect(followScroll(at(600), view(560)).pinned).toBe(true);
+		// Grown below.
+		expect(followScroll(at(600), view(600, 1000, false, 1300)).pinned).toBe(true);
+		// Even right after a tap, a clamp is not a scroll up.
+		expect(followScroll(at(600, true, 990), view(500, 1000, false, 900)).pinned).toBe(true);
+	});
+
+	it('takes the bounce past the end as no move up', () => {
+		const past = followScroll(at(600, true, 990), view(630));
+		// Settling back while the reply grows.
+		expect(followScroll(past, view(600, 1010, false, 1020)).pinned).toBe(true);
+	});
+
+	it('follows again only when the view comes down to the bottom', () => {
+		const up = at(300, false, 900);
+		expect(followScroll(up, view(400)).pinned).toBe(false);
+		expect(followScroll(up, view(540)).pinned).toBe(false);
+		expect(followScroll(up, view(580)).pinned).toBe(true);
+		expect(followScroll(at(300, false), view(600)).pinned).toBe(true);
+		// Moved down by the page, not by the reader, and short of the bottom.
+		expect(followScroll(at(300, false), view(580)).pinned).toBe(false);
+		// Content shrinking under a reader a little way up is not coming back.
+		expect(followScroll(at(570, false), view(500, 1000, false, 900)).pinned).toBe(false);
 	});
 });
