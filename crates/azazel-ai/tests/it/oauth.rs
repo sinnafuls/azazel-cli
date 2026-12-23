@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use azazel_ai::credentials::now_ms;
+use azazel_ai::oauth::map::NEVER;
 use azazel_ai::oauth::refresh::{Renewal, refresh_login};
 use azazel_ai::oauth::{Refusal, begin, device, finish, login, pkce};
 use azazel_ai::{
@@ -14,7 +15,7 @@ use azazel_ai::{
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn settings(server: &MockServer, flow: OAuthFlow) -> OAuthSettings {
@@ -546,6 +547,147 @@ async fn refreshing_early_reports_a_refusal_even_while_the_token_in_hand_works()
             .is_err()
     );
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// Stores a login under `key` that ends at `expires` (Unix milliseconds).
+fn put(credentials: &Credentials, key: &str, refresh: &str, expires: u64) {
+    let login = Credential::OAuth {
+        access: "at-1".into(),
+        refresh: refresh.into(),
+        expires,
+        extra: BTreeMap::new(),
+    };
+    credentials.store(key, login).unwrap();
+}
+
+#[tokio::test]
+async fn refreshing_early_tells_a_login_that_cannot_be_renewed_from_a_failed_renewal() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = store(dir.path(), Duration::ZERO);
+    let with = provider(Some(settings(&server, OAuthFlow::Pkce)));
+    let without = provider(None);
+    let hour = Duration::from_secs(3600);
+    let ends = now_ms() + 600_000;
+    for (provider, refresh) in [(&with, ""), (&without, "rt-1")] {
+        put(&credentials, "gateway", refresh, ends);
+        assert_eq!(
+            refresh_login(&credentials, provider, "gateway", hour).await,
+            Ok(Renewal::CannotRenew { expires: ends })
+        );
+        put(&credentials, "gateway", refresh, 1);
+        assert_eq!(
+            refresh_login(&credentials, provider, "gateway", hour).await,
+            Err(AiError::Auth(
+                "login for gateway has expired: run `azazel login gateway`".into()
+            ))
+        );
+    }
+    // A token with no end is not due, however long the window.
+    put(&credentials, "gateway", "rt-1", NEVER);
+    assert_eq!(
+        refresh_login(&credentials, &with, "gateway", Duration::MAX).await,
+        Ok(Renewal::NotDue { expires: NEVER })
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_rate_limited_renewal_says_why_when_asked_early_and_stays_a_rate_limit_for_a_request() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+            "error": "slow_down",
+            "error_description": "wait a minute, rt-1"
+        })))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = store(dir.path(), Duration::ZERO);
+    let provider = provider(Some(settings(&server, OAuthFlow::Pkce)));
+
+    let said = refresh_login(&credentials, &provider, "gateway", Duration::ZERO)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(said.contains("HTTP 429 slow_down: wait a minute"), "{said}");
+    assert!(!said.contains("rt-1"), "{said}");
+    assert_eq!(
+        credentials.resolve(&provider).await,
+        Err(AiError::RateLimit { retry_after: None })
+    );
+}
+
+#[tokio::test]
+async fn a_window_longer_than_the_token_lives_never_sends_a_spent_refresh_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(granted("at-2", "rt-2").set_delay(Duration::from_millis(200)))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(granted("at-3", "rt-3"))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let first = store(dir.path(), Duration::from_secs(60));
+    let second = Credentials::with_env(dir.path().join("auth.json"), Arc::new(|_| None));
+    let provider = provider(Some(settings(&server, OAuthFlow::Pkce)));
+    // The new token lives an hour, so it is inside the window too: the second renews again.
+    let window = Duration::from_secs(3 * 3600);
+
+    let (a, b) = tokio::join!(
+        refresh_login(&first, &provider, "gateway", window),
+        refresh_login(&second, &provider, "gateway", window),
+    );
+    a.unwrap();
+    b.unwrap();
+    let sent: Vec<String> = token_forms(&server)
+        .await
+        .into_iter()
+        .map(|mut form| form.remove("refresh_token").unwrap())
+        .collect();
+    assert_eq!(sent, ["rt-1", "rt-2"]);
+}
+
+#[tokio::test]
+async fn two_accounts_of_a_provider_renewed_at_once_are_both_kept() {
+    let server = MockServer::start().await;
+    for (sent, access, refresh) in [("rt-1", "at-2", "rt-2"), ("rt-work", "at-w", "rt-w")] {
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains(format!("refresh_token={sent}&")))
+            .respond_with(granted(access, refresh).set_delay(Duration::from_millis(100)))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let first = store(dir.path(), Duration::from_secs(60));
+    put(&first, "gateway#work", "rt-work", now_ms() + 60_000);
+    let second = Credentials::with_env(dir.path().join("auth.json"), Arc::new(|_| None));
+    let provider = provider(Some(settings(&server, OAuthFlow::Pkce)));
+    let window = Duration::from_secs(300);
+
+    let (a, b) = tokio::join!(
+        refresh_login(&first, &provider, "gateway", window),
+        refresh_login(&second, &provider, "gateway#work", window),
+    );
+    a.unwrap();
+    b.unwrap();
+    let kept: Vec<String> = first
+        .load()
+        .into_values()
+        .map(|login| match login {
+            Credential::OAuth { refresh, .. } => refresh,
+            Credential::ApiKey { key } => key,
+        })
+        .collect();
+    assert_eq!(kept, ["rt-2", "rt-w"]);
 }
 
 #[tokio::test]

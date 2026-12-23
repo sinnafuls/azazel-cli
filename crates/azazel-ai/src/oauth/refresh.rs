@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use super::map::NEVER;
 use super::{Call, LAST_REFRESH, OAuthError, Refusal, ask_userinfo, discover, fill, token_request};
 use crate::credentials::{Credential, Credentials, now_ms};
 use crate::error::AiError;
@@ -129,6 +130,9 @@ pub enum Renewal {
     NotDue { expires: u64 },
     /// The refresh token was exchanged and the new login written. `expires` is the new token's end.
     Renewed { expires: u64 },
+    /// The token is inside the asked time and still works, but there is nothing to renew it
+    /// with: no refresh token, or no `[oauth]` settings. It stops working at `expires`.
+    CannotRenew { expires: u64 },
 }
 
 /// The access token of the login stored under `key` (an account of `provider`) and the account
@@ -147,7 +151,8 @@ pub(crate) async fn fresh_login(
 /// request to a model: what `azazel auth refresh` does. Unlike a request's renewal it never
 /// answers from a token that still works: a refused or failed renewal is an error, because the
 /// point of asking early is to learn that the refresh token is still good while there is time to
-/// sign in again. It takes the same lock as every other renewal and reads the file again once it
+/// sign in again. A login that has nothing to renew with is not a failed renewal: while its token
+/// works it is [`Renewal::CannotRenew`]. It takes the same lock as every other renewal and reads the file again once it
 /// holds it, so it cannot race a request in this or another process.
 pub async fn refresh_login(
     credentials: &Credentials,
@@ -198,14 +203,14 @@ async fn renew(
             expires,
             extra,
             ..
-        }) if *expires > now_ms() + margin => Some((
+        }) if *expires >= NEVER || *expires > now_ms().saturating_add(margin) => Some((
             access.clone(),
             fields(extra),
             Renewal::NotDue { expires: *expires },
         )),
         _ => None,
     };
-    let margin = within.as_millis() as u64;
+    let margin = u64::try_from(within.as_millis()).unwrap_or(u64::MAX);
     if let Some(login) = usable(credentials.load().get(key), margin) {
         return Ok(login);
     }
@@ -226,11 +231,18 @@ async fn renew(
     }
     // What a failed renewal may fall back on: nothing when the caller asked to know.
     let still_good = usable(stored, 0).filter(|_| !strict);
+    // A login with nothing to renew it with lasts as long as its token does.
+    let unrenewable = || match usable(stored, 0) {
+        Some((access, fields, Renewal::NotDue { expires })) if strict => {
+            Ok((access, fields, Renewal::CannotRenew { expires }))
+        }
+        found => found.ok_or_else(|| expired(None)),
+    };
     let (Some(Credential::OAuth { refresh, access, .. }), Some(settings)) = (stored, &provider.oauth) else {
-        return still_good.ok_or_else(|| expired(None));
+        return unrenewable();
     };
     if refresh.is_empty() {
-        return still_good.ok_or_else(|| expired(None));
+        return unrenewable();
     }
     let (refresh, access) = (refresh.clone(), access.clone());
     let (client_id, client_secret) = settings
@@ -326,27 +338,14 @@ async fn renew(
                     "could not read the account of {id}: {why}"
                 )));
             }
+            let (access, expires) = (tokens.access.clone(), tokens.expires);
             let mut renewed = tokens.into_credential(stored);
+            let mut held = BTreeMap::new();
             if let Credential::OAuth { extra, .. } = &mut renewed {
                 extra.insert(LAST_REFRESH.to_string(), refresh_note(true, None));
+                held = fields(extra);
             }
-            let login = match &renewed {
-                Credential::OAuth {
-                    access,
-                    extra,
-                    expires,
-                    ..
-                } => (
-                    access.clone(),
-                    fields(extra),
-                    Renewal::Renewed { expires: *expires },
-                ),
-                Credential::ApiKey { key } => (
-                    key.clone(),
-                    BTreeMap::new(),
-                    Renewal::Renewed { expires: u64::MAX },
-                ),
-            };
+            let login = (access, held, Renewal::Renewed { expires });
             entries.insert(key.to_string(), renewed);
             credentials.write_entries(&entries).map_err(|e| {
                 AiError::Auth(format!(
@@ -382,7 +381,13 @@ async fn renew(
             still_good.ok_or_else(|| match &refusal {
                 Some(refusal) if refusal.is_final() => expired(Some(refusal)),
                 // Not a verdict on the token: the router may try again.
-                Some(refusal) if refusal.status == Some(429) => AiError::RateLimit { retry_after: None },
+                // A request waits and tries again; a person asking early is told what was said.
+                Some(refusal) if refusal.status == Some(429) && !strict => {
+                    AiError::RateLimit { retry_after: None }
+                }
+                Some(refusal) if refusal.status == Some(429) => AiError::Network(format!(
+                    "could not refresh the login for {id}: {refusal}"
+                )),
                 // Not retried and not latched: the request or the configuration may be wrong.
                 Some(refusal) if matches!(refusal.status, Some(400 | 401 | 403)) => AiError::Auth(format!(
                     "the provider refused the renewal of the login for {id} ({refusal}); sign in again with                      `azazel login {id}` or check [providers.{id}.oauth]"
@@ -393,5 +398,20 @@ async fn renew(
                 )),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest, Sha256};
+
+    /// The fingerprint is kept in `auth.json`: a change of it forgets every standing refusal.
+    #[test]
+    fn the_fingerprint_is_the_hash_of_its_parts_with_a_nul_between() {
+        let expected: String = Sha256::digest(b"a\0b\0c")
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(super::fingerprint("a", "b", "c"), expected);
     }
 }

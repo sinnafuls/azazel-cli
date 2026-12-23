@@ -1380,14 +1380,28 @@ account and when the token expires. A provider with several stored accounts list
 names the one in use (`auth.json (login, account work)`). Keys and tokens are never printed.
 
 `azazel auth refresh [provider] [--account label] [--within minutes] [--json]` renews each stored sign-in whose
-access token has that many minutes left or fewer (`--within` defaults to 30) and prints `renewed`, `not due` or
-the failure, one line each; `--json` prints an array of `{provider, label, state, expires_at, error}`. A request
-renews a token only when it has five minutes or less left, so a machine that no one uses for hours leaves its
-refresh token unused until the first request after that. Run this from a timer to keep that from being the
-first test. It asks no model, takes the same `auth.json.lock` as every request and reads the file again once it
-holds it, so it cannot race one. Unlike a request, it never carries on with a token that still works: a refusal
-or a failed renewal exits 1 with the provider's words, so a dead refresh token is found while there is time to
-sign in again.
+access token has that many minutes left or fewer (`--within` defaults to 30, at most 525600) and prints one line
+per sign-in. A request renews a token only when it has five minutes or less left, so a machine that no one uses
+for hours leaves its refresh token unused until the first request after that. Run this from a timer to keep that
+from being the first test. It asks no model, takes the same `auth.json.lock` as every request and reads the file
+again once it holds it, so it cannot race one. Unlike a request, it never carries on with a token that still
+works after a renewal that failed: a dead refresh token is found while there is time to sign in again. A
+`--within` as long as the token lives or longer renews on every run.
+
+`--json` prints an array of `{provider, label, state, expires_at, error}`. `expires_at` is when the access token
+runs out, in Unix seconds; it is left out when the token does not expire and when the renewal failed. `error` is
+there only for a failed one. The states:
+
+| `state` | Meaning |
+|---|---|
+| `renewed` | The refresh token was exchanged and the new login saved |
+| `not_due` | The token has more than `--within` left, or does not expire |
+| `cannot_renew` | The token is due and still works, but there is no refresh token or the provider has no `[oauth]` settings; sign in again before `expires_at` |
+| `failed` | The renewal was refused or failed, the token has run out with nothing to renew it, or the provider is not in the configuration in use |
+
+The exit code is 1 when any sign-in is `failed`, or when the provider or account named has no stored sign-in;
+2 for a bad argument; otherwise 0, also when nothing was named and no sign-in is stored. A refusal of the
+refresh token (`invalid_grant`) is remembered for 6 hours and repeated without asking the provider again.
 
 ## Bedrock, Vertex and Azure
 

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use azazel_ai::credentials::{account_key, check_label};
 use azazel_ai::oauth::Begun;
+use azazel_ai::oauth::map::NEVER;
 use azazel_ai::oauth::refresh::Renewal;
 use azazel_ai::providers::http::http_client;
 use azazel_ai::providers::presets;
@@ -256,9 +257,10 @@ pub struct RefreshTarget<'a> {
 struct Renewed {
     provider: String,
     label: String,
-    /// `renewed`, `not_due` or `failed`.
+    /// `renewed`, `not_due`, `cannot_renew` or `failed`.
     state: &'static str,
-    /// When the access token runs out now, in Unix seconds; left out when it is not known.
+    /// When the access token runs out now, in Unix seconds; left out when it does not expire or
+    /// the renewal failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_at: Option<u64>,
     /// Why a renewal failed, in the provider's words when it gave them.
@@ -288,6 +290,14 @@ pub async fn refresh(
         .filter(|login| target.provider.is_none_or(|id| login.provider == id))
         .filter(|login| account.is_none_or(|label| login.label == label))
         .collect();
+    // Nothing named and nothing stored: a timer on a machine with no sign-in has not failed.
+    if logins.is_empty() && target.provider.is_none() {
+        match json {
+            true => println!("[]"),
+            false => println!("no sign-in is stored: run `azazel login <provider>`"),
+        }
+        return EXIT_OK;
+    }
     if logins.is_empty() {
         eprintln!("azazel: no stored sign-in matches: run `azazel login <provider>`");
         return EXIT_FAILED;
@@ -302,18 +312,22 @@ pub async fn refresh(
                     .await
                     .map_err(|e| e.to_string())
             }
-            None => Err(format!("`{}` is not a provider azazel knows", login.provider)),
+            None => Err(format!(
+                "`{}` is not a provider of the configuration in use",
+                login.provider
+            )),
         };
         let (state, expires, error) = match outcome {
             Ok(Renewal::Renewed { expires }) => ("renewed", Some(expires), None),
             Ok(Renewal::NotDue { expires }) => ("not_due", Some(expires), None),
+            Ok(Renewal::CannotRenew { expires }) => ("cannot_renew", Some(expires), None),
             Err(why) => ("failed", None, Some(why)),
         };
         rows.push(Renewed {
             provider: login.provider,
             label: login.label,
             state,
-            expires_at: expires.filter(|at| *at < u64::MAX / 2).map(|at| at / 1000),
+            expires_at: expires.filter(|at| *at < NEVER).map(|at| at / 1000),
             error,
         });
     }
@@ -328,12 +342,16 @@ pub async fn refresh(
         }
     } else {
         for row in &rows {
-            let left = row.expires_at.map_or_else(String::new, |at| {
-                format!(
-                    "; access token runs out in {}",
-                    crate::models::human((at * 1000).saturating_sub(now) / 1000)
-                )
-            });
+            // Every row but a failed one has an end unless the token does not expire.
+            let left = row.expires_at.map_or_else(
+                || "; access token does not expire".to_string(),
+                |at| {
+                    format!(
+                        "; access token runs out in {}",
+                        crate::models::human((at * 1000).saturating_sub(now) / 1000)
+                    )
+                },
+            );
             match &row.error {
                 Some(why) => eprintln!("{} {}: renewal failed: {why}", row.provider, row.label),
                 None => println!(

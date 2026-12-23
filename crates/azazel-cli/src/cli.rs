@@ -254,8 +254,9 @@ pub enum AuthAction {
         /// Only this account of the provider (`azazel login --as`); every account when left out
         #[arg(long, value_name = "LABEL", requires = "provider")]
         account: Option<String>,
-        /// Renew a token that has this many minutes left or fewer
-        #[arg(long, value_name = "MINUTES", default_value_t = 30)]
+        /// Renew a token that has this many minutes left or fewer (at most 525600, a year)
+        #[arg(long, value_name = "MINUTES", default_value_t = 30,
+              value_parser = clap::value_parser!(u64).range(..=525_600))]
         within: u64,
         /// One JSON array, an object per sign-in
         #[arg(long)]

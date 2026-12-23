@@ -448,7 +448,7 @@ async fn auth_refresh_renews_a_token_inside_the_window_asks_no_model_and_exits_1
         .and(path("/token"))
         .respond_with(ResponseTemplate::new(400).set_body_json(json!({
             "error": "invalid_grant",
-            "error_description": "Refresh token not found or invalid"
+            "error_description": "Refresh token not found or invalid: rt-2 at-2"
         })))
         .mount(&server)
         .await;
@@ -461,8 +461,67 @@ async fn auth_refresh_renews_a_token_inside_the_window_asks_no_model_and_exits_1
         said.contains("HTTP 400 invalid_grant") && said.contains("Refresh token not found or invalid"),
         "{said}"
     );
+    assert!(!said.contains("rt-2") && !said.contains("at-2"), "{said}");
 
     // A provider nobody is signed in to is an error, not a silent success.
     let nobody = sandbox.azazel(&["auth", "refresh", "other"]).await;
     assert_eq!(nobody.status.code(), Some(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_refresh_says_which_sign_ins_need_no_renewal_or_cannot_be_renewed() {
+    let sandbox = Sandbox {
+        dir: tempfile::tempdir().unwrap(),
+    };
+    std::fs::create_dir_all(sandbox.home()).unwrap();
+
+    // Nothing stored and nothing named is no failure.
+    let none = sandbox.azazel(&["auth", "refresh"]).await;
+    assert_eq!(none.status.code(), Some(0), "{}", trimmed(&none.stderr));
+    assert!(trimmed(&none.stdout).contains("no sign-in is stored"));
+    let none = sandbox.azazel(&["auth", "refresh", "--json"]).await;
+    assert_eq!(trimmed(&none.stdout), "[]");
+    let huge = sandbox
+        .azazel(&["auth", "refresh", "--within", "18446744073709551615"])
+        .await;
+    assert_eq!(huge.status.code(), Some(2), "{}", trimmed(&huge.stderr));
+
+    std::fs::write(
+        sandbox.home().join("config.toml"),
+        "[providers.gateway]\napi = \"openai-chat\"\nbase_url = \"http://127.0.0.1:9/v1\"\n",
+    )
+    .unwrap();
+    // `u64::MAX / 4` is how a token with no end is stored.
+    let login = |expires: u64| json!({"type": "oauth", "access": "at-1", "refresh": "", "expires": expires});
+    std::fs::write(
+        sandbox.home().join("auth.json"),
+        json!({
+            "gateway": login(u64::MAX / 4),
+            "gateway#short": login((unix_seconds() + 600) * 1000),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let done = sandbox
+        .azazel(&["auth", "refresh", "--within", "525600", "--json"])
+        .await;
+    assert_eq!(done.status.code(), Some(0), "{}", trimmed(&done.stderr));
+    let rows: Value = serde_json::from_str(&trimmed(&done.stdout)).unwrap();
+    assert_eq!(rows[0]["state"], "not_due");
+    assert!(rows[0].get("expires_at").is_none(), "{rows}");
+    assert_eq!(rows[1]["state"], "cannot_renew");
+    assert!(rows[1]["expires_at"].is_u64(), "{rows}");
+    let text = trimmed(&sandbox.azazel(&["auth", "refresh"]).await.stdout);
+    assert!(text.contains("does not expire"), "{text}");
+    assert!(text.contains("cannot renew; access token runs out in"), "{text}");
+
+    // A sign-in kept for a provider this configuration does not have.
+    std::fs::remove_file(sandbox.home().join("config.toml")).unwrap();
+    let gone = sandbox.azazel(&["auth", "refresh", "gateway"]).await;
+    assert_eq!(gone.status.code(), Some(1));
+    assert!(
+        trimmed(&gone.stderr).contains("not a provider of the configuration in use"),
+        "{}",
+        trimmed(&gone.stderr)
+    );
 }
