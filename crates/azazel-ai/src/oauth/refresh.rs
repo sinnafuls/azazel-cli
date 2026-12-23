@@ -302,10 +302,28 @@ async fn renew(
             if let Some(userinfo) = settings.refresh.as_ref().and_then(|r| r.userinfo.as_ref())
                 && let Err(e) = ask_userinfo(credentials.http(), userinfo, &mut tokens).await
             {
-                note_failed(credentials, &mut entries, key, None);
+                // The exchange worked, so the old refresh token may be spent: the new one is
+                // kept. The account fields beside it may be another account's or region's, so
+                // the login is stored as run out: no request sends it until a renewal has read
+                // the account.
+                let mut sent = vec![refresh, access, client_secret, tokens.access.clone()];
+                sent.extend(tokens.refresh.clone());
+                let sent: Vec<&str> = sent.iter().map(String::as_str).collect();
+                let why = why_text(&e, &sent);
+                tokens.expires = 0;
+                let mut unread = tokens.into_credential(stored);
+                if let Credential::OAuth { extra, .. } = &mut unread {
+                    extra.insert(LAST_REFRESH.to_string(), refresh_note(false, None));
+                }
+                entries.insert(key.to_string(), unread);
+                credentials.write_entries(&entries).map_err(|e| {
+                    AiError::Auth(format!(
+                        "could not write {}: {e}",
+                        credentials.auth_file().display()
+                    ))
+                })?;
                 return Err(AiError::Network(format!(
-                    "could not read the account of {id}: {}",
-                    why_text(&e, &[])
+                    "could not read the account of {id}: {why}"
                 )));
             }
             let mut renewed = tokens.into_credential(stored);

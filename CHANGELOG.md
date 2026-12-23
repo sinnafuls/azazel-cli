@@ -4,6 +4,11 @@ Every release of azazel, newest first. `azazel changelog` shows this file, and e
 GitHub are its section here.
 
 ## [Unreleased]
+
+### Fixed
+
+- A sign-in whose renewal worked but whose account could not be read afterwards is no longer lost: the new refresh token is saved, and the next use renews again and reads the account before sending anything.
+
 - `azazel auth refresh [provider] [--account label] [--within minutes] [--json]` renews the stored sign-ins whose access token has that long left or less, with no model request, through the same renewal and lock every request uses. A refusal or a failed renewal exits 1 with the provider's words even while the token in hand still works, which a request's renewal would hide.
 
 ## [0.49.2] - 2026-12-20

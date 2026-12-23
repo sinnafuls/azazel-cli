@@ -1131,6 +1131,76 @@ async fn a_renewal_that_stops_before_the_token_request_is_noted_as_failed_too() 
     assert!(matches!(login.last_refresh, Some((_, false))));
 }
 
+#[tokio::test]
+async fn an_unreadable_account_after_an_exchange_keeps_the_new_refresh_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(granted("at-2", "rt-2"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(granted("at-3", "rt-3"))
+        .mount(&server)
+        .await;
+    // The account endpoint fails once, echoing every token, and then answers.
+    Mock::given(method("GET"))
+        .and(path("/account"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "invalid_token",
+            "error_description": "got at-1 rt-1 at-2 rt-2"
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/account"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "sub": "other" })))
+        .mount(&server)
+        .await;
+    let mut settings = settings(&server, OAuthFlow::Pkce);
+    settings.refresh = Some(azazel_ai::oauth::RefreshSettings {
+        userinfo: Some(azazel_ai::oauth::UserInfo {
+            url: format!("{}/account", server.uri()),
+            fields: BTreeMap::from([("account".to_string(), "sub".to_string())]),
+        }),
+        ..Default::default()
+    });
+    let provider = provider(Some(settings));
+    let dir = tempfile::tempdir().unwrap();
+    // The token in hand still has a minute, so only the failed renewal can retire it.
+    let credentials = store(dir.path(), Duration::from_secs(60));
+
+    let error = credentials.resolve(&provider).await.unwrap_err().to_string();
+    assert!(error.contains("could not read the account"), "{error}");
+    assert!(!error.contains("at-") && !error.contains("rt-"), "{error}");
+    let Some(Credential::OAuth {
+        refresh,
+        expires,
+        extra,
+        ..
+    }) = credentials.load().remove("gateway")
+    else {
+        panic!("the login is kept");
+    };
+    assert_eq!((refresh.as_str(), expires), ("rt-2", 0));
+    assert_eq!(extra["account"], "me");
+
+    // The next request renews with the kept token and uses it only once the account is read.
+    let Auth::OAuth { access, fields } = credentials.resolve(&provider).await.unwrap() else {
+        panic!("a login");
+    };
+    assert_eq!((access.as_str(), fields["account"].as_str()), ("at-3", "other"));
+    let sent: Vec<String> = token_forms(&server)
+        .await
+        .into_iter()
+        .map(|mut form| form.remove("refresh_token").unwrap())
+        .collect();
+    assert_eq!(sent, ["rt-1", "rt-2"]);
+}
+
 /// A store with a login that was made at `signed_in_at` and has `left` to live.
 fn signed_in_store(dir: &Path, left: Duration, signed_in_at: u64) -> Arc<Credentials> {
     let credentials = store(dir, left);
