@@ -1343,6 +1343,106 @@ async fn an_unreadable_account_after_an_exchange_keeps_the_new_refresh_token() {
     assert_eq!(sent, ["rt-1", "rt-2"]);
 }
 
+/// `settings` of a provider that reads the account again after every renewal.
+fn with_account_endpoint(server: &MockServer) -> OAuthSettings {
+    let mut settings = settings(server, OAuthFlow::Pkce);
+    settings.refresh = Some(azazel_ai::oauth::RefreshSettings {
+        userinfo: Some(azazel_ai::oauth::UserInfo {
+            url: format!("{}/account", server.uri()),
+            fields: BTreeMap::new(),
+        }),
+        ..Default::default()
+    });
+    settings
+}
+
+/// The stored refresh token of `gateway` and when its access token ends.
+fn kept(credentials: &Credentials) -> (String, String, u64) {
+    match credentials.load().remove("gateway") {
+        Some(Credential::OAuth {
+            access,
+            refresh,
+            expires,
+            ..
+        }) => (access, refresh, expires),
+        other => panic!("the login is kept: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_account_endpoint_that_refuses_is_not_retried_and_one_that_is_down_is() {
+    for (status, refuses) in [(403, true), (404, true), (429, false), (503, false)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(granted("at-2", "rt-2"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/account"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = store(dir.path(), Duration::from_secs(60));
+        let provider = provider(Some(with_account_endpoint(&server)));
+
+        let error = refresh_login(&credentials, &provider, "gateway", Duration::from_secs(300))
+            .await
+            .unwrap_err();
+        match &error {
+            AiError::Auth(said) if refuses => {
+                assert!(said.contains("[providers.gateway.oauth]"), "{said}");
+            }
+            AiError::Network(_) if !refuses => {}
+            other => panic!("HTTP {status}: {other:?}"),
+        }
+        assert_eq!(kept(&credentials), ("at-2".into(), "rt-2".into(), 0));
+    }
+}
+
+#[tokio::test]
+async fn an_unrotated_refresh_token_is_kept_and_no_echo_of_a_secret_is_shown() {
+    let server = MockServer::start().await;
+    // The answer rotates nothing; the tokens and the secret hold characters a form encodes.
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "at/2+",
+            "expires_in": 3600
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/account"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "invalid_token",
+            "error_description": "got at-1 rt-1 at/2+ at%2F2%2B app pass/+1 app%20pass%2F%2B1 app%20pass%2f%2b1"
+        })))
+        .mount(&server)
+        .await;
+    let mut settings = with_account_endpoint(&server);
+    settings.client_secret = "app pass/+1".into();
+    let provider = provider(Some(settings));
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = store(dir.path(), Duration::from_secs(60));
+
+    let said = credentials.resolve(&provider).await.unwrap_err().to_string();
+    assert!(said.contains("HTTP 401 invalid_token: got"), "{said}");
+    for secret in ["at-1", "rt-1", "at/2", "at%2F", "pass"] {
+        assert!(!said.contains(secret), "{secret} in {said}");
+    }
+    assert_eq!(kept(&credentials), ("at/2+".into(), "rt-1".into(), 0));
+    // The next renewal sends the refresh token that was kept.
+    credentials.resolve(&provider).await.unwrap_err();
+    let sent: Vec<String> = token_forms(&server)
+        .await
+        .into_iter()
+        .map(|mut form| form.remove("refresh_token").unwrap())
+        .collect();
+    assert_eq!(sent, ["rt-1", "rt-1"]);
+}
+
 /// A store with a login that was made at `signed_in_at` and has `left` to live.
 fn signed_in_store(dir: &Path, left: Duration, signed_in_at: u64) -> Arc<Credentials> {
     let credentials = store(dir, left);

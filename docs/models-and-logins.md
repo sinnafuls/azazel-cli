@@ -1400,7 +1400,8 @@ there only for a failed one. The states:
 | `failed` | The renewal was refused or failed, the token has run out with nothing to renew it, or the provider is not in the configuration in use |
 
 The exit code is 1 when any sign-in is `failed`, or when the provider or account named has no stored sign-in;
-2 for a bad argument; otherwise 0, also when nothing was named and no sign-in is stored. A refusal of the
+2 for a bad argument; otherwise 0, also when nothing was named and no sign-in is stored. `cannot_renew` exits 0
+too, so a timer that should warn before such a sign-in runs out has to read `state`. A refusal of the
 refresh token (`invalid_grant`) is remembered for 6 hours and repeated without asking the provider again.
 
 ## Bedrock, Vertex and Azure

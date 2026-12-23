@@ -152,8 +152,8 @@ pub(crate) async fn fresh_login(
 /// answers from a token that still works: a refused or failed renewal is an error, because the
 /// point of asking early is to learn that the refresh token is still good while there is time to
 /// sign in again. A login that has nothing to renew with is not a failed renewal: while its token
-/// works it is [`Renewal::CannotRenew`]. It takes the same lock as every other renewal and reads the file again once it
-/// holds it, so it cannot race a request in this or another process.
+/// works it is [`Renewal::CannotRenew`]. It takes the same lock as every other renewal and reads
+/// the file again once it holds it, so it cannot race a request in this or another process.
 pub async fn refresh_login(
     credentials: &Credentials,
     provider: &ProviderConfig,
@@ -334,9 +334,22 @@ async fn renew(
                         credentials.auth_file().display()
                     ))
                 })?;
-                return Err(AiError::Network(format!(
-                    "could not read the account of {id}: {why}"
-                )));
+                // Every retry spends another token exchange, so an answer that will not change
+                // by itself is not retried.
+                let status = match &e {
+                    OAuthError::Refused { status, .. } => *status,
+                    OAuthError::Protocol(text) => text
+                        .strip_prefix("HTTP ")
+                        .and_then(|rest| rest.get(..3)?.parse().ok()),
+                    _ => None,
+                };
+                return Err(match status {
+                    Some(400 | 401 | 403 | 404) => AiError::Auth(format!(
+                        "could not read the account of {id} ({why}); sign in again with `azazel login {id}` \
+                         or check [providers.{id}.oauth]"
+                    )),
+                    _ => AiError::Network(format!("could not read the account of {id}: {why}")),
+                });
             }
             let (access, expires) = (tokens.access.clone(), tokens.expires);
             let mut renewed = tokens.into_credential(stored);
