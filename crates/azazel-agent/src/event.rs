@@ -71,6 +71,14 @@ pub enum AgentCmd {
     FollowUp(UserInput),
     /// Add to the context without asking for a reply (while busy it is delivered like `Steer`).
     Append(UserInput),
+    /// Go on, as a new run, with one that was stopped or failed before it was done. Sent only
+    /// when the user asks. Ignored while busy.
+    Continue {
+        /// The name the prompt of that run was given; the new run carries it.
+        request_id: Option<String>,
+        /// The run was stopped (`aborted`) rather than failed.
+        aborted: bool,
+    },
     /// Go on with a run that was cut short: the calls of the last reply that have no result get
     /// one, and a request that was never answered is sent again. Ignored while busy.
     Resume(Resume),

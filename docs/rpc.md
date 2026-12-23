@@ -22,7 +22,7 @@ azazel rpc --cwd /path/to/project --mode manual
 | `-c` / `-r <id>` | Continue the latest session or resume one by id; these go before the subcommand: `azazel -c rpc` |
 
 A session whose last process was killed in the middle of a run says so in `get_state` (`interrupted`);
-`continue_run` goes on with it. See [interrupted runs](sessions-and-checkpoints.md#interrupted-runs).
+`continue_run` goes on with it, and with a run that was stopped or failed. See [interrupted runs](sessions-and-checkpoints.md#interrupted-runs).
 
 ### Framing
 
@@ -45,7 +45,7 @@ Every command has a `type` and should carry an `id` of your choosing; the respon
 | `type` | Members | Does | Response `data` |
 |---|---|---|---|
 | `prompt` | `text`, `images?`, `request_id?` | Starts work on the input. While the lead is busy it is queued. With a `request_id` the prompt can be sent again safely: see [named prompts](#named-prompts) | `null`; with a `request_id`, the run's state |
-| `continue_run` | | Goes on with the run that the end of the session's process cut short: tool calls without a result get one, and the request the model never answered is sent again. Refused when no run was interrupted or the lead works | The run's state: `{"run_id", "state": "running", "request_id?"}` |
+| `continue_run` | | Goes on with the last run when it was stopped, failed, or was cut short by the end of the session's process (see [interrupted runs](sessions-and-checkpoints.md#interrupted-runs)). Refused when the last run finished, there is none, or the lead works | The run's state: `{"run_id?", "state": "running", "request_id?"}`. A stopped or failed run goes on as a new run, so there is no `run_id` yet |
 | `steer` | `text`, `images?`, `request_id?` | Hands the working lead input before its next model request. Input sent again with the same `request_id` is taken once | `null` |
 | `follow_up` | `text`, `request_id?` | Queues input for when the lead would go idle. A `request_id` works as on `steer`, and names the entry in the `queue` of the snapshot (the session makes one up when it is missing) | `null` |
 | `queue_edit` | `entry`, `text` | Changes the text of a queued follow-up. `entry` is the `id` of an entry of `queue`; an entry the lead has already taken up, or one that is not a follow-up, is an error | `null` |

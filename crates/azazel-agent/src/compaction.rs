@@ -540,6 +540,7 @@ pub fn identifiers(entries: &[ContextEntry], max: usize, redact: Option<&OutputR
 /// limit, a stream rule's note) and not a word of the user's.
 fn is_harness_text(text: &str) -> bool {
     text == crate::agent::TURN_LIMIT_TEXT
+        || text == crate::agent::CONTINUE_TEXT
         || text.starts_with("<rule name=\"")
         || text.starts_with(crate::agent::STOP_HOOK_OPEN)
         || text.starts_with(azazel_ai::types::TAIL_OPEN)

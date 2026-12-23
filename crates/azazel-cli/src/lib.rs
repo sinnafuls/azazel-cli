@@ -347,8 +347,7 @@ async fn run(cli: Cli, extensions: Vec<Box<dyn Extension>>) -> u8 {
     let interactive = cli.interactive();
     if cli.continue_run && (!cli.prompt.is_empty() || !(cli.resume_latest || cli.session.is_some())) {
         eprintln!(
-            "azazel: --continue-run goes on with the run a session's last process did not finish: it takes -c or \
-             --session, and no prompt"
+            "azazel: --continue-run goes on with a session's last run: it takes -c or --session, and no prompt"
         );
         return print::EXIT_USAGE;
     }

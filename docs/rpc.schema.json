@@ -61,7 +61,7 @@
           "required": [
             "type"
           ],
-          "description": "Goes on with the run that the end of the session's process cut short (`interrupted` of\n[`State`]): tool calls without a result get one, and the request the model never\nanswered is sent again. Answers with [`RunState`]."
+          "description": "Goes on with the last run when it was stopped, failed, or was cut short by the end of\nthe session's process (`interrupted` of [`State`] tells of the last case only). Answers\nwith [`RunState`]."
         },
         {
           "type": "object",

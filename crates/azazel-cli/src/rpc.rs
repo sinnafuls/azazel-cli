@@ -815,7 +815,7 @@ impl Session {
                 self.working = true;
                 data(RunState {
                     request_id: run.request_id,
-                    run_id: Some(run.run_id),
+                    run_id: run.run_id,
                     state: "running".to_string(),
                     duplicate: false,
                     stop: None,

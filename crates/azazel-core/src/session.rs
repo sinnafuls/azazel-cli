@@ -350,6 +350,24 @@ impl InterruptedRun {
     }
 }
 
+/// Where the last run of a branch stands, for someone who asks to go on with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LastRun {
+    /// No run began on the branch.
+    None,
+    /// It came to its end by itself: there is nothing to go on with.
+    Finished,
+    /// The end of the process cut it short. This alone may be gone on with unasked.
+    CutShort(InterruptedRun),
+    /// Its end was recorded before it was done: someone stopped it (`aborted`), or a request
+    /// failed. Only the user's word goes on with it.
+    Stopped {
+        /// The name whoever sent the prompt gave it.
+        request_id: Option<String>,
+        aborted: bool,
+    },
+}
+
 /// What became of the run a named request started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestRun {
@@ -361,13 +379,21 @@ pub struct RequestRun {
 }
 
 /// The run that was cut short on the branch ending at `leaf`: the last run that began on the
-/// branch, when the file holds no end of it and something is left to do. A run begins at the
-/// prompt its `run_started` entry hangs from.
+/// branch, when the file holds no end of it and something is left to do.
 fn interrupted(
     entries: &[Entry],
     index: &HashMap<String, usize>,
     leaf: Option<&str>,
 ) -> Option<InterruptedRun> {
+    match last_run(entries, index, leaf) {
+        LastRun::CutShort(run) => Some(run),
+        _ => None,
+    }
+}
+
+/// The last run that began on the branch ending at `leaf`. A run begins at the entry its
+/// `run_started` entry hangs from: its prompt, or where an earlier run was gone on with.
+fn last_run(entries: &[Entry], index: &HashMap<String, usize>, leaf: Option<&str>) -> LastRun {
     let place = |id: Option<&str>| id.and_then(|id| index.get(id).copied());
     // The branch from the leaf up, as far as it has been walked.
     let mut tail: Vec<&Entry> = Vec::new();
@@ -385,22 +411,44 @@ fn interrupted(
         while let Some(position) = cursor.filter(|position| *position > prompt) {
             tail.push(&entries[position]);
             if tail.len() > entries.len() {
-                return None; // a parent cycle in a damaged file
+                return LastRun::None; // a parent cycle in a damaged file
             }
             cursor = place(entries[position].parent_id.as_deref());
         }
         if cursor == Some(prompt) {
             tail.push(&entries[prompt]);
+            // A run that was gone on with may begin at an entry that is no message.
+            while let Some(last) = tail.last()
+                && !matches!(last.kind, EntryKind::Message { .. })
+                && tail.len() <= entries.len()
+                && let Some(parent) = place(last.parent_id.as_deref())
+            {
+                tail.push(&entries[parent]);
+            }
             tail.reverse();
-            return unfinished(entries, index, at, run_id, request_id.as_deref(), &tail);
+            let stop = entries[at + 1..].iter().find_map(|entry| match &entry.kind {
+                EntryKind::RunEnded { run_id: ended, stop } if ended == run_id => Some(stop.as_str()),
+                _ => None,
+            });
+            return match stop {
+                None => unfinished(entries, index, at, run_id, request_id.as_deref(), &tail)
+                    .map_or(LastRun::Finished, LastRun::CutShort),
+                Some(stop @ ("aborted" | "error" | "failed")) => LastRun::Stopped {
+                    request_id: request_id.clone(),
+                    aborted: stop == "aborted",
+                },
+                Some(_) => LastRun::Finished,
+            };
         }
-        cursor?;
+        if cursor.is_none() {
+            break;
+        }
     }
-    None
+    LastRun::None
 }
 
-/// What is left of the run whose `run_started` entry is at `at`; `tail` is the branch from the
-/// run's prompt to the leaf.
+/// What is left of the run whose `run_started` entry is at `at` and that has no end; `tail` is
+/// the branch from where the run began to the leaf.
 fn unfinished(
     entries: &[Entry],
     index: &HashMap<String, usize>,
@@ -409,12 +457,6 @@ fn unfinished(
     request_id: Option<&str>,
     tail: &[&Entry],
 ) -> Option<InterruptedRun> {
-    let ended = entries[at + 1..]
-        .iter()
-        .any(|entry| matches!(&entry.kind, EntryKind::RunEnded { run_id: ended, .. } if ended == run_id));
-    if ended {
-        return None;
-    }
     let last = tail
         .iter()
         .rfind(|entry| matches!(entry.kind, EntryKind::Message { .. }))?;
@@ -433,7 +475,8 @@ fn unfinished(
         return None;
     }
     // What the run noted after its last message, up to whatever was said elsewhere since.
-    let from = index.get(&last.id)? + 1;
+    // Of an earlier run that ended at the same message nothing counts.
+    let from = (index.get(&last.id)? + 1).max(at);
     let noted = entries
         .iter()
         .enumerate()
@@ -960,6 +1003,14 @@ impl SessionStore {
     pub fn interrupted_run(&self, leaf: Option<&str>) -> Option<InterruptedRun> {
         let inner = self.lock();
         interrupted(&inner.entries, &inner.index, leaf.or(inner.leaf.as_deref()))
+    }
+
+    /// Where the last run of the current branch stands. Unlike
+    /// [`SessionStore::interrupted_run`] this also tells of runs that were stopped or failed,
+    /// which only an explicit `/continue` may go on with.
+    pub fn last_run(&self) -> LastRun {
+        let inner = self.lock();
+        last_run(&inner.entries, &inner.index, inner.leaf.as_deref())
     }
 
     /// [`SessionStore::interrupted_run`] of the branch a session file ends on, read without
@@ -2276,6 +2327,52 @@ mod tests {
         assert_eq!(store.interrupted_run(None), None);
         store.run_ended(&run_id, "stop");
         assert_eq!(SessionStore::interrupted_in(&store.path()), None);
+    }
+
+    #[test]
+    fn a_run_that_was_stopped_or_failed_is_not_one_cut_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        assert_eq!(store.last_run(), LastRun::None);
+        for (stop, aborted) in [("aborted", true), ("error", false), ("failed", false)] {
+            store.message(&Message::user("go"));
+            let run = store.run_started(Some(stop));
+            store.message(&calling(&[("c1", "shell")]));
+            store.run_ended(&run, stop);
+            assert_eq!(
+                store.last_run(),
+                LastRun::Stopped {
+                    request_id: Some(stop.to_string()),
+                    aborted
+                }
+            );
+            // Nothing that acts unasked sees it.
+            assert_eq!(store.interrupted_run(None), None);
+            assert_eq!(SessionStore::interrupted_in(&store.path()), None);
+        }
+        // Gone on with, then killed: that run is cut short, whatever the one before noted
+        // and whatever was appended in between.
+        store.message(&Message::user("go"));
+        let failed = store.run_started(None);
+        store.request_started("mock/old", None);
+        store.run_ended(&failed, "failed");
+        store.append(EntryKind::SessionInfo {
+            name: "renamed".into(),
+        });
+        let again = store.run_started(None);
+        store.request_started("mock/new", None);
+        let cut = store.interrupted_run(None).unwrap();
+        assert_eq!(
+            (cut.run_id.as_str(), cut.model.as_deref()),
+            (again.as_str(), Some("mock/new"))
+        );
+        store.run_ended(&again, "stop");
+
+        store.message(&Message::user("go"));
+        let run = store.run_started(None);
+        store.message(&assistant("done"));
+        store.run_ended(&run, "stop");
+        assert_eq!(store.last_run(), LastRun::Finished);
     }
 
     #[test]

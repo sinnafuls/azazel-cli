@@ -996,7 +996,7 @@ pub struct Cli {
     )]
     pub session: Option<String>,
 
-    /// With -c or --session: go on with the run the session's last process did not finish,
+    /// With -c or --session: go on with the session's last run (stopped, failed or cut short),
     /// instead of sending a prompt
     #[arg(long = "continue-run")]
     pub continue_run: bool,

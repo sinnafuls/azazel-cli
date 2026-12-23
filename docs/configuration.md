@@ -506,7 +506,7 @@ In a trusted project each MCP server the project defines still waits for your ap
 | `--output <text\|json>` | Output of print mode; default `text` |
 | `-c`, `--continue` | Continue the most recent session of this project |
 | `--new` | Start a new session, also when `[session] resume = "last"` would continue the latest; cannot go with `-c`, `--session` or `--fork` |
-| `--continue-run` | With `-c` or `--session`: go on with the run the session's last process did not finish, instead of sending a prompt; see [interrupted runs](sessions-and-checkpoints.md#interrupted-runs) |
+| `--continue-run` | With `-c` or `--session`: go on with the session's last run (stopped, failed or cut short) instead of sending a prompt; see [interrupted runs](sessions-and-checkpoints.md#interrupted-runs) |
 | `-r`, `--session <PATH\|ID>` | Open a session by its file or its id (a unique prefix is enough); `--resume` is the old name |
 | `--fork <PATH\|ID>` | Continue in a copy of a session, leaving the original as it is |
 | `--name <NAME>` | Name the session |

@@ -112,7 +112,7 @@ and reads lines from you:
 | `/approve`, `/session`, `/always`, `/deny [what to do instead]` | Answers the oldest permission request: once, for the rest of the session, for good, or not at all |
 | `/answer <text>` | Answers the oldest question; see below the table. `/answer` alone dismisses it |
 | `/abort` | Stops the current work |
-| `/continue` | Goes on with a run that was interrupted (see [below](#when-a-background-session-dies)) |
+| `/continue` | Goes on with a run that was stopped, failed or [cut short](#when-a-background-session-dies) |
 | `/detach` | Leaves; the session goes on (so does the end of the input, and `Ctrl+C`) |
 | `/kill` | Ends the session |
 
@@ -151,7 +151,8 @@ started with and in the permission mode it was last in; `--mode` and `--model` o
 override them. It then goes on with the run: a tool call that only reads is run again, any other call that had
 started is reported to the model as interrupted, and a request the model never answered is sent again. What exactly
 happens is described under [interrupted runs](sessions-and-checkpoints.md#interrupted-runs). With
-`[session] resume_runs = false` the new process waits instead, and `/continue` in the UI goes on.
+`[session] resume_runs = false` the new process waits instead, and `/continue` in the UI goes on. A run that was
+stopped or had failed is never taken up by itself; `/continue` goes on with it.
 
 A process killed after its run had finished leaves nothing to start again: `azazel ps` does not list it and `azazel rpc --attach` says no background session is running. Only the session file stays, so a program that supervises sessions must keep that path itself. A client of `azazel rpc --attach` whose host is killed while attached exits with code 1 and a message on standard error.
 

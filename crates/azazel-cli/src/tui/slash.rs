@@ -98,7 +98,7 @@ const BUILTIN: &[(&str, &str)] = &[
     ),
     (
         "continue",
-        "Go on with the run that was cut short when azazel last ended in the middle of it",
+        "Go on with the last run: one you stopped, one that failed or one cut short when azazel ended",
     ),
     (
         "fix",
@@ -518,7 +518,7 @@ impl Tui {
     }
 
     /// Whether the lead is idle; says what cannot be done otherwise.
-    /// `/continue`: goes on with the run the end of a process cut short.
+    /// `/continue`: goes on with a run that was stopped, failed or cut short.
     async fn continue_run(&mut self) {
         if !self.idle_to("go on with an interrupted run") {
             return;
@@ -1024,6 +1024,7 @@ fn points_of(branch: &[&Entry], results: &std::collections::HashMap<String, Stri
 /// Whether a user message in the transcript was written by the UI rather than typed as a prompt.
 pub(crate) fn is_note(message: &str) -> bool {
     message.starts_with(SHELL_NOTE)
+        || message == azazel_agent::agent::CONTINUE_TEXT
         || message.starts_with(REWIND_NOTE)
         || message.starts_with(crate::branch::BRANCH_NOTE)
 }

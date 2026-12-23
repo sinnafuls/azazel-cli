@@ -39,6 +39,10 @@ pub const INTERRUPTED_TEXT: &str =
 pub const UNFINISHED_TEXT: &str = "interrupted: this call has no result, so it may not have run or may have run \
                                    in part; check its effects before retrying";
 
+/// Put in as a user message when a stopped or failed run is gone on with and the conversation
+/// alone would not make the model go on.
+pub const CONTINUE_TEXT: &str = "The run was stopped before it finished. Continue where you left off.";
+
 /// How a run ended, as the transcript records it.
 fn stop_name(stop: StopReason) -> &'static str {
     match stop {
@@ -562,7 +566,7 @@ impl Inbox {
             AgentCmd::SetThinking(level) => self.thinking = level,
             AgentCmd::Compact { instructions } => self.compact = Some(instructions),
             // A run is under way: there is none to go on with.
-            AgentCmd::Resume(_) => {}
+            AgentCmd::Resume(_) | AgentCmd::Continue { .. } => {}
             AgentCmd::Shutdown => self.stop(),
             AgentCmd::Wake => {}
         }
@@ -706,6 +710,7 @@ impl Actor {
                 }
                 AgentCmd::Append(input) => self.core.push(input.into_message()),
                 AgentCmd::Resume(resume) => self.run_resume(resume).await,
+                AgentCmd::Continue { request_id, aborted } => self.run_continue(request_id, aborted).await,
                 AgentCmd::Abort => {}
                 AgentCmd::SetModel(chain) => self.inbox.chain = chain,
                 AgentCmd::SetThinking(level) => self.inbox.thinking = level,
@@ -774,6 +779,23 @@ impl Actor {
                 .map_or(StopReason::Stop, |meta| meta.stop))
         };
         self.end(&resume.run_id, outcome);
+    }
+
+    /// Goes on with a run whose end was recorded before it was done, as a run of its own.
+    /// Calls left without a result are not run: a reply that was cut off may hold half of one.
+    /// A request that failed, or had nothing but the prompt to answer, is sent as it was.
+    /// A reply at the end (which providers refuse, or continue as their own words) or results
+    /// the user stopped get [`CONTINUE_TEXT`] after them.
+    async fn run_continue(&mut self, request_id: Option<String>, aborted: bool) {
+        let cancel = self.begin();
+        self.core.close_open_calls();
+        let last = self.core.entries.last().map(|entry| entry.message.role);
+        if last == Some(Role::Assistant) || (aborted && last == Some(Role::Tool)) {
+            self.core.push_note(CONTINUE_TEXT);
+        }
+        let run_id = self.core.sink.run_started(request_id.as_deref());
+        let outcome = self.turns(&cancel).await;
+        self.end(&run_id, outcome);
     }
 
     async fn resume_tools(

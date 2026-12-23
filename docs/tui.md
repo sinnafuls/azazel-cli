@@ -1020,7 +1020,7 @@ Session and display:
 | `/tree` | Go back to an earlier point of this session; `Alt+L` labels an entry, `Ctrl+L` and `Ctrl+U` filter. The agent is told in a few lines what happened on the branch you leave |
 | `/fork` | Continue from here in a copy of this session |
 | `/retry` | Send your last prompt again from where it was sent; the first attempt stays as a branch |
-| `/continue` | Go on with the run that was cut short when azazel was last killed in the middle of it |
+| `/continue` | Go on with the last run when you stopped it, it failed, or azazel was killed in the middle of it |
 | `/fix` | Repair a conversation the provider refuses: tool calls left without a result get one, empty and invalid blocks go, and what changed is listed |
 | `/handoff [what matters]` | Continue in a new session that starts from a brief of this one |
 | `/consult [question]` | Ask a saved session a question without resuming it |

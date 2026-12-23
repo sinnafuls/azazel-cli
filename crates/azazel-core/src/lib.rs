@@ -57,7 +57,7 @@ pub use permissions::{PermissionState, Rule, RuleKind};
 pub use prompt::{PromptBuilder, SystemPartProvider};
 pub use scheme::{Lines, Scheme, Schemes};
 pub use session::{
-    AgentRun, Entry, EntryKind, InterruptedRun, MessageHit, RequestRun, SessionFacts, SessionStore,
+    AgentRun, Entry, EntryKind, InterruptedRun, LastRun, MessageHit, RequestRun, SessionFacts, SessionStore,
     SessionSummary,
 };
 pub use skills::{Skill, SkillGrants, SkillGrantsExt, SkillRegistry, SkillRoot, SkillSource};

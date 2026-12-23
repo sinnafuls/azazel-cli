@@ -32,7 +32,7 @@ use azazel_core::permissions::shell::guard_env;
 use azazel_core::process::{AgentEnv, Shell};
 use azazel_core::prompt::BasePromptExt;
 use azazel_core::rules::{self, Rules, RulesExt};
-use azazel_core::session::InterruptedRun;
+use azazel_core::session::LastRun;
 use azazel_core::side::{Side, SideCosts};
 use azazel_core::skills::{SkillGrantsExt, SkillsExt, standard_roots};
 use azazel_core::{
@@ -51,6 +51,16 @@ use crate::running::{self, Lock};
 use crate::telemetry::{Telemetry, Watch};
 
 pub const NO_MODEL: &str = "no model configured: run \"azazel init\" or pass --model provider/id";
+
+/// The run [`App::continue_run`] goes on with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Continued {
+    /// The name whoever sent the prompt gave it.
+    pub request_id: Option<String>,
+    /// The run that goes on. `None` when it had ended: what goes on then is a new run, which
+    /// has no id until the lead takes it up.
+    pub run_id: Option<String>,
+}
 
 /// Everything that outlives a session.
 pub struct App {
@@ -2207,22 +2217,49 @@ impl App {
         Ok(())
     }
 
-    /// Goes on with the run of the open session that the end of a process cut short: calls
-    /// without a result get one and the request nobody answered is sent again. `Err` when no
-    /// run was interrupted, or the lead is at work.
-    pub fn continue_run(&self, active: &Active) -> Result<InterruptedRun, String> {
+    /// Goes on, at the user's word, with the last run of the open session: one that the end of
+    /// a process cut short (calls without a result get one and the request nobody answered is
+    /// sent again), or one that was stopped or failed. `Err` when the run finished, there is
+    /// none, or the lead is at work. Nothing that acts by itself may call this without having
+    /// seen [`SessionStore::interrupted_run`].
+    pub fn continue_run(&self, active: &Active) -> Result<Continued, String> {
         if active.lead.status().busy {
             return Err("the lead is working; there is no interrupted run to go on with".to_string());
         }
-        let run = active
-            .session
-            .interrupted_run(None)
-            .ok_or("no run of this session was interrupted")?;
-        active.lead.send(AgentCmd::Resume(Resume {
-            run_id: run.run_id.clone(),
-            started: run.started.clone(),
-        }));
-        Ok(run)
+        let (command, continued) = match active.session.last_run() {
+            LastRun::CutShort(run) => (
+                AgentCmd::Resume(Resume {
+                    run_id: run.run_id.clone(),
+                    started: run.started,
+                }),
+                Continued {
+                    request_id: run.request_id,
+                    run_id: Some(run.run_id),
+                },
+            ),
+            LastRun::Stopped { request_id, aborted } => (
+                AgentCmd::Continue {
+                    request_id: request_id.clone(),
+                    aborted,
+                },
+                Continued {
+                    request_id,
+                    run_id: None,
+                },
+            ),
+            LastRun::Finished => {
+                return Err(
+                    "the last run of this session was not interrupted, it finished; send a prompt to \
+                            go on"
+                        .to_string(),
+                );
+            }
+            LastRun::None => {
+                return Err("no run of this session was interrupted; send a prompt to start one".to_string());
+            }
+        };
+        active.lead.send(command);
+        Ok(continued)
     }
 
     /// Stops a session's lead without ending the process-wide session state. Returns the notes

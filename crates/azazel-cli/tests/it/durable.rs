@@ -1,5 +1,6 @@
 //! Runs that outlive their process: a process killed in the middle of a run leaves a session
-//! that says so, and `--continue-run` and the RPC command `continue_run` go on with it.
+//! that says so, and `--continue-run` and the RPC command `continue_run` go on with it. They go
+//! on with a run that was stopped or failed too, which nothing does unasked.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -180,7 +181,7 @@ fn a_run_killed_before_the_model_answered_is_gone_on_with_in_print_mode() {
         .unwrap();
     assert_eq!(again.status.code(), Some(1));
     assert!(
-        text(&again).1.contains("no run of this session was interrupted"),
+        text(&again).1.contains("was not interrupted, it finished"),
         "{}",
         text(&again).1
     );
@@ -278,4 +279,120 @@ fn a_run_killed_in_a_tool_call_is_gone_on_with_over_rpc() {
     assert_eq!(requests.len(), 1);
     let results = &requests[0]["messages"].as_array().unwrap().last().unwrap()["content"];
     assert_eq!(results.as_array().unwrap().len(), 2, "{results}");
+}
+
+/// Sends `command` to an RPC process and returns the frames up to the first that `wanted` takes.
+fn exchange(
+    commands: &mut impl Write,
+    lines: &mut impl Iterator<Item = std::io::Result<String>>,
+    command: Option<Value>,
+    wanted: &dyn Fn(&Value) -> bool,
+) -> Vec<Value> {
+    if let Some(command) = command {
+        writeln!(commands, "{command}").unwrap();
+    }
+    let mut read = Vec::new();
+    loop {
+        let line: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        let found = wanted(&line);
+        read.push(line);
+        if found {
+            return read;
+        }
+    }
+}
+
+#[test]
+fn a_run_stopped_by_the_user_goes_on_only_when_asked() {
+    let sandbox = Sandbox::new();
+    let stuck = json!({ "lead": [{ "reply": { "tool_calls": [
+        { "id": "c1", "name": "test_wait", "input": { "ms": 600_000 } },
+    ] } }] });
+    let mut rpc = sandbox
+        .azazel(&stuck, &["--mode", "auto", "rpc"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut commands = rpc.stdin.take().unwrap();
+    let mut lines = BufReader::new(rpc.stdout.take().unwrap()).lines();
+    exchange(
+        &mut commands,
+        &mut lines,
+        Some(json!({ "id": 1, "type": "prompt", "text": "do the work" })),
+        &|line| line["type"] == "tool_start",
+    );
+    exchange(
+        &mut commands,
+        &mut lines,
+        Some(json!({ "id": 2, "type": "abort" })),
+        &|line| line["type"] == "idle",
+    );
+    // The session does not call a stopped run interrupted: that is what restarts by itself.
+    let state = exchange(
+        &mut commands,
+        &mut lines,
+        Some(json!({ "id": 3, "type": "get_state" })),
+        &|line| line["id"] == 3,
+    )
+    .pop()
+    .unwrap();
+    assert_eq!(state["data"]["interrupted"], Value::Null, "{state}");
+    drop(commands);
+    assert!(rpc.wait().unwrap().success());
+
+    let resumed = json!({ "lead": [{ "reply": { "text": "Carried on." } }] });
+    let output = sandbox
+        .azazel(&resumed, &["-c", "-p", "--continue-run"])
+        .output()
+        .unwrap();
+    let (out, err) = text(&output);
+    assert!(output.status.success(), "{err}");
+    assert_eq!(out, "Carried on.\n");
+    let requests = sandbox.requests();
+    let messages = requests[0]["messages"].as_array().unwrap();
+    assert_eq!(
+        messages.last().unwrap()["content"][0]["text"],
+        "The run was stopped before it finished. Continue where you left off.",
+        "{messages:?}"
+    );
+    let entries = sandbox.entries();
+    let ids = |kind: &str| -> Vec<&Value> {
+        entries
+            .iter()
+            .filter(|entry| entry["type"] == kind)
+            .map(|entry| &entry["runId"])
+            .collect()
+    };
+    assert_eq!(ids("run_started").len(), 2);
+    assert_eq!(ids("run_started"), ids("run_ended"));
+
+    // It finished: a second time there is nothing to go on with.
+    let again = sandbox
+        .azazel(&resumed, &["-c", "-p", "--continue-run"])
+        .output()
+        .unwrap();
+    assert_eq!(again.status.code(), Some(1), "{}", text(&again).1);
+}
+
+#[test]
+fn a_run_whose_request_failed_is_gone_on_with() {
+    let sandbox = Sandbox::new();
+    // A script with nothing to say fails the request.
+    let failed = sandbox
+        .azazel(&json!({ "lead": [] }), &["-p", "do the work"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+
+    let recovered = json!({ "lead": [{ "reply": { "text": "Recovered." } }] });
+    let output = sandbox
+        .azazel(&recovered, &["-c", "-p", "--continue-run"])
+        .output()
+        .unwrap();
+    let (out, err) = text(&output);
+    assert!(output.status.success(), "{err}");
+    assert_eq!(out, "Recovered.\n");
+    let requests = sandbox.requests();
+    let messages = requests[0]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1, "{messages:?}");
 }

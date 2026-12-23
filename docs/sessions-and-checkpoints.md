@@ -159,9 +159,23 @@ The permission mode comes from the current flags and [configuration](configurati
 
 ## Interrupted runs
 
-A run that ends is recorded as ended, whether the agent finished, failed, or you stopped it with `Esc` or by
-quitting. When the process is killed instead (a crash, a closed terminal, a machine that went down), the session
-file ends in the middle of the run, and the next process that opens the session can go on with it:
+`/continue` goes on with the last run of the conversation when it did not finish: you stopped it with `Esc` or
+by quitting, a request of it failed, or the process was killed in the middle of it (a crash, a closed terminal,
+a machine that went down). A run that finished is refused; send a prompt instead.
+
+Only a killed process leaves a run without a recorded end, and only such a run is ever taken up without being
+asked for (`[session] resume_runs`) or mentioned when the session is opened. A run you stopped, or one that
+failed, goes on only when you say so.
+
+**A run that was stopped or failed** goes on as a new run in the file:
+
+- A tool call left without a result is not run; it gets the note `interrupted: this call has no result, ...`.
+  A call that `Esc` stopped keeps its result, `aborted by user`.
+- A request that failed, or that never got to answer your prompt, is sent again as it was.
+- When the conversation would end in a reply (one cut off by `Esc`), or in the results of a run you stopped,
+  this is added as a message: `The run was stopped before it finished. Continue where you left off.`
+
+**A run whose process was killed** goes on as the same run:
 
 - Tool calls of the last reply that have no result get one. A call that had not started yet runs as it would
   have. A call that had started is run again when it only reads (`read`, `glob`, `grep`, the reading actions of
@@ -173,14 +187,15 @@ file ends in the middle of the run, and the next process that opens the session 
 
 | Where | How the run goes on |
 |---|---|
-| The UI | Opening the session says `the last run of this session was interrupted (stopped while shell ran); /continue goes on with it`. `/continue` does so. `azazel -c --continue-run` opens the UI and continues at once |
-| Print mode | `azazel -c -p --continue-run` (or with `--session <id>`) continues instead of sending a prompt, and prints the reply. It fails with `no run of this session was interrupted` when there is nothing to continue |
-| RPC | `get_state` has `interrupted`; the command `continue_run` continues. See [RPC mode](rpc.md) |
+| The UI | `/continue`. After a killed process, opening the session also says `the last run of this session was interrupted (stopped while shell ran); /continue goes on with it`. `azazel -c --continue-run` opens the UI and continues at once |
+| Print mode | `azazel -c -p --continue-run` (or with `--session <id>`) continues instead of sending a prompt, and prints the reply. It fails when there is nothing to continue: the last run finished, or there is none |
+| RPC | The command `continue_run` continues. `get_state` has `interrupted` for a run whose process was killed. See [RPC mode](rpc.md) |
 | A background session | `azazel ps` lists it as `interrupted`, and `azazel attach <id>` starts it again and continues. See [background sessions](background-and-remote.md#when-a-background-session-dies) |
 
 Sending a new prompt instead of continuing is fine too: the calls that were left without a result are then
 answered with a note that they may not have run, and the conversation goes on from your prompt. Nothing is
-continued twice, and a run that was gone on with is the same run in the file: it gets its one `run_ended`.
+continued twice: every run in the file gets one `run_ended`, and `/continue` after a run that finished is
+refused.
 
 A session copied with `/fork`, `--fork` or `/bg` holds the conversation and nothing of the journal, so a copy
 never has a run to continue; the original keeps its own.
@@ -264,7 +279,7 @@ Names are stored as `session_info` entries and show in the welcome line, `/sessi
 | `/tree` | Lists every prompt and reply of this session, newest first; `•` marks the current branch. Choosing one of your prompts goes back to before it and puts its text in the input; choosing a reply continues from it. See [labels and filters](#labels-and-filters-in-tree) |
 | `/fork` | Copies the current branch into a new session file and switches to it. The original is unchanged |
 | `/retry` (`F5`) | Goes back to before your last prompt and sends it again, with its images; `@` mentions are read again. It is checkpointed and hooked like any prompt. The first attempt stays in the session as another branch, which `/tree` shows |
-| `/continue` | Goes on with the run that was cut short when the session's process was killed in the middle of it. See [interrupted runs](#interrupted-runs) |
+| `/continue` | Goes on with the last run when you stopped it, it failed, or the session's process was killed in the middle of it. See [interrupted runs](#interrupted-runs) |
 | `/fix` | Repairs a conversation the provider refuses and lists what it changed. See [repairing a conversation](#repairing-a-conversation) |
 | `/restart` | Starts azazel again in this terminal on this session. See [starting azazel again](#starting-azazel-again) |
 | `/debug` | Shows, full screen, where azazel keeps its files (and which of them are not there), the state of the UI and the session, the variables that describe the terminal, the names of the `AZAZEL_` variables that are set, and the last 200 lines of the log with secrets hidden |

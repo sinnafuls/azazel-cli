@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use azazel_agent::agent::{ABORTED_TEXT, INTERRUPTED_TEXT, TURN_LIMIT_TEXT, UNFINISHED_TEXT};
+use azazel_agent::agent::{ABORTED_TEXT, CONTINUE_TEXT, INTERRUPTED_TEXT, TURN_LIMIT_TEXT, UNFINISHED_TEXT};
 use azazel_agent::{
     Access, Agent, AgentCmd, AgentConfig, AgentEvent, AgentHandle, AgentHooks, AgentInfo, AllowAll,
     ArtifactSink, CategoryKind, CompactionSettings, ContextEntry, Deferral, Gate, GateDecision, Limits,
@@ -13,8 +13,8 @@ use azazel_agent::{
 };
 use azazel_ai::testing::{MockProvider, MockStep};
 use azazel_ai::{
-    AiError, Block, Catalog, Message, ModelOverride, ModelSpec, Request, RetryPolicy, Role, Router,
-    StopReason, StreamEvent, Usage,
+    AiError, AssistantMeta, Block, Catalog, Message, ModelOverride, ModelSpec, Request, RetryPolicy, Role,
+    Router, StopReason, StreamEvent, Usage, WireApi,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
@@ -691,6 +691,145 @@ async fn abort_cancels_the_running_tool_and_records_an_aborted_result() {
     let requests = session.mock.requests_for("a");
     assert_eq!(result_texts(&requests[1]), [ABORTED_TEXT, ABORTED_TEXT]);
     assert_eq!(last_user_text(&requests[1]), "continue");
+}
+
+#[tokio::test]
+async fn an_aborted_tool_run_is_continued_with_a_note_after_its_results() {
+    let mut session = start(Setup {
+        tools: vec![slow("wait", Access::Exec, 60_000, 1)],
+        ..Setup::default()
+    });
+    session
+        .mock
+        .push("a", MockStep::tools("", &[("c1", "wait", json!({}))]));
+    session.mock.push("a", MockStep::text("done"));
+    assert!(session.agent.prompt(UserInput::text("go")));
+    session
+        .wait_for(|e| matches!(e, AgentEvent::ToolUpdate { text, .. } if text == "working"))
+        .await;
+    assert!(session.agent.abort());
+    session.until_terminal().await;
+
+    assert!(session.agent.send(AgentCmd::Continue {
+        request_id: Some("req".into()),
+        aborted: true,
+    }));
+    session.until_terminal().await;
+    let requests = session.mock.requests_for("a");
+    assert_eq!(result_texts(&requests[1]), [ABORTED_TEXT]);
+    assert_eq!(last_user_text(&requests[1]), CONTINUE_TEXT);
+    // A run of its own, under the name of the prompt, and each run has one end.
+    let journal = session.recorder.journal.lock().unwrap().clone();
+    let runs: Vec<&str> = journal
+        .iter()
+        .filter(|line| line.starts_with("start") || line.starts_with("end"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            "start run-1 -",
+            "end run-1 aborted",
+            "start run-2 req",
+            "end run-2 stop"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_reply_aborted_while_it_streamed_is_kept_and_gone_on_from() {
+    let mut session = start(Setup::default());
+    // What a provider sends when its request is cancelled half-way through a reply.
+    let partial = Message::assistant(
+        vec![Block::text("half a sent")],
+        AssistantMeta {
+            provider: "mock".into(),
+            model: "a".into(),
+            api: WireApi::OpenAiChat,
+            usage: Usage::default(),
+            stop: StopReason::Error,
+            response_id: None,
+            duration_ms: 0,
+            sources: Vec::new(),
+            phases: Vec::new(),
+        },
+    );
+    session.mock.push(
+        "a",
+        MockStep {
+            events: vec![
+                StreamEvent::Start,
+                StreamEvent::Error {
+                    error: AiError::Aborted,
+                    partial: Some(partial),
+                },
+            ],
+            ..MockStep::default()
+        },
+    );
+    session.mock.push("a", MockStep::text("ence."));
+    session.run("go").await;
+
+    assert!(session.agent.send(AgentCmd::Continue {
+        request_id: None,
+        aborted: true,
+    }));
+    session.until_terminal().await;
+    let request = &session.mock.requests_for("a")[1];
+    let said: Vec<(Role, String)> = request
+        .messages
+        .iter()
+        .map(|message| (message.role, message.text()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (Role::User, "go".to_string()),
+            (Role::Assistant, "half a sent".to_string()),
+            (Role::User, CONTINUE_TEXT.to_string()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn continuing_adds_a_note_only_when_the_conversation_alone_would_not_go_on() {
+    let go = || Message::user("go");
+    let call = || asking(&[("c1", "write", json!({"path": "a.txt", "content": "x"}))]);
+    let done = || Message::tool(vec![Block::tool_result("c1", "written", false)]);
+    let reply = || {
+        let mut message = asking(&[]);
+        message.content = vec![Block::text("half a sent")];
+        message
+    };
+    // What the conversation holds, whether the run was stopped, and whether a note follows.
+    for (before, aborted, noted) in [
+        // Cut off in the middle of a reply.
+        (vec![go(), reply()], true, true),
+        // Stopped before anything came back, or the request failed: sent again as it was.
+        (vec![go()], true, false),
+        (vec![go()], false, false),
+        // The request after the results failed.
+        (vec![go(), call(), done()], false, false),
+        // A call with no result is answered, not run.
+        (vec![go(), call()], true, true),
+    ] {
+        let mut session = start(Setup {
+            initial: entries(before.clone()),
+            ..Setup::default()
+        });
+        session.mock.push("a", MockStep::text("ok"));
+        assert!(session.agent.send(AgentCmd::Continue {
+            request_id: None,
+            aborted,
+        }));
+        session.until_terminal().await;
+        let request = &session.mock.requests_for("a")[0];
+        assert_ne!(request.messages.last().unwrap().role, Role::Assistant);
+        assert_eq!(last_user_text(request) == CONTINUE_TEXT, noted, "{before:?}");
+        if before.len() == 2 && before[1].tool_calls().count() == 1 {
+            assert_eq!(result_texts(request), [UNFINISHED_TEXT]);
+        }
+    }
 }
 
 #[tokio::test]

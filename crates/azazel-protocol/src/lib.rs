@@ -110,9 +110,9 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
-    /// Goes on with the run that the end of the session's process cut short (`interrupted` of
-    /// [`State`]): tool calls without a result get one, and the request the model never
-    /// answered is sent again. Answers with [`RunState`].
+    /// Goes on with the last run when it was stopped, failed, or was cut short by the end of
+    /// the session's process (`interrupted` of [`State`] tells of the last case only). Answers
+    /// with [`RunState`].
     ContinueRun,
     /// Hands the working lead input before its next model request. A `request_id` is a name of
     /// the client's choosing: input whose `request_id` the session has seen before changes
