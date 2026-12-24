@@ -144,11 +144,15 @@ and `record` are not.
   listed application, and a refusal names the one it found. An action that names a `window` is refused, without
   changing the focus, when that window's application is not listed; one without a `window` is refused when the
   application in front is not. Right before the input is sent, the application in front is checked again and, on
-  Windows, so is the window under the pointer, together with the top-level window it is in, for `move`, `click`, `scroll` and both
-  ends of a `drag`. Empty, the default, permits any application. Use `focus` to bring a listed window forward.
-  On Windows a Store app counts as itself, not as the frame around it: list its program file (`CalculatorApp.exe`),
-  which the refusal names. While the app cannot be told from its frame (a minimised one), input is refused. An
-  untrusted project's config cannot change the list.
+  Windows, so is the window under the pointer, together with the top-level window it is in, for `move`, `click`,
+  `scroll` and both ends of a `drag`. Empty, the default, permits any application. Use `focus` to bring a listed
+  window forward; it refuses an unlisted one. On Windows, where focusing may need a tap of `Alt`, the tap is sent
+  only while a listed application is in front, and focusing is refused otherwise. On Windows a Store app counts as
+  itself, not as the frame around it: list its program file (`CalculatorApp.exe`), which the refusal names. While
+  the app cannot be told from its frame (a minimised one), input is refused. An untrusted project's config cannot
+  change the list.
+
+  `open` is not limited by the list: it can start any program, file or address.
 
   Not covered: on macOS and Linux only the application in front is checked, so a click, scroll or drag can reach
   an unlisted window that lies under the point. On every platform the check is made once per action, so a window
@@ -164,19 +168,23 @@ On Windows, the first input action of a turn puts an overlay on the screen:
 - the agent's cursor, an arrow with a name tag (`azazel`, or the sub-agent's id) drawn at the pointer. It
   ripples on a click, shows a ring while a button is held for a drag, and notes `typing…` or the key pressed.
 
-Before `click`, `move`, `scroll` at a point and `drag` from a point, the pointer glides to its target in 150 to
-250 ms, by distance, instead of jumping, so those actions take that much longer. There is no glide when the
-pointer is already there, and `drag` keeps its own `duration_ms`. `Esc` or a cancelled turn cuts the glide
-short, and nothing is clicked.
+Before `click`, `move`, `scroll` at a point and `drag` from a point, the drawn cursor travels from the pointer
+to the target in 150 to 250 ms, by distance, and then the pointer jumps there; those actions take that much
+longer. The real pointer does not move on the way, so nothing reacts to it and your hand is not fought. There
+is no travel when the pointer is already there, and `drag` keeps its own `duration_ms`. `Esc` or a cancelled
+turn cuts it short, and nothing is clicked. The applications of `allow_apps` are checked again after it.
 
-The overlay stays between the actions of a turn and fades out when the agent stops, on `Esc`, on a cancelled
-turn, when an input action fails and at the end of the session. After a turn that ends in an error it can stay
-until your next message, at most two minutes after the last input. It takes no clicks or keys, never gets the
-focus, is not in the taskbar or Alt+Tab, and is left out of `capture`, `zoom`, `record` and `windows`; on
-Windows before version 2004, which cannot leave a window out of captures, it is hidden while the agent takes
-one. From version 2004 on it is also left out of your own screenshots and screen sharing.
+A key press is named only when `Ctrl`, `Alt` or `Meta` is held or the key has a name (`Enter`, `Tab`, an arrow,
+`F5`); a single character shows as `key`, and typed text is never shown.
 
-To turn it off, which also turns off the glide:
+The overlay stays between the actions of a turn and goes when the run ends, however it ends, on `Esc`, when
+an input action fails and at the end of the session. With several agents at the desktop it stays as long as
+one of them is acting. It takes no clicks or keys, never gets the focus, is not in the taskbar or Alt+Tab, and
+is left out of `capture`, `zoom`, `record` and `windows`; on Windows before version 2004, which cannot leave a
+window out of captures, it is hidden while the agent takes one. From version 2004 on it is also left out of
+your own screenshots and screen sharing.
+
+To turn it off, which also turns off the travel of the cursor (a project can set this only once trusted):
 
 ```toml
 [screen]

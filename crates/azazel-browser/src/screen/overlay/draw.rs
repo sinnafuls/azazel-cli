@@ -35,6 +35,7 @@ pub struct Bitmap {
 }
 
 /// How much of each pixel a line of text covers.
+#[derive(Clone)]
 pub struct Mask {
     pub width: u32,
     pub height: u32,

@@ -2,8 +2,8 @@
 //! the list of applications input may go to, and the Esc key. The overlay that shows the user an
 //! agent is at work follows the same life: up with input, gone when the desktop is let go.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -12,17 +12,71 @@ use azazel_agent::ToolCtx;
 use azazel_agent::agent::ABORTED_TEXT;
 use azazel_core::ext::{Event, EventHandler, ExtCtx, Outcome};
 use azazel_core::process::pid_alive;
-use enigo::{Coordinate, Enigo, Mouse};
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, InputResult, Key, Keyboard, Mouse};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::abort::{ABORTED_BY_ESC, Abort, sends_escape};
-use super::hook::Monitor;
+use super::hook::{Monitor, OnEscape};
 use super::lock::Lock;
 use super::overlay::{Cue, NoOverlay, Overlay, Point, glide_point, glide_time};
 use super::scope::{self, Apps};
 
 /// Between the steps of a glide.
 const GLIDE_STEP: Duration = Duration::from_millis(8);
+
+/// What sends input: enigo, or a stand-in in tests.
+pub trait Hands {
+    fn move_mouse(&mut self, x: i32, y: i32, coordinate: Coordinate) -> InputResult<()>;
+    fn button(&mut self, button: Button, direction: Direction) -> InputResult<()>;
+    fn scroll(&mut self, length: i32, axis: Axis) -> InputResult<()>;
+    fn location(&self) -> InputResult<Point>;
+    fn key(&mut self, key: Key, direction: Direction) -> InputResult<()>;
+    fn text(&mut self, text: &str) -> InputResult<()>;
+}
+
+impl Hands for Enigo {
+    fn move_mouse(&mut self, x: i32, y: i32, coordinate: Coordinate) -> InputResult<()> {
+        Mouse::move_mouse(self, x, y, coordinate)
+    }
+    fn button(&mut self, button: Button, direction: Direction) -> InputResult<()> {
+        Mouse::button(self, button, direction)
+    }
+    fn scroll(&mut self, length: i32, axis: Axis) -> InputResult<()> {
+        Mouse::scroll(self, length, axis)
+    }
+    fn location(&self) -> InputResult<Point> {
+        Mouse::location(self)
+    }
+    fn key(&mut self, key: Key, direction: Direction) -> InputResult<()> {
+        Keyboard::key(self, key, direction)
+    }
+    fn text(&mut self, text: &str) -> InputResult<()> {
+        Keyboard::text(self, text)
+    }
+}
+
+pub type NewHands = Box<dyn Fn() -> Result<Box<dyn Hands>, String> + Send + Sync>;
+
+/// Starts watching for Esc; dropping what it returns stops the watch.
+pub type Watch = Box<dyn Fn(OnEscape) -> Result<Box<dyn Send>, String> + Send + Sync>;
+
+fn new_hands() -> Result<Box<dyn Hands>, String> {
+    // Unit tests must not move the mouse of the desktop they run on.
+    if cfg!(test) {
+        return Err("tests send no input".to_string());
+    }
+    let enigo = Enigo::new(&enigo::Settings::default()).map_err(|e| e.to_string())?;
+    Ok(Box::new(enigo))
+}
+
+fn watch_keyboard(on_escape: OnEscape) -> Result<Box<dyn Send>, String> {
+    // Unit tests must not hook the keyboard of the desktop they run on.
+    if cfg!(test) {
+        return Ok(Box::new(()));
+    }
+    Monitor::start(on_escape).map(|monitor| Box::new(monitor) as Box<dyn Send>)
+}
 
 /// The actions that move the mouse or press keys. `focus` is not one: it changes which window
 /// has the keyboard, and the next input action is checked against that window.
@@ -33,15 +87,33 @@ pub fn is_input(action: &str) -> bool {
 pub struct Safety {
     lock_file: PathBuf,
     allow_apps: Vec<String>,
-    apps: Box<dyn Apps>,
-    /// Whether any input passed every check since the lock was taken.
-    used: AtomicBool,
+    pub(super) apps: Box<dyn Apps>,
+    pub(super) hands: NewHands,
+    watch: Watch,
     abort: Arc<Abort>,
     lock: Arc<Mutex<Option<Lock>>>,
-    monitor: Mutex<Option<Monitor>>,
+    monitor: Mutex<Option<Box<dyn Send>>>,
     cues: Arc<Cues>,
-    /// Hides the overlay when the run that last sent input is cancelled.
-    watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The agents that hold the desktop: each passed the checks for input and has not ended.
+    /// Deciding whether the lock and the watch are still wanted, and taking or dropping them,
+    /// happens under this one guard.
+    holders: Mutex<HashMap<String, Holder>>,
+}
+
+#[derive(Default)]
+struct Holder {
+    /// A call passed the last check before its input: a later refusal gives nothing back.
+    delivered: bool,
+    /// Takes the agent's overlay down when its run is cancelled.
+    watcher: Option<JoinHandle<()>>,
+}
+
+impl Holder {
+    fn stop_watching(self) {
+        if let Some(watcher) = self.watcher {
+            watcher.abort();
+        }
+    }
 }
 
 /// The way to the overlay. Nothing is shown for a run that must stop, and the gate keeps a cue
@@ -50,15 +122,22 @@ pub struct Safety {
 struct Cues {
     abort: Arc<Abort>,
     overlay: Arc<dyn Overlay>,
-    /// Held while a cue is handed on; names the agent that showed something last.
-    gate: Mutex<String>,
+    gate: Mutex<Gate>,
+}
+
+#[derive(Default)]
+struct Gate {
+    /// The agent that showed something last.
+    last: String,
+    /// The calls of each agent that are sending input right now.
+    acting: HashMap<String, u32>,
 }
 
 impl Cues {
     fn show(&self, agent: &str, cancel: &CancellationToken, cue: Cue) {
-        let mut last = locked(&self.gate);
+        let mut gate = locked(&self.gate);
         if !self.abort.is_aborted() && !cancel.is_cancelled() {
-            agent.clone_into(&mut last);
+            agent.clone_into(&mut gate.last);
             self.overlay.cue(cue);
         }
     }
@@ -68,10 +147,10 @@ impl Cues {
         self.overlay.cue(Cue::Hide);
     }
 
-    /// `agent` is gone; another agent ending says nothing about what is on screen.
-    fn ended(&self, agent: &str) {
-        let last = locked(&self.gate);
-        if *last == agent {
+    /// Hides what `agent` showed, unless another agent is acting: the overlay is then its too.
+    fn hide_for(&self, agent: &str) {
+        let gate = locked(&self.gate);
+        if gate.last == agent && gate.acting.keys().all(|other| other == agent) {
             self.overlay.cue(Cue::Hide);
         }
     }
@@ -86,10 +165,13 @@ impl Cues {
     }
 }
 
-/// Hides the overlay when dropped, unless the input it announced went through: an error or a
-/// panic leaves nothing behind.
+/// One input call with the overlay up. Dropping it hides the overlay unless the input it
+/// announced went through: an error or a panic leaves nothing behind.
 pub struct Showing<'a> {
     cues: &'a Cues,
+    agent: &'a str,
+    /// Where the pointer was; `None` when nothing is drawn.
+    pub from: Option<Point>,
     done: bool,
 }
 
@@ -102,7 +184,14 @@ impl Showing<'_> {
 impl Drop for Showing<'_> {
     fn drop(&mut self) {
         if !self.done {
-            self.cues.hide();
+            self.cues.hide_for(self.agent);
+        }
+        let mut gate = locked(&self.cues.gate);
+        if let Some(calls) = gate.acting.get_mut(self.agent) {
+            *calls -= 1;
+            if *calls == 0 {
+                gate.acting.remove(self.agent);
+            }
         }
     }
 }
@@ -125,7 +214,8 @@ impl Safety {
             lock_file: home.join("screen.lock"),
             allow_apps,
             apps: Box::new(scope::Desktop),
-            used: AtomicBool::new(false),
+            hands: Box::new(new_hands),
+            watch: Box::new(watch_keyboard),
             cues: Arc::new(Cues {
                 abort: abort.clone(),
                 overlay: Arc::new(NoOverlay),
@@ -134,7 +224,7 @@ impl Safety {
             abort,
             lock: Arc::default(),
             monitor: Mutex::new(None),
-            watcher: Mutex::new(None),
+            holders: Mutex::default(),
         }
     }
 
@@ -148,16 +238,21 @@ impl Safety {
         self
     }
 
-    /// Takes the overlay down when `cancel` fires: a cancelled run ends without a `Stop` event,
-    /// and may do so while no `screen` call runs.
-    pub fn hide_on_cancel(&self, cancel: CancellationToken) {
-        let cues = self.cues.clone();
-        let task = tokio::spawn(async move {
-            cancel.cancelled().await;
-            cues.hide();
-        });
-        if let Some(old) = locked(&self.watcher).replace(task) {
-            old.abort();
+    /// Takes down what `agent` shows when `cancel` fires: a cancelled run ends without a `Stop`
+    /// event, and a `screen` call may not be running to notice.
+    fn hide_on_cancel(&self, agent: &str, cancel: &CancellationToken) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if let Some(holder) = locked(&self.holders).get_mut(agent) {
+            let (cues, cancel, agent) = (self.cues.clone(), cancel.clone(), agent.to_string());
+            let task = runtime.spawn(async move {
+                cancel.cancelled().await;
+                cues.hide_for(&agent);
+            });
+            if let Some(old) = holder.watcher.replace(task) {
+                old.abort();
+            }
         }
     }
 
@@ -176,21 +271,52 @@ impl Safety {
         Ok(())
     }
 
-    /// Refuses an application `[screen] allow_apps` does not list; `which` says where it is.
-    fn listed(&self, names: &[String], which: &str) -> Result<(), String> {
+    /// Refuses an application `[screen] allow_apps` does not list; `which` says where it is and
+    /// `remedy` what to do about it.
+    fn listed(&self, names: &[String], which: &str, remedy: &str) -> Result<(), String> {
         if scope::permits(&self.allow_apps, names) {
             return Ok(());
         }
         Err(format!(
             "input refused: the application {which} is `{}`, and `[screen] allow_apps` lists only {}; \
-             focus one of them first",
+             {remedy}",
             names.first().map_or("unknown", String::as_str),
             self.allow_apps.join(", ")
         ))
     }
 
-    /// Takes the lock and starts watching for Esc, unless both are done.
-    fn hold(&self, session: &str, agent: &str, cancel: &CancellationToken) -> Result<(), String> {
+    /// Whether `[screen] allow_apps` limits where input may go.
+    pub fn restricted(&self) -> bool {
+        !self.allow_apps.is_empty()
+    }
+
+    /// Refuses a window of an unlisted application.
+    fn window_listed(&self, id: u32) -> Result<(), String> {
+        if !self.restricted() {
+            return Ok(());
+        }
+        let names = self.apps.window(id)?;
+        self.listed(&names, "of that window", "use a window of a listed one")
+    }
+
+    /// Refuses unless the application that has the keyboard is listed.
+    fn front_listed(&self) -> Result<(), String> {
+        if !self.restricted() {
+            return Ok(());
+        }
+        let names = self.apps.foreground()?;
+        self.listed(&names, "in the foreground", "focus one of them first")
+    }
+
+    /// Takes the lock and starts watching for Esc, unless both are done, and only then counts
+    /// `agent` among those that hold the desktop.
+    fn hold(
+        &self,
+        holders: &mut HashMap<String, Holder>,
+        session: &str,
+        agent: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
         {
             let mut held = locked(&self.lock);
             if held.is_none() {
@@ -199,6 +325,7 @@ impl Safety {
         }
         self.arm()?;
         self.abort.watch(agent, cancel);
+        holders.entry(agent.to_string()).or_default();
         Ok(())
     }
 
@@ -213,67 +340,60 @@ impl Safety {
         window: Option<u32>,
     ) -> Result<(), String> {
         self.stopped(cancel)?;
-        if !self.allow_apps.is_empty() {
-            match window {
-                Some(id) => self.listed(&self.apps.window(id)?, "of that window")?,
-                None => self.listed(&self.apps.foreground()?, "in the foreground")?,
-            }
+        match window {
+            Some(id) => self.window_listed(id)?,
+            None => self.front_listed()?,
         }
-        self.hold(session, agent, cancel)
+        self.hold(&mut locked(&self.holders), session, agent, cancel)
     }
 
     /// The applications that would receive input now: the one in front, and those under
     /// `points`, where the pointer acts (`None`: where it is).
-    fn receivers(&self, points: &[Option<(i32, i32)>]) -> Result<(), String> {
-        if self.allow_apps.is_empty() {
+    fn receivers(&self, points: &[Option<Point>]) -> Result<(), String> {
+        if !self.restricted() {
             return Ok(());
         }
-        self.listed(&self.apps.foreground()?, "in the foreground")?;
+        self.front_listed()?;
         for &point in points {
             if let Some(names) = self.apps.at(point) {
                 let place = point.map_or("under the pointer".to_string(), |(x, y)| {
                     format!("at screen {x},{y}")
                 });
                 for names in names? {
-                    self.listed(&names, &place)?;
+                    self.listed(&names, &place, "point at a window of a listed one")?;
                 }
             }
         }
         Ok(())
     }
 
-    /// Checked again right before the input is sent: focusing may have failed, or another window
-    /// may have come up. A refusal gives back the lock and the watch if nothing used them.
+    /// The last check, right before the input is sent: focusing may have failed, or another
+    /// window may have come up.
     fn deliver(
         &self,
         session: &str,
         agent: &str,
         cancel: &CancellationToken,
-        points: &[Option<(i32, i32)>],
+        points: &[Option<Point>],
     ) -> Result<(), String> {
         self.stopped(cancel)?;
-        if let Err(why) = self.receivers(points) {
-            if !self.used.load(Ordering::SeqCst) {
-                self.idle();
-            }
-            return Err(why);
+        self.receivers(points)?;
+        let mut holders = locked(&self.holders);
+        self.hold(&mut holders, session, agent, cancel)?;
+        if let Some(holder) = holders.get_mut(agent) {
+            holder.delivered = true;
         }
-        self.used.store(true, Ordering::SeqCst);
-        self.hold(session, agent, cancel)
+        Ok(())
     }
 
     /// Starts watching the keyboard for the user's Esc.
     fn arm(&self) -> Result<(), String> {
-        // Unit tests must not hook the keyboard of the desktop they run on.
-        if cfg!(test) {
-            return Ok(());
-        }
         let mut monitor = locked(&self.monitor);
         if monitor.is_some() {
             return Ok(());
         }
         let (cues, lock) = (self.cues.clone(), self.lock.clone());
-        let started = Monitor::start(Arc::new(move || {
+        let started = (self.watch)(Arc::new(move || {
             // The lock goes at once: whoever aborts has taken the desktop back.
             if cues.escape(Instant::now()) {
                 release(&lock);
@@ -292,19 +412,58 @@ impl Safety {
         Ok(())
     }
 
-    /// Stops watching the keyboard and lets go of the lock; an abort stays until the user asks
-    /// for something new.
-    pub fn idle(&self) {
+    /// `agent`'s run is over. The last one to leave takes the Esc watch, the lock and the
+    /// overlay with it; an abort stays until the user asks for something new.
+    pub fn release(&self, agent: &str) {
+        let mut holders = locked(&self.holders);
+        if let Some(holder) = holders.remove(agent) {
+            holder.stop_watching();
+            self.left(&holders, agent);
+        }
+    }
+
+    /// Gives back what a refused call of `agent` took, unless input of that agent went through.
+    fn give_back(&self, agent: &str) {
+        let mut holders = locked(&self.holders);
+        if holders.get(agent).is_some_and(|holder| !holder.delivered) {
+            if let Some(holder) = holders.remove(agent) {
+                holder.stop_watching();
+            }
+            self.left(&holders, agent);
+        }
+    }
+
+    fn left(&self, holders: &HashMap<String, Holder>, agent: &str) {
+        if holders.is_empty() {
+            self.let_go();
+        } else {
+            self.cues.hide_for(agent);
+        }
+    }
+
+    fn let_go(&self) {
         *locked(&self.monitor) = None;
         release(&self.lock);
-        self.used.store(false, Ordering::SeqCst);
-        if let Some(watcher) = locked(&self.watcher).take() {
-            watcher.abort();
-        }
         self.cues.hide();
     }
 
-    /// The user asked for something new, or the session ended: an abort is over.
+    /// Lets go of the desktop, whoever holds it.
+    fn idle(&self) {
+        let mut holders = locked(&self.holders);
+        holders.drain().for_each(|(_, holder)| holder.stop_watching());
+        self.let_go();
+    }
+
+    /// The user asked for something new: an abort is over. An agent that is in the middle of
+    /// input keeps the watch and the overlay.
+    pub fn new_request(&self) {
+        if locked(&self.cues.gate).acting.is_empty() {
+            self.idle();
+        }
+        self.abort.reset();
+    }
+
+    /// The session ended.
     pub fn reset(&self) {
         self.idle();
         self.abort.reset();
@@ -321,11 +480,15 @@ pub struct Run {
 
 impl Run {
     pub fn new(safety: &Arc<Safety>, ctx: &ToolCtx) -> Run {
+        Run::of(safety.clone(), ctx.cancel.clone(), &ctx.session_id, &ctx.agent_id)
+    }
+
+    pub(super) fn of(safety: Arc<Safety>, cancel: CancellationToken, session: &str, agent: &str) -> Run {
         Run {
-            safety: safety.clone(),
-            cancel: ctx.cancel.clone(),
-            session: ctx.session_id.clone(),
-            agent: ctx.agent_id.clone(),
+            safety,
+            cancel,
+            session: session.to_string(),
+            agent: agent.to_string(),
         }
     }
 
@@ -357,14 +520,49 @@ impl Run {
     ) -> Result<(), String> {
         self.safety
             .check(&self.session, &self.agent, &self.cancel, window)?;
-        focus()
+        focus().inspect_err(|_| self.give_back())
+    }
+
+    /// Whether `[screen] allow_apps` limits where input may go.
+    pub fn restricted(&self) -> bool {
+        self.safety.restricted()
+    }
+
+    /// Refuses a window of an unlisted application.
+    pub fn window_listed(&self, id: u32) -> Result<(), String> {
+        self.safety.window_listed(id)
+    }
+
+    /// Refuses unless the application that has the keyboard is listed.
+    pub fn front_listed(&self) -> Result<(), String> {
+        self.safety.front_listed()
+    }
+
+    /// The check before anything is shown, for a call that checks again after the cursor has
+    /// travelled: it takes and keeps nothing.
+    pub fn may_deliver(&self, points: &[Option<Point>]) -> Result<(), String> {
+        self.safety
+            .stopped(&self.cancel)
+            .and_then(|()| self.safety.receivers(points))
+            .inspect_err(|_| self.give_back())
     }
 
     /// Call right before sending input; `points` are where the pointer acts (see
     /// `Safety::deliver`).
-    pub fn allow_delivery(&self, points: &[Option<(i32, i32)>]) -> Result<(), String> {
+    pub fn allow_delivery(&self, points: &[Option<Point>]) -> Result<(), String> {
         self.safety
             .deliver(&self.session, &self.agent, &self.cancel, points)
+            .inspect_err(|_| self.give_back())
+    }
+
+    /// Gives back what this agent took, unless input of it went through.
+    pub fn give_back(&self) {
+        self.safety.give_back(&self.agent);
+    }
+
+    /// A new sender of input.
+    pub fn hands(&self) -> Result<Box<dyn Hands>, String> {
+        (self.safety.hands)()
     }
 
     /// Sleeps for `time`, in short steps; returns early, with `true`, when the call must stop.
@@ -383,14 +581,27 @@ impl Run {
     }
 
     /// Input is about to happen: shows the frame on the monitor of `target` (without one, of the
-    /// window in front) and the agent's cursor at `pointer`.
-    pub fn showing(&self, target: Option<Point>, pointer: Option<Point>) -> Showing<'_> {
+    /// window in front) and the agent's cursor at the pointer.
+    pub fn showing(&self, target: Option<Point>) -> Showing<'_> {
+        // Read only when something is drawn there.
+        let from = if self.safety.cues.overlay.draws() {
+            self.hands().ok().and_then(|hands| hands.location().ok())
+        } else {
+            None
+        };
+        *locked(&self.safety.cues.gate)
+            .acting
+            .entry(self.agent.clone())
+            .or_default() += 1;
+        self.safety.hide_on_cancel(&self.agent, &self.cancel);
         self.cue(Cue::Frame(target));
-        if let Some(at) = pointer {
+        if let Some(at) = from {
             self.cursor(at);
         }
         Showing {
             cues: &self.safety.cues,
+            agent: &self.agent,
+            from,
             done: false,
         }
     }
@@ -412,32 +623,27 @@ impl Run {
         });
     }
 
-    /// Takes the pointer to `to` along an eased path where the overlay asks for it; `true` when
-    /// the call must stop, with the pointer left on the way.
-    pub fn glide(&self, enigo: &mut Enigo, to: Point) -> enigo::InputResult<bool> {
-        if !self.safety.cues.overlay.glides() {
-            return Ok(false);
-        }
-        // Without a starting point there is no path to show: the action jumps, as without this.
-        let Ok(from) = enigo.location() else {
-            return Ok(false);
+    /// Moves the drawn cursor from `from` to `to` along an eased path; the real pointer stays
+    /// where it is until the action jumps it. Nothing, and no delay, without a start to show.
+    /// `true` when the call must stop.
+    pub fn glide(&self, from: Option<Point>, to: Point) -> bool {
+        let Some(from) = from else {
+            return self.stopped();
         };
         let time = glide_time(from, to);
         let begun = Instant::now();
         while !time.is_zero() {
             if self.pause(GLIDE_STEP) {
-                return Ok(true);
+                return true;
             }
             let part = begun.elapsed().as_secs_f64() / time.as_secs_f64();
-            let at = glide_point(from, to, part);
-            enigo.move_mouse(at.0, at.1, Coordinate::Abs)?;
-            self.cursor(at);
+            self.cursor(glide_point(from, to, part));
             if part >= 1.0 {
                 break;
             }
         }
         self.cursor(to);
-        Ok(self.stopped())
+        self.stopped()
     }
 
     /// The tool is about to press `keys` for `hold`: if that is Esc, it is not the user's.
@@ -448,18 +654,17 @@ impl Run {
     }
 }
 
-/// Lets go of the desktop when an agent finishes or the session ends, and lifts an abort at the
-/// user's next request.
+/// Lets go of the desktop when an agent stops or the session ends, and lifts an abort at the
+/// user's next request. A run that ends any other way is reported through `on_run_end`.
 pub struct Lifecycle(pub Arc<Safety>);
 
 #[async_trait]
 impl EventHandler for Lifecycle {
     async fn handle(&self, ev: &mut Event, _: &ExtCtx) -> Outcome {
         match ev {
-            Event::SessionEnd | Event::UserPrompt { .. } => self.0.reset(),
-            Event::Stop { .. } => self.0.idle(),
-            // An agent that failed ends without a `Stop`.
-            Event::AgentEnd { agent, .. } => self.0.cues.ended(&agent.id),
+            Event::SessionEnd => self.0.reset(),
+            Event::UserPrompt { .. } => self.0.new_request(),
+            Event::Stop { agent, .. } => self.0.release(&agent.id),
             _ => {}
         }
         Outcome::Continue
@@ -565,12 +770,7 @@ mod tests {
         let front = Arc::new(Mutex::new(front));
         let mut safety = Safety::new(home, vec!["game".to_string()]);
         safety.apps = Box::new(Fake { front: front.clone() });
-        let run = Run {
-            safety: Arc::new(safety),
-            cancel: CancellationToken::new(),
-            session: "s1".to_string(),
-            agent: "lead".to_string(),
-        };
+        let run = Run::of(Arc::new(safety), CancellationToken::new(), "s1", "lead");
         (run, front)
     }
 
@@ -659,12 +859,8 @@ mod tests {
 
     fn watched(home: &std::path::Path, agent: &str) -> (Arc<Shown>, Run) {
         let fake = Arc::new(Shown::default());
-        let run = Run {
-            safety: Arc::new(Safety::new(home, Vec::new()).with_overlay(fake.clone())),
-            cancel: CancellationToken::new(),
-            session: "s1".to_string(),
-            agent: agent.to_string(),
-        };
+        let safety = Arc::new(Safety::new(home, Vec::new()).with_overlay(fake.clone()));
+        let run = Run::of(safety, CancellationToken::new(), "s1", agent);
         (fake, run)
     }
 
@@ -675,31 +871,59 @@ mod tests {
         }
     }
 
+    /// Another run of the same desktop.
+    fn also(run: &Run, agent: &str) -> Run {
+        Run::of(run.safety.clone(), CancellationToken::new(), "s1", agent)
+    }
+
+    /// An input call that passes its checks and goes through.
+    fn act(run: &Run) {
+        run.allow_input(None, || Ok(())).unwrap();
+        run.allow_delivery(&[]).unwrap();
+        run.showing(None).done();
+    }
+
     #[test]
     fn input_shows_the_overlay_and_letting_go_hides_it() {
         let home = tempfile::tempdir().unwrap();
-        let (fake, run) = watched(home.path(), "lead");
-        run.showing(Some((1, 2)), Some((3, 4))).done();
-        assert_eq!(fake.take(), [Cue::Frame(Some((1, 2))), cursor("azazel")]);
-        // The turn ends.
-        run.safety.idle();
-        assert_eq!(fake.take(), [Cue::Hide]);
-        run.safety.reset();
-        assert_eq!(fake.take(), [Cue::Hide]);
-
-        // A sub-agent works under its own name, and keys alone leave the cursor out.
         let (fake, run) = watched(home.path(), "coder-2");
-        run.showing(None, Some((3, 4))).done();
-        run.showing(None, None).done();
-        assert_eq!(
-            fake.take(),
-            [Cue::Frame(None), cursor("coder-2"), Cue::Frame(None)]
-        );
-        // Only the end of the agent that is at work takes it down.
-        run.safety.cues.ended("scout-1");
-        assert_eq!(fake.take(), []);
-        run.safety.cues.ended("coder-2");
+        run.allow_input(None, || Ok(())).unwrap();
+        run.showing(Some((1, 2))).done();
+        run.cursor((3, 4));
+        // A sub-agent works under its own name.
+        assert_eq!(fake.take(), [Cue::Frame(Some((1, 2))), cursor("coder-2")]);
+        run.safety.release("coder-2");
         assert_eq!(fake.take(), [Cue::Hide]);
+        assert!(!home.path().join("screen.lock").exists());
+        // An agent that never sent input takes nothing down.
+        run.safety.release("lead");
+        assert_eq!(fake.take(), []);
+    }
+
+    #[test]
+    fn one_agent_ending_leaves_the_others_their_desktop() {
+        let home = tempfile::tempdir().unwrap();
+        let (fake, lead) = watched(home.path(), "lead");
+        let tester = also(&lead, "playtester-1");
+        act(&tester);
+        act(&lead);
+        // The tester is in the middle of an action when the lead's turn ends.
+        let acting = tester.showing(None);
+        fake.take();
+        lead.safety.release("lead");
+        assert_eq!(fake.take(), []);
+        assert!(home.path().join("screen.lock").exists());
+        acting.done();
+
+        // What the lead showed last goes with it; the desktop stays with the tester.
+        act(&lead);
+        fake.take();
+        lead.safety.release("lead");
+        assert_eq!(fake.take(), [Cue::Hide]);
+        assert!(home.path().join("screen.lock").exists());
+
+        tester.safety.release("playtester-1");
+        assert!(!home.path().join("screen.lock").exists());
     }
 
     #[test]
@@ -707,7 +931,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let (fake, run) = watched(home.path(), "lead");
         let failing = || -> Result<(), String> {
-            let showing = run.showing(None, None);
+            let showing = run.showing(None);
             Err::<(), _>("injection failed".to_string())?;
             showing.done();
             Ok(())
@@ -716,7 +940,7 @@ mod tests {
         assert_eq!(fake.take(), [Cue::Frame(None), Cue::Hide]);
 
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _showing = run.showing(None, None);
+            let _showing = run.showing(None);
             panic!("in the middle of an action");
         }));
         assert!(panicked.is_err());
@@ -727,13 +951,16 @@ mod tests {
     fn the_users_escape_hides_the_overlay_and_nothing_brings_it_back() {
         let home = tempfile::tempdir().unwrap();
         let (fake, run) = watched(home.path(), "lead");
-        run.showing(None, None).done();
+        act(&run);
         fake.take();
         assert!(run.safety.cues.escape(Instant::now()));
         assert_eq!(fake.take(), [Cue::Hide]);
         run.cue(Cue::Click);
-        run.showing(None, Some((3, 4))).done();
+        run.showing(None).done();
         assert_eq!(fake.take(), []);
+        // The run ending does not lift the abort.
+        run.safety.release("lead");
+        assert!(run.safety.abort.is_aborted());
 
         // The tool's own Esc hides nothing.
         let (fake, run) = watched(home.path(), "lead");
@@ -743,13 +970,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_the_run_hides_the_overlay() {
+    async fn cancelling_a_run_hides_what_its_agent_showed() {
         let home = tempfile::tempdir().unwrap();
-        let (fake, run) = watched(home.path(), "lead");
-        run.showing(None, None).done();
+        let (fake, lead) = watched(home.path(), "lead");
+        let tester = also(&lead, "playtester-1");
+        act(&lead);
+        act(&tester);
         fake.take();
-        run.safety.hide_on_cancel(run.cancel.clone());
-        run.cancel.cancel();
+        // The tester showed last: the lead's cancel is not about it.
+        lead.cancel.cancel();
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fake.take(), []);
+        tester.cancel.cancel();
         for _ in 0..100 {
             if !locked(&fake.0).is_empty() {
                 break;
@@ -757,6 +991,83 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(fake.take(), [Cue::Hide]);
+        lead.safety.idle();
+    }
+
+    #[test]
+    fn a_refusal_gives_back_only_what_its_call_took() {
+        let home = tempfile::tempdir().unwrap();
+        let (first, front) = restricted(home.path(), "game.exe");
+        first.allow_input(None, || Ok(())).unwrap();
+        first.allow_delivery(&[]).unwrap();
+        // A later call of the same agent is refused: what it held before stays.
+        let later = also(&first, "lead");
+        later.allow_input(None, || Ok(())).unwrap();
+        *locked(&front) = "mail.exe";
+        later.allow_delivery(&[]).unwrap_err();
+        assert!(home.path().join("screen.lock").exists());
+        first.safety.reset();
+    }
+
+    /// Counts the keyboard watches that are up.
+    fn counted(safety: &mut Safety) -> Arc<Mutex<u32>> {
+        struct Up(Arc<Mutex<u32>>);
+        impl Drop for Up {
+            fn drop(&mut self) {
+                *locked(&self.0) -= 1;
+            }
+        }
+        let up: Arc<Mutex<u32>> = Arc::default();
+        let seen = up.clone();
+        safety.watch = Box::new(move |_| {
+            *locked(&seen) += 1;
+            Ok(Box::new(Up(seen.clone())))
+        });
+        up
+    }
+
+    #[test]
+    fn a_refusal_gives_back_the_watch_unless_input_went_through() {
+        let home = tempfile::tempdir().unwrap();
+        let front = Arc::new(Mutex::new("game.exe"));
+        let mut safety = Safety::new(home.path(), vec!["game".to_string()]);
+        safety.apps = Box::new(Fake { front: front.clone() });
+        let up = counted(&mut safety);
+        let run = Run::of(Arc::new(safety), CancellationToken::new(), "s1", "lead");
+
+        for check in [Run::may_deliver, Run::allow_delivery] {
+            run.allow_input(None, || Ok(())).unwrap();
+            assert_eq!(*locked(&up), 1);
+            *locked(&front) = "mail.exe";
+            check(&run, &[]).unwrap_err();
+            assert_eq!(*locked(&up), 0);
+            assert!(!home.path().join("screen.lock").exists());
+            *locked(&front) = "game.exe";
+        }
+        // The check before showing takes nothing by itself: its refusal twice over is harmless,
+        // and a passing one does not count as input.
+        run.allow_input(None, || Ok(())).unwrap();
+        run.may_deliver(&[]).unwrap();
+        *locked(&front) = "mail.exe";
+        run.allow_delivery(&[]).unwrap_err();
+        assert_eq!(*locked(&up), 0);
+    }
+
+    #[test]
+    fn a_watch_that_cannot_start_refuses_input_and_keeps_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let mut safety = Safety::new(home.path(), Vec::new());
+        safety.watch = Box::new(|_| Err("no hook".to_string()));
+        let run = Run::of(Arc::new(safety), CancellationToken::new(), "s1", "lead");
+        let outcome = run.allow_input(None, || Ok(()));
+        // Elsewhere there is no Esc watch to miss.
+        if cfg!(windows) {
+            assert!(outcome.unwrap_err().contains("Esc key cannot be watched"));
+            assert!(!home.path().join("screen.lock").exists());
+            assert!(locked(&run.safety.holders).is_empty());
+        } else {
+            outcome.unwrap();
+        }
     }
 
     #[test]
@@ -774,12 +1085,8 @@ mod tests {
     fn a_pause_ends_early_when_the_run_is_cancelled() {
         let home = tempfile::tempdir().unwrap();
         let cancel = CancellationToken::new();
-        let run = Run {
-            safety: Arc::new(Safety::new(home.path(), Vec::new())),
-            cancel: cancel.clone(),
-            session: "s1".to_string(),
-            agent: "lead".to_string(),
-        };
+        let safety = Arc::new(Safety::new(home.path(), Vec::new()));
+        let run = Run::of(safety, cancel.clone(), "s1", "lead");
         assert!(!run.pause(Duration::from_millis(10)));
         cancel.cancel();
         let begun = Instant::now();

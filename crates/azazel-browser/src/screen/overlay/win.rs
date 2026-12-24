@@ -2,6 +2,8 @@
 //! thread of their own that sleeps unless something changes. When that thread or the process
 //! ends, Windows destroys them.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -9,7 +11,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_FAILED, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
@@ -30,8 +34,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
     PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
+    WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use super::draw::{self, Bitmap, CursorState, Mask};
@@ -42,6 +47,12 @@ const CLASS: &str = "AzazelScreenOverlay";
 /// The first build whose `WDA_EXCLUDEFROMCAPTURE` leaves the window out of captures; before it
 /// the window shows up black in them.
 const EXCLUDING_BUILD: u32 = 19041;
+/// The strips and the pill.
+const FRAME_LAYERS: usize = 5;
+/// The longest dropping the overlay waits for its thread: the windows go with the process anyway.
+const QUIT_WAIT: Duration = Duration::from_millis(200);
+/// How many rendered labels are kept.
+const KEPT_MASKS: usize = 32;
 /// The longest a capture waits for the overlay to leave the screen.
 const CONCEAL_WAIT: Duration = Duration::from_millis(200);
 
@@ -130,8 +141,9 @@ impl Overlay for WindowsOverlay {
         }
     }
 
-    fn glides(&self) -> bool {
-        true
+    fn draws(&self) -> bool {
+        let thread = self.0.get_or_init(Thread::start).as_ref();
+        thread.is_some_and(|thread| thread.join.as_ref().is_some_and(|join| !join.is_finished()))
     }
 
     fn conceal(&self) -> Option<Box<dyn Send + '_>> {
@@ -160,8 +172,15 @@ impl Drop for WindowsOverlay {
     fn drop(&mut self) {
         if let Some(Some(thread)) = self.0.get_mut() {
             thread.send(Message::Quit);
+            // A thread stuck in a system call is left behind rather than holding up the exit.
             if let Some(join) = thread.join.take() {
-                let _ = join.join();
+                let begun = Instant::now();
+                while !join.is_finished() && begun.elapsed() < QUIT_WAIT {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if join.is_finished() {
+                    let _ = join.join();
+                }
             }
         }
     }
@@ -334,7 +353,30 @@ fn shrink(surface: &mut Surface) -> Mask {
     }
 }
 
+thread_local! {
+    /// Set by the window procedure when monitors or their scales changed.
+    static DISPLAYS_CHANGED: Cell<bool> = const { Cell::new(false) };
+    /// Labels already rendered: a ripple redraws the cursor many times over.
+    static MASKS: RefCell<HashMap<(String, u32, bool), Mask>> = RefCell::default();
+}
+
+fn cached_text(label: &str, size: f32, semibold: bool) -> Mask {
+    MASKS.with_borrow_mut(|masks| {
+        if masks.len() >= KEPT_MASKS {
+            masks.clear();
+        }
+        masks
+            .entry((label.to_string(), size.to_bits(), semibold))
+            .or_insert_with(|| text(label, size, semibold))
+            .clone()
+    })
+}
+
 unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+        DISPLAYS_CHANGED.set(true);
+        return 0;
+    }
     match message {
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
@@ -559,7 +601,7 @@ impl Windows {
                 Layer::new(&draw::glow(size, part, screen.scale), at, conceals)
             })
             .collect();
-        let pill = draw::pill(screen.scale, &text);
+        let pill = draw::pill(screen.scale, &cached_text);
         let at = screen.pill_at(pill.width, draw::pill_margin(screen.scale));
         layers.extend(Layer::new(&pill, at, conceals));
         layers
@@ -572,7 +614,10 @@ impl Windows {
             return;
         };
         match &self.frame {
-            Some((shown, layers, _)) if *shown == screen => layers.iter().for_each(Layer::raise),
+            // A frame some of whose windows could not be made is made again.
+            Some((shown, layers, _)) if *shown == screen && layers.len() == FRAME_LAYERS => {
+                layers.iter().for_each(Layer::raise);
+            }
             _ => {
                 let layers = Self::frame(screen, conceals);
                 if self.concealed == 0 {
@@ -625,7 +670,7 @@ impl Windows {
         };
         let drawn = (name.clone(), state, screen.scale.to_bits());
         if self.cursor.as_ref().is_none_or(|(_, old, _)| *old != drawn) {
-            let (bitmap, hotspot) = draw::cursor(&drawn.0, &drawn.1, screen.scale, &text);
+            let (bitmap, hotspot) = draw::cursor(&drawn.0, &drawn.1, screen.scale, &cached_text);
             match &mut self.cursor {
                 Some((layer, old, spot)) => {
                     if layer.redraw(&bitmap) {
@@ -691,6 +736,10 @@ fn serve(inbox: &mpsc::Receiver<Message>, wake: &Wake, conceals: &AtomicBool) {
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
+        if DISPLAYS_CHANGED.take() {
+            place = place.or(scene.frame);
+            windows.monitors.clear();
+        }
         let now = Instant::now();
         scene.expire(now);
         if scene.gone(now) {
@@ -709,7 +758,12 @@ fn serve(inbox: &mpsc::Receiver<Message>, wake: &Wake, conceals: &AtomicBool) {
             .map_or(INFINITE, |wait| wait.as_millis().clamp(1, 1 << 30) as u32);
         // SAFETY: one live event handle; the message structure is filled before it is used.
         unsafe {
-            MsgWaitForMultipleObjectsEx(1, &wake.0, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            let woken = MsgWaitForMultipleObjectsEx(1, &wake.0, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if woken == WAIT_FAILED {
+                // It would fail again at once: give up, which takes the windows down.
+                tracing::debug!("screen overlay: {}", std::io::Error::last_os_error());
+                return;
+            }
             let mut message = MSG::default();
             while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 TranslateMessage(&message);

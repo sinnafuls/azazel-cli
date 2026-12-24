@@ -7,9 +7,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(windows)]
+// Plain code, so its tests run on every platform; only Windows draws with it.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod draw;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod scene;
 #[cfg(windows)]
 mod win;
@@ -40,8 +43,9 @@ pub trait Overlay: Send + Sync {
     /// Shows `cue`. Returns at once and never fails: what cannot be drawn is logged.
     fn cue(&self, cue: Cue);
 
-    /// Whether the pointer should travel to its target, so that it can be followed by eye.
-    fn glides(&self) -> bool {
+    /// Whether cues end up on a screen: without that there is no cursor to move and no reason
+    /// to ask where the pointer is.
+    fn draws(&self) -> bool {
         false
     }
 
@@ -77,7 +81,7 @@ const LONGEST_GLIDE: Duration = Duration::from_millis(250);
 /// The distance from which a glide takes the longest time.
 const FAR: f64 = 1500.0;
 
-/// How long the pointer takes from `from` to `to`; nothing when it is there already.
+/// How long the drawn cursor takes from `from` to `to`; nothing when it is there already.
 pub fn glide_time(from: Point, to: Point) -> Duration {
     let distance = f64::from(to.0 - from.0).hypot(f64::from(to.1 - from.1));
     if distance < 3.0 {
@@ -86,7 +90,7 @@ pub fn glide_time(from: Point, to: Point) -> Duration {
     SHORTEST_GLIDE + (LONGEST_GLIDE - SHORTEST_GLIDE).mul_f64((distance / FAR).min(1.0))
 }
 
-/// Where the pointer is after the part `t` (0 to 1) of its glide: slow, fast, slow (cubic).
+/// Where the cursor is after the part `t` (0 to 1) of its glide: slow, fast, slow (cubic).
 pub fn glide_point(from: Point, to: Point, t: f64) -> Point {
     let t = t.clamp(0.0, 1.0);
     let eased = if t < 0.5 {

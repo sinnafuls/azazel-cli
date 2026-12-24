@@ -14,7 +14,7 @@ use azazel_ai::Block;
 use azazel_core::ArtifactStore;
 use azazel_core::media::MAX_IMAGE_SIDE;
 use base64::Engine;
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse};
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Mouse};
 use image::buffer::ConvertBuffer;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
@@ -31,8 +31,8 @@ mod overlay;
 mod safety;
 mod scope;
 
-use overlay::Cue;
-use safety::{Run, Safety};
+use overlay::{Cue, Point};
+use safety::{Hands, Run, Safety};
 
 pub const NO_CAPTURE: &str = "capture first: coordinates refer to the last capture";
 
@@ -400,9 +400,9 @@ fn held_modifiers(modifiers: u8) -> Vec<enigo::Key> {
 /// Runs `f` with a connection to the system's input injection; the library's error is returned
 /// as it is. Input is queued for the application, which handles it in its own time, so a capture
 /// taken right after would show the screen before the input: give it a moment.
-fn inject<T>(f: impl FnOnce(&mut Enigo) -> enigo::InputResult<T>) -> Result<T, String> {
-    let mut enigo = Enigo::new(&enigo::Settings::default()).map_err(|e| e.to_string())?;
-    let done = f(&mut enigo).map_err(|e| e.to_string())?;
+fn inject<T>(run: &Run, f: impl FnOnce(&mut dyn Hands) -> enigo::InputResult<T>) -> Result<T, String> {
+    let mut hands = run.hands()?;
+    let done = f(hands.as_mut()).map_err(|e| e.to_string())?;
     std::thread::sleep(INPUT_SETTLE);
     Ok(done)
 }
@@ -566,7 +566,7 @@ fn list_windows() -> Result<String, String> {
 
 /// Brings `window` to the front and gives it the keyboard.
 #[cfg(windows)]
-fn focus(window: &xcap::Window) -> Result<(), String> {
+fn focus(window: &xcap::Window, may_tap: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_MENU,
@@ -613,6 +613,8 @@ fn focus(window: &xcap::Window) -> Result<(), String> {
         if !brought || GetForegroundWindow() != hwnd {
             // A program that is not in front may still switch the foreground right after a key
             // event of its own: hold Alt for the moment of the switch, which opens no menu.
+            // The key goes to whatever is in front, so it needs the same permission as input.
+            may_tap()?;
             alt(KEYEVENTF_KEYDOWN);
             brought = SetForegroundWindow(hwnd) != 0;
             alt(KEYEVENTF_KEYUP);
@@ -646,7 +648,7 @@ fn helper(program: &str, args: &[&str]) -> Result<(), String> {
 
 /// Brings `window` to the front and gives it the keyboard.
 #[cfg(target_os = "macos")]
-fn focus(window: &xcap::Window) -> Result<(), String> {
+fn focus(window: &xcap::Window, _: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let pid = window.pid().map_err(|e| e.to_string())?;
     let script = format!(
         "tell application \"System Events\" to set frontmost of (first process whose unix id is {pid}) to true"
@@ -656,7 +658,7 @@ fn focus(window: &xcap::Window) -> Result<(), String> {
 
 /// Brings `window` to the front and gives it the keyboard.
 #[cfg(not(any(windows, target_os = "macos")))]
-fn focus(window: &xcap::Window) -> Result<(), String> {
+fn focus(window: &xcap::Window, _: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let id = window.id().map_err(|e| e.to_string())?.to_string();
     if which::which("xdotool").is_ok() {
         helper("xdotool", &["windowactivate", "--sync", &id])
@@ -868,7 +870,7 @@ impl Saved {
 /// Types `text` by putting it on the clipboard and pasting it, then puts the old clipboard back.
 /// The text is read back first: when the clipboard does not hold it, it is typed key by key.
 /// Returns how it was typed.
-fn paste(text: &str) -> Result<String, String> {
+fn paste(run: &Run, text: &str) -> Result<String, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
     let saved = Saved::read(&mut clipboard);
     let holds =
@@ -879,7 +881,7 @@ fn paste(text: &str) -> Result<String, String> {
         } else {
             enigo::Key::Control
         };
-        let pasted = inject(|enigo| {
+        let pasted = inject(run, |enigo| {
             enigo.key(paste_key, Direction::Press)?;
             let clicked = enigo.key(enigo::Key::Unicode('v'), Direction::Click);
             enigo.key(paste_key, Direction::Release)?;
@@ -894,7 +896,7 @@ fn paste(text: &str) -> Result<String, String> {
     let restored = saved.restore(&mut clipboard);
     sent?;
     if !holds {
-        inject(|enigo| enigo.text(text))?;
+        inject(run, |enigo| enigo.text(text))?;
     }
     let how = if holds {
         "through the clipboard"
@@ -994,7 +996,7 @@ fn launch(app: &str, args: &[String]) -> Result<(), String> {
 /// The pointer's position on screen.
 fn pointer() -> Result<(i32, i32), String> {
     let enigo = Enigo::new(&enigo::Settings::default()).map_err(|e| e.to_string())?;
-    enigo.location().map_err(|e| e.to_string())
+    Mouse::location(&enigo).map_err(|e| e.to_string())
 }
 
 /// Makes window positions, capture pixels and input coordinates one coordinate space. Windows
@@ -1033,9 +1035,9 @@ fn say(text: impl Into<String>) -> Done {
 
 /// Presses `modifiers`, runs `f`, and releases them again even when `f` failed.
 fn holding<T>(
-    enigo: &mut Enigo,
+    enigo: &mut dyn Hands,
     modifiers: &[enigo::Key],
-    f: impl FnOnce(&mut Enigo) -> enigo::InputResult<T>,
+    f: impl FnOnce(&mut dyn Hands) -> enigo::InputResult<T>,
 ) -> enigo::InputResult<T> {
     let pressed = modifiers.iter().try_for_each(|m| enigo.key(*m, Direction::Press));
     let done = pressed.and_then(|()| f(enigo));
@@ -1047,6 +1049,132 @@ fn holding<T>(
     let done = done?;
     released?;
     Ok(done)
+}
+
+/// Where the pointer acts in an input action, for the check of the applications under it:
+/// `at` is its point (for `drag` the start) and `to` the end of a drag. `None` is wherever the
+/// pointer is, and keys go to the window in front, wherever the pointer is.
+fn delivery_points(action: &str, at: Option<Point>, to: Option<Point>) -> Vec<Option<Point>> {
+    match action {
+        "move" | "click" | "scroll" => vec![at],
+        "drag" => vec![at, to],
+        _ => Vec::new(),
+    }
+}
+
+/// What the overlay says about a key press. A single character may be part of a password, so
+/// only chords and named keys are named.
+fn key_cue(keys: &str, parsed: &page::Key) -> String {
+    let chord = parsed.modifiers & (page::ALT | page::CONTROL | page::META) != 0;
+    if chord || parsed.key.chars().count() > 1 {
+        keys.trim().to_string()
+    } else {
+        "key".to_string()
+    }
+}
+
+// The pointing actions run in one order: check, show, move the drawn cursor there, check again,
+// and only then touch the real mouse and keyboard.
+
+/// `move` (no presses) and `click`.
+fn click(run: &Run, at: Point, button: Button, presses: u32, held: &[enigo::Key]) -> Result<(), String> {
+    let points = delivery_points("click", Some(at), None);
+    run.may_deliver(&points)?;
+    let showing = run.showing(Some(at));
+    if run.glide(showing.from, at) {
+        return Err(run.why_stopped());
+    }
+    run.allow_delivery(&points)?;
+    inject(run, |enigo| {
+        holding(enigo, held, |enigo| {
+            enigo.move_mouse(at.0, at.1, Coordinate::Abs)?;
+            std::thread::sleep(MOVE_SETTLE);
+            (0..presses).try_for_each(|_| enigo.button(button, Direction::Click))?;
+            // After the input: nothing stands between the last check and it.
+            if presses > 0 {
+                run.cue(Cue::Click);
+            }
+            Ok(())
+        })
+    })?;
+    showing.done();
+    Ok(())
+}
+
+/// Returns where the drag began. Nothing can be checked once the button is down.
+fn drag(run: &Run, start: Option<Point>, end: Point, duration: Duration) -> Result<Point, String> {
+    let points = delivery_points("drag", start, Some(end));
+    run.may_deliver(&points)?;
+    let showing = run.showing(Some(start.unwrap_or(end)));
+    if let Some(start) = start
+        && run.glide(showing.from, start)
+    {
+        return Err(run.why_stopped());
+    }
+    let steps = (duration.as_millis() / 16).max(1) as i32;
+    let sim = |e: enigo::InputError| e.to_string();
+    let mut hands = run.hands()?;
+    let begin = match start {
+        Some(start) => {
+            // Even the move to the start must not reach what came up while the cursor travelled.
+            run.may_deliver(&points)?;
+            hands.move_mouse(start.0, start.1, Coordinate::Abs).map_err(sim)?;
+            start
+        }
+        None => hands.location().map_err(sim)?,
+    };
+    std::thread::sleep(MOVE_SETTLE);
+    run.cursor(begin);
+    run.allow_delivery(&points)?;
+    hands.button(Button::Left, Direction::Press).map_err(sim)?;
+    run.cue(Cue::Drag(true));
+    // Applications follow a drag by the moves in between, not by its ends.
+    let mut stopped = false;
+    let moved = (1..=steps).try_for_each(|step| {
+        stopped = run.pause(duration / steps as u32);
+        if stopped {
+            return Ok(());
+        }
+        let along = |a: i32, b: i32| a + (b - a) * step / steps;
+        let at = (along(begin.0, end.0), along(begin.1, end.1));
+        run.cursor(at);
+        hands.move_mouse(at.0, at.1, Coordinate::Abs)
+    });
+    // The button comes up whether the drag finished or was stopped.
+    hands.button(Button::Left, Direction::Release).map_err(sim)?;
+    run.cue(Cue::Drag(false));
+    moved.map_err(sim)?;
+    std::thread::sleep(INPUT_SETTLE);
+    if stopped || run.stopped() {
+        return Err(run.why_stopped());
+    }
+    // The drag may have ended on another monitor.
+    run.cue(Cue::Frame(Some(end)));
+    showing.done();
+    Ok(begin)
+}
+
+fn scroll(run: &Run, at: Option<Point>, turns: &[(Axis, i32)]) -> Result<(), String> {
+    let points = delivery_points("scroll", at, None);
+    run.may_deliver(&points)?;
+    let showing = run.showing(at);
+    if let Some(at) = at
+        && run.glide(showing.from, at)
+    {
+        return Err(run.why_stopped());
+    }
+    run.allow_delivery(&points)?;
+    inject(run, |enigo| {
+        if let Some((x, y)) = at {
+            enigo.move_mouse(x, y, Coordinate::Abs)?;
+            std::thread::sleep(MOVE_SETTLE);
+        }
+        turns
+            .iter()
+            .try_for_each(|(axis, notches)| enigo.scroll(*notches, *axis))
+    })?;
+    showing.done();
+    Ok(())
 }
 
 impl ScreenTool {
@@ -1107,13 +1235,30 @@ impl ScreenTool {
 
     /// The actions that finish quickly and block while they run.
     fn act(state: &State, input: &Input, store: Option<&ArtifactStore>, run: &Run) -> Done {
-        if safety::is_input(&input.action) {
-            // Input to a window that is not in front goes to the one that is, or only activates
-            // it: a pointing action that names its window brings it to the front first.
-            let window = input.window.as_ref().map(find_window).transpose()?;
-            let id = window.as_ref().map(|w| w.id().map_err(|e| e.to_string()));
-            run.allow_input(id.transpose()?, || window.as_ref().map_or(Ok(()), focus))?;
+        let done = Self::perform(state, input, store, run);
+        // A call that failed before its input went out keeps nothing it took.
+        if done.is_err() && safety::is_input(&input.action) {
+            run.give_back();
         }
+        done
+    }
+
+    /// The first check of an input call. Input to a window that is not in front goes to the one
+    /// that is, or only activates it: a call that names its window brings it to the front.
+    fn admit(input: &Input, run: &Run) -> Result<(), String> {
+        let window = input.window.as_ref().map(find_window).transpose()?;
+        let id = match &window {
+            Some(window) if run.restricted() => Some(window.id().map_err(|e| e.to_string())?),
+            _ => None,
+        };
+        run.allow_input(id, || {
+            window
+                .as_ref()
+                .map_or(Ok(()), |window| focus(window, || run.front_listed()))
+        })
+    }
+
+    fn perform(state: &State, input: &Input, store: Option<&ArtifactStore>, run: &Run) -> Done {
         match input.action.as_str() {
             "windows" => say(list_windows()?),
             "capture" => {
@@ -1147,7 +1292,10 @@ impl ScreenTool {
             }
             "focus" => {
                 let window = find_window(input.window.as_ref().ok_or("`focus` needs `window`")?)?;
-                focus(&window)?;
+                if run.restricted() {
+                    run.window_listed(window.id().map_err(|e| e.to_string())?)?;
+                }
+                focus(&window, || run.front_listed())?;
                 say(format!("focused \"{}\"", window.title().unwrap_or_default()))
             }
             "open" => {
@@ -1159,8 +1307,6 @@ impl ScreenTool {
                 ))
             }
             "move" | "click" => {
-                let pick = Pick::of(input)?;
-                let (x, y) = state.screen(pick, input.x, input.y, &input.action)?;
                 let button = mouse_button(input.button.as_deref())?;
                 let presses = if input.action == "move" {
                     0
@@ -1169,26 +1315,10 @@ impl ScreenTool {
                 };
                 let names = input.modifiers.as_deref().unwrap_or_default();
                 let held = held_modifiers(modifier_bits(names)?);
-                run.allow_delivery(&[Some((x, y))])?;
-                let showing = run.showing(Some((x, y)), pointer().ok());
-                let stopped = inject(|enigo| {
-                    if run.glide(enigo, (x, y))? {
-                        return Ok(true);
-                    }
-                    holding(enigo, &held, |enigo| {
-                        enigo.move_mouse(x, y, Coordinate::Abs)?;
-                        std::thread::sleep(MOVE_SETTLE);
-                        if presses > 0 {
-                            run.cue(Cue::Click);
-                        }
-                        (0..presses).try_for_each(|_| enigo.button(button, Direction::Click))
-                    })?;
-                    Ok(false)
-                })?;
-                if stopped {
-                    return Err(run.why_stopped());
-                }
-                showing.done();
+                Self::admit(input, run)?;
+                let pick = Pick::of(input)?;
+                let (x, y) = state.screen(pick, input.x, input.y, &input.action)?;
+                click(run, (x, y), button, presses, &held)?;
                 let with = if held.is_empty() {
                     String::new()
                 } else {
@@ -1207,55 +1337,15 @@ impl ScreenTool {
                         "`drag` needs `to`, `[x, y]`, and `from` unless it starts at the pointer".to_string(),
                     );
                 };
+                let duration = Duration::from_millis(input.duration_ms.unwrap_or(300)).min(MAX_DRAG);
+                Self::admit(input, run)?;
                 let pick = Pick::of(input)?;
                 let start = input
                     .from
                     .map(|from| state.screen(pick, Some(from[0]), Some(from[1]), "drag"))
                     .transpose()?;
                 let end = state.screen(pick, Some(to[0]), Some(to[1]), "drag")?;
-                let duration = Duration::from_millis(input.duration_ms.unwrap_or(300)).min(MAX_DRAG);
-                let steps = (duration.as_millis() / 16).max(1) as i32;
-                run.allow_delivery(&[start, Some(end)])?;
-                let showing = run.showing(Some(start.unwrap_or(end)), pointer().ok());
-                let (begun, stopped) = inject(|enigo| {
-                    let begin = match start {
-                        Some(start) => {
-                            if run.glide(enigo, start)? {
-                                return Ok((start, true));
-                            }
-                            enigo.move_mouse(start.0, start.1, Coordinate::Abs)?;
-                            start
-                        }
-                        None => enigo.location()?,
-                    };
-                    std::thread::sleep(MOVE_SETTLE);
-                    run.cursor(begin);
-                    run.cue(Cue::Drag(true));
-                    enigo.button(Button::Left, Direction::Press)?;
-                    // Applications follow a drag by the moves in between, not by its ends.
-                    let moved = (1..=steps).try_for_each(|step| {
-                        if run.pause(duration / steps as u32) {
-                            return Err(enigo::InputError::Simulate("stopped"));
-                        }
-                        let along = |a: i32, b: i32| a + (b - a) * step / steps;
-                        let at = (along(begin.0, end.0), along(begin.1, end.1));
-                        run.cursor(at);
-                        enigo.move_mouse(at.0, at.1, Coordinate::Abs)
-                    });
-                    // The button comes up whether the drag finished or was stopped.
-                    enigo.button(Button::Left, Direction::Release)?;
-                    run.cue(Cue::Drag(false));
-                    match moved {
-                        Err(enigo::InputError::Simulate("stopped")) => Ok((begin, true)),
-                        other => other.map(|()| (begin, false)),
-                    }
-                })?;
-                if stopped {
-                    return Err(run.why_stopped());
-                }
-                // The drag may have ended on another monitor.
-                run.cue(Cue::Frame(Some(end)));
-                showing.done();
+                let begun = drag(run, start, end, duration)?;
                 say(format!(
                     "dragged from screen {},{} to {},{}",
                     begun.0, begun.1, end.0, end.1
@@ -1263,31 +1353,13 @@ impl ScreenTool {
             }
             "scroll" => {
                 let turns = scroll_turns(input.dx, input.dy)?;
+                Self::admit(input, run)?;
                 // Without a point the wheel turns where the pointer is.
                 let at = match (input.x, input.y) {
                     (None, None) => None,
                     (x, y) => Some(state.screen(Pick::of(input)?, x, y, "scroll")?),
                 };
-                run.allow_delivery(&[at])?;
-                let from = pointer().ok();
-                let showing = run.showing(at.or(from), from);
-                let stopped = inject(|enigo| {
-                    if let Some((x, y)) = at {
-                        if run.glide(enigo, (x, y))? {
-                            return Ok(true);
-                        }
-                        enigo.move_mouse(x, y, Coordinate::Abs)?;
-                        std::thread::sleep(MOVE_SETTLE);
-                    }
-                    turns
-                        .iter()
-                        .try_for_each(|(axis, notches)| enigo.scroll(*notches, *axis))?;
-                    Ok(false)
-                })?;
-                if stopped {
-                    return Err(run.why_stopped());
-                }
-                showing.done();
+                scroll(run, at, &turns)?;
                 let (dx, dy) = (input.dx.unwrap_or(0), input.dy.unwrap_or(0));
                 match at {
                     Some((x, y)) => say(format!("scrolled dx {dx}, dy {dy} at screen {x},{y}")),
@@ -1301,11 +1373,12 @@ impl ScreenTool {
                 let modifiers = held_modifiers(parsed.modifiers);
                 let hold = Duration::from_millis(input.hold_ms.unwrap_or(0).min(MAX_WAIT_MS));
                 let times = key_repeats(input.repeat, hold)?;
-                run.allow_delivery(&[])?;
+                Self::admit(input, run)?;
+                run.allow_delivery(&delivery_points("key", None, None))?;
                 run.expect_escape(keys, hold * times);
-                let showing = run.showing(None, pointer().ok());
-                run.cue(Cue::Keys(keys.to_string()));
-                let stopped = inject(|enigo| {
+                let showing = run.showing(None);
+                run.cue(Cue::Keys(key_cue(keys, &parsed)));
+                let stopped = inject(run, |enigo| {
                     holding(enigo, &modifiers, |enigo| {
                         for time in 0..times {
                             if time > 0 && run.pause(KEY_GAP) {
@@ -1337,13 +1410,14 @@ impl ScreenTool {
             "type" => {
                 let text = input.text.as_deref().ok_or("`type` needs `text`")?;
                 let count = text.chars().count();
-                run.allow_delivery(&[])?;
-                let showing = run.showing(None, pointer().ok());
+                Self::admit(input, run)?;
+                run.allow_delivery(&delivery_points("type", None, None))?;
+                let showing = run.showing(None);
                 run.cue(Cue::Keys("typing…".to_string()));
                 let how = if wants_paste(text) {
-                    format!(" {}", paste(text)?)
+                    format!(" {}", paste(run, text)?)
                 } else {
-                    inject(|enigo| enigo.text(text))?;
+                    inject(run, |enigo| enigo.text(text))?;
                     String::new()
                 };
                 showing.done();
@@ -1564,9 +1638,6 @@ impl Tool for ScreenTool {
             _ => {
                 let state = self.state.clone();
                 let run = Run::new(&self.safety, ctx);
-                if safety::is_input(&input.action) {
-                    self.safety.hide_on_cancel(ctx.cancel.clone());
-                }
                 tokio::task::spawn_blocking(move || Self::act(&state, &input, store.as_deref(), &run))
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()))
@@ -1606,10 +1677,12 @@ impl azazel_core::Extension for ScreenExt {
             azazel_core::EventKind::SessionEnd,
             azazel_core::EventKind::UserPrompt,
             azazel_core::EventKind::Stop,
-            azazel_core::EventKind::AgentEnd,
         ] {
             r.on(kind, Arc::new(safety::Lifecycle(safety.clone())));
         }
+        // A run that is cancelled, fails or runs out of turns ends without a `Stop`.
+        let ended = safety.clone();
+        r.on_run_end(move |agent| ended.release(&agent.id));
         r.tool(Arc::new(ScreenTool {
             state: Arc::default(),
             safety,
@@ -2054,5 +2127,202 @@ mod tests {
             [enigo::Key::Control, enigo::Key::Shift]
         );
         assert!(held_modifiers(0).is_empty());
+    }
+
+    /// What happened, in order: questions about the desktop, cues and input.
+    #[derive(Clone, Default)]
+    struct Log {
+        entries: Arc<Mutex<Vec<String>>>,
+        /// The application in front changes to this once the cursor is drawn at (50, 40).
+        arrives: Arc<Mutex<Option<&'static str>>>,
+        front: Arc<Mutex<Option<&'static str>>>,
+    }
+
+    impl Log {
+        fn add(&self, entry: impl Into<String>) {
+            let entry = entry.into();
+            let mut entries = self.entries.lock().unwrap();
+            // A glide is many cursor cues and a check several questions: once says it.
+            if entries.last() != Some(&entry) {
+                entries.push(entry);
+            }
+        }
+
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.entries.lock().unwrap())
+        }
+    }
+
+    impl scope::Apps for Log {
+        fn foreground(&self) -> Result<scope::Names, String> {
+            self.add("check");
+            Ok(vec![self.front.lock().unwrap().unwrap_or("game").to_string()])
+        }
+        fn window(&self, _: u32) -> Result<scope::Names, String> {
+            self.foreground()
+        }
+        fn at(&self, _: Option<Point>) -> Option<Result<[scope::Names; 2], String>> {
+            Some(self.foreground().map(|names| [names.clone(), names]))
+        }
+    }
+
+    impl overlay::Overlay for Log {
+        fn cue(&self, cue: Cue) {
+            if matches!(cue, Cue::Cursor { at: (50, 40), .. })
+                && let Some(next) = self.arrives.lock().unwrap().take()
+            {
+                *self.front.lock().unwrap() = Some(next);
+            }
+            let debug = format!("{cue:?}");
+            let kind = debug.split([' ', '(']).next().unwrap();
+            self.add(match &cue {
+                Cue::Keys(said) => format!("cue Keys {said}"),
+                _ => format!("cue {kind}"),
+            });
+        }
+        fn draws(&self) -> bool {
+            true
+        }
+    }
+
+    impl Hands for Log {
+        fn move_mouse(&mut self, x: i32, y: i32, _: Coordinate) -> enigo::InputResult<()> {
+            self.add(format!("move {x},{y}"));
+            Ok(())
+        }
+        fn button(&mut self, _: Button, direction: Direction) -> enigo::InputResult<()> {
+            self.add(format!("button {direction:?}"));
+            Ok(())
+        }
+        fn scroll(&mut self, _: i32, _: Axis) -> enigo::InputResult<()> {
+            self.add("wheel");
+            Ok(())
+        }
+        fn location(&self) -> enigo::InputResult<Point> {
+            Ok((0, 0))
+        }
+        fn key(&mut self, _: enigo::Key, direction: Direction) -> enigo::InputResult<()> {
+            self.add(format!("key {direction:?}"));
+            Ok(())
+        }
+        fn text(&mut self, _: &str) -> enigo::InputResult<()> {
+            self.add("text");
+            Ok(())
+        }
+    }
+
+    fn logged(home: &Path) -> (Log, Run) {
+        let log = Log::default();
+        let mut safety = Safety::new(home, vec!["game".to_string()]).with_overlay(Arc::new(log.clone()));
+        safety.apps = Box::new(log.clone());
+        let hands = log.clone();
+        safety.hands = Box::new(move || Ok(Box::new(hands.clone())));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        (log, Run::of(Arc::new(safety), cancel, "s1", "lead"))
+    }
+
+    #[test]
+    fn every_pointing_action_checks_shows_glides_and_checks_again_before_input() {
+        let home = tempfile::tempdir().unwrap();
+        let shown = ["check", "cue Frame", "cue Cursor", "check"];
+        let expect =
+            |input: &[&str]| -> Vec<String> { shown.iter().chain(input).map(|s| s.to_string()).collect() };
+        let (log, run) = logged(home.path());
+
+        click(&run, (50, 40), Button::Left, 1, &[enigo::Key::Shift]).unwrap();
+        // The real pointer moves once, after the second check: the glide is the drawn one's.
+        assert_eq!(
+            log.take(),
+            expect(&[
+                "key Press",
+                "move 50,40",
+                "button Click",
+                "cue Click",
+                "key Release"
+            ])
+        );
+
+        scroll(&run, Some((50, 40)), &[(Axis::Vertical, 1)]).unwrap();
+        assert_eq!(log.take(), expect(&["move 50,40", "wheel"]));
+
+        // A drag is checked a last time with the pointer at its start, the button still up.
+        drag(&run, Some((50, 40)), (60, 40), Duration::from_millis(1)).unwrap();
+        assert_eq!(
+            log.take(),
+            expect(&[
+                "move 50,40",
+                "cue Cursor",
+                "check",
+                "button Press",
+                "cue Drag",
+                "cue Cursor",
+                "move 60,40",
+                "button Release",
+                "cue Drag",
+                "cue Frame",
+            ])
+        );
+        run.give_back();
+    }
+
+    #[test]
+    fn what_comes_to_the_front_while_the_cursor_travels_gets_no_input() {
+        let home = tempfile::tempdir().unwrap();
+        let (log, run) = logged(home.path());
+        run.allow_input(None, || Ok(())).unwrap();
+        *log.arrives.lock().unwrap() = Some("mail");
+        log.take();
+        let error = click(&run, (50, 40), Button::Left, 1, &[]).unwrap_err();
+        assert!(error.contains("`mail`"), "{error}");
+        assert_eq!(
+            log.take(),
+            ["check", "cue Frame", "cue Cursor", "check", "cue Hide"]
+        );
+        assert!(!home.path().join("screen.lock").exists());
+    }
+
+    #[test]
+    fn what_is_typed_never_reaches_a_cue_and_single_characters_are_not_named() {
+        let home = tempfile::tempdir().unwrap();
+        let (log, run) = logged(home.path());
+        let state = State::default();
+        let act = |input: Value| {
+            let input: Input = serde_json::from_value(input).unwrap();
+            ScreenTool::act(&state, &input, None, &run).unwrap();
+        };
+        act(json!({"action": "type", "text": "hunter2"}));
+        let seen = log.take();
+        assert_eq!(
+            seen,
+            ["check", "cue Frame", "cue Cursor", "cue Keys typing…", "text"]
+        );
+        for (keys, said) in [
+            ("p", "key"),
+            ("Shift+P", "key"),
+            ("Enter", "Enter"),
+            ("Shift+Tab", "Shift+Tab"),
+            ("F5", "F5"),
+            ("Control+p", "Control+p"),
+        ] {
+            act(json!({"action": "key", "keys": keys}));
+            let cue = format!("cue Keys {said}");
+            assert!(log.take().contains(&cue), "{keys} should say {said}");
+        }
+        run.give_back();
+    }
+
+    #[test]
+    fn every_input_action_names_the_points_it_acts_on() {
+        let (at, to) = (Some((1, 2)), Some((3, 4)));
+        for action in ["move", "click", "scroll"] {
+            assert_eq!(delivery_points(action, at, None), [at], "{action}");
+        }
+        // Both ends; without a start the pointer's own place.
+        assert_eq!(delivery_points("drag", at, to), [at, to]);
+        assert_eq!(delivery_points("drag", None, to), [None, to]);
+        // Keys go to the window in front, which is always checked.
+        for action in ["key", "type"] {
+            assert!(delivery_points(action, None, None).is_empty(), "{action}");
+        }
     }
 }
