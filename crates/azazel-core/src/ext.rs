@@ -232,11 +232,11 @@ struct Registered {
     bounded: bool,
 }
 
-/// Dispatches events to handlers in registration order, one at a time; the first `Block` stops
-/// the chain.
 /// Told that a run of an agent is over (`AgentHooks::run_end`).
 type RunEnd = Arc<dyn Fn(&AgentInfo) + Send + Sync>;
 
+/// Dispatches events to handlers in registration order, one at a time; the first `Block` stops
+/// the chain.
 pub struct EventBus {
     handlers: RwLock<HashMap<EventKind, Vec<Registered>>>,
     /// Built-in features only: not an event that hooks or scripts can listen to.
