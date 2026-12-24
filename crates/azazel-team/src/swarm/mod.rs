@@ -4,6 +4,7 @@
 //! proposes, [`Run`] where it stands, [`Swarm`] the one of the open session, kept in its transcript.
 
 mod board;
+pub mod integrate;
 mod plan;
 mod state;
 mod store;

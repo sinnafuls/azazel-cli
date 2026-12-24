@@ -1274,6 +1274,7 @@ dependencies = [
  "azazel-ai",
  "azazel-core",
  "azazel-tools",
+ "globset",
  "jsonschema",
  "serde",
  "serde_json",

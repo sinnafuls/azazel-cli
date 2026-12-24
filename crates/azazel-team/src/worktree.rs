@@ -23,8 +23,37 @@ const STAGED_PATHS: [&str; 5] = ["diff", "--cached", "--name-only", "--no-rename
 /// Paths with unresolved merge conflicts, NUL-terminated.
 const UNMERGED_PATHS: [&str; 4] = ["diff", "--name-only", "--diff-filter=U", "-z"];
 
+/// Git options of the calls made inside [`hookless`]: no hook and no file-system monitor of the
+/// repository runs, and long paths work on Windows.
+const QUIET_GIT: [&str; 10] = [
+    "-c",
+    if cfg!(windows) {
+        "core.hooksPath=NUL"
+    } else {
+        "core.hooksPath=/dev/null"
+    },
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.longpaths=true",
+    "-c",
+    "rerere.enabled=false",
+    "-c",
+    "submodule.recurse=false",
+];
+
+tokio::task_local! {
+    static HOOKLESS: ();
+}
+
+/// Runs `work` with every git call this module makes for it given [`QUIET_GIT`]: for what the
+/// harness does on its own behalf, such as a swarm's integration.
+pub(crate) async fn hookless<F: Future>(work: F) -> F::Output {
+    HOOKLESS.scope((), work).await
+}
+
 /// Most path bytes handed to one `git reset`, far below the Windows command-line limit of 32767 characters.
-const RESET_BATCH_BYTES: usize = 16_000;
+pub(crate) const RESET_BATCH_BYTES: usize = 16_000;
 /// What one path costs on a command line besides its own bytes: the separator and a pair of quotes.
 const ARGUMENT_OVERHEAD: usize = 3;
 
@@ -57,17 +86,32 @@ pub enum ApplyError {
 }
 
 /// Whether two paths name the same place, tolerating the `/` git prints on Windows.
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     canonical(a) == canonical(b)
 }
 
 /// Runs git in `dir` with the user's configuration and returns whatever it exited with. Variables that
 /// would point git at another repository or index are dropped, so `dir` alone decides what is touched.
-async fn run<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Output, String> {
+pub(crate) async fn run<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Output, String> {
+    run_env(dir, args, &[]).await
+}
+
+/// [`run`] with `env` set for the call, after the variables that are dropped.
+pub(crate) async fn run_env<S: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[S],
+    env: &[(&str, &OsStr)],
+) -> Result<Output, String> {
+    let quiet: &[&str] = if HOOKLESS.try_with(|()| ()).is_ok() {
+        &QUIET_GIT
+    } else {
+        &[]
+    };
     Command::new("git")
         .arg("-C")
         .arg(dir)
+        .args(quiet)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -76,6 +120,8 @@ async fn run<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Output, String> 
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_PREFIX")
+        .env_remove(azazel_core::process::MACHINE_SECRET_ENV)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -85,7 +131,7 @@ async fn run<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Output, String> 
 }
 
 /// Runs git in `dir` and returns its stdout; a non-zero exit is an error carrying git's stderr.
-async fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>, String> {
+pub(crate) async fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>, String> {
     let output = run(dir, args).await?;
     if output.status.success() {
         Ok(output.stdout)
@@ -95,7 +141,7 @@ async fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>, String>
 }
 
 /// Git's own explanation of a failed command, or the command and its exit status when git gave none.
-fn failure<S: AsRef<OsStr>>(args: &[S], output: &Output) -> String {
+pub(crate) fn failure<S: AsRef<OsStr>>(args: &[S], output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stderr = stderr.trim();
     if !stderr.is_empty() {
@@ -107,19 +153,19 @@ fn failure<S: AsRef<OsStr>>(args: &[S], output: &Output) -> String {
 
 /// A path as git printed it, in the form a process argument takes.
 #[cfg(unix)]
-fn os_string(bytes: &[u8]) -> OsString {
+pub(crate) fn os_string(bytes: &[u8]) -> OsString {
     use std::os::unix::ffi::OsStrExt;
     OsStr::from_bytes(bytes).to_os_string()
 }
 
 /// A path as git printed it, in the form a process argument takes.
 #[cfg(not(unix))]
-fn os_string(bytes: &[u8]) -> OsString {
+pub(crate) fn os_string(bytes: &[u8]) -> OsString {
     OsString::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// The entries of NUL-terminated (`-z`) git output, sorted.
-fn nul_terminated(output: &[u8]) -> BTreeSet<&[u8]> {
+pub(crate) fn nul_terminated(output: &[u8]) -> BTreeSet<&[u8]> {
     output
         .split(|&byte| byte == 0)
         .filter(|entry| !entry.is_empty())
@@ -127,7 +173,7 @@ fn nul_terminated(output: &[u8]) -> BTreeSet<&[u8]> {
 }
 
 /// Accepts only names that are safe both as one component of a branch name and as a directory name.
-fn checked_name<'a>(what: &str, name: &'a str) -> Result<&'a str, String> {
+pub(crate) fn checked_name<'a>(what: &str, name: &'a str) -> Result<&'a str, String> {
     let safe = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-';
     if !name.is_empty() && name.bytes().all(safe) {
         Ok(name)
@@ -140,7 +186,7 @@ fn checked_name<'a>(what: &str, name: &'a str) -> Result<&'a str, String> {
 
 /// The top level of the work tree containing `dir`, and where `dir` lies inside it in git's notation:
 /// empty at the top level, otherwise `/`-separated with a trailing `/`.
-async fn top_level(dir: &Path) -> Result<(PathBuf, String), String> {
+pub(crate) async fn top_level(dir: &Path) -> Result<(PathBuf, String), String> {
     let output = git(dir, &["rev-parse", "--show-toplevel", "--show-prefix"]).await?;
     let mut lines = output.split(|&byte| byte == b'\n');
     let top = lines.next().unwrap_or_default();
@@ -156,7 +202,7 @@ async fn top_level(dir: &Path) -> Result<(PathBuf, String), String> {
 
 /// Rewrites `path`, relative to the top level of a work tree, as relative to the directory `prefix` inside
 /// that tree (`prefix` in the notation of [`top_level`]).
-fn relative_to_prefix(prefix: &str, path: &str) -> String {
+pub(crate) fn relative_to_prefix(prefix: &str, path: &str) -> String {
     let base: Vec<&str> = prefix.split('/').filter(|part| !part.is_empty()).collect();
     let parts: Vec<&str> = path.split('/').collect();
     let shared = base.iter().zip(&parts).take_while(|(a, b)| a == b).count();
@@ -186,7 +232,7 @@ fn diff_against<'a>(format: &'a str, base: &'a str) -> [&'a str; 12] {
 
 /// Splits `paths` into runs that each cost at most `limit` bytes on a command line; a path costing more
 /// than that gets a run of its own.
-fn batches<'a>(paths: &BTreeSet<&'a [u8]>, limit: usize) -> Vec<Vec<&'a [u8]>> {
+pub(crate) fn batches<'a>(paths: &BTreeSet<&'a [u8]>, limit: usize) -> Vec<Vec<&'a [u8]>> {
     let mut all: Vec<Vec<&'a [u8]>> = Vec::new();
     let mut used = 0;
     for &path in paths {
@@ -206,7 +252,7 @@ fn batches<'a>(paths: &BTreeSet<&'a [u8]>, limit: usize) -> Vec<Vec<&'a [u8]>> {
 }
 
 /// Puts the index entries of `paths` back to what HEAD holds, leaving the files themselves alone.
-async fn unstage(top: &Path, paths: &BTreeSet<&[u8]>) -> Result<(), String> {
+pub(crate) async fn unstage(top: &Path, paths: &BTreeSet<&[u8]>) -> Result<(), String> {
     for batch in batches(paths, RESET_BATCH_BYTES) {
         let mut args = Vec::from(["--literal-pathspecs", "reset", "-q", "--"].map(OsString::from));
         args.extend(batch.into_iter().map(os_string));
@@ -223,6 +269,17 @@ pub async fn create(
     worktrees_dir: &Path,
     session_short: &str,
     id: &str,
+) -> Result<Worktree, String> {
+    create_at(project_root, worktrees_dir, session_short, id, None).await
+}
+
+/// [`create`] starting at the commit `base` names instead of `HEAD`.
+pub async fn create_at(
+    project_root: &Path,
+    worktrees_dir: &Path,
+    session_short: &str,
+    id: &str,
+    base: Option<&str>,
 ) -> Result<Worktree, String> {
     let session_short = checked_name("session id", session_short)?;
     let id = checked_name("agent id", id)?;
@@ -268,13 +325,25 @@ pub async fn create(
     ];
     let started_dirty = !git(project_root, &status).await?.is_empty();
 
+    let start = match base {
+        None => String::from_utf8_lossy(&head.stdout).trim().to_string(),
+        Some(base) => {
+            let commit = format!("{base}^{{commit}}");
+            let found = git(
+                project_root,
+                &["rev-parse", "--verify", "--end-of-options", &commit],
+            )
+            .await?;
+            String::from_utf8_lossy(&found).trim().to_string()
+        }
+    };
     let add = [
         OsStr::new("worktree"),
         OsStr::new("add"),
         path.as_os_str(),
         OsStr::new("-b"),
         OsStr::new(&branch),
-        OsStr::new("HEAD"),
+        OsStr::new(if base.is_some() { start.as_str() } else { "HEAD" }),
     ];
     git(project_root, &add)
         .await
@@ -282,7 +351,7 @@ pub async fn create(
     Ok(Worktree {
         path,
         branch,
-        base: String::from_utf8_lossy(&head.stdout).trim().to_string(),
+        base: start,
         started_dirty,
     })
 }
