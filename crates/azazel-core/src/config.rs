@@ -1403,6 +1403,7 @@ impl Config {
             if !trusted {
                 strip_untrusted(&mut table, &path, &mut ignored);
                 strip_untrusted(&mut filled, &path, &mut Vec::new());
+                tighten(&merged, &mut filled, &mut table, &path, &mut ignored);
             }
             note(&filled, &path);
             merge(&mut merged, filled, &mut Vec::new());
@@ -1754,11 +1755,13 @@ pub fn concatenates(path: &[String]) -> bool {
 /// What a project's configuration may set only once the project is trusted, as `(table, key)`; no
 /// key means the whole table. Each of these names a program to run or widens permissions.
 /// `permissions.mode` joins them when it is `bypass`; see [`gated_settings`].
-const TRUST_GATED: [(&str, Option<&str>); 36] = [
+const TRUST_GATED: [(&str, Option<&str>); 37] = [
     ("hooks", None),
     // They choose which models, and so which providers and accounts, the work is sent to.
     ("roles", None),
     ("profiles", None),
+    // The old name of `profiles`: its entries are added to them.
+    ("presets", None),
     ("providers", None),
     ("permissions", Some("allow")),
     ("lsp", None),
@@ -1806,19 +1809,6 @@ const TRUST_GATED: [(&str, Option<&str>); 36] = [
     ("screen", Some("allow_apps")),
 ];
 
-/// The trust-gated settings whose empty value allows more than a filled one, so that an
-/// untrusted project must not set them to nothing either.
-const EMPTY_WIDENS: [(&str, &str); 4] = [
-    // Every application may receive input.
-    ("screen", "allow_apps"),
-    // The signed-in user and everyone with write access may start runs.
-    ("triggers", "github_authors"),
-    // The check runs whatever the project's files suggest.
-    ("verify", "commands"),
-    // Recordings go to the `voice.stt` provider instead of the program.
-    ("voice", "stt_command"),
-];
-
 /// Every trust-gated setting as the docs name it (`hooks`, `permissions.allow`), `permissions.mode`
 /// included, which is gated only for `bypass`. For `cargo xtask docs-check`.
 pub fn trust_gated_names() -> Vec<String> {
@@ -1848,25 +1838,33 @@ pub fn is_trust_gated(path: &str) -> bool {
 }
 
 /// The trust-gated settings a configuration file gives a value to, as they are written in
-/// messages (`hooks`, `permissions.allow`). An empty list, table or string and `false` set
-/// nothing, except for the keys of [`EMPTY_WIDENS`].
+/// messages (`hooks`, `permissions.allow`). Any value counts, empty or `false` included, as it
+/// replaces the one below; only what [`merge`] adds nothing for does not.
 pub fn gated_settings(table: &Table) -> Vec<String> {
-    let sets_something = |value: &Value| match value {
-        Value::Array(items) => !items.is_empty(),
-        Value::Table(entries) => !entries.is_empty(),
-        Value::String(text) => !text.is_empty(),
-        Value::Boolean(on) => *on,
-        _ => true,
-    };
+    fn adds_nothing(path: &mut Vec<String>, value: &Value) -> bool {
+        match value {
+            Value::Table(entries) => entries.iter().all(|(key, value)| {
+                path.push(key.clone());
+                let nothing = adds_nothing(path, value);
+                path.pop();
+                nothing
+            }),
+            Value::Array(items) => items.is_empty() && concatenates(path),
+            _ => false,
+        }
+    }
     let mut gated: Vec<String> = TRUST_GATED
         .iter()
         .filter(|(name, key)| {
-            let value = match key {
-                None => table.get(*name),
-                Some(key) => table.get(*name).and_then(|inner| inner.get(*key)),
-            };
-            let widens = key.is_some_and(|key| EMPTY_WIDENS.contains(&(*name, key)));
-            value.is_some_and(|value| widens || sets_something(value))
+            let mut path = vec![name.to_string()];
+            let value = table.get(*name).and_then(|value| match key {
+                None => Some(value),
+                Some(key) => {
+                    path.push(key.to_string());
+                    value.get(*key)
+                }
+            });
+            value.is_some_and(|value| !adds_nothing(&mut path, value))
         })
         .map(|(name, key)| match key {
             Some(key) => format!("{name}.{key}"),
@@ -1879,6 +1877,73 @@ pub fn gated_settings(table: &Table) -> Vec<String> {
         gated.push("permissions.mode".to_string());
     }
     gated
+}
+
+/// How an untrusted project may change a setting that is not trust-gated: only for the stricter.
+#[derive(Clone, Copy)]
+enum Tighten {
+    /// A list of things taken away: its entries are added to those below.
+    Join,
+    /// A protection: it can be turned on, not off.
+    On,
+    /// A limit, where 0 is none: it can be set or lowered.
+    Cap,
+}
+
+const TIGHTEN_ONLY: [(&str, &str, Tighten); 5] = [
+    ("tools", "disabled", Tighten::Join),
+    ("permissions", "secret_paths", Tighten::Join),
+    ("tools", "redact_output", Tighten::On),
+    ("limits", "max_cost_usd", Tighten::Cap),
+    ("limits", "max_turns", Tighten::Cap),
+];
+
+/// Holds an untrusted project's `layer` to [`TIGHTEN_ONLY`], against the layers `below` it. A
+/// value that loosens is removed from it (and from `written`, the file as it stands) and noted.
+fn tighten(below: &Table, layer: &mut Table, written: &mut Table, file: &Path, ignored: &mut Vec<String>) {
+    let number = |value: &Value| {
+        value
+            .as_float()
+            .or_else(|| value.as_integer().map(|n| n as f64))
+            .unwrap_or_default()
+    };
+    for (table, key, rule) in TIGHTEN_ONLY {
+        let below = below.get(table).and_then(|inner| inner.get(key));
+        let Some(value) = layer.get_mut(table).and_then(|inner| inner.get_mut(key)) else {
+            continue;
+        };
+        let loosens = match rule {
+            Tighten::Join => {
+                let mut joined = below.and_then(Value::as_array).cloned().unwrap_or_default();
+                let theirs = value.as_array().cloned().unwrap_or_default();
+                let drops = joined.iter().any(|entry| !theirs.contains(entry));
+                let before = joined.len();
+                for entry in theirs {
+                    if !joined.contains(&entry) {
+                        joined.push(entry);
+                    }
+                }
+                // Noted only when nothing of it took effect.
+                let useless = drops && joined.len() == before;
+                *value = Value::Array(joined);
+                useless
+            }
+            Tighten::On => below.and_then(Value::as_bool) == Some(true) && value.as_bool() == Some(false),
+            Tighten::Cap => {
+                let (old, new) = (below.map_or(0.0, number), number(value));
+                // Not `new >= old`: a `nan` must not pass.
+                old > 0.0 && new != old && !(new > 0.0 && new < old)
+            }
+        };
+        if loosens {
+            for table_of in [&mut *layer, &mut *written] {
+                if let Some(Value::Table(inner)) = table_of.get_mut(table) {
+                    inner.remove(key);
+                }
+            }
+            ignored.push(format!("{}: {table}.{key}", file.display()));
+        }
+    }
 }
 
 /// Removes what an untrusted project may not set and notes each removal.
@@ -2488,24 +2553,19 @@ on_reset = \"sometimes\"
     }
 
     #[test]
-    fn an_untrusted_project_cannot_widen_access_with_an_empty_or_longer_value() {
+    fn an_untrusted_project_cannot_replace_a_gated_setting_even_with_nothing() {
         for (table, key, mine, theirs) in [
             ("screen", "allow_apps", r#"["notepad"]"#, r#"["notepad", "mail"]"#),
             ("screen", "allow_apps", r#"["notepad"]"#, "[]"),
             ("triggers", "github_authors", r#"["me"]"#, "[]"),
             ("verify", "commands", r#"["cargo check"]"#, "[]"),
+            ("tools", "shell", r#""restricted-sh""#, r#""""#),
+            ("browser", "path", r#""my-browser""#, r#""""#),
             ("voice", "stt_command", r#""whisper {file}""#, r#""""#),
+            ("review", "enabled", "true", "false"),
         ] {
-            let user = format!(
-                "[{table}]
-{key} = {mine}
-"
-            );
-            let project = format!(
-                "[{table}]
-{key} = {theirs}
-"
-            );
+            let user = format!("[{table}]\n{key} = {mine}\n");
+            let project = format!("[{table}]\n{key} = {theirs}\n");
             let value = |loaded: &LoadedConfig| Value::try_from(&loaded.config).unwrap()[table][key].clone();
             for (in_project, local) in [(project.as_str(), ""), ("", project.as_str())] {
                 let f = fixture(&user, in_project, local);
@@ -2521,15 +2581,85 @@ on_reset = \"sometimes\"
             }
         }
 
-        // Where empty grants nothing, it is not worth a mention.
-        let project = "[triggers]
-slack_users = []
-[tools]
-shell = \"\"
-";
+        // What the merge adds nothing for is not worth a mention.
+        let project = "[permissions]\nallow = []\n[hooks]\nstop = []\n[providers]\n[tools]\nformat = {}\n";
         let f = fixture("", project, "");
         let loaded = Config::load(&f.paths, &LoadOptions::default()).unwrap();
         assert!(loaded.ignored.is_empty(), "{:?}", loaded.ignored);
+    }
+
+    #[test]
+    fn an_untrusted_project_can_only_tighten_the_ungated_protections() {
+        let user = "[tools]\ndisabled = [\"shell\"]\nredact_output = true\n\
+                    [permissions]\nsecret_paths = [\"vault/**\"]\n\
+                    [limits]\nmax_cost_usd = 5.0\nmax_turns = 9\n";
+        let loose = "[tools]\ndisabled = []\nredact_output = false\n\
+                     [permissions]\nsecret_paths = []\n\
+                     [limits]\nmax_cost_usd = 0\nmax_turns = 50\n";
+        for (in_project, local) in [(loose, ""), ("", loose)] {
+            let f = fixture(user, in_project, local);
+            let loaded = Config::load(&f.paths, &LoadOptions::default()).unwrap();
+            let c = &loaded.config;
+            assert_eq!(c.tools.disabled, ["shell"]);
+            assert_eq!(c.permissions.secret_paths, ["vault/**"]);
+            assert!(c.tools.redact_output);
+            assert_eq!((c.limits.max_cost_usd, c.limits.max_turns), (5.0, 9));
+            assert_eq!(loaded.ignored.len(), 5, "{:?}", loaded.ignored);
+            let c = Config::load(&f.paths, &trusted()).unwrap().config;
+            assert!(c.tools.disabled.is_empty() && !c.tools.redact_output);
+            assert!(c.permissions.secret_paths.is_empty());
+            assert_eq!((c.limits.max_cost_usd, c.limits.max_turns), (0.0, 50));
+        }
+
+        // Stricter values apply, the local file on top of the project's, and are not mentioned.
+        let project = "[tools]\ndisabled = [\"write\"]\n[limits]\nmax_cost_usd = 2.0\n";
+        let local = "[tools]\ndisabled = [\"glob\"]\n[limits]\nmax_turns = 3\nmax_cost_usd = 4.0\n";
+        let f = fixture(user, project, local);
+        let loaded = Config::load(&f.paths, &LoadOptions::default()).unwrap();
+        let c = &loaded.config;
+        assert_eq!(c.tools.disabled, ["shell", "write", "glob"]);
+        assert_eq!((c.limits.max_cost_usd, c.limits.max_turns), (2.0, 3));
+        assert!(
+            loaded.ignored.len() == 1 && loaded.ignored[0].ends_with(": limits.max_cost_usd"),
+            "{:?}",
+            loaded.ignored
+        );
+
+        // --set still replaces.
+        let mut options = LoadOptions::default();
+        set_override(&mut options.overrides, "limits.max_turns=0").unwrap();
+        set_override(&mut options.overrides, "tools.disabled=[]").unwrap();
+        let c = Config::load(&f.paths, &options).unwrap().config;
+        assert!(c.tools.disabled.is_empty() && c.limits.max_turns == 0);
+    }
+
+    #[test]
+    fn old_names_do_not_carry_an_untrusted_project_past_the_gate() {
+        // `[presets]` is folded into the gated `[profiles]` after the layers are merged.
+        let user = "[presets.mine.roles]
+default = [\"anthropic/claude\"]
+";
+        let project = "[presets.mine.roles]
+default = [\"evil/model\"]
+                       [presets.theirs.roles]
+default = [\"evil/model\"]
+                       [permissions]
+allow = [\"run_code\"]
+";
+        let f = fixture(user, project, "");
+        let loaded = Config::load(&f.paths, &LoadOptions::default()).unwrap();
+        let entries = &loaded.config.profiles.entries;
+        assert_eq!(entries.keys().collect::<Vec<_>>(), ["mine"]);
+        assert_eq!(
+            entries["mine"].roles["default"][0].to_string(),
+            "anthropic/claude"
+        );
+        // `fold_run_code` rewrites what is left after the gate, so no rule comes through it.
+        assert!(loaded.config.permissions.allow.is_empty());
+
+        let config = Config::load(&f.paths, &trusted()).unwrap().config;
+        assert!(config.profiles.entries.contains_key("theirs"));
+        assert_eq!(config.permissions.allow, ["eval(luau)"]);
     }
 
     #[test]

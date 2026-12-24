@@ -464,16 +464,20 @@ project. A project needs a trust decision when it has any of:
   or go is installed: checking a file with them runs the project's build scripts, macros or lint configuration;
   see [tools](tools.md#checkers-that-run-the-projects-code)
 
-Gated settings: `hooks`, `roles`, `profiles`, `providers`, `permissions.allow`, `permissions.destructive`, `permissions.mode` when it
+Gated settings: `hooks`, `roles`, `profiles`, `presets`, `providers`, `permissions.allow`, `permissions.destructive`, `permissions.mode` when it
 is `bypass`, `lsp`, `debug.adapters`, `verify.commands`,
 `tools.shell`, `tools.format`, `tools.format_on_write`, `tools.check`, `tools.scan`, `tools.eval`, `browser.path`, `editor.command`,
 `connect.folders`, `connect.allow`, `voice.record_command`, `voice.stt_command`, `voice.stt`, `voice.play_command`, `advisor`, `telemetry`, `statusline.command`,
 `triggers.mode`, `triggers.github_authors`, `triggers.slack_users`, `triggers.slack_url`, `remote`, `skills.agent_write`, `review.enabled`, `review.skills`, `serve`, `screen.allow_apps`.
 
-An untrusted project's empty value for a gated setting does nothing and is not mentioned, with four exceptions
-where empty allows more, and is ignored like any other value: `screen.allow_apps` (any application),
-`triggers.github_authors` (you and everyone with write access), `verify.commands` (the commands the project's
-files suggest) and `voice.stt_command` (the recording goes to the `voice.stt` provider).
+Any value counts, `false` and an empty string or list included, since it would replace yours. Only what adds
+nothing is not mentioned: an empty table, or an empty list that is appended (`permissions.allow`, `hooks`).
+
+Some settings are not gated, but an untrusted project can only make them stricter. Its `tools.disabled` and
+`permissions.secret_paths` entries are added to yours, it can turn `tools.redact_output` on but not off, and its
+`limits.max_cost_usd` and `limits.max_turns` apply only when they are lower than yours (0 is no limit). What has
+no effect for this reason is reported like the other ignored settings. A trusted project, the environment and
+`--set` replace these values as usual.
 
 The interactive UI asks once per project, before it starts: `Trust this project? Its config can run commands.
 [y/N]`. The answer is stored in `~/.azazel/trust.json`. In the UI, `/trust` shows the decision and what it
