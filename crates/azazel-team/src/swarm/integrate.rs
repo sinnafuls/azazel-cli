@@ -65,10 +65,10 @@ async fn git_env<S: AsRef<OsStr>>(dir: &Path, args: &[S], env: &[(&str, &OsStr)]
 
 /// [`git`] for a call that must not be stopped half way: a killed `update-ref` or `symbolic-ref`
 /// leaves a lock file that fails every later one. None of these run filters.
-async fn git_to_end<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<(), String> {
+async fn git_to_end<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>, String> {
     let output = hookless_to_end(as_azazel(dir, args, &[])).await?;
     if output.status.success() {
-        Ok(())
+        Ok(output.stdout)
     } else {
         Err(failure(args, &output))
     }
@@ -669,15 +669,25 @@ async fn not_in_use(top: &Path, branch: &str, ours: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// Removes a worktree the harness made, and its branch whatever it holds.
-async fn discard(top: &Path, worktree: &Worktree) -> Result<(), String> {
+/// Removes a worktree the harness made in `worktrees`, and its branch whatever it holds. `admin` is
+/// its git directory, when known.
+async fn discard(
+    top: &Path,
+    worktrees: &Path,
+    admin: Option<&Path>,
+    worktree: &Worktree,
+) -> Result<(), String> {
     if !worktree.branch.starts_with("azazel/") {
         return Err(format!("`{}` is not a branch of the harness", worktree.branch));
     }
-    if hookless_to_end(worktree::remove(top, worktree, true))
-        .await?
-        .is_some()
-    {
+    let path = worktree.path.as_path();
+    // A removal that failed half way may have taken `.git` already.
+    let ours = || {
+        still_ours(worktrees, path, None)
+            .or_else(|lost| admin.map_or(Err(lost), |admin| still_ours(worktrees, path, Some(admin))))
+    };
+    let removal = worktree::remove_checked(top, worktree, true, &ours);
+    if hookless_to_end(removal).await?.is_some() {
         git_to_end(top, &["branch", "-D", worktree.branch.as_str()]).await?;
     }
     Ok(())
@@ -695,13 +705,23 @@ async fn new_worktree(
 ) -> Result<Worktree, String> {
     let create = worktree::create_with(project, worktrees_dir, session_short, id, Some(base), false);
     let made = hookless(create).await?;
+    let worktrees = canonical(worktrees_dir);
+    // Before the checkout, whose filters run in the worktree.
+    let admin = linked_git_dir(top, &worktrees, &made.path).await;
     if let Err(why) = git(&made.path, &["reset", "--hard", "--quiet"]).await {
-        if let Err(e) = discard(top, &made).await {
+        if let Err(e) = discard(top, &worktrees, admin.as_deref().ok(), &made).await {
             tracing::warn!("could not remove the worktree: {e}");
         }
         return Err(format!("could not check out the worktree: {why}"));
     }
     Ok(made)
+}
+
+/// The tree of a worker's index. Run to its end: `write-tree` locks the index, and runs no filter.
+async fn worker_tree(worker: &Worktree) -> Result<String, String> {
+    Ok(lossy(&git_to_end(&worker.path, &["write-tree"]).await?)
+        .trim()
+        .to_string())
 }
 
 /// Removes what a `start` that was dropped or died left of `run`: a branch with no commit of its own
@@ -727,8 +747,9 @@ async fn reclaim(top: &Path, worktrees_dir: &Path, run: &str) -> Result<(), Stri
     not_in_use(top, &branch, &path).await?;
     // Asked first: nothing runs between the look at the path and its removal.
     let base = line(top, &["rev-parse", "--verify", &reference]).await?;
+    let worktrees = canonical(worktrees_dir);
+    let mut pinned = None;
     if std::fs::symlink_metadata(&path).is_ok() {
-        let worktrees = canonical(worktrees_dir);
         let admin = linked_git_dir(top, &worktrees, &path).await?;
         // A `start` leaves the branch checked out here; anything else is another's worktree.
         let head = run_env(&path, &["symbolic-ref", "--quiet", "HEAD"], &[]).await?;
@@ -739,6 +760,7 @@ async fn reclaim(top: &Path, worktrees_dir: &Path, run: &str) -> Result<(), Stri
             ));
         }
         still_ours(&worktrees, &path, Some(&admin))?;
+        pinned = Some(admin);
     }
     let left = Worktree {
         path,
@@ -746,7 +768,7 @@ async fn reclaim(top: &Path, worktrees_dir: &Path, run: &str) -> Result<(), Stri
         base,
         started_dirty: false,
     };
-    discard(top, &left).await
+    discard(top, &worktrees, pinned.as_deref(), &left).await
 }
 
 impl Integration {
@@ -842,7 +864,7 @@ impl Integration {
                 still_ours(&self.worktrees, path, Some(&self.admin))?;
             }
         }
-        discard(&self.top, &self.worktree).await
+        discard(&self.top, &self.worktrees, Some(&self.admin), &self.worktree).await
     }
 
     /// Fails unless `worker` is still the worktree made for it. Returns its git directory.
@@ -1160,11 +1182,14 @@ impl Integration {
                 self.worktree.branch
             ));
         }
-        self.check_worker(worker).await?;
-        if hookless(worktree::changes(worker)).await?.is_none() {
+        let lock = self.check_worker(worker).await?.join("index.lock");
+        if hookless(worktree::changes_locking(worker, Some(&lock)))
+            .await?
+            .is_none()
+        {
             return Ok(MergeOutcome::NoChanges);
         }
-        let tree = line(&worker.path, &["write-tree"]).await?;
+        let tree = worker_tree(worker).await?;
         let nested = self.gitlinks(&worker.base, &tree).await?;
         if !nested.is_empty() {
             return Ok(MergeOutcome::Nested(nested));
@@ -1435,8 +1460,9 @@ impl Integration {
                 )));
             }
             let tree = if present {
-                hookless(worktree::changes(worker)).await?;
-                line(&worker.path, &["write-tree"]).await?
+                let lock = admin.as_ref().map(|admin| admin.join("index.lock"));
+                hookless(worktree::changes_locking(worker, lock.as_deref())).await?;
+                worker_tree(worker).await?
             } else {
                 let branch = format!("refs/heads/{}^{{tree}}", worker.branch);
                 line(&self.top, &["rev-parse", "--verify", &branch]).await?
@@ -1453,7 +1479,7 @@ impl Integration {
         if present {
             still_ours(&self.worktrees, &worker.path, admin.as_deref())?;
         }
-        discard(&self.top, worker).await?;
+        discard(&self.top, &self.worktrees, admin.as_deref(), worker).await?;
         Ok(Removal::Removed)
     }
 
@@ -2555,6 +2581,62 @@ mod tests {
         assert_eq!(branch, integration.branch());
         assert!(patch.exists());
         assert_eq!(read(&fixture.root, "a.txt").as_deref(), Some("by the swarm\n"));
+    }
+
+    #[tokio::test]
+    async fn a_merge_dropped_while_staging_leaves_no_index_lock() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        let started = fixture.tmp.path().join("staging");
+        let clean = format!(
+            "touch '{}'; sleep 60; cat",
+            started.to_string_lossy().replace('\\', "/")
+        );
+        git_ok(&fixture.root, &["config", "filter.slow.clean", &clean]);
+        write(&fixture.root, ".git/info/attributes", "a.txt filter=slow\n");
+        write(&worker.path, "a.txt", "changed\n");
+        let lock = integration
+            .check_worker(&worker)
+            .await
+            .unwrap()
+            .join("index.lock");
+
+        let staging = async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            merged = try_merge(&integration, &worker, &[]) => panic!("{merged:?}"),
+            () = staging => {}
+        }
+
+        let gone = async {
+            while lock.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), gone)
+            .await
+            .expect("the lock of the stopped call stayed");
+    }
+
+    #[tokio::test]
+    async fn a_directory_that_is_not_the_worktree_made_is_not_deleted() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        let admin = integration.check_worker(&worker).await.unwrap();
+        // git no longer lists it, so it would be deleted directly; its `.git` names another place.
+        std::fs::remove_dir_all(&admin).unwrap();
+        write(&worker.path, ".git", "gitdir: ../elsewhere\n");
+        write(&worker.path, "precious.txt", "keep\n");
+
+        let refused = discard(&integration.top, &integration.worktrees, Some(&admin), &worker).await;
+
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(read(&worker.path, "precious.txt").as_deref(), Some("keep\n"));
     }
 
     #[tokio::test]
