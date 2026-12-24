@@ -218,7 +218,7 @@ azazel screen install   # download, check and install
 azazel screen remove    # delete ~/.azazel/cua-driver
 ```
 
-azazel takes one release, 0.85.0, on Windows (x64 and ARM64). `install` downloads it from Cua's GitHub releases, checks the archive and the program inside against SHA-256 digests built into azazel, checks that Windows finds a valid signature of `Cua AI, Inc.`, and puts `cua-driver.exe` in `~/.azazel/cua-driver/0.85.0/`. If a check fails, nothing is installed. `status` hashes the installed file again, and `install` replaces one that changed. The release archive holds no licence file, so none is installed; Cua's licence and notices are in [its repository](https://github.com/trycua/cua).
+azazel takes one release, 0.85.0, on Windows (x64 and ARM64). `install` downloads it from Cua's GitHub releases, checks the archive and the program inside against SHA-256 digests built into azazel, checks that Windows finds a valid signature of `Cua AI, Inc.`, and puts `cua-driver.exe` in `~/.azazel/cua-driver/0.85.0/`, with Cua's `LICENSE.md` and `THIRD_PARTY_NOTICES.md` beside it (the release archive has neither; azazel carries the text of that release). If a check fails, nothing is installed. `status` hashes the installed file again and refuses a directory that holds any other file; `install` replaces both.
 
 ## The `playtester` agent
 

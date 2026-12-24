@@ -1,11 +1,11 @@
 //! Installs the pinned Cua Driver into `<home>/cua-driver/<version>/` and checks it at every use.
 //! Nothing here runs the driver.
 
-use std::io::Read;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use azazel_core::archive::unpack;
 use futures::future::BoxFuture;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -17,6 +17,19 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 #[cfg(windows)]
 const SIGNATURE_TIMEOUT: Duration = Duration::from_secs(60);
 const CANCELLED: &str = "cancelled; nothing was installed";
+/// Cua's licence and notices at tag `cua-driver-rs-v0.85.0`, installed beside the driver: its
+/// release archives hold neither, and both ask to go with every copy. Change them with the pin.
+const NOTICES: [(&str, &str); 2] = [
+    ("LICENSE.md", include_str!("notices/LICENSE.md")),
+    (
+        "THIRD_PARTY_NOTICES.md",
+        include_str!("notices/THIRD_PARTY_NOTICES.md"),
+    ),
+];
+/// Held shared by every install under way, so that whoever gets it alone knows that the staging
+/// directories there are left over.
+const LOCK: &str = ".lock";
+const STAGING: &str = ".staging-";
 
 /// Checks who signed a file; `Ok` only for [`PUBLISHER`].
 type Publisher = fn(PathBuf) -> BoxFuture<'static, Result<(), String>>;
@@ -47,22 +60,14 @@ impl Install {
     }
 
     /// The installed driver, hashed now against the compiled digest: `None` when it is not
-    /// installed, an error when the file is not the pinned one. Ask before every start.
+    /// installed, an error when the file is not the pinned one or has other files beside it (a
+    /// program loads libraries from its own directory). Ask before every start.
     pub async fn verified(&self) -> Result<Option<PathBuf>, String> {
-        let Some(pin) = self.pin else {
-            return Ok(None);
-        };
-        let path = self.root.join(VERSION).join(pin.binary);
-        blocking(move || match digest(&path) {
-            Ok(actual) if actual == pin.binary_sha256 => Ok(Some(path)),
-            Ok(_) => Err(format!(
-                "{} is not the file azazel installed; `azazel screen install` replaces it",
-                path.display()
-            )),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("cannot read {}: {e}", path.display())),
-        })
-        .await
+        match self.found().await? {
+            Found::Good(path) => Ok(Some(path)),
+            Found::Missing => Ok(None),
+            Found::Changed(why) | Found::Unreadable(why) => Err(why),
+        }
     }
 
     /// The installed driver, downloading it first when it is missing or changed. Safe when other
@@ -74,23 +79,18 @@ impl Install {
         if let Ok(Some(path)) = self.verified().await {
             return Ok(path);
         }
-        std::fs::create_dir_all(&self.root)
-            .map_err(|e| format!("cannot create {}: {e}", self.root.display()))?;
-        // Removed when dropped, whatever happens below.
-        let staging = tempfile::Builder::new()
-            .prefix(".staging-")
-            .tempdir_in(&self.root)
-            .map_err(|e| format!("cannot write to {}: {e}", self.root.display()))?;
-        let archive = staging.path().join(pin.file);
+        let root = self.root.clone();
+        let staging = blocking(move || Staging::new(&root)).await?;
+        let archive = staging.dir.path().join(pin.file);
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(CANCELLED.to_string()),
             downloaded = self.download(pin, &archive) => downloaded?,
         }
-        // The directory goes into the task and back: a dropped call must not delete it while
-        // `tar` still writes into it.
+        // The staging directory goes into the task and back: a dropped call must not delete it
+        // while the task still writes into it.
         let (staging, ready) = blocking(move || {
-            let ready = prepare(pin, staging.path(), &archive)?;
+            let ready = prepare(pin, staging.dir.path(), &archive)?;
             Ok((staging, ready))
         })
         .await?;
@@ -98,20 +98,29 @@ impl Install {
         if cancel.is_cancelled() {
             return Err(CANCELLED.to_string());
         }
-        let path = self.put_in_place(&ready, staging.path()).await?;
+        let path = self.put_in_place(&ready, staging.dir.path()).await?;
         self.remove_old_versions();
         Ok(path)
     }
 
-    /// Deletes the driver, its files and anything an interrupted install left.
+    /// Deletes the driver, its files and anything an interrupted install left. A link or junction
+    /// is deleted itself, never what it leads to.
     pub fn remove(&self) -> Result<(), String> {
         match std::fs::remove_dir_all(&self.root) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!(
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(format!(
                 "cannot remove {}: {e}; close other azazel sessions and try again",
                 self.root.display()
             )),
             _ => Ok(()),
         }
+    }
+
+    async fn found(&self) -> Result<Found, String> {
+        let Some(pin) = self.pin else {
+            return Ok(Found::Missing);
+        };
+        let dir = self.root.join(VERSION);
+        blocking(move || Ok(found(pin, &dir))).await
     }
 
     /// Writes the pinned archive to `into`, and fails unless it has the pinned digest.
@@ -150,23 +159,26 @@ impl Install {
     }
 
     /// Renames the checked directory to the version's. Another session may get there first, and
-    /// its copy is used; a copy that fails the check is moved into `staging` and replaced.
+    /// its copy is used; a copy that fails the check is moved into `staging` and replaced. One that
+    /// cannot be read is waited for, not moved: a virus scanner can hold a new file for a moment.
     async fn put_in_place(&self, ready: &Path, staging: &Path) -> Result<PathBuf, String> {
         let target = self.root.join(VERSION);
         let mut attempt = 0;
         while let Err(why) = std::fs::rename(ready, &target) {
-            if let Ok(Some(path)) = self.verified().await {
-                return Ok(path);
-            }
             attempt += 1;
-            // More than once: a virus scanner can hold a new file for a moment.
+            match self.found().await? {
+                Found::Good(path) => return Ok(path),
+                Found::Changed(_) | Found::Missing => {
+                    let _ = std::fs::rename(&target, staging.join(format!("replaced-{attempt}")));
+                }
+                Found::Unreadable(_) => {}
+            }
             if attempt == 20 {
                 return Err(format!(
                     "cannot put the driver in {}: {why}; close other azazel sessions and try again",
                     target.display()
                 ));
             }
-            let _ = std::fs::rename(&target, staging.join(format!("replaced-{attempt}")));
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         self.verified()
@@ -176,46 +188,140 @@ impl Install {
 
     /// One that is in use stays for the next install.
     fn remove_old_versions(&self) {
-        let Ok(entries) = std::fs::read_dir(&self.root) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(|c: char| c.is_ascii_digit()) && name != VERSION {
-                let _ = std::fs::remove_dir_all(entry.path());
+        for (name, path) in own_directories(&self.root) {
+            let numbers = name.split('.').collect::<Vec<_>>();
+            let version = numbers.len() == 3
+                && numbers
+                    .iter()
+                    .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if version && name != VERSION {
+                let _ = std::fs::remove_dir_all(path);
             }
         }
     }
 }
 
-/// Unpacks the archive and collects what is installed in a directory of its own: the driver, once
-/// it has the pinned digest, and any licence and notices beside it.
-fn prepare(pin: &Pin, staging: &Path, archive: &Path) -> Result<PathBuf, String> {
-    let (unpacked, ready) = (staging.join("unpacked"), staging.join("ready"));
-    for dir in [&unpacked, &ready] {
-        std::fs::create_dir(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+/// What is in the version's directory.
+enum Found {
+    Good(PathBuf),
+    Missing,
+    /// Not what an install puts there.
+    Changed(String),
+    /// Could not be looked at, which may pass.
+    Unreadable(String),
+}
+
+fn found(pin: &Pin, dir: &Path) -> Found {
+    let binary = dir.join(pin.binary);
+    let changed = |what: &Path| {
+        Found::Changed(format!(
+            "{} is not the file azazel installed; `azazel screen install` replaces it",
+            what.display()
+        ))
+    };
+    let unreadable = |what: &Path, e: std::io::Error| match e.kind() {
+        ErrorKind::NotFound => Found::Missing,
+        _ => Found::Unreadable(format!("cannot read {}: {e}", what.display())),
+    };
+    match std::fs::symlink_metadata(dir) {
+        // A file, a link or a junction.
+        Ok(meta) if !meta.is_dir() => return changed(dir),
+        Ok(_) => {}
+        Err(e) => return unreadable(dir, e),
     }
-    unpack(archive, &unpacked)?;
-    let actual = digest(&unpacked.join(pin.binary))
-        .map_err(|e| format!("cannot read {} from the archive: {e}", pin.binary))?;
+    let entries = match std::fs::read_dir(dir).and_then(Iterator::collect::<std::io::Result<Vec<_>>>) {
+        Ok(entries) => entries,
+        Err(e) => return unreadable(dir, e),
+    };
+    for entry in entries {
+        let name = entry.file_name();
+        if name != pin.binary && !NOTICES.iter().any(|(notice, _)| name == *notice) {
+            return changed(&entry.path());
+        }
+    }
+    match digest(&binary) {
+        Ok(actual) if actual == pin.binary_sha256 => Found::Good(binary),
+        Ok(_) => changed(&binary),
+        Err(e) => unreadable(&binary, e),
+    }
+}
+
+/// The directories in `root`, when `root` itself and they are plain directories: nothing is to be
+/// deleted through a link or a junction.
+fn own_directories(root: &Path) -> Vec<(String, PathBuf)> {
+    if !std::fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir()) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        // The type of the entry itself: a link or a junction is not a directory here.
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
+        .collect()
+}
+
+/// The directory one install works in. It is removed when dropped, before the lock is let go.
+struct Staging {
+    dir: tempfile::TempDir,
+    _lock: File,
+}
+
+impl Staging {
+    /// Also clears what killed installs left, when no install is under way.
+    fn new(root: &Path) -> Result<Staging, String> {
+        let failed = |e: std::io::Error| format!("cannot write to {}: {e}", root.display());
+        std::fs::create_dir_all(root).map_err(failed)?;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join(LOCK))
+            .map_err(failed)?;
+        if lock.try_lock().is_ok() {
+            for (name, path) in own_directories(root) {
+                if name.starts_with(STAGING) {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+            }
+            lock.unlock().map_err(failed)?;
+        }
+        lock.lock_shared().map_err(failed)?;
+        let dir = tempfile::Builder::new()
+            .prefix(STAGING)
+            .tempdir_in(root)
+            .map_err(failed)?;
+        Ok(Staging { dir, _lock: lock })
+    }
+}
+
+/// Reads the driver, and nothing else, out of the archive into a directory of its own, checks its
+/// digest and puts the notices beside it. The pins of the platforms that are switched on are zips.
+fn prepare(pin: &Pin, staging: &Path, archive: &Path) -> Result<PathBuf, String> {
+    let ready = staging.join("ready");
+    std::fs::create_dir(&ready).map_err(|e| format!("cannot create {}: {e}", ready.display()))?;
+    let failed = |e: &dyn std::fmt::Display| format!("cannot unpack {}: {e}", pin.binary);
+    let archive = File::open(archive).map_err(|e| failed(&e))?;
+    let mut archive = zip::ZipArchive::new(archive).map_err(|e| failed(&e))?;
+    let entry = archive.by_name(pin.binary).map_err(|e| failed(&e))?;
+    let binary = ready.join(pin.binary);
+    let mut file = File::create_new(&binary).map_err(|e| failed(&e))?;
+    let size = std::io::copy(&mut entry.take(pin.binary_size + 1), &mut file).map_err(|e| failed(&e))?;
+    drop(file);
+    if size > pin.binary_size {
+        return Err(failed(&"it is larger than the pinned file"));
+    }
+    let actual = digest(&binary).map_err(|e| failed(&e))?;
     if actual != pin.binary_sha256 {
         return Err(format!(
             "{} does not match its pinned digest (expected {}, got {actual}); nothing was installed",
             pin.binary, pin.binary_sha256
         ));
     }
-    let entries = std::fs::read_dir(&unpacked).map_err(|e| e.to_string())?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let upper = name.to_string_lossy().to_ascii_uppercase();
-        let notice = ["LICENSE", "LICENCE", "NOTICE", "THIRD"]
-            .iter()
-            .any(|start| upper.starts_with(start));
-        if notice || name == pin.binary {
-            std::fs::rename(entry.path(), ready.join(&name))
-                .map_err(|e| format!("cannot move {}: {e}", entry.path().display()))?;
-        }
+    for (name, text) in NOTICES {
+        std::fs::write(ready.join(name), text).map_err(|e| format!("cannot write {name}: {e}"))?;
     }
     Ok(ready)
 }
@@ -277,11 +383,16 @@ async fn signed_by(file: PathBuf, signer: &'static str) -> Result<(), String> {
     if output.status.success() && status == "Valid" && name == signer {
         return Ok(());
     }
-    Err(format!(
-        "{} is not signed by {signer} (status `{status}`, signer `{name}`) {}; nothing was installed",
-        file.display(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    ))
+    let mut why = format!(
+        "{} is not signed by {signer} (status `{status}`, signer `{name}`)",
+        file.display()
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        why.push_str(": ");
+        why.push_str(stderr.trim());
+    }
+    Err(why + "; nothing was installed")
 }
 
 /// No platform but Windows has a [`pin::pin`] yet.
@@ -294,6 +405,8 @@ async fn signed_by(_file: PathBuf, signer: &'static str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -310,32 +423,15 @@ mod tests {
         Box::pin(async { Err("wrong publisher".to_string()) })
     }
 
-    /// A release archive for this platform, made with the system `tar`.
+    /// A release archive: the driver, and a file azazel does not take.
     fn archive() -> Vec<u8> {
-        let dir = tempfile::tempdir().unwrap();
-        let files = [BINARY, "LICENSE", "extra.dll"];
-        for name in files {
-            std::fs::write(dir.path().join(name), CONTENT).unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for name in [BINARY, "extra.dll"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(CONTENT).unwrap();
         }
-        let out = dir.path().join(if cfg!(windows) { "a.zip" } else { "a.tar.gz" });
-        let program = if cfg!(windows) {
-            PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-                .join("System32")
-                .join("tar.exe")
-        } else {
-            PathBuf::from("tar")
-        };
-        let flags = if cfg!(windows) { "-acf" } else { "-czf" };
-        let made = std::process::Command::new(program)
-            .arg(flags)
-            .arg(&out)
-            .arg("-C")
-            .arg(dir.path())
-            .args(files)
-            .status()
-            .unwrap();
-        assert!(made.success());
-        std::fs::read(out).unwrap()
+        zip.finish().unwrap().into_inner()
     }
 
     fn sha(bytes: &[u8]) -> &'static str {
@@ -346,10 +442,11 @@ mod tests {
     async fn served(root: &Path, delay: Duration, change: impl FnOnce(&mut Pin)) -> (MockServer, Install) {
         let bytes = archive();
         let mut pin = Pin {
-            file: if cfg!(windows) { "a.zip" } else { "a.tar.gz" },
+            file: "a.zip",
             size: bytes.len() as u64,
             archive_sha256: sha(&bytes),
             binary: BINARY,
+            binary_size: CONTENT.len() as u64,
             binary_sha256: sha(CONTENT),
         };
         change(&mut pin);
@@ -391,9 +488,12 @@ mod tests {
         let installed = install.install(&CancellationToken::new()).await.unwrap();
         assert_eq!(installed, root.join(VERSION).join(BINARY));
         assert_eq!(install.verified().await, Ok(Some(installed.clone())));
-        // The driver and its licence only; no staging directory and no older version.
-        assert_eq!(entries(&root), [VERSION]);
-        assert_eq!(entries(&root.join(VERSION)), ["LICENSE", BINARY]);
+        // The driver and the notices only; no staging directory and no older version.
+        assert_eq!(entries(&root), [LOCK, VERSION]);
+        assert_eq!(
+            entries(&root.join(VERSION)),
+            ["LICENSE.md", "THIRD_PARTY_NOTICES.md", BINARY]
+        );
         // A second install downloads nothing.
         install.install(&CancellationToken::new()).await.unwrap();
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -404,7 +504,16 @@ mod tests {
         // Installing again replaces it.
         install.install(&CancellationToken::new()).await.unwrap();
         assert_eq!(std::fs::read(&installed).unwrap(), CONTENT);
-        assert_eq!(entries(&root), [VERSION]);
+        assert_eq!(entries(&root), [LOCK, VERSION]);
+
+        // So does a library planted beside a driver that is still the pinned one.
+        let planted = root.join(VERSION).join("version.dll");
+        std::fs::write(&planted, b"planted").unwrap();
+        let refused = install.verified().await.unwrap_err();
+        assert!(refused.contains("version.dll"), "{refused}");
+        install.install(&CancellationToken::new()).await.unwrap();
+        assert!(!planted.exists());
+        assert_eq!(entries(&root), [LOCK, VERSION]);
 
         install.remove().unwrap();
         assert!(!root.exists());
@@ -414,7 +523,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_check_installs_nothing_and_leaves_nothing() {
         type Spoil = fn(&mut Pin);
-        let cases: [(&str, Spoil, Publisher); 4] = [
+        let cases: [(&str, Spoil, Publisher); 5] = [
             (
                 "does not match its pinned digest",
                 |p| p.archive_sha256 = sha(b"other"),
@@ -426,6 +535,7 @@ mod tests {
                 accept,
             ),
             ("larger than the pinned file", |p| p.size = 1, accept),
+            ("larger than the pinned file", |p| p.binary_size = 1, accept),
             ("wrong publisher", |_| {}, refuse),
         ];
         for (why, spoil, publisher) in cases {
@@ -434,7 +544,7 @@ mod tests {
             install.publisher = publisher;
             let refused = install.install(&CancellationToken::new()).await.unwrap_err();
             assert!(refused.contains(why), "{why}: {refused}");
-            assert_eq!(entries(home.path()), [""; 0], "{why}");
+            assert_eq!(entries(home.path()), [LOCK], "{why}");
         }
     }
 
@@ -451,7 +561,7 @@ mod tests {
         };
         let (result, ()) = tokio::join!(install.install(&cancel), asked);
         assert_eq!(result, Err(CANCELLED.to_string()));
-        assert_eq!(entries(home.path()), [""; 0]);
+        assert_eq!(entries(home.path()), [LOCK]);
     }
 
     #[tokio::test]
@@ -461,7 +571,93 @@ mod tests {
         let cancel = CancellationToken::new();
         let (first, second) = tokio::join!(install.install(&cancel), install.install(&cancel));
         assert_eq!(first.unwrap(), second.unwrap());
-        assert_eq!(entries(home.path()), [VERSION]);
+        assert_eq!(entries(home.path()), [LOCK, VERSION]);
+    }
+
+    #[tokio::test]
+    async fn what_a_killed_install_left_is_cleared_but_not_while_one_is_under_way() {
+        let home = tempfile::tempdir().unwrap();
+        let (_server, install) = served(home.path(), Duration::ZERO, |_| {}).await;
+        let left = home.path().join(".staging-killed");
+        std::fs::create_dir(&left).unwrap();
+        let live = Staging::new(home.path()).unwrap();
+        assert!(!left.exists());
+
+        std::fs::create_dir(&left).unwrap();
+        install.install(&CancellationToken::new()).await.unwrap();
+        assert!(left.exists() && live.dir.path().exists());
+
+        let live_path = live.dir.path().to_path_buf();
+        drop(live);
+        std::fs::write(home.path().join(VERSION).join(BINARY), b"changed").unwrap();
+        install.install(&CancellationToken::new()).await.unwrap();
+        assert!(!left.exists() && !live_path.exists());
+    }
+
+    /// A directory link: a junction on Windows, which needs no privilege.
+    fn link(at: &Path, to: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, at).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([at, to])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_is_deleted_through_a_link_or_by_a_name_that_is_no_version() {
+        let home = tempfile::tempdir().unwrap();
+        let documents = home.path().join("documents");
+        for dir in ["0.1.0", "2024 taxes", ".staging-notes"] {
+            std::fs::create_dir_all(documents.join(dir)).unwrap();
+            std::fs::write(documents.join(dir).join("kept"), b"kept").unwrap();
+        }
+        let kept = entries(&documents);
+
+        // The driver's directory is itself a link to them.
+        let root = home.path().join("cua-driver");
+        link(&root, &documents);
+        let (_server, install) = served(&root, Duration::ZERO, |_| {}).await;
+        install.install(&CancellationToken::new()).await.unwrap();
+        for dir in &kept {
+            assert!(documents.join(dir).join("kept").exists(), "{dir}");
+        }
+        install.remove().unwrap();
+        assert!(!root.exists());
+        assert!(documents.join("0.1.0").join("kept").exists());
+
+        // Links inside it, and a directory of another name.
+        std::fs::create_dir_all(root.join("2024 taxes")).unwrap();
+        link(&root.join("0.1.0"), &documents);
+        install.install(&CancellationToken::new()).await.unwrap();
+        assert_eq!(entries(&root), [LOCK, "0.1.0", VERSION, "2024 taxes"]);
+        install.remove().unwrap();
+        assert!(documents.join("0.1.0").join("kept").exists());
+    }
+
+    /// Another program, such as a virus scanner, holds the installed driver for a moment.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_driver_that_cannot_be_read_for_a_moment_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let (_server, install) = served(home.path(), Duration::ZERO, |_| {}).await;
+        let installed = install.install(&CancellationToken::new()).await.unwrap();
+        let held = File::options().read(true).share_mode(0).open(&installed).unwrap();
+        assert!(install.verified().await.unwrap_err().starts_with("cannot read"));
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(held);
+        };
+        let cancel = CancellationToken::new();
+        let (result, ()) = tokio::join!(install.install(&cancel), release);
+        assert_eq!(result, Ok(installed));
     }
 
     /// The real check, on files Windows itself ships.

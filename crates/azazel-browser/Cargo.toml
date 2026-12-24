@@ -19,12 +19,12 @@ screen = [
     "dep:enigo",
     "dep:image",
     "dep:jiff",
-    "dep:reqwest",
     "dep:sha2",
     "dep:tempfile",
     "dep:winsafe",
     "dep:xcap",
     "dep:windows-sys",
+    "dep:zip",
 ]
 
 [dependencies]
@@ -39,7 +39,6 @@ enigo = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
 process-wrap.workspace = true
-reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
@@ -50,6 +49,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 which.workspace = true
 xcap = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, optional = true }
