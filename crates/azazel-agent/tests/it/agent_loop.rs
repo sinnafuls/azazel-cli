@@ -368,7 +368,7 @@ fn start(setup: Setup) -> Session {
         services.insert(Arc::new(settings));
     }
     if setup.redact {
-        services.insert(Arc::new(azazel_agent::OutputRedactor(|text| {
+        services.insert(Arc::new(azazel_agent::OutputRedactor::new(|text| {
             std::borrow::Cow::Owned(text.replace("hunter2hunter2", "[redacted:password]"))
         })));
     }

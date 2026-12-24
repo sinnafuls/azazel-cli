@@ -139,6 +139,63 @@ impl Checkpoints {
         (self, hold)
     }
 
+    /// The files this project's snapshots leave out because credentials were written to them,
+    /// relative to the root.
+    fn withheld(&self) -> Vec<String> {
+        std::fs::read_to_string(self.shadow.join("info").join("azazel-withheld"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// What `info/exclude` holds: the configured patterns and the withheld files.
+    fn exclude_text(&self) -> String {
+        let mut text = self.exclude.clone();
+        for file in self.withheld() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push('/');
+            for c in file.chars() {
+                if matches!(c, '*' | '?' | '[' | ']' | '\\' | ' ') {
+                    text.push('\\');
+                }
+                text.push(c);
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    /// Leaves `path` out of every later snapshot, in this and later sessions, and out of what a
+    /// rewind puts back. For a file that is about to receive credentials. Snapshots taken before
+    /// keep what the file held then.
+    pub async fn withhold(&self, path: &Path) -> Result<(), String> {
+        let path = crate::paths::canonical(path);
+        let Ok(relative) = path.strip_prefix(crate::paths::canonical(&self.root)) else {
+            return Ok(());
+        };
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        // Held so that no snapshot runs between the list and the index.
+        let _state = self.state.lock().await;
+        let info = self.shadow.join("info");
+        let failed = |e: std::io::Error| format!("{}: {e}", info.display());
+        std::fs::create_dir_all(&info).map_err(failed)?;
+        let mut files = self.withheld();
+        if !files.contains(&relative) {
+            files.push(relative.clone());
+            std::fs::write(info.join("azazel-withheld"), files.join("\n") + "\n").map_err(failed)?;
+        }
+        std::fs::write(info.join("exclude"), self.exclude_text()).map_err(failed)?;
+        if self.shadow.join("index").exists() {
+            self.git(&["update-index", "--force-remove", "--", &relative])
+                .await
+                .map_err(String::from)?;
+        }
+        Ok(())
+    }
+
     /// Waits until every snapshot started by [`Checkpoints::begin`] has settled.
     pub async fn settled(&self) {
         if *self.pending.borrow() == 0 {
@@ -262,8 +319,9 @@ impl Checkpoints {
         }
         // What is left out is the configuration's to say, each time a session starts.
         let exclude = self.shadow.join("info").join("exclude");
-        if std::fs::read_to_string(&exclude).ok().as_deref() != Some(self.exclude.as_str()) {
-            std::fs::write(&exclude, &self.exclude).map_err(|e| format!("{}: {e}", exclude.display()))?;
+        let wanted = self.exclude_text();
+        if std::fs::read_to_string(&exclude).ok().as_deref() != Some(wanted.as_str()) {
+            std::fs::write(&exclude, &wanted).map_err(|e| format!("{}: {e}", exclude.display()))?;
         }
         // Counting is for the first snapshot only: afterwards the index says what the tree holds.
         if !self.shadow.join("index").exists() {
@@ -422,14 +480,23 @@ impl Checkpoints {
     /// What changed between two snapshots: the diffstat, then the diff itself cut at `max_bytes`.
     /// Empty when they are identical or cannot be compared.
     pub async fn diff(&self, from: &str, to: &str, max_bytes: usize) -> String {
-        let stat = self.git(&["diff", "--stat", from, to]).await.unwrap_or_default();
+        // An older snapshot may still hold a file that has since received credentials.
+        let left_out: Vec<String> = self
+            .withheld()
+            .iter()
+            .map(|file| format!(":(exclude,literal){file}"))
+            .collect();
+        let mut paths = vec!["--", "."];
+        paths.extend(left_out.iter().map(String::as_str));
+        let mut args = vec!["diff", "--stat", from, to];
+        args.extend(&paths);
+        let stat = self.git(&args).await.unwrap_or_default();
         if stat.trim().is_empty() {
             return String::new();
         }
-        let mut diff = self
-            .git(&["diff", "--no-color", "--no-ext-diff", from, to])
-            .await
-            .unwrap_or_default();
+        let mut args = vec!["diff", "--no-color", "--no-ext-diff", from, to];
+        args.extend(&paths);
+        let mut diff = self.git(&args).await.unwrap_or_default();
         if diff.len() > max_bytes {
             let mut cut = max_bytes;
             while !diff.is_char_boundary(cut) {
@@ -449,17 +516,50 @@ impl Checkpoints {
             .snapshot("before rewind")
             .await?
             .ok_or("checkpoints are disabled")?;
-        let Err(failed) = self.git(&["read-tree", "--reset", "-u", commit]).await else {
+        // Files that hold credentials stay as they are, whatever an older snapshot holds.
+        let withheld: Vec<(String, PathBuf, Option<Vec<u8>>)> = self
+            .withheld()
+            .into_iter()
+            .map(|file| {
+                let path = self.root.join(&file);
+                let held = std::fs::read(&path).ok();
+                (file, path, held)
+            })
+            .collect();
+        let restored = self.git(&["read-tree", "--reset", "-u", commit]).await;
+        let Err(failed) = restored else {
+            self.put_back(&withheld).await?;
             return Ok(before);
         };
         let failed = String::from(failed);
-        Err(match self.git(&["read-tree", "--reset", "-u", &before]).await {
+        let rolled_back = self.git(&["read-tree", "--reset", "-u", &before]).await;
+        self.put_back(&withheld).await?;
+        Err(match rolled_back {
             Ok(_) => format!("{failed}; the files are as they were before the rewind"),
             Err(rollback) => format!(
                 "{failed}; putting the files back as they were failed too: {}",
                 String::from(rollback)
             ),
         })
+    }
+
+    async fn put_back(&self, withheld: &[(String, PathBuf, Option<Vec<u8>>)]) -> Result<(), String> {
+        for (file, path, held) in withheld {
+            match held {
+                Some(held) if std::fs::read(path).ok().as_ref() != Some(held) => {
+                    std::fs::write(path, held).map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                None if path.is_file() => {
+                    std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                _ => {}
+            }
+            // The older tree may have put it into the index again.
+            self.git(&["update-index", "--force-remove", "--", file])
+                .await
+                .map_err(String::from)?;
+        }
+        Ok(())
     }
 
     /// Whether git would pack the repository: it judges the number of loose objects by one of
@@ -557,6 +657,33 @@ mod tests {
         let commit = rx.await.unwrap().unwrap().unwrap();
         ck.restore(&commit).await.unwrap();
         assert_eq!(read(&f, "a.txt").as_deref(), Some(&b"v1"[..]));
+    }
+
+    #[tokio::test]
+    async fn a_withheld_file_is_in_no_later_snapshot_or_diff_and_a_rewind_leaves_it() {
+        let f = fixture();
+        let ck = checkpoints(&f, 100_000);
+        write(&f, "conf/vars [1].txt", b"A=before");
+        write(&f, "a.txt", b"v1");
+        let early = ck.snapshot("prompt 1").await.unwrap().unwrap();
+        ck.withhold(&f.paths.project_root.join("conf/vars [1].txt"))
+            .await
+            .unwrap();
+        let held = ["held", "value"].join("-");
+        write(&f, "conf/vars [1].txt", held.as_bytes());
+        write(&f, "a.txt", b"v2");
+        let late = ck.snapshot("prompt 2").await.unwrap().unwrap();
+        for (from, to) in [(&early, &late), (&late, &early)] {
+            let diff = ck.diff(from, to, 100_000).await;
+            assert!(diff.contains("a.txt") && !diff.contains(&held), "{diff}");
+            assert!(!diff.contains("vars"), "{diff}");
+        }
+        // Neither the older tree, which holds the file, nor the newer one, which does not,
+        // changes it.
+        for commit in [&early, &late] {
+            ck.restore(commit).await.unwrap();
+            assert_eq!(read(&f, "conf/vars [1].txt").as_deref(), Some(held.as_bytes()));
+        }
     }
 
     #[tokio::test]

@@ -14,6 +14,7 @@
 	import { isSilent } from '$lib/failure';
 	import { onMount } from 'svelte';
 	import QuestionSheet from '$lib/components/QuestionSheet.svelte';
+	import SecretsSheet from '$lib/components/SecretsSheet.svelte';
 
 	const session = getSession();
 	// A turn that has produced nothing for a while: say so, once, in plain words.
@@ -130,6 +131,15 @@
 					total={requests.length}
 					onstep={step}
 					onanswer={(d, fb) => session.approve(request.id, d, fb)}
+				/>
+			{:else if request.frame.kind === 'secrets'}
+				<SecretsSheet
+					{request}
+					canControl={app.canControl}
+					position={at + 1}
+					total={requests.length}
+					onstep={step}
+					onanswer={(v) => session.answer(request.id, v)}
 				/>
 			{:else}
 				<QuestionSheet

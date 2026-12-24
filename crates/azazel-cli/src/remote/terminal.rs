@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use azazel_agent::{AgentHandle, Services};
 use azazel_ai::Block;
 use azazel_core::config::Config;
+use azazel_core::ui::SecretForm;
 use azazel_core::{
     ApprovalDecision, ApprovalRequest, Level, PlanDecision, Question, SessionStore, Ui, UiBridge, UiError,
 };
@@ -483,6 +484,11 @@ impl UiBridge for SharedBridge {
         self.tui.secret(prompt).await
     }
 
+    async fn secret_form(&self, form: &SecretForm) -> Result<Vec<String>, UiError> {
+        // As above: at the terminal only.
+        self.tui.secret_form(form).await
+    }
+
     fn notify(&self, level: Level, text: &str) {
         self.out.line(&Frame::UiRequest {
             request_id: self.waiting.id(),
@@ -909,7 +915,7 @@ impl TerminalSessions {
                 let reply = locked(&self.waiting.answers).remove(&request_id);
                 reply
                     .ok_or_else(|| format!("no request is waiting as `{request_id}`"))?
-                    .send(value)
+                    .send(value.0)
                     .map_err(|_| "the agent is no longer waiting for this answer".to_string())?;
                 Ok(Value::Null)
             }

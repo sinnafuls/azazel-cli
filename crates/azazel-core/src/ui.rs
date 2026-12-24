@@ -63,6 +63,40 @@ pub enum PlanDecision {
     Revise(String),
 }
 
+/// One value a [`SecretForm`] asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretField {
+    /// The variable the value is stored as.
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// The most one value of a [`SecretForm`] may hold.
+pub const SECRET_MAX_BYTES: usize = 16 * 1024;
+
+/// Why `value` cannot be stored, in words that follow "the value"; never quotes it.
+pub fn secret_value_problem(value: &str) -> Option<&'static str> {
+    if value.is_empty() {
+        Some("is empty")
+    } else if value.contains(['\n', '\r', '\0']) {
+        Some("is not a single line")
+    } else if value.len() > SECRET_MAX_BYTES {
+        Some("is longer than 16 KiB")
+    } else {
+        None
+    }
+}
+
+/// A form for credentials that go into a file and nowhere else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretForm {
+    pub purpose: String,
+    /// The resolved file the values are written to, as the user is shown it.
+    pub path: std::path::PathBuf,
+    pub fields: Vec<SecretField>,
+    pub warnings: Vec<String>,
+}
+
 /// How a [`Question`] is answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -162,6 +196,23 @@ pub trait UiBridge: Send + Sync {
     /// typed.
     async fn secret(&self, prompt: &str) -> Result<String, UiError> {
         self.input(prompt).await
+    }
+
+    /// Asks for the values of `form`, one per field in their order. They are secrets: an
+    /// implementation hides what is typed and neither logs nor keeps it. An interface without
+    /// such a form asks for them one after another with [`UiBridge::secret`].
+    async fn secret_form(&self, form: &SecretForm) -> Result<Vec<String>, UiError> {
+        let mut values = Vec::with_capacity(form.fields.len());
+        for field in &form.fields {
+            let prompt = format!(
+                "{}: {} (stored in {})",
+                form.purpose,
+                field.name,
+                form.path.display()
+            );
+            values.push(self.secret(&prompt).await?);
+        }
+        Ok(values)
     }
 
     fn notify(&self, level: Level, text: &str);

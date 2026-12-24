@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Answers every kind of ui_request: ask, form, confirm, select, input, plan. The question is the
+	// Answers every kind of ui_request but `secrets` (SecretsSheet): ask, form, confirm, select, input, plan. The question is the
 	// card's title; a choice is a RadioGroup or Checkboxes drawn as rows, and several questions are
 	// taken one at a time ("1 of 3") with Back and Next, the answers kept while you move.
 	import { onDestroy } from 'svelte';

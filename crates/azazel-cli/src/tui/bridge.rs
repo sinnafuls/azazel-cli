@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use azazel_core::ui::SecretForm;
 use azazel_core::{ApprovalDecision, ApprovalRequest, Level, PlanDecision, Question, UiBridge, UiError};
 use tokio::sync::{mpsc, oneshot};
 
@@ -34,6 +35,11 @@ pub enum UiRequest {
         secret: bool,
         reply: Reply<Result<String, UiError>>,
     },
+    /// The credentials form of `request_secret`.
+    Secrets {
+        form: Box<SecretForm>,
+        reply: Reply<Result<Vec<String>, UiError>>,
+    },
     Notify {
         level: Level,
         text: String,
@@ -63,6 +69,7 @@ impl UiRequest {
             UiRequest::Confirm { reply, .. } => reply.is_closed(),
             UiRequest::Select { reply, .. } => reply.is_closed(),
             UiRequest::Input { reply, .. } => reply.is_closed(),
+            UiRequest::Secrets { reply, .. } => reply.is_closed(),
             UiRequest::Notify { .. } => false,
             UiRequest::Approval { reply, .. } => reply.is_closed(),
             UiRequest::Plan { reply, .. } => reply.is_closed(),
@@ -147,6 +154,12 @@ impl UiBridge for TuiBridge {
             Err(UiError::NoUser),
         )
         .await
+    }
+
+    async fn secret_form(&self, form: &SecretForm) -> Result<Vec<String>, UiError> {
+        let form = Box::new(form.clone());
+        self.ask_ui(|reply| UiRequest::Secrets { form, reply }, Err(UiError::NoUser))
+            .await
     }
 
     fn notify(&self, level: Level, text: &str) {

@@ -2199,7 +2199,8 @@ async fn results_lose_their_secrets_before_the_agent_gets_them_when_that_is_on()
     assert_eq!(plain.text_content(), "PASSWORD=hunter2\nagain: hunter2");
     assert_eq!(plain.details, None);
 
-    rig.services.insert(Arc::new(super::gate::OutputRedactor(hide)));
+    rig.services
+        .insert(Arc::new(super::gate::OutputRedactor::new(hide)));
     let mut output = ToolOutput::text("PASSWORD=hunter2\nagain: hunter2")
         .with_details(json!({"diff": "+token = hunter2\n", "exit_code": 0}));
     rig.gate.after(&agent(), &READ, "c1", &mut output).await;

@@ -930,6 +930,7 @@ A project's config may set all of these only once the project is trusted.
 |---|---|---|
 | `todo` | `items: [{text, status}]` | Replaces the agent's task list. `status` is `pending`, `in_progress` or `done`; at most one item may be `in_progress` |
 | `ask_user` | `question`, `type?`, `context?`, `code?`, `diff?`, `options?`, `multi?`, `recommended?`, `allow_freeform?`; or `questions`; `async?` | Asks you a question, or several in one form, and waits; see below |
+| `request_secret` | `path`, `purpose`, `secrets: [{name, description?}]` | Asks you for credentials in a form and writes them to a dotenv file; the values never reach the model. See below |
 | `plan_submit` | `path` | In plan mode: submits a plan file under `.azazel/plans/` for your approval. See [permissions](permissions.md) |
 
 ### The task list
@@ -990,6 +991,44 @@ you as a message; go on with what does not depend on it.` and the question is sh
 answer, the agent that asked receives the answers between `<user-answer>` tags: as a steer message before its next
 request while it works, as a new prompt when it has stopped. Dismissing the question sends `the user declined to
 answer` the same way. Use it for a decision that is needed later, while there is other work to do first.
+
+### `request_secret`
+
+An agent that needs an API key, a token or a password asks for it here instead of having you paste it into the
+chat. You get a [form](tui.md#popups) with the purpose, the full path of the file and one hidden field per name.
+What you type is written to that file. The model is told which names were added, updated or left unchanged, or
+that you cancelled, and never a value, its length or any part of it.
+
+| Input | Meaning |
+|---|---|
+| `path` | The dotenv file, relative to the working directory |
+| `purpose` | What the values are for |
+| `secrets` | 1 to 10 of `{name, description?}`; a name matches `[A-Za-z_][A-Za-z0-9_]*` and is given once |
+
+- **The file.** An existing assignment is replaced where it stands, keeping `export`, the comment behind it, the
+  line endings and every other line; a new one is added at the end. A value is quoted so that a shell and the
+  common dotenv parsers read it back as typed. A value with a single quote together with `"`, `$`, a backslash
+  or a backtick is refused, as no quoting carries it through all of them. Values are one line, not empty, at most
+  16 KiB. A new file is readable by you alone on Unix; an existing one keeps its mode.
+- **Refused before the form opens:** a directory, a file that is not UTF-8 or larger than 1 MiB, a requested
+  name that the file sets twice or with a value over several lines, and whatever would stop a write there (see
+  [permissions](permissions.md#secret-files)). A link is followed, and the form shows the file it leads to.
+- **Git.** When git tracks the file, or does not ignore it, the form and the result say so. `.gitignore` is left
+  as it is.
+- **Afterwards.** A later tool result that repeats a value of 8 characters or more has it replaced by
+  `[redacted:secret]` until azazel exits. This matches the exact text only, not an encoded or cut-up form, and
+  is forgotten when the session is resumed.
+- **Elsewhere.** For the rest of the session the file counts as a [secret file](permissions.md#secret-files)
+  whatever its name, so `/diff`, the web page's diffs and the message `/commit` drafts leave it out. A
+  [code index](memory.md) never holds a file whose name ends in `.env`.
+- **Checkpoints.** The file is left out of every later [checkpoint](sessions-and-checkpoints.md), and `/rewind` leaves it as it
+  is. A checkpoint taken before the form still holds what the file held then.
+- **Nobody there.** In print mode, over ACP and as an MCP server the call fails. In a background session it waits
+  for a client, shown as `waiting for you`. The line client of `azazel attach` cannot hide typing, so it does not
+  take the values.
+- A sub-agent may call it, as it may `ask_user`, when its definition offers it: a definition with no `tools:`
+  list does, one with a list has to name `request_secret` (naming `write` is not enough), and one that shuts out
+  `write` or `edit` does not. One working in a worktree of its own is refused. It is not offered when the file tools work on another machine (`--ssh`).
 
 ## Schedules
 

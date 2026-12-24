@@ -140,7 +140,8 @@ fn chunks_of(text: &str) -> Vec<Chunk> {
 fn inspect(project: &Path, path: &Path, known: &HashMap<String, Known>) -> Found {
     let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
     let name: &str = &name;
-    if name.ends_with(".lock") || LOCK_FILES.contains(&name) {
+    // A dotenv file holds credentials; the index is a copy of what it reads.
+    if name.ends_with(".lock") || name.ends_with(".env") || LOCK_FILES.contains(&name) {
         return Found::Skip;
     }
     let Ok(meta) = std::fs::metadata(path) else {

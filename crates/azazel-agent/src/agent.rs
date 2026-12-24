@@ -2062,6 +2062,8 @@ impl Core {
         self.sink.tool_started(call_id, name, &input, repairs);
         let hub = self.hub.clone();
         let update_id = call_id.to_string();
+        // Live output is shown and replayed before the result is, so it is cleaned here too.
+        let redactor = self.services.get::<OutputRedactor>();
         let ctx = ToolCtx {
             agent: self.info.clone(),
             agent_id: self.info.id.clone(),
@@ -2070,6 +2072,10 @@ impl Core {
             cwd: self.cwd.clone(),
             cancel: cancel.clone(),
             update: UpdateSink::live(move |text, replace| {
+                let text = match redactor.as_ref().map(|redactor| redactor.redact(&text)) {
+                    Some(std::borrow::Cow::Owned(clean)) => clean,
+                    _ => text,
+                };
                 hub.emit(AgentEvent::ToolUpdate {
                     call_id: update_id.clone(),
                     text,

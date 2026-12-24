@@ -38,6 +38,7 @@ mod read_guard;
 mod remote;
 mod remote_web;
 mod reports;
+mod request_secret;
 mod resets;
 mod restart;
 mod review;

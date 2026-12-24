@@ -5,6 +5,14 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Added
+
+- An agent can ask you for credentials with the new `request_secret` tool instead of having you paste them into the chat: you type them into a masked form (terminal or web page) and they are written to a dotenv file. The model learns only which names were added or updated, and a later tool result that repeats a value has it hidden.
+
+### Changed
+
+- Secret files (`.env` and the like) are no longer shown by `/diff` or sent to the model that drafts a `/commit` message, and the code index leaves out files ending in `.env`.
+
 ## [0.50.0] - 2026-12-24
 
 ### Added

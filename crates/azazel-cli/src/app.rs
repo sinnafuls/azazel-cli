@@ -1271,10 +1271,14 @@ impl App {
                 trusted,
             )));
         }
-        // Results lose their secrets before the model and the session file get them.
-        if config.tools.redact_output {
-            services.insert(Arc::new(OutputRedactor(azazel_tui::text::redact)));
-        }
+        // Results lose their secrets before the model and the session file get them: those the
+        // detector finds when `tools.redact_output` is on, and always the values the user typed
+        // into a `request_secret` form.
+        services.insert(Arc::new(OutputRedactor::new(if config.tools.redact_output {
+            azazel_tui::text::redact
+        } else {
+            |text| std::borrow::Cow::Borrowed(text)
+        })));
         select_tools(cli, &config, &registry)?;
         // Every process a sub-agent starts inherits the push guard; the lead's do not.
         if let Some(env) = services.get::<AgentEnv>() {

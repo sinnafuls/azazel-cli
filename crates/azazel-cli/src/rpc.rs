@@ -23,13 +23,14 @@ use azazel_agent::{AgentCmd, AgentEvent, AgentHandle, UserInput};
 use azazel_ai::{Block, ModelSpec, ThinkingLevel};
 use azazel_core::process::{RunOptions, run as run_command};
 use azazel_core::side::{Side, SideQuestion};
+use azazel_core::ui::SecretForm;
 use azazel_core::{
     ApprovalDecision, ApprovalRequest, AskKind, CommandOutcome, EntryKind, Excerpt, Level, PermissionMode,
     PlanDecision, Question, StartSource, Ui, UiBridge, UiError,
 };
 use azazel_protocol::{
     BtwAnswer, Command, CommandOrigin, CommandResult, Decision, Frame, Models, PROTOCOL, Request, Response,
-    RunState, ShellResult, Todo, UiRequest,
+    RunState, SecretFieldRow, ShellResult, Todo, UiRequest,
 };
 use azazel_team::{Team, TeamEvent};
 use futures::StreamExt;
@@ -355,6 +356,31 @@ impl RpcBridge {
     }
 }
 
+/// The request that asks a client to fill in `form`.
+pub(crate) fn secrets_request(form: &SecretForm) -> UiRequest {
+    UiRequest::Secrets {
+        purpose: form.purpose.clone(),
+        path: form.path.display().to_string(),
+        fields: form
+            .fields
+            .iter()
+            .map(|field| SecretFieldRow {
+                name: field.name.clone(),
+                description: field.description.clone(),
+            })
+            .collect(),
+        warnings: form.warnings.clone(),
+    }
+}
+
+/// One value of a `secrets` answer; what is not a string is refused as empty.
+fn secret_value(value: Value) -> String {
+    match value {
+        Value::String(text) => text,
+        _ => String::new(),
+    }
+}
+
 /// The frame that asks the client to decide on `request`.
 pub(crate) fn approval_frame(request_id: String, request: ApprovalRequest) -> Frame {
     let access = serde_json::to_value(request.access)
@@ -502,6 +528,13 @@ impl UiBridge for RpcBridge {
         };
         match self.request(request).await {
             Some(Value::String(text)) => Ok(text),
+            _ => Err(UiError::Cancelled),
+        }
+    }
+
+    async fn secret_form(&self, form: &SecretForm) -> Result<Vec<String>, UiError> {
+        match self.request(secrets_request(form)).await {
+            Some(Value::Array(values)) => Ok(values.into_iter().map(secret_value).collect()),
             _ => Err(UiError::Cancelled),
         }
     }
@@ -981,7 +1014,7 @@ impl Session {
                 let reply = locked(&self.waiting.answers).remove(&request_id);
                 reply
                     .ok_or_else(|| format!("no request is waiting as `{request_id}`"))?
-                    .send(value)
+                    .send(value.0)
                     .map_err(|_| "the agent is no longer waiting for this answer".to_string())?;
                 done(Value::Null)
             }

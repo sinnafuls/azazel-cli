@@ -1250,7 +1250,7 @@ impl LuauEval {
         }
         // Redact before saving and cutting, so no secret is left as a fragment at the edge.
         let mut text = match ctx.services.get::<OutputRedactor>() {
-            Some(redactor) => (redactor.0)(&text).into_owned(),
+            Some(redactor) => redactor.redact(&text).into_owned(),
             None => text,
         };
         let total = text.len();
@@ -1561,7 +1561,7 @@ mod tests {
         services.insert(Arc::new(azazel_core::ArtifactStore::new(
             dir.path().to_path_buf(),
         )));
-        services.insert(Arc::new(OutputRedactor(hide)));
+        services.insert(Arc::new(OutputRedactor::new(hide)));
         let ctx = ToolCtx {
             agent: AgentInfo {
                 id: "lead".into(),

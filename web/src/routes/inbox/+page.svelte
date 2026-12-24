@@ -98,6 +98,8 @@
 				};
 			case 'ask':
 				return { text: f.question };
+			case 'secrets':
+				return { text: `Credentials: ${f.purpose}` };
 			case 'confirm':
 			case 'select':
 			case 'input':

@@ -215,7 +215,7 @@ async fn print(client: Client, prompt: String) -> u8 {
             Frame::UiRequest { request_id, request } if !matches!(request, UiRequest::Notify { .. }) => {
                 Some(Command::UiResponse {
                     request_id: request_id.clone(),
-                    value: Value::Null,
+                    value: Value::Null.into(),
                 })
             }
             _ => None,

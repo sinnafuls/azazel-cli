@@ -81,12 +81,15 @@ pub enum SubjectKind {
     Other,
 }
 
+/// The tool that asks the user for credentials in a form and writes them to a file. It is held
+/// to the limits of a write, and the form is the approval.
+pub const SECRET_FORM_TOOL: &str = "request_secret";
+
 pub fn subject_kind(tool: &str) -> SubjectKind {
     match tool {
         "shell" => SubjectKind::Command,
-        "read" | "write" | "edit" | "patch" | "skill_write" | "glob" | "grep" | "lsp" | "ast_grep" => {
-            SubjectKind::Path
-        }
+        "read" | "write" | "edit" | "patch" | "skill_write" | "glob" | "grep" | "lsp" | "ast_grep"
+        | SECRET_FORM_TOOL => SubjectKind::Path,
         "web_fetch" | "web_grep" | "browser" | "http" => SubjectKind::Domain,
         _ => SubjectKind::Other,
     }
@@ -279,16 +282,20 @@ impl Rule {
     }
 
     /// Whether a `tools` list with this entry offers `tool`. A `patch` writes files the way `write`
-    /// and `edit` do, so their entries cover it too; `skill_write` is not offered by them, so an
-    /// agent limited to `write` does not gain a tool that changes what later sessions are told.
+    /// and `edit` do, so their entries cover it too. `skill_write` and `request_secret` are not
+    /// offered by them, so an agent limited to `write` does not gain a tool that changes what
+    /// later sessions are told, or that asks the user for credentials.
     pub fn lists_tool(&self, tool: &str) -> bool {
         self.names(tool) || (tool == "patch" && (self.names("write") || self.names("edit")))
     }
 
-    /// Whether this rule is about `tool`: what `lists_tool` says, and `skill_write` writes files
-    /// too, so a rule on `write` or `edit` (a deny, an ask) covers it.
+    /// Whether this rule is about `tool`: what `lists_tool` says, and `skill_write` and
+    /// `request_secret` write files too, so a rule on `write` or `edit` (a deny, an ask) covers
+    /// them.
     pub fn matches_tool(&self, tool: &str) -> bool {
-        self.lists_tool(tool) || (tool == "skill_write" && (self.names("write") || self.names("edit")))
+        self.lists_tool(tool)
+            || (matches!(tool, "skill_write" | SECRET_FORM_TOOL)
+                && (self.names("write") || self.names("edit")))
     }
 
     /// Whether this rule covers one subject of a call to `tool`. A rule without a pattern covers
@@ -421,6 +428,8 @@ pub struct PermissionState {
     secret_patterns: Vec<String>,
     /// Secret files the user allowed for this session, as normalised paths.
     secret_grants: RwLock<HashSet<String>>,
+    /// Files `request_secret` wrote to in this session: secret files whatever their name.
+    credential_files: RwLock<HashSet<String>>,
     /// The push guard applies to the lead too: a run a trigger started (`--never-push`).
     never_push: std::sync::atomic::AtomicBool,
 }
@@ -529,6 +538,7 @@ impl PermissionState {
             destructive: permissions.destructive,
             secret_patterns: permissions.secret_paths.clone(),
             secret_grants: RwLock::default(),
+            credential_files: RwLock::default(),
             never_push: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -1007,6 +1017,16 @@ impl PermissionState {
         if let Some(hit) = self.first_match(RuleKind::Deny, call, &ctx) {
             return Err(format!("denied by rule `{}` ({})", hit.rule, hit.source));
         }
+        // The form's file is also held to the deny rules for reading it.
+        if call.tool == SECRET_FORM_TOOL {
+            let reading = Call {
+                tool: "read",
+                ..*call
+            };
+            if let Some(hit) = self.first_match(RuleKind::Deny, &reading, &ctx) {
+                return Err(format!("denied by rule `{}` ({})", hit.rule, hit.source));
+            }
+        }
         self.within_grants(call, &ctx)?;
         if subject_kind(call.tool) == SubjectKind::Path
             && let Some(Err(escape)) = call.subjects.iter().find_map(|s| local_name(s))
@@ -1107,6 +1127,17 @@ impl PermissionState {
 
     fn secret_as_written(&self, path: &Path) -> bool {
         secrets::is_secret(path, &self.secret_patterns, &self.home, &self.ctx(&self.cwd))
+            || read(&self.credential_files).contains(&Self::secret_key(path))
+    }
+
+    /// Treats `path` as a secret file from now on: credentials were written into it.
+    pub fn holds_credentials(&self, path: &Path) {
+        write(&self.credential_files).insert(Self::secret_key(&canonical(path)));
+    }
+
+    /// Whether `agent` works in a directory of its own (a worktree).
+    pub fn is_isolated(&self, agent: &str) -> bool {
+        read(&self.agent_cwds).contains_key(agent)
     }
 
     /// Whether a tool that reads the files of a directory has to leave `path` out: it is a
@@ -1150,7 +1181,8 @@ impl PermissionState {
     /// session, as the call names it. Such a call is asked about in every mode but `bypass`,
     /// and can be allowed once or for the session, never for good.
     pub fn secret(&self, call: &Call<'_>) -> Option<String> {
-        if self.bypass() {
+        // The form of `request_secret` names the file and is the user's consent.
+        if self.bypass() || call.tool == SECRET_FORM_TOOL {
             return None;
         }
         let cwd = self.cwd_of(call.agent);
@@ -1208,6 +1240,15 @@ impl PermissionState {
                 Verdict::Allow
             } else {
                 Verdict::Deny(PLAN_DENIED.to_string())
+            };
+        }
+        // The form that follows shows the file and asks for itself, so nothing else is asked;
+        // a protected path is not written to through it at all.
+        if call.tool == SECRET_FORM_TOOL {
+            return if protected {
+                Verdict::Deny("credentials are not written to a protected path".to_string())
+            } else {
+                Verdict::Allow
             };
         }
         // Deny rules and the push guard have had their say in `precheck`; nothing else stands

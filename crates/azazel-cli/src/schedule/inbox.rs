@@ -823,7 +823,7 @@ async fn work(
         }),
         Frame::UiRequest { request_id, .. } => Some(Command::UiResponse {
             request_id: request_id.clone(),
-            value: Value::Null,
+            value: Value::Null.into(),
         }),
         _ => None,
     };

@@ -17,6 +17,7 @@ use azazel_ai::{Block, ModelRef, ModelSpec, StreamEvent, ThinkingLevel, Usage};
 use azazel_client::{Client, Error};
 use azazel_core::session::{Entry, Header, SessionSummary};
 use azazel_core::side::SideAnswer;
+use azazel_core::ui::{SecretField, SecretForm};
 use azazel_core::{
     ApprovalDecision, ApprovalRequest, AskKind, CommandOutcome, EntryKind, Excerpt, Level, PermissionMode,
     PlanDecision, Question, SessionStore, UiError,
@@ -452,7 +453,12 @@ fn answer_later<T: Send + 'static>(
             return;
         };
         let value = answer.map(value).unwrap_or(Value::Null);
-        let _ = client.send(Command::UiResponse { request_id, value }).await;
+        let _ = client
+            .send(Command::UiResponse {
+                request_id,
+                value: value.into(),
+            })
+            .await;
     });
 }
 
@@ -590,6 +596,40 @@ fn request(
             UiRequest::Input {
                 prompt,
                 secret,
+                reply,
+            }
+        }
+        protocol::UiRequest::Secrets {
+            purpose,
+            path,
+            fields,
+            warnings,
+        } => {
+            let (reply, answer) = oneshot::channel();
+            answer_later(
+                client,
+                shared,
+                request_id,
+                answer,
+                |typed: Result<Vec<String>, UiError>| match typed {
+                    Ok(values) => json!(values),
+                    Err(_) => Value::Null,
+                },
+            );
+            let form = SecretForm {
+                purpose,
+                path: path.into(),
+                fields: fields
+                    .into_iter()
+                    .map(|field| SecretField {
+                        name: field.name,
+                        description: field.description,
+                    })
+                    .collect(),
+                warnings,
+            };
+            UiRequest::Secrets {
+                form: Box::new(form),
                 reply,
             }
         }

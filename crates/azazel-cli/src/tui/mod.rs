@@ -36,6 +36,7 @@ mod recent;
 mod remote;
 mod resize;
 mod running;
+mod secrets;
 mod sessions;
 mod setup;
 mod share;
@@ -1729,6 +1730,7 @@ impl Tui {
                 self.announce(Level::Info, prompt.clone());
                 None
             }
+            UiRequest::Secrets { form, .. } => Some(format!("credentials: {}", form.purpose)),
             UiRequest::Approval { request, .. } => Some(match &request.job {
                 Some(job) => format!(
                     "script {job} of {} needs permission to use {}",
@@ -1787,6 +1789,17 @@ impl Tui {
                     filterable,
                     Action::UiSelect { reply },
                 ));
+            }
+            UiRequest::Secrets { form, reply } => {
+                let body = vec![
+                    form.purpose.clone(),
+                    String::new(),
+                    format!("Written to {}", form.path.display()),
+                    "What you type goes into that file, not to the model.".to_string(),
+                ];
+                let fields = secrets::SecretFields::new(form.fields);
+                let action = Action::UiSecrets { reply };
+                self.overlay = Some(Overlay::secrets(body, &form.warnings, fields, action));
             }
             UiRequest::Input {
                 prompt,
@@ -2466,6 +2479,12 @@ impl Tui {
                     other => other.cancel(),
                 };
             }
+            Outcome::Secrets(values) => {
+                return match action {
+                    Action::UiSecrets { reply } => drop(reply.send(Ok(values))),
+                    other => other.cancel(),
+                };
+            }
             // Handled where the key was pressed; the overlay stays open.
             Outcome::Hotkey { .. }
             | Outcome::ReadBody
@@ -2475,7 +2494,10 @@ impl Tui {
         };
         match action {
             // A form answers through `Outcome::Answers`; the popup of an agent only closes.
-            action @ (Action::Ask { .. } | Action::Form { .. } | Action::Migrate(_)) => action.cancel(),
+            action @ (Action::Ask { .. }
+            | Action::Form { .. }
+            | Action::UiSecrets { .. }
+            | Action::Migrate(_)) => action.cancel(),
             Action::MigrateGo(pick) => self.migrate_go(*pick, choice),
             Action::AgentPane | Action::Usage(_) | Action::Stats(_) | Action::Models { .. } => {}
             #[cfg(feature = "remote")]

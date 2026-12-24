@@ -765,6 +765,9 @@ fn answer(request: &UiRequest, text: &str) -> Result<Value, String> {
             .map(|index| json!(index))
             .ok_or_else(|| format!("`{text}` is not one of the options")),
         UiRequest::Input { .. } => Ok(json!(text)),
+        // What is typed here is shown as it is typed.
+        UiRequest::Secrets { .. } if text.is_empty() => Ok(Value::Null),
+        UiRequest::Secrets { .. } => Err(SECRETS_ELSEWHERE.to_string()),
         UiRequest::Plan { .. } if YES.contains(&lower.as_str()) => Ok(json!(true)),
         UiRequest::Plan { .. } => Ok(json!(text)),
         UiRequest::Notify { .. } => Ok(Value::Null),
@@ -783,10 +786,21 @@ enum Typed {
     Detach,
 }
 
+const SECRETS_ELSEWHERE: &str = "credentials cannot be typed here, where they would show: nothing was \
+    sent. Answer in the full UI (`azazel attach <id>`) or the web page; `/answer` alone cancels the form";
+
 /// Reads one line typed into the line client. Requests it answers leave `asked`.
 fn typed(line: &str, asked: &mut VecDeque<Asked>) -> Typed {
     let line = line.trim();
     let Some(command) = line.strip_prefix('/') else {
+        // A line typed while credentials are asked for may well be one: it is not a message.
+        if !line.is_empty()
+            && asked
+                .iter()
+                .any(|asked| matches!(asked, Asked::Ui(_, UiRequest::Secrets { .. })))
+        {
+            return Typed::Say(SECRETS_ELSEWHERE.to_string());
+        }
         return match line.is_empty() {
             true => Typed::Say(String::new()),
             false => Typed::Send(Command::Prompt {
@@ -826,7 +840,10 @@ fn typed(line: &str, asked: &mut VecDeque<Asked>) -> Typed {
                 Ok(value) => {
                     let request_id = request_id.clone();
                     asked.remove(at.unwrap_or_default());
-                    Typed::Send(Command::UiResponse { request_id, value })
+                    Typed::Send(Command::UiResponse {
+                        request_id,
+                        value: value.into(),
+                    })
                 }
                 Err(e) => Typed::Say(e),
             }
@@ -1176,6 +1193,24 @@ mod tests {
         assert_eq!(quoted(r"C:\my dir\"), r#""C:\my dir\\""#);
         assert_eq!(quoted(r#"say "hi""#), r#""say \"hi\"""#);
         assert_eq!(quoted(r#"a\"b c"#), r#""a\\\"b c""#);
+    }
+
+    #[test]
+    fn nothing_typed_while_credentials_are_asked_for_is_sent() {
+        let form = UiRequest::Secrets {
+            purpose: "p".to_string(),
+            path: "/w/.env".to_string(),
+            fields: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mut asked = VecDeque::from([Asked::Ui("r1".to_string(), form)]);
+        for line in ["a-value", "/answer a-value"] {
+            assert!(matches!(typed(line, &mut asked), Typed::Say(_)), "{line}");
+        }
+        let Typed::Send(Command::UiResponse { value, .. }) = typed("/answer", &mut asked) else {
+            panic!("`/answer` alone cancels");
+        };
+        assert_eq!(value.0, Value::Null);
     }
 
     #[test]

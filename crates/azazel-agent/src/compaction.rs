@@ -458,7 +458,7 @@ fn clean_name(name: &str, redact: Option<&OutputRedactor>) -> Option<String> {
     if name.chars().count() > MAX_NAME_CHARS {
         return None;
     }
-    if redact.is_some_and(|redact| matches!((redact.0)(&name), std::borrow::Cow::Owned(_))) {
+    if redact.is_some_and(|redact| matches!(redact.redact(&name), std::borrow::Cow::Owned(_))) {
         return None;
     }
     Some(name)
@@ -510,7 +510,7 @@ pub fn identifiers(entries: &[ContextEntry], max: usize, redact: Option<&OutputR
                 // Redacted first: a secret in the text must not leave a name of its own, or a
                 // fragment of one, for the scan to find.
                 let piece = match redact {
-                    Some(redact) => hide_redacted(&(redact.0)(&piece)),
+                    Some(redact) => hide_redacted(&redact.redact(&piece)),
                     None => piece,
                 };
                 let mut found = Vec::new();
@@ -797,7 +797,7 @@ pub fn read_files(
         // Redact what was read, then clip: a key the clip would cut in two escapes the redactor.
         let text = String::from_utf8_lossy(&bytes);
         let text = match redact {
-            Some(redact) => (redact.0)(&text).into_owned(),
+            Some(redact) => redact.redact(&text).into_owned(),
             None => text.into_owned(),
         };
         let mut end = text.len().min(room);
@@ -1155,7 +1155,7 @@ mod tests {
                 "see https://bob:hunter2@example.com/docs/a?token=abc#frag and {long} and keys/sk-123.txt and src/ok.rs"
             ),
         )];
-        let redactor = OutputRedactor(redact_tokens);
+        let redactor = OutputRedactor::new(redact_tokens);
         assert_eq!(
             identifiers(&entries, 80, Some(&redactor)),
             ["https://example.com/docs/a", "src/ok.rs"]
@@ -1490,7 +1490,7 @@ date
     fn attached_contents_are_redacted_and_small_windows_get_no_files() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "key = sk-123").unwrap();
-        let redactor = OutputRedactor(redact_tokens);
+        let redactor = OutputRedactor::new(redact_tokens);
         let text = read_files(&[dir.path().join("a.rs")], dir.path(), 1000, Some(&redactor));
         assert!(text.contains("[redacted:key]123") && !text.contains("sk-"));
         let settings = CompactionSettings::default();

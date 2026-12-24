@@ -69,10 +69,14 @@ impl Tui {
             None => git::working_tree(&top).await,
             Some(reference) => git::against(&top, reference).await,
         };
-        let files = match files {
+        let mut files = match files {
             Ok(files) => files,
             Err(why) => return self.fail(&format!("git: {why}")),
         };
+        // As on the web page: what holds credentials is not put on the screen.
+        if let Some(local) = self.backend.local() {
+            files.retain(|file| !local.app.permissions.is_secret(&top.join(&file.path)));
+        }
         let (title, nothing) = match reference {
             None => (
                 "Diff · working tree against HEAD".to_string(),
@@ -166,6 +170,20 @@ impl Tui {
             Ok(None) => return self.info("nothing to commit: the working tree is clean"),
             Err(why) => return self.fail(&format!("git: {why}")),
         };
+        // The draft is a model's work: secret files are left out of what it is shown.
+        let permissions = self.backend.local().map(|local| local.app.permissions.clone());
+        let status = changes.status.clone();
+        let changes = match permissions {
+            Some(permissions) => {
+                let secret = |path: &std::path::Path| permissions.is_secret(&top.join(path));
+                match git::changes_without(&top, secret).await {
+                    Ok(Some(filtered)) => filtered,
+                    Ok(None) => changes,
+                    Err(why) => return self.fail(&format!("git: {why}")),
+                }
+            }
+            None => changes,
+        };
         let pending = Pending {
             top,
             changes,
@@ -179,7 +197,7 @@ impl Tui {
             SelectItem::new("Cancel", "stage what you want with !git add, then /commit"),
         ];
         let mut body = vec!["Nothing is staged. These files have changes:".to_string()];
-        body.extend(pending.changes.status.lines().map(str::to_string));
+        body.extend(status.lines().map(str::to_string));
         self.overlay = Some(Overlay::select(
             "Commit",
             body,

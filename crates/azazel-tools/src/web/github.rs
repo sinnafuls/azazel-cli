@@ -1360,7 +1360,7 @@ impl Call<'_> {
             // Saved before the agent redacts the result, so redacted here.
             let text = String::from_utf8_lossy(&log);
             let kept = match self.ctx.services.get::<azazel_agent::OutputRedactor>() {
-                Some(redactor) => (redactor.0)(&text).into_owned(),
+                Some(redactor) => redactor.redact(&text).into_owned(),
                 None => text.into_owned(),
             };
             store

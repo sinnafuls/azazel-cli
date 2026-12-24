@@ -202,7 +202,9 @@ impl State {
         services.insert(self.permissions.clone());
         services.insert(Arc::new(azazel_tools::util::Hidden(canonical(&self.home.home))));
         if self.redact_output {
-            services.insert(Arc::new(azazel_core::OutputRedactor(azazel_tui::text::redact)));
+            services.insert(Arc::new(azazel_core::OutputRedactor::new(
+                azazel_tui::text::redact,
+            )));
         }
         let registry = Arc::new(Registry::new(ExtCtx {
             services,

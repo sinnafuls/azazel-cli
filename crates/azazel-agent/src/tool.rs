@@ -377,7 +377,55 @@ pub trait ArtifactSink: Send + Sync {
 /// A service: what takes secrets out of a tool's result before the model and the session file
 /// get it (`[tools] redact_output`), and out of what a summary keeps. It returns the text with
 /// each secret replaced by `[redacted:<kind>]`, or the text itself when it holds none.
-pub struct OutputRedactor(pub for<'a> fn(&'a str) -> Cow<'a, str>);
+pub struct OutputRedactor {
+    rules: for<'a> fn(&'a str) -> Cow<'a, str>,
+    /// Values the session was given as secrets, hidden wherever a result repeats one. Never
+    /// written anywhere.
+    known: std::sync::RwLock<Vec<String>>,
+}
+
+impl OutputRedactor {
+    /// Values shorter than this are not remembered: they would match ordinary text.
+    pub const MIN_KNOWN: usize = 8;
+
+    pub fn new(rules: for<'a> fn(&'a str) -> Cow<'a, str>) -> Self {
+        OutputRedactor {
+            rules,
+            known: std::sync::RwLock::default(),
+        }
+    }
+
+    /// Hides `value` in every later result of this session.
+    pub fn hide(&self, value: &str) {
+        if value.chars().count() < Self::MIN_KNOWN {
+            return;
+        }
+        let mut known = self
+            .known
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !known.iter().any(|seen| seen == value) {
+            known.push(value.to_string());
+            // Longest first, so that a value that contains another is hidden whole.
+            known.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        }
+    }
+
+    pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let known = self
+            .known
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !known.iter().any(|value| text.contains(value.as_str())) {
+            return (self.rules)(text);
+        }
+        let mut clean = text.to_string();
+        for value in known.iter() {
+            clean = clean.replace(value.as_str(), "[redacted:secret]");
+        }
+        Cow::Owned((self.rules)(&clean).into_owned())
+    }
+}
 
 /// The mark [`OutputRedactor`] leaves for each secret it hides.
 pub const REDACTED: &str = "[redacted:";
@@ -387,7 +435,7 @@ pub const REDACTED: &str = "[redacted:";
 pub fn redact_output(output: &mut ToolOutput, redactor: &OutputRedactor) {
     let mut hidden = 0;
     let mut clean = |text: &mut String| {
-        if let Cow::Owned(clean) = (redactor.0)(text) {
+        if let Cow::Owned(clean) = redactor.redact(text) {
             hidden += clean
                 .matches(REDACTED)
                 .count()

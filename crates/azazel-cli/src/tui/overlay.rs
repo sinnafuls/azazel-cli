@@ -20,6 +20,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::bridge::Reply;
 use super::fleet::{Pane, PaneKey};
 use super::form::{Form, Step};
+use super::secrets::{SecretFields, SecretStep};
 use super::sessions::{PickFor, SideRun, TreeFilter};
 use super::statusedit::{StatusEditor, Step as EditorStep};
 
@@ -60,6 +61,10 @@ pub enum Action {
     },
     UiInput {
         reply: Reply<Result<String, UiError>>,
+    },
+    /// The fields of a `request_secret` form.
+    UiSecrets {
+        reply: Reply<Result<Vec<String>, UiError>>,
     },
     Approval {
         reply: Reply<Option<ApprovalDecision>>,
@@ -221,6 +226,7 @@ impl Action {
             Action::Confirm { reply } => drop(reply.send(Err(UiError::Cancelled))),
             Action::UiSelect { reply } => drop(reply.send(Err(UiError::Cancelled))),
             Action::UiInput { reply } => drop(reply.send(Err(UiError::Cancelled))),
+            Action::UiSecrets { reply } => drop(reply.send(Err(UiError::Cancelled))),
             Action::Approval { reply, .. } | Action::DenyFeedback { reply } => {
                 drop(reply.send(Some(ApprovalDecision::Deny { feedback: None })))
             }
@@ -241,6 +247,7 @@ impl Action {
             Action::Confirm { reply } => reply.is_closed(),
             Action::UiSelect { reply } => reply.is_closed(),
             Action::UiInput { reply } => reply.is_closed(),
+            Action::UiSecrets { reply } => reply.is_closed(),
             Action::Approval { reply, .. } | Action::DenyFeedback { reply } => reply.is_closed(),
             Action::Plan { reply } | Action::PlanFeedback { reply } => reply.is_closed(),
             Action::Settings { reply } => reply.is_closed(),
@@ -263,6 +270,8 @@ pub enum Kind {
     },
     /// The questions of an agent.
     Form(Box<Form>),
+    /// Credentials being typed.
+    Secrets(Box<SecretFields>),
     /// One agent at work, and a line to type to it.
     Pane(Box<Pane>),
     /// The settings: pages behind tabs, with keys, rows and hints of their own.
@@ -372,6 +381,8 @@ pub enum Outcome {
     ReadBody,
     /// A form was sent: the answers, one list per question.
     Answers(Vec<Vec<String>>),
+    /// The values of a `request_secret` form, in the order of its fields.
+    Secrets(Vec<String>),
     /// Text typed to the agent of a popup. The popup stays open.
     Send(String),
     /// The agent of a popup is to be stopped. The popup stays open.
@@ -687,6 +698,18 @@ impl Overlay {
         )
     }
 
+    /// The form of `request_secret`: `body` says what it is for and where the values go.
+    pub fn secrets(body: Vec<String>, warnings: &[String], fields: SecretFields, action: Action) -> Self {
+        let mut overlay = Overlay::new(
+            "Credentials".to_string(),
+            body,
+            Kind::Secrets(Box::new(fields)),
+            action,
+        );
+        overlay.warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
+        overlay
+    }
+
     /// Rows to read in a box: `rows` draws them for the width the box has.
     pub fn report(title: impl Into<String>, rows: ReportRows, action: Action) -> Self {
         Overlay::new(title.into(), Vec::new(), Kind::Report(Report::new(rows)), action)
@@ -740,6 +763,7 @@ impl Overlay {
             Kind::Form(form) => form.editor_mut(),
             Kind::Pane(pane) => Some(pane.editor_mut()),
             Kind::Input { secret: true, .. }
+            | Kind::Secrets(_)
             | Kind::Select { .. }
             | Kind::Settings(_)
             | Kind::Status(_)
@@ -752,6 +776,20 @@ impl Overlay {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         // A form and the popup of an agent have keys of their own, `esc` among them.
         match &mut self.kind {
+            Kind::Secrets(fields) => {
+                if ctrl && key.code == KeyCode::Char('o') && self.cut.get() {
+                    return Outcome::ReadBody;
+                }
+                // The arrows move between the fields.
+                if self.cut.get() && scroll_key(&self.body_top, self.body_page.get(), key, false, false) {
+                    return Outcome::Pending;
+                }
+                return match fields.on_key(key) {
+                    SecretStep::Pending => Outcome::Pending,
+                    SecretStep::Cancelled => Outcome::Cancelled,
+                    SecretStep::Done(values) => Outcome::Secrets(values),
+                };
+            }
             Kind::Pane(pane) => {
                 return match pane.on_key(key) {
                     PaneKey::Pending => Outcome::Pending,
@@ -816,6 +854,7 @@ impl Overlay {
                     .map_or(Outcome::Pending, |index| Outcome::Hotkey { index, key }),
                 Kind::Input { .. }
                 | Kind::Form(_)
+                | Kind::Secrets(_)
                 | Kind::Pane(_)
                 | Kind::Settings(_)
                 | Kind::Status(_)
@@ -902,9 +941,12 @@ impl Overlay {
                 }
                 Outcome::Pending
             }
-            Kind::Form(_) | Kind::Pane(_) | Kind::Settings(_) | Kind::Status(_) | Kind::Models(_) => {
-                Outcome::Pending
-            }
+            Kind::Form(_)
+            | Kind::Secrets(_)
+            | Kind::Pane(_)
+            | Kind::Settings(_)
+            | Kind::Status(_)
+            | Kind::Models(_) => Outcome::Pending,
         }
     }
 
@@ -969,7 +1011,7 @@ impl Overlay {
                 outcome
             }
             // One field to type into, which has the keyboard already; an agent at work.
-            Kind::Input { .. } | Kind::Pane(_) => Outcome::Pending,
+            Kind::Input { .. } | Kind::Secrets(_) | Kind::Pane(_) => Outcome::Pending,
         }
     }
 
@@ -996,6 +1038,7 @@ impl Overlay {
             Kind::Select { .. } | Kind::Report(_) => {}
             Kind::Input { editor, .. } => editor.insert_str(pasted),
             Kind::Form(form) => form.on_paste(pasted),
+            Kind::Secrets(fields) => fields.on_paste(pasted),
             Kind::Pane(pane) => pane.on_paste(pasted),
             Kind::Settings(screen) => screen.on_paste(pasted),
             Kind::Models(screen) => screen.on_paste(pasted),
@@ -1035,6 +1078,7 @@ impl Overlay {
                 hints.push(Hint::new("enter", "confirm"));
             }
             Kind::Form(form) => hints.extend(form.hints(theme)),
+            Kind::Secrets(fields) => return fields.hints(),
             // Its own way out is named among them.
             Kind::Pane(pane) => return pane.hints(),
             Kind::Settings(screen) => return screen.hints(theme),
@@ -1136,6 +1180,7 @@ impl Overlay {
             Kind::Input { secret: true, .. } => 1,
             Kind::Input { .. } => 3,
             Kind::Form(form) => form.kept() + peek.len(),
+            Kind::Secrets(fields) => fields.kept(),
             Kind::Pane(_) | Kind::Settings(_) | Kind::Status(_) | Kind::Report(_) | Kind::Models(_) => {
                 interior
             }
@@ -1228,6 +1273,13 @@ impl Overlay {
                 areas.widget = (top + rows.len(), widget.lines.len());
                 rows.extend(widget.lines);
                 rows.extend(peek);
+            }
+            Kind::Secrets(fields) => {
+                let room = total.saturating_sub(rows.len()).max(1);
+                let widget = fields.widget(inner, room, &prompt, theme);
+                cursor = widget.cursor.map(|(row, column)| (rows.len() + row, column));
+                frame.scrollbar = widget.scroll.map(|(first, scroll)| (rows.len() + first, scroll));
+                rows.extend(widget.lines);
             }
             Kind::Pane(pane) => {
                 let room = total.saturating_sub(rows.len()).max(1);
@@ -1366,6 +1418,7 @@ pub fn approval_rows(
 
 #[cfg(test)]
 mod tests {
+    use azazel_core::ui::SecretField;
     use azazel_core::{AskKind, Question};
     use crossterm::event::KeyEventKind;
 
@@ -1590,6 +1643,44 @@ mod tests {
             .rows(0, cols)
             .map(|row| row.trim_end().to_string())
             .collect()
+    }
+
+    #[test]
+    fn a_secret_being_typed_is_not_on_the_screen_until_it_is_asked_for() {
+        let theme = Theme::default();
+        let typed = ["typed", "value"].join("-");
+        let fields = ["FIRST", "SECOND"].map(|name| SecretField {
+            name: name.to_string(),
+            description: None,
+        });
+        let (reply, _answer) = tokio::sync::oneshot::channel();
+        let mut overlay = Overlay::secrets(
+            vec!["Written to /work/.env".to_string()],
+            &[],
+            SecretFields::new(fields.into()),
+            Action::UiSecrets { reply },
+        );
+        let screen = |overlay: &Overlay| on_screen(overlay, 70, 20, &theme).join("\n");
+        overlay.on_paste(&format!("{typed}\n"));
+        let hidden = screen(&overlay);
+        assert!(
+            hidden.contains("FIRST") && hidden.contains("/work/.env"),
+            "{hidden}"
+        );
+        assert!(!hidden.contains(&typed), "{hidden}");
+        overlay.on_key(&KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(screen(&overlay).contains(&typed));
+        // Moving to the other field hides it again, and `enter` waits for that one.
+        assert!(matches!(
+            overlay.on_key(&KeyEvent::from(KeyCode::Enter)),
+            Outcome::Pending
+        ));
+        assert!(!screen(&overlay).contains(&typed));
+        overlay.on_paste("two");
+        let Outcome::Secrets(values) = overlay.on_key(&KeyEvent::from(KeyCode::Enter)) else {
+            panic!("the filled form is sent");
+        };
+        assert_eq!(values, [typed, "two".to_string()]);
     }
 
     fn long_question() -> Overlay {

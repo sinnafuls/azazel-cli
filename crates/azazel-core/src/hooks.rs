@@ -651,7 +651,9 @@ fn subjects(
         "shell" => field("command")
             .map(|command| analyze(command, posix).subjects())
             .unwrap_or_default(),
-        "read" | "write" | "edit" => field("path").map(str::to_string).into_iter().collect(),
+        "read" | "write" | "edit" | "request_secret" => {
+            field("path").map(str::to_string).into_iter().collect()
+        }
         "skill_write" => field("name")
             .map(|name| {
                 // The absolute file, as the permission rules see it and `skill_write` names it: where

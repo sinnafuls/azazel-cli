@@ -95,6 +95,9 @@ export type Request1 =
 	| {
 			type: 'ui_response';
 			request_id: string;
+			/**
+			 * The value of a `ui_response`. It may hold credentials, so it is never printed.
+			 */
 			value?: unknown;
 	  }
 	| {
@@ -490,6 +493,10 @@ export type BrowserInput =
  */
 export type BrowserTabAction = 'switch' | 'close' | 'new';
 /**
+ * The value of a `ui_response`. It may hold credentials, so it is never printed.
+ */
+export type Answer = unknown;
+/**
  * What `rewind` takes back.
  */
 export type RewindWhat = 'both' | 'code' | 'conversation';
@@ -741,6 +748,19 @@ export type Frame =
 					secret?: boolean;
 			  }
 			| {
+					kind: 'secrets';
+					purpose: string;
+					/**
+					 * The file the values are written to, resolved.
+					 */
+					path: string;
+					fields: SecretFieldRow[];
+					/**
+					 * What the user should know first (the file is not ignored by git).
+					 */
+					warnings?: string[];
+			  }
+			| {
 					kind: 'plan';
 					path: string;
 					plan: string;
@@ -869,6 +889,7 @@ export interface Rpc {
 	Request?: Request;
 	Image?: Image;
 	Decision?: Decision;
+	Answer?: Answer;
 	RewindWhat?: RewindWhat;
 	ExportFormat?: ExportFormat;
 	SaveTo?: SaveTo;
@@ -886,6 +907,7 @@ export interface Rpc {
 	Todo?: Todo;
 	AskKind?: AskKind;
 	Question?: Question;
+	SecretFieldRow?: SecretFieldRow;
 	Queued?: Queued;
 	ThemeColors?: ThemeColors;
 	BrowserTab?: BrowserTab;
@@ -1075,6 +1097,16 @@ export interface Question {
 	 */
 	recommended?: string | null;
 	allow_freeform?: boolean;
+}
+/**
+ * One value a `secrets` request asks for.
+ */
+export interface SecretFieldRow {
+	/**
+	 * The variable the value is stored as.
+	 */
+	name: string;
+	description?: string | null;
 }
 /**
  * Input the lead has not taken up yet. `kind` is `prompt`, `steer` or `follow_up`.

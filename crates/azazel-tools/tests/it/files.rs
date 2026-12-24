@@ -138,6 +138,7 @@ async fn the_extension_registers_the_core_tool_set() {
             "pty",
             "todo",
             "ask_user",
+            "request_secret",
             "session_recall"
         ]
     );

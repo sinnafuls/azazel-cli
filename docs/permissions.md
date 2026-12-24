@@ -219,6 +219,11 @@ What counts as using one:
 
 A `grep` over a directory does not ask: it passes the secret files by and ends with `[2 secret files were not searched; name one as `path` to search it]`. Once you allow a file for the session, searches include it.
 
+[`request_secret`](tools.md#request_secret) writes such a file without this question: its form shows the file
+and is the approval, in every mode, `bypass` included. It is refused, before the form, by what would refuse a
+write there: a `deny` rule for `write`, `edit`, `read` or `request_secret` on the path, plan mode, an agent
+without write tools, the directories a session or agent is limited to, and a [protected path](#protected-paths).
+
 Tools of MCP servers are not covered: a file server reads what its own configuration lets it read. Use `deny` rules on its tools to bound it.
 
 With nobody to ask (print mode, `azazel goal`) the call is refused:

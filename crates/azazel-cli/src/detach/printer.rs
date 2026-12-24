@@ -283,6 +283,22 @@ impl<W: Write> Printer<W> {
                 self.line(&format!("? {prompt}"));
                 "/answer <text>"
             }
+            UiRequest::Secrets {
+                purpose,
+                path,
+                fields,
+                warnings,
+            } => {
+                let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+                self.line(&format!(
+                    "? credentials for {path}: {purpose} ({})",
+                    names.join(", ")
+                ));
+                for warning in warnings {
+                    self.line(&format!("  warning: {warning}"));
+                }
+                "credentials would show as typed here: answer in `azazel attach <id>` or the web page;                  /answer alone cancels"
+            }
             UiRequest::Plan { path, plan } => {
                 self.line(&format!("? a plan is ready for review: {path}"));
                 self.line(plan.trim_end());
