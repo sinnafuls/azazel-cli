@@ -2,6 +2,7 @@
 //! the list of applications input may go to, and the Esc key.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use super::abort::{ABORTED_BY_ESC, Abort, sends_escape};
 use super::hook::Monitor;
 use super::lock::Lock;
-use super::scope;
+use super::scope::{self, Apps};
 
 /// The actions that move the mouse or press keys. `focus` is not one: it changes which window
 /// has the keyboard, and the next input action is checked against that window.
@@ -26,6 +27,9 @@ pub fn is_input(action: &str) -> bool {
 pub struct Safety {
     lock_file: PathBuf,
     allow_apps: Vec<String>,
+    apps: Box<dyn Apps>,
+    /// Whether any input passed every check since the lock was taken.
+    used: AtomicBool,
     abort: Arc<Abort>,
     lock: Arc<Mutex<Option<Lock>>>,
     monitor: Mutex<Option<Monitor>>,
@@ -47,32 +51,39 @@ impl Safety {
         Safety {
             lock_file: home.join("screen.lock"),
             allow_apps,
+            apps: Box::new(scope::Desktop),
+            used: AtomicBool::new(false),
             abort: Arc::default(),
             lock: Arc::default(),
             monitor: Mutex::new(None),
         }
     }
 
-    /// Everything that must hold before the next mouse or keyboard input of the run `cancel` of
-    /// `agent` in `session`; takes the lock and starts watching for Esc on the first one.
-    fn check(&self, session: &str, agent: &str, cancel: &CancellationToken) -> Result<(), String> {
+    fn stopped(&self, cancel: &CancellationToken) -> Result<(), String> {
         if self.abort.is_aborted() {
             return Err(ABORTED_BY_ESC.to_string());
         }
         if cancel.is_cancelled() {
             return Err(ABORTED_TEXT.to_string());
         }
-        if !self.allow_apps.is_empty() {
-            let names = scope::foreground()?;
-            if !scope::permits(&self.allow_apps, &names) {
-                return Err(format!(
-                    "input refused: the application in the foreground is `{}`, and `[screen] allow_apps` \
-                     lists only {}; focus one of them first",
-                    names.first().map_or("unknown", String::as_str),
-                    self.allow_apps.join(", ")
-                ));
-            }
+        Ok(())
+    }
+
+    /// Refuses an application `[screen] allow_apps` does not list; `which` says where it is.
+    fn listed(&self, names: &[String], which: &str) -> Result<(), String> {
+        if scope::permits(&self.allow_apps, names) {
+            return Ok(());
         }
+        Err(format!(
+            "input refused: the application {which} is `{}`, and `[screen] allow_apps` lists only {}; \
+             focus one of them first",
+            names.first().map_or("unknown", String::as_str),
+            self.allow_apps.join(", ")
+        ))
+    }
+
+    /// Takes the lock and starts watching for Esc, unless both are done.
+    fn hold(&self, session: &str, agent: &str, cancel: &CancellationToken) -> Result<(), String> {
         {
             let mut held = locked(&self.lock);
             if held.is_none() {
@@ -84,8 +95,70 @@ impl Safety {
         Ok(())
     }
 
+    /// What must hold before a call touches the desktop for input, which the run `cancel` of
+    /// `agent` in `session` is about to send to `window`, or else to the window in front. Takes
+    /// the lock and starts watching for Esc, unless it refuses.
+    fn check(
+        &self,
+        session: &str,
+        agent: &str,
+        cancel: &CancellationToken,
+        window: Option<u32>,
+    ) -> Result<(), String> {
+        self.stopped(cancel)?;
+        if !self.allow_apps.is_empty() {
+            match window {
+                Some(id) => self.listed(&self.apps.window(id)?, "of that window")?,
+                None => self.listed(&self.apps.foreground()?, "in the foreground")?,
+            }
+        }
+        self.hold(session, agent, cancel)
+    }
+
+    /// The applications that would receive input now: the one in front, and those under
+    /// `points`, where the pointer acts (`None`: where it is).
+    fn receivers(&self, points: &[Option<(i32, i32)>]) -> Result<(), String> {
+        if self.allow_apps.is_empty() {
+            return Ok(());
+        }
+        self.listed(&self.apps.foreground()?, "in the foreground")?;
+        for &point in points {
+            if let Some(names) = self.apps.at(point) {
+                let place = point.map_or("under the pointer".to_string(), |(x, y)| {
+                    format!("at screen {x},{y}")
+                });
+                self.listed(&names?, &place)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checked again right before the input is sent: focusing may have failed, or another window
+    /// may have come up. A refusal gives back the lock and the watch if nothing used them.
+    fn deliver(
+        &self,
+        session: &str,
+        agent: &str,
+        cancel: &CancellationToken,
+        points: &[Option<(i32, i32)>],
+    ) -> Result<(), String> {
+        self.stopped(cancel)?;
+        if let Err(why) = self.receivers(points) {
+            if !self.used.load(Ordering::SeqCst) {
+                self.idle();
+            }
+            return Err(why);
+        }
+        self.used.store(true, Ordering::SeqCst);
+        self.hold(session, agent, cancel)
+    }
+
     /// Starts watching the keyboard for the user's Esc.
     fn arm(&self) -> Result<(), String> {
+        // Unit tests must not hook the keyboard of the desktop they run on.
+        if cfg!(test) {
+            return Ok(());
+        }
         let mut monitor = locked(&self.monitor);
         if monitor.is_some() {
             return Ok(());
@@ -115,6 +188,7 @@ impl Safety {
     pub fn idle(&self) {
         *locked(&self.monitor) = None;
         release(&self.lock);
+        self.used.store(false, Ordering::SeqCst);
     }
 
     /// The user asked for something new, or the session ended: an abort is over.
@@ -156,9 +230,23 @@ impl Run {
         }
     }
 
-    /// Checks that input may go ahead (see `Safety::check`).
-    pub fn allow_input(&self) -> Result<(), String> {
-        self.safety.check(&self.session, &self.agent, &self.cancel)
+    /// Checks that input may go ahead (see `Safety::check`), then runs `focus`, which brings
+    /// `window` to the front. A refused call does not change the focus.
+    pub fn allow_input(
+        &self,
+        window: Option<u32>,
+        focus: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.safety
+            .check(&self.session, &self.agent, &self.cancel, window)?;
+        focus()
+    }
+
+    /// Call right before sending input; `points` are where the pointer acts (see
+    /// `Safety::deliver`).
+    pub fn allow_delivery(&self, points: &[Option<(i32, i32)>]) -> Result<(), String> {
+        self.safety
+            .deliver(&self.session, &self.agent, &self.cancel, points)
     }
 
     /// Sleeps for `time`, in short steps; returns early, with `true`, when the call must stop.
@@ -225,7 +313,9 @@ mod tests {
         assert!(safety.abort.escape_pressed(Instant::now()));
         assert!(run.is_cancelled());
 
-        let error = safety.check("s1", "lead", &CancellationToken::new()).unwrap_err();
+        let error = safety
+            .check("s1", "lead", &CancellationToken::new(), None)
+            .unwrap_err();
         assert!(error.contains("pressed Esc"), "{error}");
         // Nothing was locked by the refused call.
         assert!(!home.path().join("screen.lock").exists());
@@ -243,7 +333,9 @@ mod tests {
             Some(Lock::acquire(&home.path().join("screen.lock"), "other-session", pid_alive).unwrap());
 
         let mine = Safety::new(home.path(), Vec::new());
-        let error = mine.check("mine", "lead", &CancellationToken::new()).unwrap_err();
+        let error = mine
+            .check("mine", "lead", &CancellationToken::new(), None)
+            .unwrap_err();
         assert!(error.contains("other-session"), "{error}");
 
         // Letting go frees it for the next session.
@@ -257,8 +349,112 @@ mod tests {
         let safety = Safety::new(home.path(), Vec::new());
         let cancel = CancellationToken::new();
         cancel.cancel();
-        assert_eq!(safety.check("s1", "lead", &cancel).unwrap_err(), ABORTED_TEXT);
+        assert_eq!(
+            safety.check("s1", "lead", &cancel, None).unwrap_err(),
+            ABORTED_TEXT
+        );
         assert!(!home.path().join("screen.lock").exists());
+    }
+
+    /// A desktop on which window 1 is the game and window 2 the mail, which also covers the
+    /// points right of 100.
+    struct Fake {
+        front: Arc<Mutex<&'static str>>,
+    }
+
+    impl Apps for Fake {
+        fn foreground(&self) -> Result<scope::Names, String> {
+            Ok(vec![locked(&self.front).to_string()])
+        }
+        fn window(&self, id: u32) -> Result<scope::Names, String> {
+            Ok(vec![if id == 1 { "game.exe" } else { "mail.exe" }.to_string()])
+        }
+        fn at(&self, point: Option<(i32, i32)>) -> Option<Result<scope::Names, String>> {
+            // The pointer rests on the mail.
+            let x = point.map_or(200, |point| point.0);
+            Some(self.window(if x > 100 { 2 } else { 1 }))
+        }
+    }
+
+    /// A run that may send input to the game only, with `front` in the foreground.
+    fn restricted(home: &std::path::Path, front: &'static str) -> (Run, Arc<Mutex<&'static str>>) {
+        let front = Arc::new(Mutex::new(front));
+        let mut safety = Safety::new(home, vec!["game".to_string()]);
+        safety.apps = Box::new(Fake { front: front.clone() });
+        let run = Run {
+            safety: Arc::new(safety),
+            cancel: CancellationToken::new(),
+            session: "s1".to_string(),
+            agent: "lead".to_string(),
+        };
+        (run, front)
+    }
+
+    #[test]
+    fn an_unlisted_window_is_refused_before_it_is_focused() {
+        let home = tempfile::tempdir().unwrap();
+        // The listed application is in front, the call names another.
+        let (run, _) = restricted(home.path(), "game.exe");
+        let mut focused = false;
+        let error = run
+            .allow_input(Some(2), || {
+                focused = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.contains("of that window is `mail.exe`"), "{error}");
+        assert!(!focused);
+        assert!(!home.path().join("screen.lock").exists());
+
+        // Without a window the input would go to the one in front.
+        let (run, _) = restricted(home.path(), "mail.exe");
+        let error = run.allow_input(None, || Ok(())).unwrap_err();
+        assert!(error.contains("in the foreground is `mail.exe`"), "{error}");
+        assert!(!home.path().join("screen.lock").exists());
+    }
+
+    #[test]
+    fn the_foreground_is_checked_again_after_focusing() {
+        let home = tempfile::tempdir().unwrap();
+        let (run, front) = restricted(home.path(), "mail.exe");
+        // The listed window may be focused from an unlisted one.
+        run.allow_input(Some(1), || {
+            *locked(&front) = "game.exe";
+            Ok(())
+        })
+        .unwrap();
+        run.allow_delivery(&[]).unwrap();
+        run.safety.idle();
+
+        // Something else came to the front in between: nothing is sent, nothing stays locked.
+        *locked(&front) = "game.exe";
+        run.allow_input(Some(1), || {
+            *locked(&front) = "mail.exe";
+            Ok(())
+        })
+        .unwrap();
+        let error = run.allow_delivery(&[]).unwrap_err();
+        assert!(error.contains("in the foreground is `mail.exe`"), "{error}");
+        assert!(!home.path().join("screen.lock").exists());
+    }
+
+    #[test]
+    fn the_window_under_every_point_must_be_listed() {
+        let home = tempfile::tempdir().unwrap();
+        let (run, _) = restricted(home.path(), "game.exe");
+        run.allow_input(None, || Ok(())).unwrap();
+        let (listed, mail) = (Some((10, 10)), Some((200, 10)));
+        run.allow_delivery(&[listed, Some((90, 10))]).unwrap();
+        // Either end of a drag.
+        for points in [[mail, listed], [listed, mail]] {
+            let error = run.allow_delivery(&points).unwrap_err();
+            assert!(error.contains("at screen 200,10 is `mail.exe`"), "{error}");
+        }
+        let error = run.allow_delivery(&[None]).unwrap_err();
+        assert!(error.contains("under the pointer is `mail.exe`"), "{error}");
+        // The lock of the input that was sent before stays.
+        assert!(home.path().join("screen.lock").exists());
+        run.safety.reset();
     }
 
     #[test]

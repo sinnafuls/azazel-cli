@@ -1106,14 +1106,11 @@ impl ScreenTool {
     /// The actions that finish quickly and block while they run.
     fn act(state: &State, input: &Input, store: Option<&ArtifactStore>, run: &Run) -> Done {
         if safety::is_input(&input.action) {
-            run.allow_input()?;
             // Input to a window that is not in front goes to the one that is, or only activates
             // it: a pointing action that names its window brings it to the front first.
-            if let Some(selector) = &input.window
-                && input.action != "open"
-            {
-                focus(&find_window(selector)?)?;
-            }
+            let window = input.window.as_ref().map(find_window).transpose()?;
+            let id = window.as_ref().map(|w| w.id().map_err(|e| e.to_string()));
+            run.allow_input(id.transpose()?, || window.as_ref().map_or(Ok(()), focus))?;
         }
         match input.action.as_str() {
             "windows" => say(list_windows()?),
@@ -1164,6 +1161,7 @@ impl ScreenTool {
                 };
                 let names = input.modifiers.as_deref().unwrap_or_default();
                 let held = held_modifiers(modifier_bits(names)?);
+                run.allow_delivery(&[Some((x, y))])?;
                 inject(|enigo| {
                     holding(enigo, &held, |enigo| {
                         enigo.move_mouse(x, y, Coordinate::Abs)?;
@@ -1197,6 +1195,7 @@ impl ScreenTool {
                 let end = state.screen(pick, Some(to[0]), Some(to[1]), "drag")?;
                 let duration = Duration::from_millis(input.duration_ms.unwrap_or(300)).min(MAX_DRAG);
                 let steps = (duration.as_millis() / 16).max(1) as i32;
+                run.allow_delivery(&[start, Some(end)])?;
                 let (begun, stopped) = inject(|enigo| {
                     let begin = match start {
                         Some(start) => {
@@ -1237,6 +1236,7 @@ impl ScreenTool {
                     (None, None) => None,
                     (x, y) => Some(state.screen(Pick::of(input)?, x, y, "scroll")?),
                 };
+                run.allow_delivery(&[at])?;
                 inject(|enigo| {
                     if let Some((x, y)) = at {
                         enigo.move_mouse(x, y, Coordinate::Abs)?;
@@ -1259,6 +1259,7 @@ impl ScreenTool {
                 let modifiers = held_modifiers(parsed.modifiers);
                 let hold = Duration::from_millis(input.hold_ms.unwrap_or(0).min(MAX_WAIT_MS));
                 let times = key_repeats(input.repeat, hold)?;
+                run.allow_delivery(&[])?;
                 run.expect_escape(keys, hold * times);
                 let stopped = inject(|enigo| {
                     holding(enigo, &modifiers, |enigo| {
@@ -1291,6 +1292,7 @@ impl ScreenTool {
             "type" => {
                 let text = input.text.as_deref().ok_or("`type` needs `text`")?;
                 let count = text.chars().count();
+                run.allow_delivery(&[])?;
                 if wants_paste(text) {
                     say(format!("typed {count} characters {}", paste(text)?))
                 } else {

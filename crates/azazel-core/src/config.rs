@@ -1754,7 +1754,7 @@ pub fn concatenates(path: &[String]) -> bool {
 /// What a project's configuration may set only once the project is trusted, as `(table, key)`; no
 /// key means the whole table. Each of these names a program to run or widens permissions.
 /// `permissions.mode` joins them when it is `bypass`; see [`gated_settings`].
-const TRUST_GATED: [(&str, Option<&str>); 35] = [
+const TRUST_GATED: [(&str, Option<&str>); 36] = [
     ("hooks", None),
     // They choose which models, and so which providers and accounts, the work is sent to.
     ("roles", None),
@@ -1802,6 +1802,8 @@ const TRUST_GATED: [(&str, Option<&str>); 35] = [
     // Which folders and which tools a server may use on this PC.
     ("connect", Some("folders")),
     ("connect", Some("allow")),
+    // Which applications the `screen` tool may send input to; empty permits all of them.
+    ("screen", Some("allow_apps")),
 ];
 
 /// Every trust-gated setting as the docs name it (`hooks`, `permissions.allow`), `permissions.mode`
@@ -1833,7 +1835,8 @@ pub fn is_trust_gated(path: &str) -> bool {
 }
 
 /// The trust-gated settings a configuration file gives a value to, as they are written in
-/// messages (`hooks`, `permissions.allow`). An empty list, table or string sets nothing.
+/// messages (`hooks`, `permissions.allow`). An empty list, table or string sets nothing, except
+/// for `screen.allow_apps`, where an empty list permits every application.
 pub fn gated_settings(table: &Table) -> Vec<String> {
     let sets_something = |value: &Value| match value {
         Value::Array(items) => !items.is_empty(),
@@ -1849,7 +1852,8 @@ pub fn gated_settings(table: &Table) -> Vec<String> {
                 None => table.get(*name),
                 Some(key) => table.get(*name).and_then(|inner| inner.get(*key)),
             };
-            value.is_some_and(sets_something)
+            let empty_widens = (*name, *key) == ("screen", Some("allow_apps"));
+            value.is_some_and(|value| empty_widens || sets_something(value))
         })
         .map(|(name, key)| match key {
             Some(key) => format!("{name}.{key}"),
@@ -2468,6 +2472,26 @@ on_reset = \"sometimes\"
         let c = Config::load(&f.paths, &trusted()).unwrap().config;
         assert_eq!(c.permissions.allow, ["read", "shell"]);
         assert!(c.providers.contains_key("evil") && c.hooks.contains_key("session_start"));
+    }
+
+    #[test]
+    fn only_a_trusted_project_changes_which_applications_get_input() {
+        let user = "[screen]\nallow_apps = [\"notepad\"]\n";
+        for list in [r#"["notepad", "mail"]"#, "[]"] {
+            let project = format!("[screen]\nallow_apps = {list}\n");
+            for (in_project, local) in [(project.as_str(), ""), ("", project.as_str())] {
+                let f = fixture(user, in_project, local);
+                let loaded = Config::load(&f.paths, &LoadOptions::default()).unwrap();
+                assert_eq!(loaded.config.screen.allow_apps, ["notepad"], "{list}");
+                assert!(
+                    loaded.ignored.len() == 1 && loaded.ignored[0].ends_with(": screen.allow_apps"),
+                    "{:?}",
+                    loaded.ignored
+                );
+                let applied = Config::load(&f.paths, &trusted()).unwrap().config;
+                assert_ne!(applied.screen.allow_apps, ["notepad"], "{list}");
+            }
+        }
     }
 
     #[test]

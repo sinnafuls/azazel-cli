@@ -140,9 +140,18 @@ and `record` are not.
 - **Cancelling.** An aborted turn stops before the next input call, between the steps of a `drag` and during
   `hold_ms` of `key`.
 - **Which applications.** `[screen] allow_apps` lists applications that may receive input, by program file or app
-  name, case ignored (`allow_apps = ["notepad.exe", "MyGame"]`). When it is not empty, each input action first
-  checks the application that has the focus and is refused if it is not listed, with the name it found. Empty, the
-  default, permits any application. Use `focus` to bring a listed window forward.
+  name, case ignored (`allow_apps = ["notepad.exe", "MyGame"]`). When it is not empty, input is sent only to a
+  listed application, and a refusal names the one it found. An action that names a `window` is refused, without
+  changing the focus, when that window's application is not listed; one without a `window` is refused when the
+  application in front is not. Right before the input is sent, the application in front is checked again and, on
+  Windows, so is the window under the pointer (or the window that owns it) for `move`, `click`, `scroll` and both
+  ends of a `drag`. Empty, the default, permits any application. Use `focus` to bring a listed window forward. An
+  untrusted project's config cannot change the list.
+
+  Not covered: on macOS and Linux only the application in front is checked, so a click, scroll or drag can reach
+  an unlisted window that lies under the point. On every platform the check is made once per action, so a window
+  that comes up during it (a long `hold_ms`, a `repeat`, a `drag`) still receives the rest; the middle of a drag is
+  not checked; and keys the system takes for itself (Alt+Tab, the Windows or Command key) act whatever is in front.
 
 ### Platform notes
 

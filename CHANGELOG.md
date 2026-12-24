@@ -5,6 +5,11 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Fixed
+
+- `[screen] allow_apps` held only for the application in front when a `screen` call began: a call that named another window focused it and typed or clicked there. The named window is now checked before it is focused, the application in front again before the input is sent, and on Windows also the window under the pointer.
+- An untrusted project's config could replace your `[screen] allow_apps`, or empty it, which permits every application. The setting now needs the project to be trusted.
+
 ## [0.50.0] - 2026-12-24
 
 ### Added
