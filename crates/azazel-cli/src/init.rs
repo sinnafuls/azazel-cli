@@ -273,16 +273,23 @@ fn project(paths: &Paths) -> Result<Option<String>> {
     let dir = paths.project_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     // The commands the checker would detect, written out so that they can be read and changed.
-    let mut commands = Array::new();
-    for command in azazel_team::detect::verify_commands(&paths.project_root) {
-        commands.push(command);
-    }
-    let mut verify = Table::new();
-    verify.insert("commands", toml_edit::value(commands));
-    let mut document = DocumentMut::new();
-    document.insert("verify", Item::Table(verify));
-    std::fs::write(&config, document.to_string())
-        .with_context(|| format!("cannot write {}", config.display()))?;
+    // With none, only a comment: a gated key, even an empty one, makes the project ask for trust.
+    let commands: Array = azazel_team::detect::verify_commands(&paths.project_root)
+        .into_iter()
+        .collect();
+    let text = if commands.is_empty() {
+        "# No commands that check the work were detected. To name them:\n\
+         # [verify]\n\
+         # commands = [\"make test\"]\n"
+            .to_string()
+    } else {
+        let mut verify = Table::new();
+        verify.insert("commands", toml_edit::value(commands));
+        let mut document = DocumentMut::new();
+        document.insert("verify", Item::Table(verify));
+        document.to_string()
+    };
+    std::fs::write(&config, text).with_context(|| format!("cannot write {}", config.display()))?;
     Ok(Some(format!("wrote {}", config.display())))
 }
 
@@ -517,10 +524,23 @@ mode = \"vim\"
 
         let inside = Paths::discover(&repo, home.to_str());
         assert!(project(&inside).unwrap().is_some());
-        assert_eq!(
-            std::fs::read_to_string(inside.project_config()).unwrap(),
-            "[verify]\ncommands = []\n"
+        // Nothing was detected, so nothing is set and there is nothing to trust.
+        let written = std::fs::read_to_string(inside.project_config()).unwrap();
+        assert!(
+            toml::from_str::<toml::Table>(&written).unwrap().is_empty(),
+            "{written}"
         );
+        let reasons = azazel_core::trust::needs_trust(&inside, true, &Default::default());
+        assert!(reasons.is_empty(), "{reasons:?}");
         assert_eq!(project(&inside).unwrap(), None);
+
+        std::fs::remove_file(inside.project_config()).unwrap();
+        std::fs::write(repo.join("go.mod"), "module x\n").unwrap();
+        assert!(project(&inside).unwrap().is_some());
+        let written = std::fs::read_to_string(inside.project_config()).unwrap();
+        assert!(
+            written.starts_with("[verify]\ncommands = [\"go build ./...\""),
+            "{written}"
+        );
     }
 }

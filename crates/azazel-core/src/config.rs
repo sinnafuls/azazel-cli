@@ -1758,7 +1758,7 @@ pub fn concatenates(path: &[String]) -> bool {
 /// What a project's configuration may set only once the project is trusted, as `(table, key)`; no
 /// key means the whole table. Each of these names a program to run or widens permissions.
 /// `permissions.mode` joins them when it is `bypass`; see [`gated_settings`].
-const TRUST_GATED: [(&str, Option<&str>); 38] = [
+const TRUST_GATED: [(&str, Option<&str>); 41] = [
     ("hooks", None),
     // They choose which models, and so which providers and accounts, the work is sent to.
     ("roles", None),
@@ -1812,6 +1812,11 @@ const TRUST_GATED: [(&str, Option<&str>); 38] = [
     ("screen", Some("allow_apps")),
     // Switching it off would hide from the user that an agent has their desktop.
     ("screen", Some("overlay")),
+    // Folders outside the project that agents may work in without being asked.
+    ("permissions", Some("additional_dirs")),
+    // They delete the user's old sessions and sub-agent transcripts.
+    ("session", Some("retention_days")),
+    ("team", Some("agent_retention_days")),
 ];
 
 /// Every trust-gated setting as the docs name it (`hooks`, `permissions.allow`), `permissions.mode`
@@ -2569,6 +2574,9 @@ on_reset = \"sometimes\"
             ("voice", "stt_command", r#""whisper {file}""#, r#""""#),
             ("review", "enabled", "true", "false"),
             ("screen", "overlay", "true", "false"),
+            ("permissions", "additional_dirs", r#"["../lib"]"#, r#"["/"]"#),
+            ("session", "retention_days", "0", "1"),
+            ("team", "agent_retention_days", "0", "1"),
         ] {
             let user = format!("[{table}]\n{key} = {mine}\n");
             let project = format!("[{table}]\n{key} = {theirs}\n");

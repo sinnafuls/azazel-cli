@@ -25,7 +25,7 @@ There are five modes. One mode governs the whole session: the lead, every sub-ag
 
 "Inside the project" means under the folder azazel was started in (the working directory, `--cwd`) or one of
 `permissions.additional_dirs`, plus directories added with `--add-dir <DIR>` or, for the rest of the run,
-`/add-dir <path>`. `/dirs` lists them all; Luau extensions see only the configured ones. A read outside those roots
+`/add-dir <path>`. A project's `additional_dirs` count only once it is [trusted](configuration.md#trust). `/dirs` lists them all; Luau extensions see only the configured ones. A read outside those roots
 asks in `manual` and `accept-edits`.
 
 When azazel is started in a folder of the project (`foo/web` of a project in `foo`), that folder is the root: a write to `foo` or to a sibling folder is outside it and is asked about, as in Claude Code, until `--add-dir ..` or `/add-dir ..` adds it. Relative `additional_dirs` are still taken from the project root, where the configuration lives, and the project's `.azazel/config.toml` and the other [protected paths](#protected-paths) stay protected wherever you started. Started at the project root, nothing changes.
@@ -99,7 +99,7 @@ A rule is `tool` or `tool(pattern)`. The tool part is a glob over tool names, so
 | `http` | `domain:<host>` as for `web_fetch`, and `auth:<service>` (a glob over the name) when the request would carry a credential stored with `azazel secrets add`. An `allow` has to cover both subjects. | `http(domain:api.github.com)`, `http(auth:github)` |
 | Any other tool | A glob over the tool's subject, if it has one (for `screen`, the action name) | `screen`, `screen(capture)` |
 
-The `allow`, `ask` and `deny` arrays concatenate across config layers (home, project, `config.local.toml`, environment). A project's `permissions.allow` is ignored until the project is trusted, and so is `mode = "bypass"`; its `ask` and `deny` always apply. See [configuration](configuration.md).
+The `allow`, `ask` and `deny` arrays concatenate across config layers (home, project, `config.local.toml`, environment). A project's `permissions.allow` is ignored until the project is trusted, and so are `additional_dirs` and `mode = "bypass"`; its `ask` and `deny` always apply. See [configuration](configuration.md).
 
 ### Shell commands
 

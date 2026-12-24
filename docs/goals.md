@@ -150,7 +150,8 @@ in this order:
 | a `*.sln` or `*.csproj` file | `dotnet build`, `dotnet test` |
 | `Makefile` with a line starting `test:` | `make test` |
 
-`azazel init` writes the detected list into a new `<project>/.azazel/config.toml` so you can edit it.
+`azazel init` writes the detected list into a new `<project>/.azazel/config.toml` so you can edit it; when
+it detects none, the file holds only a comment that shows how to name them.
 
 ## Configuration
 

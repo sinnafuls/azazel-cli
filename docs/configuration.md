@@ -161,7 +161,7 @@ thinking = "low"
 |---|---|---|---|
 | `[permissions]` | `mode` | `"manual"` | `plan`, `manual`, `accept-edits`, `auto` or `bypass`; see [permissions](permissions.md#modes). `ask`, the name `manual` had before 0.5, is refused with a message that says so. A project may set `bypass` only once it is trusted |
 | | `allow`, `ask`, `deny` | `[]` | Rules such as `"shell(cargo build:*)"` |
-| | `additional_dirs` | `[]` | Directories outside the folder azazel was started in that agents may work in (relative to the project root) |
+| | `additional_dirs` | `[]` | Directories outside the folder azazel was started in that agents may work in (relative to the project root). A project sets this only once it is [trusted](#trust) |
 | | `destructive` | `"ask"` | What a command that destroys work (`git reset --hard`, `rm -r ~`, `curl … \| sh`) needs in every mode but `bypass`: `ask`, `allow` or `deny`; see [permissions](permissions.md#destructive-commands) |
 | | `secret_paths` | `[]` | Patterns, written like the path of a rule, added to the built-in list of [secret files](permissions.md#secret-files): reading or writing one is asked about in every mode but `bypass` |
 | `[checkpoints]` | `enabled` | `true` | Snapshot the project before each prompt; see [sessions and checkpoints](sessions-and-checkpoints.md) |
@@ -171,7 +171,7 @@ thinking = "low"
 | `[session]` | `auto_name` | `true` | Have the `smol` role name a session after its first reply; see [sessions](sessions-and-checkpoints.md#names) |
 | | `resume` | `"new"` | What the interactive UI opens when no session is named: `new`, or `last` for the most recent session started in this folder, as `-c` does (`--new` starts a new one anyway). Print mode starts a new session unless `-c` or `--session` is given; see [sessions](sessions-and-checkpoints.md#resuming) |
 | | `restore_model` | `true` | A reopened session comes back on the model and thinking level it last used; see [sessions](sessions-and-checkpoints.md#model-and-thinking-level) |
-| | `retention_days` | `0` | Delete unpinned sessions not used for this many days when azazel starts; `0` keeps everything |
+| | `retention_days` | `0` | Delete unpinned sessions not used for this many days when azazel starts; `0` keeps everything. A project sets this only once it is [trusted](#trust) |
 | | `resume_runs` | `true` | A background session that is started again after its process died in the middle of a run goes on with the run by itself; with `false` it waits for `/continue`. See [interrupted runs](sessions-and-checkpoints.md#interrupted-runs) |
 | | `branch_summary` | `true` | Going back with `/tree` has the `smol` role tell the agent in a few lines what happened on the branch you left; see [sessions](sessions-and-checkpoints.md#branch-summaries) |
 | | `handoff_at` | `0` | Past this many context tokens, offer `/handoff` once per session (a notice in the terminal UI, a toast in the web page); `0` never offers. It makes no request; see [handoff](sessions-and-checkpoints.md#handoff) |
@@ -188,7 +188,7 @@ thinking = "low"
 | | `max_depth` | `2` | How deep agents may spawn agents |
 | | `wait_secs` | `300` | Seconds a `task` call waits for its agents before it returns and they report as messages; `0` waits for all of them |
 | | `max_turns` | `200` | Requests per task for a sub-agent whose definition sets no `max-turns`; `0` is no limit |
-| | `agent_retention_days` | `14` | Days a finished sub-agent stays in the [agent hub](tui.md#the-agent-hub); after that its transcript file is deleted at the next start. `0` keeps them as long as the session |
+| | `agent_retention_days` | `14` | Days a finished sub-agent stays in the [agent hub](tui.md#the-agent-hub); after that its transcript file is deleted at the next start. `0` keeps them as long as the session. A project sets this only once it is [trusted](#trust) |
 | | `coordinator` | `false` | The lead only plans and delegates; see [coordinator mode](team.md#coordinator-mode) |
 | | `worktree_target` | `"own"` | Where an agent in a worktree of a Cargo project builds: `shared` (the main checkout's `target/`), `own`, or `sccache`; see [worktrees](team.md#build-output-of-worktrees) |
 | | `model_routing` | `"off"` | `suggest` has the `smol` role rate each sub-agent's task and records the model it would pick; `auto` moves the agent to that model; see [model routing](team.md#model-routing) |
@@ -469,7 +469,7 @@ Gated settings: `hooks`, `roles`, `profiles`, `presets`, `providers`, `permissio
 is `bypass`, `lsp`, `debug.adapters`, `verify.commands`,
 `tools.shell`, `tools.format`, `tools.format_on_write`, `tools.check`, `tools.scan`, `tools.eval`, `browser.path`, `editor.command`,
 `connect.folders`, `connect.allow`, `voice.record_command`, `voice.stt_command`, `voice.stt`, `voice.play_command`, `advisor`, `telemetry`, `statusline.command`,
-`triggers.mode`, `triggers.github_authors`, `triggers.slack_users`, `triggers.slack_url`, `remote`, `skills.agent_write`, `review.enabled`, `review.skills`, `serve`, `screen.allow_apps`, `screen.overlay`.
+`triggers.mode`, `triggers.github_authors`, `triggers.slack_users`, `triggers.slack_url`, `remote`, `skills.agent_write`, `review.enabled`, `review.skills`, `serve`, `screen.allow_apps`, `screen.overlay`, `permissions.additional_dirs`, `session.retention_days`, `team.agent_retention_days`.
 
 Any value counts, `false` and an empty string or list included, since it would replace yours. Only what adds
 nothing is not mentioned: an empty table, or an empty list that is appended (`permissions.allow`, `hooks`).
