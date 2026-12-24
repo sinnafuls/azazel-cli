@@ -424,19 +424,36 @@ pub struct Integration {
     /// The git directory of the integration worktree, as found then.
     admin: PathBuf,
     /// One merge, apply or removal at a time, in this process (`lock`) and across processes
-    /// (`lock_file`, which the system releases when its holder dies).
+    /// (`lock_file`, held as a [`RunLock`]; the system releases it when its holder dies).
     lock: Arc<Mutex<()>>,
     lock_file: PathBuf,
 }
 
-/// The right to change a run.
+/// The right to change a run. The fields drop in this order: the file is free before the next in this
+/// process gets the mutex and asks for it.
 struct Turn {
-    _file: File,
+    _file: RunLock,
     _mutex: OwnedMutexGuard<()>,
 }
 
+/// The lock on a run's lock file, released when dropped.
+///
+/// Closing the file is not enough. On Unix the lock belongs to the open file, and a child that another
+/// thread is forking holds a copy of the descriptor until its exec, which would keep the run busy
+/// after we are done with it; `unlock` releases it whoever holds copies. No program a child execs
+/// gets one (std opens files close-on-exec), so the lock of a process that dies is freed by the system.
+struct RunLock(File);
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.unlock() {
+            tracing::warn!("could not release the lock of a swarm run: {e}");
+        }
+    }
+}
+
 /// Locks `path`, or says that another process holds it.
-fn lock_run(path: &Path) -> Result<File, String> {
+fn lock_run(path: &Path) -> Result<RunLock, String> {
     let fail = |e: std::io::Error| format!("{}: {e}", path.display());
     let file = File::options()
         .create(true)
@@ -445,7 +462,7 @@ fn lock_run(path: &Path) -> Result<File, String> {
         .open(path)
         .map_err(fail)?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(RunLock(file)),
         Err(TryLockError::WouldBlock) => Err(
             "this swarm run is busy: another merge, apply or clean-up holds it, here or in another process"
                 .to_string(),
@@ -2637,6 +2654,37 @@ mod tests {
 
         assert!(refused.is_err(), "{refused:?}");
         assert_eq!(read(&worker.path, "precious.txt").as_deref(), Some("keep\n"));
+    }
+
+    #[test]
+    fn a_released_run_lock_is_free_while_a_copy_of_its_descriptor_lives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("run.lock");
+        let held = lock_run(&path).unwrap();
+        // What a child that is being forked holds until its exec.
+        let copy = held.0.try_clone().unwrap();
+        assert!(lock_run(&path).is_err());
+
+        drop(held);
+
+        lock_run(&path).unwrap();
+        drop(copy);
+    }
+
+    /// Linux shows a descriptor's flags, so that no unsafe call is needed to ask.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_run_lock_is_not_passed_to_programs_a_child_execs() {
+        use std::os::fd::AsRawFd;
+        const O_CLOEXEC: u32 = 0o2_000_000;
+        let tmp = tempfile::tempdir().unwrap();
+        let held = lock_run(&tmp.path().join("run.lock")).unwrap();
+
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", held.0.as_raw_fd())).unwrap();
+
+        let flags = info.lines().find_map(|line| line.strip_prefix("flags:")).unwrap();
+        let flags = u32::from_str_radix(flags.trim(), 8).unwrap();
+        assert_ne!(flags & O_CLOEXEC, 0, "{flags:o}");
     }
 
     #[tokio::test]
