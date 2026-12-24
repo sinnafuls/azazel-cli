@@ -144,8 +144,10 @@ and `record` are not.
   listed application, and a refusal names the one it found. An action that names a `window` is refused, without
   changing the focus, when that window's application is not listed; one without a `window` is refused when the
   application in front is not. Right before the input is sent, the application in front is checked again and, on
-  Windows, so is the window under the pointer (or the window that owns it) for `move`, `click`, `scroll` and both
-  ends of a `drag`. Empty, the default, permits any application. Use `focus` to bring a listed window forward. An
+  Windows, so is the window under the pointer, together with the top-level window it is in, for `move`, `click`, `scroll` and both
+  ends of a `drag`. Empty, the default, permits any application. Use `focus` to bring a listed window forward.
+  On Windows a Store app counts as itself, not as the frame around it: list its program file (`CalculatorApp.exe`),
+  which the refusal names. While the app cannot be told from its frame (a minimised one), input is refused. An
   untrusted project's config cannot change the list.
 
   Not covered: on macOS and Linux only the application in front is checked, so a click, scroll or drag can reach

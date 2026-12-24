@@ -7,7 +7,7 @@ GitHub are its section here.
 
 ### Fixed
 
-- `[screen] allow_apps` held only for the application in front when a `screen` call began: a call that named another window focused it and typed or clicked there. The named window is now checked before it is focused, the application in front again before the input is sent, and on Windows also the window under the pointer.
+- `[screen] allow_apps` held only for the application in front when a `screen` call began: a call that named another window focused it and typed or clicked there. The named window is now checked before it is focused, the application in front again before the input is sent, and on Windows also the window under the pointer and the top-level window it is in. A Windows Store app is matched by its own program, not by the frame around it.
 - An untrusted project's config could replace your `[screen] allow_apps`, or empty it, which permits every application. The setting now needs the project to be trusted.
 - An untrusted project's config could replace a trust-gated setting with an empty value or `false`: empty `triggers.github_authors` (then everyone with write access to the repository can start runs), or `tools.shell` (then the shell is picked automatically instead of the one you named). Every value of a gated setting is now ignored until the project is trusted.
 - An untrusted project's `[presets]` added profiles, and so chose models, although `[profiles]` needs trust. `[presets]` now needs it too.

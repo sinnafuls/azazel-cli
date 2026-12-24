@@ -127,7 +127,9 @@ impl Safety {
                 let place = point.map_or("under the pointer".to_string(), |(x, y)| {
                     format!("at screen {x},{y}")
                 });
-                self.listed(&names?, &place)?;
+                for names in names? {
+                    self.listed(&names, &place)?;
+                }
             }
         }
         Ok(())
@@ -369,10 +371,16 @@ mod tests {
         fn window(&self, id: u32) -> Result<scope::Names, String> {
             Ok(vec![if id == 1 { "game.exe" } else { "mail.exe" }.to_string()])
         }
-        fn at(&self, point: Option<(i32, i32)>) -> Option<Result<scope::Names, String>> {
-            // The pointer rests on the mail.
-            let x = point.map_or(200, |point| point.0);
-            Some(self.window(if x > 100 { 2 } else { 1 }))
+        fn at(&self, point: Option<(i32, i32)>) -> Option<Result<[scope::Names; 2], String>> {
+            // The pointer rests on the mail. At -1 a window of the mail lies inside one of the
+            // game, at -2 the other way round.
+            let (hit, root) = match point.map_or(200, |point| point.0) {
+                -1 => (2, 1),
+                -2 => (1, 2),
+                x if x > 100 => (2, 2),
+                _ => (1, 1),
+            };
+            Some(self.window(hit).and_then(|hit| Ok([hit, self.window(root)?])))
         }
     }
 
@@ -455,6 +463,17 @@ mod tests {
         // The lock of the input that was sent before stays.
         assert!(home.path().join("screen.lock").exists());
         run.safety.reset();
+    }
+
+    #[test]
+    fn a_click_needs_the_window_and_its_top_level_window_listed() {
+        let home = tempfile::tempdir().unwrap();
+        let (run, _) = restricted(home.path(), "game.exe");
+        run.allow_input(None, || Ok(())).unwrap();
+        for x in [-1, -2] {
+            let error = run.allow_delivery(&[Some((x, 0))]).unwrap_err();
+            assert!(error.contains("is `mail.exe`"), "{error}");
+        }
     }
 
     #[test]

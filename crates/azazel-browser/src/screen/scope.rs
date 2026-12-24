@@ -25,10 +25,11 @@ pub trait Apps: Send + Sync {
     fn foreground(&self) -> Result<Names, String>;
     /// The application of the window `id`, as `windows` lists it.
     fn window(&self, id: u32) -> Result<Names, String>;
-    /// The application whose window a click or a turn of the wheel at `x`,`y` of the screen
-    /// reaches (`None`: wherever the pointer is); the answer is `None` where the platform cannot
-    /// tell.
-    fn at(&self, point: Option<(i32, i32)>) -> Option<Result<Names, String>>;
+    /// The applications a click or a turn of the wheel at `x`,`y` of the screen reaches (`None`:
+    /// wherever the pointer is): that of the window under the point and that of the top-level
+    /// window it is in, which both have to be listed. The answer is `None` where the platform
+    /// cannot tell.
+    fn at(&self, point: Option<(i32, i32)>) -> Option<Result<[Names; 2], String>>;
 }
 
 /// The real desktop.
@@ -41,6 +42,23 @@ fn identified(names: Names, which: &str) -> Result<Names, String> {
     Ok(names)
 }
 
+/// The processes that must both be listed for input to reach a window: that of the window (`hit`)
+/// and that of its top-level window (`root`). `frame` is `Some` when the top-level window is the
+/// frame Windows draws around a Store app, and holds the process of the app inside it: the frame,
+/// and what of it was hit, belong to `ApplicationFrameHost.exe` and stand for that app.
+#[cfg(any(windows, test))]
+fn receiving(hit: u32, root: u32, frame: Option<Option<u32>>) -> Result<[u32; 2], String> {
+    match frame {
+        None => Ok([hit, root]),
+        Some(Some(app)) => Ok([if hit == root { app } else { hit }, app]),
+        Some(None) => Err(
+            "the Store app inside this window could not be identified (it may be \
+                           minimised or suspended)"
+                .to_string(),
+        ),
+    }
+}
+
 impl Apps for Desktop {
     fn foreground(&self) -> Result<Names, String> {
         #[cfg(windows)]
@@ -51,32 +69,35 @@ impl Apps for Desktop {
     }
 
     fn window(&self, id: u32) -> Result<Names, String> {
-        let windows = xcap::Window::all().map_err(|e| e.to_string())?;
-        let window = windows
-            .iter()
-            .find(|w| w.id().is_ok_and(|own| own == id))
-            .ok_or_else(|| format!("window {id} is gone"))?;
         #[cfg(windows)]
-        let names = win::of_process(window.pid().map_err(|e| e.to_string())?);
+        let names = win::window(id)?;
         #[cfg(not(windows))]
-        let names = other::of_window(window);
+        let names = {
+            let windows = xcap::Window::all().map_err(|e| e.to_string())?;
+            let window = windows
+                .iter()
+                .find(|w| w.id().is_ok_and(|own| own == id))
+                .ok_or_else(|| format!("window {id} is gone"))?;
+            other::of_window(window)
+        };
         identified(names, "of that window")
     }
 
     #[cfg(windows)]
-    fn at(&self, point: Option<(i32, i32)>) -> Option<Result<Names, String>> {
+    fn at(&self, point: Option<(i32, i32)>) -> Option<Result<[Names; 2], String>> {
         let point = point.map_or_else(super::pointer, Ok);
-        Some(
-            point
-                .and_then(|(x, y)| win::at(x, y))
-                .and_then(|names| identified(names, "under the pointer")),
-        )
+        Some(point.and_then(|(x, y)| win::at(x, y)).and_then(|[hit, root]| {
+            Ok([
+                identified(hit, "under the pointer")?,
+                identified(root, "under the pointer")?,
+            ])
+        }))
     }
 
     // shortcut: macOS and Linux check only the foreground application, not the window under the
     // pointer; upgrade when a hit test (CGWindowList order, XQueryPointer) is added for them
     #[cfg(not(windows))]
-    fn at(&self, _: Option<(i32, i32)>) -> Option<Result<Names, String>> {
+    fn at(&self, _: Option<(i32, i32)>) -> Option<Result<[Names; 2], String>> {
         None
     }
 }
@@ -88,7 +109,8 @@ mod win {
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint,
+        FindWindowExW, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+        WindowFromPoint,
     };
 
     fn process_of(hwnd: HWND) -> Option<u32> {
@@ -98,42 +120,79 @@ mod win {
         (!hwnd.is_null() && pid != 0).then_some(pid)
     }
 
+    /// The process of the app inside `root`, when `root` is the frame of a Store app.
+    fn hosted(root: HWND, root_process: u32) -> Option<Option<u32>> {
+        let mut class = [0u16; 64];
+        // SAFETY: the buffer and its length are passed together.
+        let len = unsafe { GetClassNameW(root, class.as_mut_ptr(), class.len() as i32) };
+        let framed = String::from_utf16_lossy(&class[..len.max(0) as usize]) == "ApplicationFrameWindow"
+            && file_name(root_process)
+                .is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"));
+        framed.then(|| {
+            let core: Vec<u16> = "Windows.UI.Core.CoreWindow\0".encode_utf16().collect();
+            // SAFETY: `core` is NUL-terminated and outlives the call.
+            let child = unsafe { FindWindowExW(root, std::ptr::null_mut(), core.as_ptr(), std::ptr::null()) };
+            process_of(child).filter(|&app| app != root_process)
+        })
+    }
+
+    /// The processes input to `hwnd` reaches (see `super::receiving`); `None` for no window.
+    fn processes(hwnd: HWND) -> Result<Option<[u32; 2]>, String> {
+        // SAFETY: a plain query; a null or stale handle gives null.
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        match (process_of(hwnd), process_of(root)) {
+            (Some(hit), Some(top)) => super::receiving(hit, top, hosted(root, top)).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     pub fn foreground() -> Result<super::Names, String> {
         // SAFETY: a plain query.
         let hwnd = unsafe { GetForegroundWindow() };
-        process_of(hwnd)
-            .map(of_process)
-            .ok_or_else(|| "no window has the focus".to_string())
+        let [_, app] = processes(hwnd)?.ok_or("no window has the focus")?;
+        Ok(of_process(app))
     }
 
-    /// The application of the window under the point, or of the window that owns it (a menu or a
-    /// dialog belongs to its application).
-    pub fn at(x: i32, y: i32) -> Result<super::Names, String> {
-        // SAFETY: plain queries that take the point and the handle by value.
-        let hwnd = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOTOWNER) };
-        process_of(hwnd)
-            .map(of_process)
-            .ok_or_else(|| format!("there is no window at {x},{y}"))
+    /// The application of the window `id`; the ids are the handles, which have 32 bits.
+    pub fn window(id: u32) -> Result<super::Names, String> {
+        let hwnd = id as i32 as isize as HWND;
+        let [_, app] = processes(hwnd)?.ok_or_else(|| format!("window {id} is gone"))?;
+        Ok(of_process(app))
+    }
+
+    /// The applications of the window under the point and of the top-level window it is in.
+    pub fn at(x: i32, y: i32) -> Result<[super::Names; 2], String> {
+        // SAFETY: a plain query that takes the point by value.
+        let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+        let [hit, root] = processes(hwnd)?.ok_or_else(|| format!("there is no window at {x},{y}"))?;
+        let names = of_process(hit);
+        let top = if root == hit {
+            names.clone()
+        } else {
+            of_process(root)
+        };
+        Ok([names, top])
+    }
+
+    fn file_name(pid: u32) -> Option<String> {
+        // SAFETY: the buffer and its length are passed together; the handle is closed.
+        let path = unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let mut buffer = [0u16; 1024];
+            let mut len = buffer.len() as u32;
+            let ok = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut len);
+            CloseHandle(process);
+            (ok != 0).then(|| String::from_utf16_lossy(&buffer[..len as usize]))?
+        };
+        path.rsplit(['\\', '/']).next().map(str::to_string)
     }
 
     pub fn of_process(pid: u32) -> super::Names {
         let mut names = super::Names::new();
-        // SAFETY: the buffer and its length are passed together; the handle is closed.
-        let file = unsafe {
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if process.is_null() {
-                None
-            } else {
-                let mut buffer = [0u16; 1024];
-                let mut len = buffer.len() as u32;
-                let ok = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut len);
-                CloseHandle(process);
-                (ok != 0).then(|| String::from_utf16_lossy(&buffer[..len as usize]))
-            }
-        };
-        if let Some(path) = file {
-            names.extend(path.rsplit(['\\', '/']).next().map(str::to_string));
-        }
+        names.extend(file_name(pid));
         // The name Windows shows for the program (its file description), which is what `windows`
         // lists as the app.
         if let Ok(windows) = xcap::Window::all()
@@ -176,6 +235,30 @@ mod tests {
 
     fn names(of: &[&str]) -> Vec<String> {
         of.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_window_and_its_top_level_window_both_count() {
+        // Another process's window inside a listed application's window.
+        assert_eq!(receiving(7, 1, None), Ok([7, 1]));
+        // A Store app: its content, and the frame around it.
+        assert_eq!(receiving(5, 2, Some(Some(5))), Ok([5, 5]));
+        assert_eq!(receiving(2, 2, Some(Some(5))), Ok([5, 5]));
+        // A third process's window inside the frame still counts for itself.
+        assert_eq!(receiving(9, 2, Some(Some(5))), Ok([9, 5]));
+        let error = receiving(2, 2, Some(None)).unwrap_err();
+        assert!(error.contains("could not be identified"), "{error}");
+    }
+
+    /// Reads the desktop, changes nothing: `cargo test -p azazel-browser --features screen --
+    /// --ignored the_desktop_tells`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs a desktop with a window in front"]
+    fn the_desktop_tells_who_receives_input() {
+        assert!(!Desktop.foreground().unwrap().is_empty());
+        let [hit, root] = Desktop.at(None).unwrap().unwrap();
+        assert!(!hit.is_empty() && !root.is_empty());
     }
 
     #[test]
