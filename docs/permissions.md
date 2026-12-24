@@ -222,7 +222,8 @@ A `grep` over a directory does not ask: it passes the secret files by and ends w
 [`request_secret`](tools.md#request_secret) writes such a file without this question: its form shows the file
 and is the approval, in every mode, `bypass` included. It is refused, before the form, by what would refuse a
 write there: a `deny` rule for `write`, `edit`, `read` or `request_secret` on the path, plan mode, an agent
-without write tools, the directories a session or agent is limited to, and a [protected path](#protected-paths).
+without write tools, the paths an agent's `tools` entries limit it to, and a [protected path](#protected-paths).
+A file outside the working directories is not refused: the form shows its full path, and filling it in approves it.
 
 Tools of MCP servers are not covered: a file server reads what its own configuration lets it read. Use `deny` rules on its tools to bound it.
 
