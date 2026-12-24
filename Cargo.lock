@@ -1276,6 +1276,7 @@ dependencies = [
  "azazel-tools",
  "globset",
  "jsonschema",
+ "process-wrap",
  "serde",
  "serde_json",
  "tempfile",
