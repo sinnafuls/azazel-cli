@@ -468,7 +468,12 @@ Gated settings: `hooks`, `roles`, `profiles`, `providers`, `permissions.allow`, 
 is `bypass`, `lsp`, `debug.adapters`, `verify.commands`,
 `tools.shell`, `tools.format`, `tools.format_on_write`, `tools.check`, `tools.scan`, `tools.eval`, `browser.path`, `editor.command`,
 `connect.folders`, `connect.allow`, `voice.record_command`, `voice.stt_command`, `voice.stt`, `voice.play_command`, `advisor`, `telemetry`, `statusline.command`,
-`triggers.mode`, `triggers.github_authors`, `triggers.slack_users`, `triggers.slack_url`, `remote`, `skills.agent_write`, `review.enabled`, `review.skills`, `serve`, `screen.allow_apps` (an empty list too, which permits any application).
+`triggers.mode`, `triggers.github_authors`, `triggers.slack_users`, `triggers.slack_url`, `remote`, `skills.agent_write`, `review.enabled`, `review.skills`, `serve`, `screen.allow_apps`.
+
+An untrusted project's empty value for a gated setting does nothing and is not mentioned, with four exceptions
+where empty allows more, and is ignored like any other value: `screen.allow_apps` (any application),
+`triggers.github_authors` (you and everyone with write access), `verify.commands` (the commands the project's
+files suggest) and `voice.stt_command` (the recording goes to the `voice.stt` provider).
 
 The interactive UI asks once per project, before it starts: `Trust this project? Its config can run commands.
 [y/N]`. The answer is stored in `~/.azazel/trust.json`. In the UI, `/trust` shows the decision and what it

@@ -1806,6 +1806,19 @@ const TRUST_GATED: [(&str, Option<&str>); 36] = [
     ("screen", Some("allow_apps")),
 ];
 
+/// The trust-gated settings whose empty value allows more than a filled one, so that an
+/// untrusted project must not set them to nothing either.
+const EMPTY_WIDENS: [(&str, &str); 4] = [
+    // Every application may receive input.
+    ("screen", "allow_apps"),
+    // The signed-in user and everyone with write access may start runs.
+    ("triggers", "github_authors"),
+    // The check runs whatever the project's files suggest.
+    ("verify", "commands"),
+    // Recordings go to the `voice.stt` provider instead of the program.
+    ("voice", "stt_command"),
+];
+
 /// Every trust-gated setting as the docs name it (`hooks`, `permissions.allow`), `permissions.mode`
 /// included, which is gated only for `bypass`. For `cargo xtask docs-check`.
 pub fn trust_gated_names() -> Vec<String> {
@@ -1835,8 +1848,8 @@ pub fn is_trust_gated(path: &str) -> bool {
 }
 
 /// The trust-gated settings a configuration file gives a value to, as they are written in
-/// messages (`hooks`, `permissions.allow`). An empty list, table or string sets nothing, except
-/// for `screen.allow_apps`, where an empty list permits every application.
+/// messages (`hooks`, `permissions.allow`). An empty list, table or string and `false` set
+/// nothing, except for the keys of [`EMPTY_WIDENS`].
 pub fn gated_settings(table: &Table) -> Vec<String> {
     let sets_something = |value: &Value| match value {
         Value::Array(items) => !items.is_empty(),
@@ -1852,8 +1865,8 @@ pub fn gated_settings(table: &Table) -> Vec<String> {
                 None => table.get(*name),
                 Some(key) => table.get(*name).and_then(|inner| inner.get(*key)),
             };
-            let empty_widens = (*name, *key) == ("screen", Some("allow_apps"));
-            value.is_some_and(|value| empty_widens || sets_something(value))
+            let widens = key.is_some_and(|key| EMPTY_WIDENS.contains(&(*name, key)));
+            value.is_some_and(|value| widens || sets_something(value))
         })
         .map(|(name, key)| match key {
             Some(key) => format!("{name}.{key}"),
@@ -2475,23 +2488,48 @@ on_reset = \"sometimes\"
     }
 
     #[test]
-    fn only_a_trusted_project_changes_which_applications_get_input() {
-        let user = "[screen]\nallow_apps = [\"notepad\"]\n";
-        for list in [r#"["notepad", "mail"]"#, "[]"] {
-            let project = format!("[screen]\nallow_apps = {list}\n");
+    fn an_untrusted_project_cannot_widen_access_with_an_empty_or_longer_value() {
+        for (table, key, mine, theirs) in [
+            ("screen", "allow_apps", r#"["notepad"]"#, r#"["notepad", "mail"]"#),
+            ("screen", "allow_apps", r#"["notepad"]"#, "[]"),
+            ("triggers", "github_authors", r#"["me"]"#, "[]"),
+            ("verify", "commands", r#"["cargo check"]"#, "[]"),
+            ("voice", "stt_command", r#""whisper {file}""#, r#""""#),
+        ] {
+            let user = format!(
+                "[{table}]
+{key} = {mine}
+"
+            );
+            let project = format!(
+                "[{table}]
+{key} = {theirs}
+"
+            );
+            let value = |loaded: &LoadedConfig| Value::try_from(&loaded.config).unwrap()[table][key].clone();
             for (in_project, local) in [(project.as_str(), ""), ("", project.as_str())] {
-                let f = fixture(user, in_project, local);
+                let f = fixture(&user, in_project, local);
                 let loaded = Config::load(&f.paths, &LoadOptions::default()).unwrap();
-                assert_eq!(loaded.config.screen.allow_apps, ["notepad"], "{list}");
+                assert_eq!(value(&loaded), parse_literal(mine), "{project}");
                 assert!(
-                    loaded.ignored.len() == 1 && loaded.ignored[0].ends_with(": screen.allow_apps"),
+                    loaded.ignored.len() == 1 && loaded.ignored[0].ends_with(&format!(": {table}.{key}")),
                     "{:?}",
                     loaded.ignored
                 );
-                let applied = Config::load(&f.paths, &trusted()).unwrap().config;
-                assert_ne!(applied.screen.allow_apps, ["notepad"], "{list}");
+                let applied = Config::load(&f.paths, &trusted()).unwrap();
+                assert_eq!(value(&applied), parse_literal(theirs), "{project}");
             }
         }
+
+        // Where empty grants nothing, it is not worth a mention.
+        let project = "[triggers]
+slack_users = []
+[tools]
+shell = \"\"
+";
+        let f = fixture("", project, "");
+        let loaded = Config::load(&f.paths, &LoadOptions::default()).unwrap();
+        assert!(loaded.ignored.is_empty(), "{:?}", loaded.ignored);
     }
 
     #[test]
