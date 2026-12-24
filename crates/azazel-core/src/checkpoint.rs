@@ -139,23 +139,49 @@ impl Checkpoints {
         (self, hold)
     }
 
-    /// The files this project's snapshots leave out because credentials were written to them,
-    /// relative to the root.
-    fn withheld(&self) -> Vec<String> {
+    /// The files credentials were written to, each with the names whose values are hidden.
+    /// Paths are from the root, or absolute for files outside it; never a value.
+    fn listed(&self) -> Vec<(String, Vec<String>)> {
         std::fs::read_to_string(self.shadow.join("info").join("azazel-withheld"))
             .unwrap_or_default()
             .lines()
-            .map(str::to_string)
+            .map(|line| {
+                let (file, names) = line.split_once('\t').unwrap_or((line, ""));
+                (
+                    file.to_string(),
+                    names.split_whitespace().map(str::to_string).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// The files of the project that snapshots leave out.
+    fn withheld(&self) -> Vec<String> {
+        self.listed()
+            .into_iter()
+            .map(|(file, _)| file)
+            .filter(|file| !Path::new(file).is_absolute())
+            .collect()
+    }
+
+    /// Every file credentials were written to, in this or an earlier session of the project,
+    /// with the names of the values to hide.
+    pub fn credential_files(&self) -> Vec<(PathBuf, Vec<String>)> {
+        self.listed()
+            .into_iter()
+            .map(|(file, names)| (self.root.join(file), names))
             .collect()
     }
 
     /// What `info/exclude` holds: the configured patterns and the withheld files.
     fn exclude_text(&self) -> String {
         let mut text = self.exclude.clone();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        // A file left half written by a crash may hold credentials.
+        text.push_str("*.azazel-tmp\n");
         for file in self.withheld() {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
             text.push('/');
             for c in file.chars() {
                 if matches!(c, '*' | '?' | '[' | ']' | '\\' | ' ') {
@@ -171,24 +197,43 @@ impl Checkpoints {
     /// Leaves `path` out of every later snapshot, in this and later sessions, and out of what a
     /// rewind puts back. For a file that is about to receive credentials. Snapshots taken before
     /// keep what the file held then.
-    pub async fn withhold(&self, path: &Path) -> Result<(), String> {
+    pub async fn withhold(&self, path: &Path, names: &[String]) -> Result<(), String> {
         let path = crate::paths::canonical(path);
-        let Ok(relative) = path.strip_prefix(crate::paths::canonical(&self.root)) else {
-            return Ok(());
-        };
-        let relative = relative.to_string_lossy().replace('\\', "/");
+        // One outside the project is in no snapshot, but is still remembered.
+        let inside = path
+            .strip_prefix(crate::paths::canonical(&self.root))
+            .ok()
+            .map(|relative| relative.to_string_lossy().replace('\\', "/"));
+        let entry = inside
+            .clone()
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
         // Held so that no snapshot runs between the list and the index.
         let _state = self.state.lock().await;
         let info = self.shadow.join("info");
         let failed = |e: std::io::Error| format!("{}: {e}", info.display());
         std::fs::create_dir_all(&info).map_err(failed)?;
-        let mut files = self.withheld();
-        if !files.contains(&relative) {
-            files.push(relative.clone());
-            std::fs::write(info.join("azazel-withheld"), files.join("\n") + "\n").map_err(failed)?;
+        let mut files = self.listed();
+        let at = match files.iter().position(|(file, _)| *file == entry) {
+            Some(at) => at,
+            None => {
+                files.push((entry, Vec::new()));
+                files.len() - 1
+            }
+        };
+        for name in names {
+            if !files[at].1.contains(name) {
+                files[at].1.push(name.clone());
+            }
         }
+        let text: String = files
+            .iter()
+            .map(|(file, names)| format!("{file}\t{}\n", names.join(" ")))
+            .collect();
+        std::fs::write(info.join("azazel-withheld"), text).map_err(failed)?;
         std::fs::write(info.join("exclude"), self.exclude_text()).map_err(failed)?;
-        if self.shadow.join("index").exists() {
+        if let Some(relative) = inside
+            && self.shadow.join("index").exists()
+        {
             self.git(&["update-index", "--force-remove", "--", &relative])
                 .await
                 .map_err(String::from)?;
@@ -220,6 +265,11 @@ impl Checkpoints {
 
     /// [`Checkpoints::git`] with `input` on its standard input.
     async fn git_with(&self, args: &[&str], input: Option<String>) -> Result<String, GitError> {
+        self.git_on(&self.shadow.join("index"), args, input).await
+    }
+
+    /// [`Checkpoints::git_with`] on the index file `index`.
+    async fn git_on(&self, index: &Path, args: &[&str], input: Option<String>) -> Result<String, GitError> {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let mut command = Command::new(&self.program);
         command
@@ -227,7 +277,7 @@ impl Checkpoints {
             .current_dir(&self.root)
             .env("GIT_DIR", &self.shadow)
             .env("GIT_WORK_TREE", &self.root)
-            .env("GIT_INDEX_FILE", self.shadow.join("index"))
+            .env("GIT_INDEX_FILE", index)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", null)
             .env("GIT_AUTHOR_NAME", "azazel")
@@ -516,25 +566,15 @@ impl Checkpoints {
             .snapshot("before rewind")
             .await?
             .ok_or("checkpoints are disabled")?;
-        // Files that hold credentials stay as they are, whatever an older snapshot holds.
-        let withheld: Vec<(String, PathBuf, Option<Vec<u8>>)> = self
-            .withheld()
-            .into_iter()
-            .map(|file| {
-                let path = self.root.join(&file);
-                let held = std::fs::read(&path).ok();
-                (file, path, held)
-            })
-            .collect();
-        let restored = self.git(&["read-tree", "--reset", "-u", commit]).await;
-        let Err(failed) = restored else {
-            self.put_back(&withheld).await?;
+        // Files that hold credentials are not in the tree that is put back, so they are never
+        // written or removed, whatever an older snapshot holds.
+        let target = self.without_withheld(commit).await?;
+        let Err(failed) = self.git(&["read-tree", "--reset", "-u", &target]).await else {
             return Ok(before);
         };
         let failed = String::from(failed);
-        let rolled_back = self.git(&["read-tree", "--reset", "-u", &before]).await;
-        self.put_back(&withheld).await?;
-        Err(match rolled_back {
+        let back = self.without_withheld(&before).await?;
+        Err(match self.git(&["read-tree", "--reset", "-u", &back]).await {
             Ok(_) => format!("{failed}; the files are as they were before the rewind"),
             Err(rollback) => format!(
                 "{failed}; putting the files back as they were failed too: {}",
@@ -543,23 +583,24 @@ impl Checkpoints {
         })
     }
 
-    async fn put_back(&self, withheld: &[(String, PathBuf, Option<Vec<u8>>)]) -> Result<(), String> {
-        for (file, path, held) in withheld {
-            match held {
-                Some(held) if std::fs::read(path).ok().as_ref() != Some(held) => {
-                    std::fs::write(path, held).map_err(|e| format!("{}: {e}", path.display()))?;
-                }
-                None if path.is_file() => {
-                    std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                }
-                _ => {}
-            }
-            // The older tree may have put it into the index again.
-            self.git(&["update-index", "--force-remove", "--", file])
-                .await
-                .map_err(String::from)?;
+    /// The tree of `commit` without the withheld files, made in an index of its own.
+    async fn without_withheld(&self, commit: &str) -> Result<String, String> {
+        let withheld = self.withheld();
+        if withheld.is_empty() {
+            return Ok(commit.to_string());
         }
-        Ok(())
+        let index = self.shadow.join("index.restore");
+        let _ = std::fs::remove_file(&index);
+        let mut args = vec!["update-index", "--force-remove", "--"];
+        args.extend(withheld.iter().map(String::as_str));
+        let tree = async {
+            self.git_on(&index, &["read-tree", commit], None).await?;
+            self.git_on(&index, &args, None).await?;
+            self.git_on(&index, &["write-tree"], None).await
+        }
+        .await;
+        let _ = std::fs::remove_file(&index);
+        Ok(tree.map_err(String::from)?.trim().to_string())
     }
 
     /// Whether git would pack the repository: it judges the number of loose objects by one of
@@ -666,7 +707,7 @@ mod tests {
         write(&f, "conf/vars [1].txt", b"A=before");
         write(&f, "a.txt", b"v1");
         let early = ck.snapshot("prompt 1").await.unwrap().unwrap();
-        ck.withhold(&f.paths.project_root.join("conf/vars [1].txt"))
+        ck.withhold(&f.paths.project_root.join("conf/vars [1].txt"), &[])
             .await
             .unwrap();
         let held = ["held", "value"].join("-");
@@ -684,6 +725,11 @@ mod tests {
             ck.restore(commit).await.unwrap();
             assert_eq!(read(&f, "conf/vars [1].txt").as_deref(), Some(held.as_bytes()));
         }
+        // Nor is it brought back once it is gone.
+        std::fs::remove_file(f.paths.project_root.join("conf/vars [1].txt")).unwrap();
+        ck.restore(&early).await.unwrap();
+        assert_eq!(read(&f, "conf/vars [1].txt"), None);
+        assert_eq!(ck.credential_files().len(), 1);
     }
 
     #[tokio::test]
@@ -872,7 +918,10 @@ mod tests {
         let ck = excluding(&["scratch/", "*.log"]);
         let start = ck.snapshot("start").await.unwrap().unwrap();
         let file = f.paths.shadow_git().join("info").join("exclude");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "scratch/\n*.log\n");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "scratch/\n*.log\n*.azazel-tmp\n"
+        );
 
         write(&f, "a.txt", b"v2");
         write(&f, "scratch/notes.txt", b"v2");
@@ -884,7 +933,7 @@ mod tests {
 
         // The list is the configuration's each time a session starts.
         excluding(&["*.tmp"]).snapshot("next").await.unwrap().unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "*.tmp\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "*.tmp\n*.azazel-tmp\n");
     }
 
     #[tokio::test]

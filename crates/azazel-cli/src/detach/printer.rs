@@ -289,13 +289,33 @@ impl<W: Write> Printer<W> {
                 fields,
                 warnings,
             } => {
-                let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
-                self.line(&format!(
-                    "? credentials for {path}: {purpose} ({})",
-                    names.join(", ")
-                ));
+                // One line each, and nothing a terminal would act on.
+                let plain = |text: &str| -> String {
+                    text.chars()
+                        .map(|c| {
+                            if azazel_core::ui::is_hidden_char(c) {
+                                ' '
+                            } else {
+                                c
+                            }
+                        })
+                        .collect()
+                };
+                let names: Vec<String> = fields
+                    .iter()
+                    .map(|field| {
+                        let open = if field.redact {
+                            ""
+                        } else {
+                            ", not hidden from the model"
+                        };
+                        format!("{}{open}", plain(&field.name))
+                    })
+                    .collect();
+                self.line(&format!("? credentials written to {}", plain(path)));
+                self.line(&format!("  {} ({})", plain(purpose), names.join("; ")));
                 for warning in warnings {
-                    self.line(&format!("  warning: {warning}"));
+                    self.line(&format!("  warning: {}", plain(warning)));
                 }
                 "credentials would show as typed here: answer in `azazel attach <id>` or the web page;                  /answer alone cancels"
             }
@@ -326,6 +346,26 @@ mod tests {
             printer.frame(&serde_json::from_value(frame.clone()).unwrap());
         }
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_credentials_form_cannot_draw_on_the_terminal() {
+        let out = printed(
+            &[json!({
+                "type": "ui_request", "request_id": "r1", "kind": "secrets",
+                "purpose": "ok\u{1b}[2J\n? credentials written to /safe",
+                "path": "/work/.env",
+                "fields": [{ "name": "HOST", "redact": false }],
+            })],
+            false,
+        );
+        assert!(!out.contains('\u{1b}'), "{out:?}");
+        assert!(
+            out.starts_with("? credentials written to /work/.env\n"),
+            "{out:?}"
+        );
+        assert_eq!(out.lines().count(), 2, "{out:?}");
+        assert!(out.contains("not hidden from the model"), "{out:?}");
     }
 
     #[test]

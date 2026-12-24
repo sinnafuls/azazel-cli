@@ -1964,6 +1964,10 @@ impl App {
             Arc::new(Checkpoints::new(&self.paths, &session_id, &self.config.checkpoints).seeded(seed));
         // The gate waits on it before any tool runs.
         services.insert(checkpoints.clone());
+        // What earlier forms wrote stays secret in this session.
+        if let Some(redactor) = services.get::<OutputRedactor>() {
+            azazel_tools::secret::remember(&checkpoints.credential_files(), &self.permissions, &redactor);
+        }
         // The first prompt's snapshot runs while the rest of startup does. A UserPrompt handler
         // may change the tree first, so then it waits for the prompt as before.
         let early = Arc::new(Mutex::new(Early::Running));

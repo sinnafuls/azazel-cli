@@ -69,6 +69,25 @@ pub struct SecretField {
     /// The variable the value is stored as.
     pub name: String,
     pub description: Option<String>,
+    /// Whether the value is hidden from the model in later results; not for one that is no
+    /// secret, such as a host name.
+    pub redact: bool,
+}
+
+/// A character that shows as nothing or changes how the text around it shows: controls, line
+/// breaks, bidirectional overrides and other invisible format characters.
+pub fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{3164}' | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
 }
 
 /// The most one value of a [`SecretForm`] may hold.
@@ -199,20 +218,10 @@ pub trait UiBridge: Send + Sync {
     }
 
     /// Asks for the values of `form`, one per field in their order. They are secrets: an
-    /// implementation hides what is typed and neither logs nor keeps it. An interface without
-    /// such a form asks for them one after another with [`UiBridge::secret`].
-    async fn secret_form(&self, form: &SecretForm) -> Result<Vec<String>, UiError> {
-        let mut values = Vec::with_capacity(form.fields.len());
-        for field in &form.fields {
-            let prompt = format!(
-                "{}: {} (stored in {})",
-                form.purpose,
-                field.name,
-                form.path.display()
-            );
-            values.push(self.secret(&prompt).await?);
-        }
-        Ok(values)
+    /// implementation hides what is typed and neither logs nor keeps it. An interface that
+    /// has no such form has nobody to ask.
+    async fn secret_form(&self, _form: &SecretForm) -> Result<Vec<String>, UiError> {
+        Err(UiError::NoUser)
     }
 
     fn notify(&self, level: Level, text: &str);

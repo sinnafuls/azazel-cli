@@ -44,7 +44,7 @@ use tokio_util::sync::CancellationToken;
 use crate::app::{Active, App};
 use crate::handoff::settled;
 use crate::print::{EXIT_OK, event_json};
-use crate::tui::SHELL_NOTE;
+use crate::tui::{SHELL_NOTE, shared_note};
 
 /// How many named steers, follow-ups and prompts a session remembers, to take one that is sent again once.
 const NAMED: usize = 256;
@@ -349,10 +349,35 @@ impl RpcBridge {
         let (reply, answer) = oneshot::channel();
         locked(&self.waiting.answers).insert(id.clone(), reply);
         self.out.line(&Frame::UiRequest {
-            request_id: id,
+            request_id: id.clone(),
             request,
         });
+        let line = |frame: &Frame| self.out.line(frame);
+        let _open = Abandoned {
+            line: &line,
+            waiting: &self.waiting,
+            id,
+        };
         answer.await.ok().filter(|value| !value.is_null())
+    }
+}
+
+/// Closes a request whose asker stopped waiting before anyone answered (an aborted call), so
+/// that no client keeps a form nothing reads.
+pub(crate) struct Abandoned<'a> {
+    pub(crate) line: &'a (dyn Fn(&Frame) + Send + Sync),
+    pub(crate) waiting: &'a Waiting,
+    pub(crate) id: String,
+}
+
+impl Drop for Abandoned<'_> {
+    fn drop(&mut self) {
+        // An answer takes the entry out; what is still there was not answered.
+        if locked(&self.waiting.answers).remove(&self.id).is_some() {
+            (self.line)(&Frame::RequestClosed {
+                request_id: std::mem::take(&mut self.id),
+            });
+        }
     }
 }
 
@@ -367,6 +392,7 @@ pub(crate) fn secrets_request(form: &SecretForm) -> UiRequest {
             .map(|field| SecretFieldRow {
                 name: field.name.clone(),
                 description: field.description.clone(),
+                redact: field.redact,
             })
             .collect(),
         warnings: form.warnings.clone(),
@@ -535,6 +561,8 @@ impl UiBridge for RpcBridge {
     async fn secret_form(&self, form: &SecretForm) -> Result<Vec<String>, UiError> {
         match self.request(secrets_request(form)).await {
             Some(Value::Array(values)) => Ok(values.into_iter().map(secret_value).collect()),
+            // What a client that answers for no user says.
+            Some(Value::Bool(false)) => Err(UiError::NoUser),
             _ => Err(UiError::Cancelled),
         }
     }
@@ -1480,6 +1508,7 @@ impl Session {
                 if share {
                     // The lead sees what the user ran, without being asked to respond.
                     let note = format!("{SHELL_NOTE}{command}` myself:\n{output}\n{status}");
+                    let note = shared_note(&self.app.registry.services, note);
                     self.active.lead.send(AgentCmd::Append(UserInput::text(note)));
                 }
                 self.out.respond(id, data(ShellResult { output, status }));

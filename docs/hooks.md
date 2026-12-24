@@ -39,6 +39,9 @@ then `config.local.toml`. An unknown event name or an unknown field is a config 
 | `once` | `false` | `true`: run at most one time per session |
 | `wake` | `false` | With `async = true`: when the hook finishes, give what it printed to the lead agent; see [wake](#hooks-that-report-back-later) |
 
+`request_secret` writes a file, but a matcher or `if` that names `write` or `edit` does not match it: name it
+(`write|edit|request_secret`) in a hook that guards what is written.
+
 ### Hook types
 
 | Type | What runs | Answer |
@@ -96,7 +99,8 @@ For a tool call the order is:
 1. Deny rules, the git push guard, the kill guard and protected paths. Nothing overrides them.
 2. `pre_tool_use` hooks.
 3. The permission mode and rules.
-4. `permission_request` hooks, only if you would be asked.
+4. `permission_request` hooks, only if you would be asked. They also run for `request_secret`, whose form is
+   the question.
 
 See [permissions](permissions.md).
 

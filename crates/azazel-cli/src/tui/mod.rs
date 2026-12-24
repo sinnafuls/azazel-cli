@@ -110,6 +110,14 @@ const READY_BATCH: usize = 512;
 /// How the note about a `!command` the user ran starts in the agent's context.
 pub(crate) const SHELL_NOTE: &str = "I ran `";
 
+/// What the agent is told of a command the user ran, with secrets hidden as in a tool result.
+pub(crate) fn shared_note(services: &azazel_agent::Services, note: String) -> String {
+    match services.get::<azazel_agent::OutputRedactor>() {
+        Some(redactor) => redactor.redact(&note).into_owned(),
+        None => note,
+    }
+}
+
 /// Puts the terminal into raw mode and restores it when dropped, however the UI ends. It is
 /// also the one owner of the alternate screen, which popups and the full-screen viewer share:
 /// whoever ends the UI, or hands the terminal to another program, leaves it through here.
@@ -1791,11 +1799,12 @@ impl Tui {
                 ));
             }
             UiRequest::Secrets { form, reply } => {
+                // The path first: nothing the model wrote comes before it.
                 let body = vec![
-                    form.purpose.clone(),
-                    String::new(),
                     format!("Written to {}", form.path.display()),
                     "What you type goes into that file, not to the model.".to_string(),
+                    String::new(),
+                    form.purpose.clone(),
                 ];
                 let fields = secrets::SecretFields::new(form.fields);
                 let action = Action::UiSecrets { reply };

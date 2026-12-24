@@ -11,7 +11,8 @@ GitHub are its section here.
 
 ### Changed
 
-- Secret files (`.env` and the like) are no longer shown by `/diff` or sent to the model that drafts a `/commit` message, and the code index leaves out files ending in `.env`.
+- Secret files (`.env` and the like) are no longer shown by `/diff`, which says how many it leaves out, or sent to the model that drafts a `/commit` message, and "stage everything" no longer adds them: stage them yourself to commit them. The code index leaves them out too.
+- The output of a `!command` is told to the agent with secrets hidden, as tool results are.
 
 ## [0.50.0] - 2026-12-24
 

@@ -997,32 +997,44 @@ answer` the same way. Use it for a decision that is needed later, while there is
 An agent that needs an API key, a token or a password asks for it here instead of having you paste it into the
 chat. You get a [form](tui.md#popups) with the purpose, the full path of the file and one hidden field per name.
 What you type is written to that file. The model is told which names were added, updated or left unchanged, or
-that you cancelled, and never a value, its length or any part of it.
+that you cancelled, and never a value or any part of it. Of its length it learns only whether it is too short to
+be hidden (see below).
 
 | Input | Meaning |
 |---|---|
 | `path` | The dotenv file, relative to the working directory |
 | `purpose` | What the values are for |
-| `secrets` | 1 to 10 of `{name, description?}`; a name matches `[A-Za-z_][A-Za-z0-9_]*` and is given once |
+| `secrets` | 1 to 10 of `{name, description?, redact?}`; a name matches `[A-Za-z_][A-Za-z0-9_]*` and is given once. `redact: false` marks a value that is no secret (a host, a URL), which the form then says |
+
+`path`, `purpose` (at most 200 characters) and `description` (at most 500) are one line each, without control or
+invisible characters. Names that change what programs run or load are refused, in any case: `PATH`,
+`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_*`, `NODE_OPTIONS`, `BASH_ENV`, `ENV`, `PYTHONSTARTUP`,
+`GIT_SSH_COMMAND`, `GIT_CONFIG*` and others like them.
 
 - **The file.** An existing assignment is replaced where it stands, keeping `export`, the comment behind it, the
-  line endings and every other line; a new one is added at the end. A value is quoted so that a shell and the
-  common dotenv parsers read it back as typed. A value with a single quote together with `"`, `$`, a backslash
+  line endings and every other line; a new one is added at the end, with `export` when every assignment of the
+  file has it. A value of letters, digits and `_-./:@%+,=` is written bare, any other in quotes, which a shell,
+  python-dotenv and Node's dotenv read back as typed. Loaders that expand `$name` inside quotes (Vite, Next.js)
+  or keep the quotes (`docker run --env-file`) may read it differently. A value with a single quote together with `"`, `$`, a backslash
   or a backtick is refused, as no quoting carries it through all of them. Values are one line, not empty, at most
   16 KiB. A new file is readable by you alone on Unix; an existing one keeps its mode.
-- **Refused before the form opens:** a directory, a file that is not UTF-8 or larger than 1 MiB, a requested
-  name that the file sets twice or with a value over several lines, and whatever would stop a write there (see
-  [permissions](permissions.md#secret-files)). A link is followed, and the form shows the file it leads to.
-- **Git.** When git tracks the file, or does not ignore it, the form and the result say so. `.gitignore` is left
-  as it is.
-- **Afterwards.** A later tool result that repeats a value of 8 characters or more has it replaced by
-  `[redacted:secret]` until azazel exits. This matches the exact text only, not an encoded or cut-up form, and
-  is forgotten when the session is resumed.
-- **Elsewhere.** For the rest of the session the file counts as a [secret file](permissions.md#secret-files)
-  whatever its name, so `/diff`, the web page's diffs and the message `/commit` drafts leave it out. A
-  [code index](memory.md) never holds a file whose name ends in `.env`.
-- **Checkpoints.** The file is left out of every later [checkpoint](sessions-and-checkpoints.md), and `/rewind` leaves it as it
-  is. A checkpoint taken before the form still holds what the file held then.
+- **Refused before the form opens:** a directory, a file that is not UTF-8 or larger than 1 MiB, a file with a
+  line that is not blank, a comment or an assignment, a requested name that the file sets twice, with a value
+  over several lines or with text after the value that is no comment, a network share outside the project, and
+  whatever would stop a write there (see [permissions](permissions.md#secret-files)). A link is followed, and
+  the form shows the file it leads to.
+- **Warnings.** The form and the result say when the file is outside the working directories, when git tracks it
+  or does not ignore it, and, on Unix, when other accounts can read it. `.gitignore` is left as it is.
+- **Afterwards.** A later tool result, or the output of your own `!command` as the agent is told it, that
+  repeats a value of 8 characters or more has it replaced by `[redacted:secret]`. The result of the form names
+  the values that are too short to be hidden. This matches the exact text only, not an encoded or cut-up form.
+- **Later sessions.** azazel remembers, per project, which files the form wrote and under which names, never a
+  value. A new or resumed session reads the values back from those files into memory and hides them again, and
+  treats the files as [secret files](permissions.md#secret-files) whatever their name, so `/diff`, the web
+  page's diffs and `/commit` leave them out. A [code index](memory.md) never holds a secret file's name.
+- **Checkpoints.** A file of the project is left out of every later [checkpoint](sessions-and-checkpoints.md),
+  and `/rewind` does not write or remove it. A checkpoint taken before the form still holds what the file held
+  then.
 - **Nobody there.** In print mode, over ACP and as an MCP server the call fails. In a background session it waits
   for a client, shown as `waiting for you`. The line client of `azazel attach` cannot hide typing, so it does not
   take the values.

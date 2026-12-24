@@ -624,6 +624,7 @@ fn request(
                     .map(|field| SecretField {
                         name: field.name,
                         description: field.description,
+                        redact: field.redact,
                     })
                     .collect(),
                 warnings,

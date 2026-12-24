@@ -1652,6 +1652,7 @@ mod tests {
         let fields = ["FIRST", "SECOND"].map(|name| SecretField {
             name: name.to_string(),
             description: None,
+            redact: true,
         });
         let (reply, _answer) = tokio::sync::oneshot::channel();
         let mut overlay = Overlay::secrets(

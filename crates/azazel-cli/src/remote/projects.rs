@@ -526,6 +526,11 @@ async fn git_op(
                 .ok_or_else(|| {
                     StartError::Invalid("nothing to commit: the working tree is clean".to_string())
                 })?;
+            if changes.status.is_empty() {
+                return Err(StartError::Invalid(
+                    "only secret files changed, and no message is drafted from them".to_string(),
+                ));
+            }
             let reply = draft(models, git::message_request(&changes, &hint))
                 .await
                 .map_err(bad)?;

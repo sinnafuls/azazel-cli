@@ -35,7 +35,7 @@
 	type Asked = {
 		purpose: string;
 		path: string;
-		fields: { name: string; description?: string | null }[];
+		fields: { name: string; description?: string | null; redact?: boolean }[];
 		warnings?: string[];
 	};
 	const f = $derived(request.frame as unknown as Asked);
@@ -85,7 +85,7 @@
 </script>
 
 <Prompt
-	title={f.purpose}
+	title="Credentials"
 	from={request.agent && request.agent !== 'lead' ? request.agent : undefined}
 	{position}
 	{total}
@@ -103,6 +103,7 @@
 		Written to <span class="font-mono text-(length:--text-label) break-all">{f.path}</span>. What
 		you type goes into that file, not to the model.
 	</p>
+	<p class="break-words">{f.purpose}</p>
 	{#each f.warnings ?? [] as warning (warning)}
 		<Alert.Root variant="destructive">
 			<Alert.Description>{warning}</Alert.Description>
@@ -114,14 +115,19 @@
 				<Field.Field>
 					<Field.Label for="{uid}-{i}" class="font-mono break-all">{field.name}</Field.Label>
 					{#if field.description}
-						<Field.Description>{field.description}</Field.Description>
+						<Field.Description class="break-words">{field.description}</Field.Description>
+					{/if}
+					{#if field.redact === false}
+						<Field.Description>
+							Not hidden: the model may see this value if it shows up later.
+						</Field.Description>
 					{/if}
 					<InputGroup.Root class={cn(viewport.coarse && 'h-(--control-touch)')}>
 						<InputGroup.Input
 							id="{uid}-{i}"
 							type={shown[i] ? 'text' : 'password'}
 							class="px-3 max-md:text-[1rem]"
-							autocomplete="off"
+							autocomplete="new-password"
 							autocapitalize="off"
 							spellcheck="false"
 							data-1p-ignore

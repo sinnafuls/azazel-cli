@@ -228,8 +228,8 @@ manual · ⑂ main · ~/src/app                        ⬢ claude-opus-5-5
   - The option the agent would take is marked `recommended` and is where the selection starts.
   - A list that ends with `Other…` lets you type your own answer under it; `Esc` there returns to the options.
   - `Esc` declines; the agent is told and goes on without an answer.
-- A request for credentials ([`request_secret`](tools.md#request_secret)) shows what they are for, the full path
-  of the file they are written to, any warning, and one field per name. What you type or paste shows as dots.
+- A request for credentials ([`request_secret`](tools.md#request_secret)) shows the full path of the file they
+  are written to, what they are for, any warning, and one field per name. What you type or paste shows as dots.
   `Tab`, `Shift+Tab` and the arrows move between the fields, `Ctrl+R` shows or hides the value of the field you
   are in, `Enter` goes on to the next empty field and saves once all are filled, and `Esc` cancels.
 - Several questions asked together are one box, a **form**, with a row of tabs on top: one per question, by

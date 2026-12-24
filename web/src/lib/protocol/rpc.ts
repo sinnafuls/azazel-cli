@@ -1107,6 +1107,11 @@ export interface SecretFieldRow {
 	 */
 	name: string;
 	description?: string | null;
+	/**
+	 * Whether the value is hidden from the model in later results. When it is false, tell the
+	 * user that the model may see this one.
+	 */
+	redact?: boolean;
 }
 /**
  * Input the lead has not taken up yet. `kind` is `prompt`, `steer` or `follow_up`.

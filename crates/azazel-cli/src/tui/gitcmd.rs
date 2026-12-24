@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::diff_view;
 use super::overlay::{Action, Kind, Overlay};
-use super::{Internal, SHELL_NOTE, Tui};
+use super::{Internal, SHELL_NOTE, Tui, shared_note};
 use crate::git::{self, Changes};
 
 /// The role that drafts commit messages.
@@ -65,18 +65,14 @@ impl Tui {
                  changed since a checkpoint",
             );
         };
-        let files = match reference {
-            None => git::working_tree(&top).await,
-            Some(reference) => git::against(&top, reference).await,
-        };
-        let mut files = match files {
-            Ok(files) => files,
+        // As on the web page: what holds credentials is not put on the screen.
+        let permissions = self.backend.local().map(|local| local.app.permissions.clone());
+        let secret = |path: &std::path::Path| permissions.as_ref().is_some_and(|p| p.is_secret(path));
+        let (mut files, hidden) = match git::diff_without(&top, reference, secret).await {
+            Ok(diff) => diff,
             Err(why) => return self.fail(&format!("git: {why}")),
         };
-        // As on the web page: what holds credentials is not put on the screen.
-        if let Some(local) = self.backend.local() {
-            files.retain(|file| !local.app.permissions.is_secret(&top.join(&file.path)));
-        }
+        files.extend(secret_note(hidden));
         let (title, nothing) = match reference {
             None => (
                 "Diff · working tree against HEAD".to_string(),
@@ -148,7 +144,19 @@ impl Tui {
             "your last prompt"
         };
         let diff = checkpoints.diff(&from, &now, MAX_CHECKPOINT_DIFF_BYTES).await;
-        let files = git::split(&diff);
+        let mut files = git::split(&diff);
+        let all = files.len();
+        let permissions = self.backend.local().map(|local| local.app.permissions.clone());
+        if let (Some(permissions), Some(top)) = (permissions, self.local_cwd()) {
+            let top = git::toplevel(&top).await.unwrap_or(top);
+            files.retain(|file| {
+                !file
+                    .path
+                    .split(" -> ")
+                    .any(|path| permissions.is_secret(&top.join(path)))
+            });
+        }
+        files.extend(secret_note(all - files.len()));
         if files.is_empty() {
             return self.info(&format!("no file has changed since {since}"));
         }
@@ -165,25 +173,24 @@ impl Tui {
         let Some(top) = git::toplevel(&cwd).await else {
             return self.fail("this directory is not in a git repository");
         };
-        let changes = match git::changes(&top).await {
+        // The draft is a model's work: secret files are left out of what it is shown.
+        let permissions = self.backend.local().map(|local| local.app.permissions.clone());
+        let secret = |path: &std::path::Path| permissions.as_ref().is_some_and(|p| p.is_secret(path));
+        let changes = match git::changes_without(&top, secret).await {
             Ok(Some(changes)) => changes,
             Ok(None) => return self.info("nothing to commit: the working tree is clean"),
             Err(why) => return self.fail(&format!("git: {why}")),
         };
-        // The draft is a model's work: secret files are left out of what it is shown.
-        let permissions = self.backend.local().map(|local| local.app.permissions.clone());
+        let left_out = (!changes.left_out.is_empty()).then(|| {
+            format!(
+                "Left out, as they hold secrets (stage them yourself to commit them): {}",
+                changes.left_out.join(", ")
+            )
+        });
+        if !changes.staged && changes.status.is_empty() {
+            return self.info(&format!("nothing to commit. {}", left_out.unwrap_or_default()));
+        }
         let status = changes.status.clone();
-        let changes = match permissions {
-            Some(permissions) => {
-                let secret = |path: &std::path::Path| permissions.is_secret(&top.join(path));
-                match git::changes_without(&top, secret).await {
-                    Ok(Some(filtered)) => filtered,
-                    Ok(None) => changes,
-                    Err(why) => return self.fail(&format!("git: {why}")),
-                }
-            }
-            None => changes,
-        };
         let pending = Pending {
             top,
             changes,
@@ -198,6 +205,7 @@ impl Tui {
         ];
         let mut body = vec!["Nothing is staged. These files have changes:".to_string()];
         body.extend(status.lines().map(str::to_string));
+        body.extend(left_out);
         self.overlay = Some(Overlay::select(
             "Commit",
             body,
@@ -305,15 +313,26 @@ impl Tui {
                 let Some(lead) = self.backend.local().map(|local| local.active.lead.clone()) else {
                     return;
                 };
+                let services = self
+                    .backend
+                    .local()
+                    .map(|local| local.app.registry.services.clone());
+                let permissions = self.backend.local().map(|local| local.app.permissions.clone());
                 self.notice = Some("committing…".to_string());
                 let done = self.internal_tx.clone();
                 tokio::spawn(async move {
-                    let made = git::commit(&top, &message, stage_all).await;
+                    let secret =
+                        |path: &std::path::Path| permissions.as_ref().is_some_and(|p| p.is_secret(path));
+                    let made = git::commit(&top, &message, stage_all, secret).await;
                     // Shown, and told to the agent, like a command the user ran with `!`.
                     let note = format!(
                         "{SHELL_NOTE}{}` myself:\n{}\n{}",
                         made.command, made.output, made.status
                     );
+                    let note = match &services {
+                        Some(services) => shared_note(services, note),
+                        None => note,
+                    };
                     lead.send(AgentCmd::Append(UserInput::text(note)));
                     let _ = done.send(Internal::Shell {
                         output: made.output,
@@ -324,4 +343,22 @@ impl Tui {
             _ => {}
         }
     }
+}
+
+/// The row that says how many secret files a diff leaves out.
+fn secret_note(hidden: usize) -> Option<git::FileDiff> {
+    let file = match hidden {
+        0 => return None,
+        1 => "1 secret file not shown".to_string(),
+        more => format!("{more} secret files not shown"),
+    };
+    Some(git::FileDiff {
+        path: file.clone(),
+        note: true,
+        file,
+        status: '?',
+        added: 0,
+        removed: 0,
+        text: "not shown".to_string(),
+    })
 }

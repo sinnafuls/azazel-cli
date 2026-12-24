@@ -400,18 +400,19 @@ Sent when an agent or extension asks the user something. Answer with `ui_respons
 | `confirm` | `prompt` | `true` or `false` |
 | `select` | `prompt`, `options` | The index of the chosen option (the option's text is accepted too) |
 | `input` | `prompt`, `secret?` | A string. A `secret` one (a key, a password) should not be shown as it is typed |
-| `secrets` | `purpose`, `path`, `fields`: a list of `name` and `description?`, `warnings?` | A list of strings, one per field in their order. See below |
+| `secrets` | `purpose`, `path`, `fields`: a list of `name`, `description?` and `redact`, `warnings?` | A list of strings, one per field in their order; `false` when no person is there. See below |
 | `plan` | `path`, `plan` | `true` to approve the plan, or a string of feedback to revise it |
 | `notify` | `level` (`info`, `warn`, `error`), `text` | None; no answer is expected |
 
 A `secrets` request is the [`request_secret`](tools.md#request_secret) tool: the values go into the file at
-`path` and nowhere else. Show `purpose`, `path` and `warnings`, hide what is typed, and do not log or keep the
+`path` and nowhere else. Show `path` first, then `purpose` and `warnings`, say of a field with `redact: false`
+that the model may see its value, hide what is typed, and do not log or keep the
 values; a client that cannot hide them should not ask for them and answer `null` or leave the request to
 another. Each value is one line, not empty, at most 16 KiB. The answer appears in no frame, event or session
-file.
+file. When the call is aborted before an answer, a `request_closed` frame says so.
 
 ```json
-{"type": "ui_request", "request_id": "r5", "kind": "secrets", "purpose": "Call the billing API", "path": "/work/app/.env", "fields": [{"name": "BILLING_KEY", "description": "From the dashboard"}]}
+{"type": "ui_request", "request_id": "r5", "kind": "secrets", "purpose": "Call the billing API", "path": "/work/app/.env", "fields": [{"name": "BILLING_KEY", "description": "From the dashboard", "redact": true}]}
 ```
 
 An `ask` request is a question of the `ask_user` tool (or of an extension).

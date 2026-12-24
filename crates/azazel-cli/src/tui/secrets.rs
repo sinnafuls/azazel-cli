@@ -95,7 +95,13 @@ impl SecretFields {
 
     /// The rows the box keeps for the fields.
     pub fn kept(&self) -> usize {
-        self.fields.len() * FIELD_ROWS + usize::from(self.problem.is_some())
+        // A row more for each field with a description, which may wrap.
+        let described = self
+            .fields
+            .iter()
+            .filter(|(field, _)| field.description.is_some())
+            .count();
+        self.fields.len() * FIELD_ROWS + described + usize::from(self.problem.is_some())
     }
 
     pub fn hints(&self) -> Vec<Hint> {
@@ -114,16 +120,22 @@ impl SecretFields {
         let space = width.saturating_sub(lead + 1).max(1);
         let mut lines: Vec<Line> = Vec::new();
         let mut cursor = (0, lead);
+        // Where each field starts and ends in `lines`.
+        let mut spans = Vec::with_capacity(self.fields.len());
         for (at, (field, editor)) in self.fields.iter().enumerate() {
+            let start = lines.len();
             let mut label = field.name.clone();
+            if !field.redact {
+                label.push_str("  (not hidden from the model)");
+            }
             if let Some(description) = &field.description {
                 label.push_str("  ");
                 label.push_str(&text::sanitize(description).replace('\n', " "));
             }
-            let label = text::truncate(&label, width, theme.glyph(Glyph::Ellipsis));
             let role = if at == self.at { Role::Accent } else { Role::Muted };
-            lines.push(theme.paint(role, &label));
-
+            for part in text::wrap(&label, width.max(1)) {
+                lines.push(theme.paint(role, &part));
+            }
             let value = editor.text();
             let before = value[..editor.cursor()].chars().count();
             // The part of a long value around the cursor.
@@ -150,15 +162,19 @@ impl SecretFields {
                 " ".repeat(lead)
             };
             lines.push(format!("{mark}{part}"));
+            spans.push((start, lines.len()));
         }
         // The focused field stays in view in a box too small for all of them.
         let total = lines.len();
         let room = room.max(1);
         let problem = self.problem.as_ref().filter(|_| room > FIELD_ROWS);
         let visible = room - usize::from(problem.is_some());
-        let offset = (self.at * FIELD_ROWS + FIELD_ROWS)
+        let (start, end) = spans.get(self.at).copied().unwrap_or_default();
+        // The value being typed is in view even when its description is longer than the box.
+        let offset = end
             .saturating_sub(visible)
-            .min(total.saturating_sub(visible));
+            .min(total.saturating_sub(visible))
+            .max(start.min(end.saturating_sub(visible)));
         let mut lines: Vec<Line> = lines.into_iter().skip(offset).take(visible).collect();
         let scroll = (total > visible).then_some((
             0,

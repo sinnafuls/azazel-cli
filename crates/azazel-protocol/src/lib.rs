@@ -909,6 +909,10 @@ impl Question {
     }
 }
 
+fn hidden_by_default() -> bool {
+    true
+}
+
 /// One value a `secrets` request asks for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SecretFieldRow {
@@ -916,6 +920,10 @@ pub struct SecretFieldRow {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Whether the value is hidden from the model in later results. When it is false, tell the
+    /// user that the model may see this one.
+    #[serde(default = "hidden_by_default")]
+    pub redact: bool,
 }
 
 /// The value of a `ui_response`. It may hold credentials, so it is never printed.

@@ -196,9 +196,16 @@ fn write_atomic_with(path: &Path, bytes: &[u8], private: bool) -> io::Result<()>
             options.write(true).create_new(true);
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            options.open(&tmp)?.write_all(bytes)?;
+            let mut file = options.open(&tmp)?;
+            file.write_all(bytes)?;
+            // On disk before it takes the old file's place.
+            file.sync_all()?;
         } else {
-            std::fs::write(&tmp, bytes)?;
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
             if let Ok(meta) = std::fs::metadata(path) {
                 let _ = std::fs::set_permissions(&tmp, meta.permissions());
             }

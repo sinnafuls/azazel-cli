@@ -416,14 +416,74 @@ impl OutputRedactor {
             .known
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !known.iter().any(|value| text.contains(value.as_str())) {
+        // Every place a known value stands, overlapping ones as one.
+        let mut found: Vec<(usize, usize)> = known
+            .iter()
+            .flat_map(|value| {
+                text.match_indices(value.as_str())
+                    .map(|(at, m)| (at, at + m.len()))
+            })
+            .collect();
+        if found.is_empty() {
             return (self.rules)(text);
         }
-        let mut clean = text.to_string();
-        for value in known.iter() {
-            clean = clean.replace(value.as_str(), "[redacted:secret]");
+        found.sort_unstable();
+        let mut clean = String::with_capacity(text.len());
+        let mut done = 0;
+        for (start, end) in found {
+            if start >= done {
+                clean.push_str(&text[done..start]);
+                clean.push_str("[redacted:secret]");
+            }
+            done = done.max(end);
         }
+        clean.push_str(&text[done..]);
         Cow::Owned((self.rules)(&clean).into_owned())
+    }
+
+    /// [`redact`](Self::redact) for a view of output still being written, where a line may start
+    /// or stop in the middle of a value: those pieces are hidden too.
+    pub fn redact_view<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        /// Shorter pieces would match ordinary text.
+        const PIECE: usize = 4;
+        let whole = self.redact(text);
+        let known = self
+            .known
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if known.is_empty() {
+            return whole;
+        }
+        let mut cut = false;
+        let lines: Vec<String> = whole
+            .split('\n')
+            .map(|line| {
+                let mut line = line.to_string();
+                for value in known.iter() {
+                    let edges: Vec<usize> = value.char_indices().map(|(at, _)| at).collect();
+                    // The longest start of the value the line ends with.
+                    let starts = edges.iter().skip(PIECE).rev();
+                    if let Some(&at) = starts.into_iter().find(|&&at| line.ends_with(&value[..at])) {
+                        line.truncate(line.len() - at);
+                        line.push_str("[redacted:secret]");
+                        cut = true;
+                    }
+                    // The longest end of the value the line starts with.
+                    let ends = edges
+                        .iter()
+                        .copied()
+                        .take(edges.len().saturating_sub(PIECE - 1))
+                        .skip(1)
+                        .find(|&at| line.starts_with(&value[at..]));
+                    if let Some(at) = ends {
+                        line.replace_range(..value.len() - at, "[redacted:secret]");
+                        cut = true;
+                    }
+                }
+                line
+            })
+            .collect();
+        if cut { Cow::Owned(lines.join("\n")) } else { whole }
     }
 }
 
@@ -496,5 +556,38 @@ impl Services {
             .get(&TypeId::of::<T>())
             .cloned()?;
         service.downcast::<T>().ok()
+    }
+}
+
+#[cfg(test)]
+mod redactor_tests {
+    use super::OutputRedactor;
+
+    fn redactor(values: &[&str]) -> OutputRedactor {
+        let redactor = OutputRedactor::new(|text| std::borrow::Cow::Borrowed(text));
+        for value in values {
+            redactor.hide(value);
+        }
+        redactor
+    }
+
+    #[test]
+    fn overlapping_and_contained_values_leave_nothing_behind() {
+        let hidden = redactor(&["fake-AAAA-one", "AAAA-one-two-fake", "one-two-", "short"]);
+        assert_eq!(
+            hidden.redact("x fake-AAAA-one-two-fake y"),
+            "x [redacted:secret] y"
+        );
+        assert_eq!(hidden.redact("short stays"), "short stays");
+    }
+
+    #[test]
+    fn a_view_hides_a_value_cut_off_at_either_end() {
+        let hidden = redactor(&["fake-value-123456"]);
+        assert_eq!(
+            hidden.redact_view("lue-123456 tail\nA=fake-val"),
+            "[redacted:secret] tail\nA=[redacted:secret]"
+        );
+        assert_eq!(hidden.redact_view("nothing of it"), "nothing of it");
     }
 }

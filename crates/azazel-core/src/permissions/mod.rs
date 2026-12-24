@@ -4,6 +4,7 @@ pub mod gate;
 mod kill_floor;
 pub mod plan;
 mod secrets;
+pub use secrets::secret_name;
 pub mod shell;
 
 use std::collections::{HashMap, HashSet};
@@ -930,6 +931,24 @@ impl PermissionState {
         })
     }
 
+    /// Whether `path`, absolute, lies in one of the working directories.
+    pub fn in_working_dirs(&self, path: &Path) -> bool {
+        self.inside_roots(path)
+    }
+
+    /// Whether `path` is on a network share or a device (Windows) and not in a working directory.
+    pub fn is_outside_share(&self, path: &Path) -> bool {
+        use std::path::Prefix;
+        let share = matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(
+                prefix.kind(),
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+            )
+        );
+        share && !self.inside_roots(path)
+    }
+
     fn under(path: &Path, dir: &Path) -> bool {
         let (path, dir) = (normal(path), normal(dir));
         let (path, dir) = if cfg!(windows) {
@@ -1014,6 +1033,11 @@ impl PermissionState {
     pub fn precheck(&self, call: &Call<'_>) -> Result<bool, String> {
         let cwd = self.cwd_of(call.agent);
         let ctx = self.ctx(&cwd);
+        // Refused before anything resolves it: merely looking at a share talks to its server.
+        if call.tool == SECRET_FORM_TOOL && call.subjects.iter().any(|s| self.is_outside_share(&cwd.join(s)))
+        {
+            return Err("credentials are not written to a network share outside the project".to_string());
+        }
         if let Some(hit) = self.first_match(RuleKind::Deny, call, &ctx) {
             return Err(format!("denied by rule `{}` ({})", hit.rule, hit.source));
         }
@@ -1047,7 +1071,9 @@ impl PermissionState {
                 "this command {risk}; destructive commands are refused here (`[permissions] destructive = \"deny\"`)"
             ));
         }
-        let protected = !self.bypass()
+        // Nothing is asked in `bypass`, but the credentials form keeps out of protected paths in
+        // every mode.
+        let protected = (!self.bypass() || call.tool == SECRET_FORM_TOOL)
             && call.access == Access::Write
             && subject_kind(call.tool) == SubjectKind::Path
             && call.subjects.iter().any(|s| {

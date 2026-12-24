@@ -223,7 +223,9 @@ A `grep` over a directory does not ask: it passes the secret files by and ends w
 and is the approval, in every mode, `bypass` included. It is refused, before the form, by what would refuse a
 write there: a `deny` rule for `write`, `edit`, `read` or `request_secret` on the path, plan mode, an agent
 without write tools, the paths an agent's `tools` entries limit it to, and a [protected path](#protected-paths).
-A file outside the working directories is not refused: the form shows its full path, and filling it in approves it.
+A file outside the working directories is not refused: the form shows its full path with a warning, and filling
+it in approves it. An `ask` rule adds no question before the form; a `permission_request` hook does run for it
+and can deny it.
 
 Tools of MCP servers are not covered: a file server reads what its own configuration lets it read. Use `deny` rules on its tools to bound it.
 

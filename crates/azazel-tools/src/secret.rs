@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use azazel_agent::{Access, OutputRedactor, Tool, ToolCtx, ToolOutput};
 use azazel_core::checkpoint::Checkpoints;
 use azazel_core::permissions::{PermissionState, SECRET_FORM_TOOL};
-use azazel_core::ui::{SecretField, SecretForm, Ui, UiError, secret_value_problem};
+use azazel_core::ui::{SecretField, SecretForm, Ui, UiError, is_hidden_char, secret_value_problem};
 use azazel_core::{FileTracker, paths};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,6 +19,59 @@ use crate::dotenv;
 use crate::util::{parse_input, resolve_path, shown_path, write_atomic_private};
 
 const MAX_SECRETS: usize = 10;
+const MAX_PURPOSE_CHARS: usize = 200;
+const MAX_DESCRIPTION_CHARS: usize = 500;
+/// Variables that change what a program runs or loads. The value would be the user's, but the
+/// model writes the text that says what to type.
+const RUNS_CODE: [&str; 33] = [
+    "PATH",
+    "PATHEXT",
+    "COMSPEC",
+    "SHELL",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "ZDOTDIR",
+    "PROMPT_COMMAND",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_EXEC_PATH",
+    "GIT_PAGER",
+    "PAGER",
+];
+
+fn runs_code(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    RUNS_CODE.contains(&name.as_str()) || name.starts_with("DYLD_") || name.starts_with("GIT_CONFIG")
+}
+
+/// Whether `text` could draw a line or a direction of its own in the form.
+fn disguised(text: &str) -> bool {
+    text.chars().any(is_hidden_char)
+}
+
+fn yes() -> bool {
+    true
+}
 /// A dotenv file larger than this is not one.
 const MAX_FILE_BYTES: u64 = 1 << 20;
 
@@ -40,6 +93,8 @@ struct Input {
 struct Wanted {
     name: String,
     description: Option<String>,
+    #[serde(default = "yes")]
+    redact: bool,
 }
 
 fn check_input(input: &Input) -> Result<(), String> {
@@ -48,6 +103,28 @@ fn check_input(input: &Input) -> Result<(), String> {
     }
     if input.purpose.trim().is_empty() {
         return Err("`purpose` must say what the values are for".to_string());
+    }
+    if input.purpose.chars().count() > MAX_PURPOSE_CHARS {
+        return Err(format!("`purpose` takes at most {MAX_PURPOSE_CHARS} characters"));
+    }
+    let descriptions = input
+        .secrets
+        .iter()
+        .filter_map(|wanted| wanted.description.as_deref());
+    if disguised(&input.path) || disguised(&input.purpose) || descriptions.clone().any(disguised) {
+        return Err(
+            "`path`, `purpose` and `description` must each be one line, without control or \
+             invisible characters"
+                .to_string(),
+        );
+    }
+    if descriptions
+        .into_iter()
+        .any(|text| text.chars().count() > MAX_DESCRIPTION_CHARS)
+    {
+        return Err(format!(
+            "a `description` takes at most {MAX_DESCRIPTION_CHARS} characters"
+        ));
     }
     if !(1..=MAX_SECRETS).contains(&input.secrets.len()) {
         return Err(format!("`secrets` takes 1 to {MAX_SECRETS} entries"));
@@ -58,6 +135,12 @@ fn check_input(input: &Input) -> Result<(), String> {
             return Err(format!(
                 "the name of secret {} must match [A-Za-z_][A-Za-z0-9_]*",
                 at + 1
+            ));
+        }
+        if runs_code(&wanted.name) {
+            return Err(format!(
+                "`{}` changes what programs run or load and is not set through this form",
+                wanted.name
             ));
         }
         if input.secrets[..at].iter().any(|other| other.name == wanted.name) {
@@ -98,6 +181,39 @@ fn write(path: &Path, text: &str) -> io::Result<()> {
         std::fs::set_permissions(path, permissions)?;
     }
     Ok(())
+}
+
+/// Makes this session treat the files earlier forms wrote to as they were treated then:
+/// secret files, their form values hidden. `files` holds paths and names; the values are read
+/// from the files and kept in memory only.
+pub fn remember(files: &[(PathBuf, Vec<String>)], permissions: &PermissionState, redactor: &OutputRedactor) {
+    for (path, names) in files {
+        permissions.holds_credentials(path);
+        if permissions.is_outside_share(path) {
+            continue;
+        }
+        let Ok(Some(text)) = read(path) else {
+            continue;
+        };
+        for (name, value, written) in dotenv::values(&text) {
+            if names.contains(&name) {
+                redactor.hide(&value);
+                redactor.hide(&written);
+            }
+        }
+    }
+}
+
+/// Whether other accounts on this machine can read `path`.
+#[cfg(unix)]
+fn others_can_read(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o044 != 0)
+}
+
+#[cfg(not(unix))]
+fn others_can_read(_: &Path) -> bool {
+    false
 }
 
 /// Whether git in `dir` exits successfully; `None` when it could not say.
@@ -168,7 +284,8 @@ impl Tool for RequestSecretTool {
          dotenv file. Use this instead of asking the user to paste a secret in the chat. The values \
          never reach you: the result only says which names were added, updated or unchanged, or that \
          the user cancelled. Never read the file back to check them, and do not open the form again by \
-         yourself after a cancel."
+         yourself after a cancel. A value of 8 characters or more is hidden from you wherever it shows \
+         up later; set `redact` to false only for one that is not secret, such as a host name or a URL."
     }
 
     fn schema(&self) -> Value {
@@ -185,7 +302,8 @@ impl Tool for RequestSecretTool {
                         "type": "object",
                         "properties": {
                             "name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
-                            "description": {"type": "string", "description": "What it is and where to get it"}
+                            "description": {"type": "string", "description": "What it is and where to get it"},
+                            "redact": {"type": "boolean", "description": "Default true. False for a value that is not secret: you may then see it, and the form says so"}
                         },
                         "required": ["name"]
                     }
@@ -222,11 +340,21 @@ impl Tool for RequestSecretTool {
 async fn run(input: Input, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     check_input(&input)?;
     let written: PathBuf = resolve_path(&ctx.cwd, &input.path);
+    let permissions = ctx.services.get::<PermissionState>();
+    // Before anything looks at it: that alone talks to the share's server.
+    if permissions
+        .as_ref()
+        .is_some_and(|permissions| permissions.is_outside_share(&written))
+    {
+        return Err("credentials are not written to a network share outside the project".to_string());
+    }
     let real = paths::canonical(&written);
+    if disguised(&real.to_string_lossy()) {
+        return Err("the file's real path holds control or invisible characters".to_string());
+    }
     let shown = shown_path(ctx, &real);
     let failed = |why: String| format!("{shown}: {why}");
     let names: Vec<&str> = input.secrets.iter().map(|wanted| wanted.name.as_str()).collect();
-    let permissions = ctx.services.get::<PermissionState>();
     if permissions
         .as_ref()
         .is_some_and(|permissions| permissions.is_isolated(&ctx.agent_id))
@@ -242,7 +370,16 @@ async fn run(input: Input, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     }
     let ui = ctx.services.get::<Ui>().filter(|ui| ui.0.present());
     let ui = ui.ok_or(NOBODY)?;
-    let warnings = warnings(&real).await;
+    let mut warnings = warnings(&real).await;
+    if permissions
+        .as_ref()
+        .is_some_and(|permissions| !permissions.in_working_dirs(&real))
+    {
+        warnings.insert(0, "this file is outside the project".to_string());
+    }
+    if others_can_read(&real) {
+        warnings.push("other accounts on this machine can read this file".to_string());
+    }
     let form = SecretForm {
         purpose: input.purpose.trim().to_string(),
         path: real.clone(),
@@ -252,6 +389,7 @@ async fn run(input: Input, ctx: &ToolCtx) -> Result<ToolOutput, String> {
             .map(|wanted| SecretField {
                 name: wanted.name.clone(),
                 description: wanted.description.clone(),
+                redact: wanted.redact,
             })
             .collect(),
         warnings: warnings.clone(),
@@ -289,11 +427,21 @@ async fn run(input: Input, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     still_leads(&written, &real).map_err(failed)?;
     // Read again: the file may have changed while the form was open.
     let old = read(&real).map_err(failed)?.unwrap_or_default();
-    let (new, changes, quoted) = dotenv::set(&old, &pairs).map_err(failed)?;
-    if let Some(redactor) = ctx.services.get::<OutputRedactor>() {
-        // Before the write, and in both forms: as typed and as the file holds it.
-        for value in values.iter().chain(&quoted) {
+    let (new, changes) = dotenv::set(&old, &pairs).map_err(failed)?;
+    let (mut hidden, mut short, mut open) = (Vec::new(), Vec::new(), Vec::new());
+    let redactor = ctx.services.get::<OutputRedactor>();
+    for (wanted, value) in input.secrets.iter().zip(&values) {
+        if !wanted.redact {
+            open.push(wanted.name.clone());
+        } else if value.chars().count() < OutputRedactor::MIN_KNOWN {
+            short.push(wanted.name.clone());
+        } else if let Some(redactor) = &redactor {
+            // Before the write, and in both forms: as typed and as the file holds it.
             redactor.hide(value);
+            if let Some(written) = dotenv::quoted(value) {
+                redactor.hide(written.trim_matches(['"', '\'']));
+            }
+            hidden.push(wanted.name.clone());
         }
     }
     if let Some(permissions) = &permissions {
@@ -302,7 +450,7 @@ async fn run(input: Input, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     // Also when nothing changes: the file holds what was typed either way.
     if let Some(checkpoints) = ctx.services.get::<Checkpoints>() {
         checkpoints
-            .withhold(&real)
+            .withhold(&real, &hidden)
             .await
             .map_err(|why| failed(format!("cannot keep it out of checkpoints: {why}")))?;
     }
@@ -320,8 +468,24 @@ async fn run(input: Input, ctx: &ToolCtx) -> Result<ToolOutput, String> {
             text.push_str(&format!("\n{label}: {}", names.join(", ")));
         }
     }
+    for (label, names) in [
+        ("hidden from later results", &hidden),
+        ("under 8 characters, so not hidden: do not print the file", &short),
+        ("marked as not secret, so not hidden", &open),
+    ] {
+        if !names.is_empty() {
+            text.push_str(&format!("\n{label}: {}", names.join(", ")));
+        }
+    }
     for warning in &warnings {
         text.push_str(&format!("\nWarning: {warning}."));
+    }
+    if !(changes.added.is_empty() && changes.updated.is_empty()) {
+        // Said of every write, so that it tells nothing about a value.
+        text.push_str(
+            "\nNote: a value with symbols is quoted. Loaders that expand `$name` inside quotes \
+             (Vite, Next.js) or keep the quotes (`docker run --env-file`) may read it differently.",
+        );
     }
     Ok(ToolOutput::text(text).with_details(json!({
         "path": shown,
@@ -330,4 +494,67 @@ async fn run(input: Input, ctx: &ToolCtx) -> Result<ToolOutput, String> {
         "unchanged": changes.unchanged,
         "warnings": warnings,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(path: &str, purpose: &str, name: &str, description: &str) -> Result<(), String> {
+        check_input(&Input {
+            path: path.to_string(),
+            purpose: purpose.to_string(),
+            secrets: vec![Wanted {
+                name: name.to_string(),
+                description: Some(description.to_string()),
+                redact: true,
+            }],
+        })
+    }
+
+    #[test]
+    fn what_could_pass_for_part_of_the_form_is_refused() {
+        input(".env", "Call the API", "API_KEY", "From the dashboard").unwrap();
+        for bad in [
+            "a\nWritten to /safe",
+            "a\u{202e}b",
+            "a\u{200b}b",
+            "a\u{1b}[2J",
+            "a\u{2028}b",
+        ] {
+            assert!(input(bad, "p", "K", "d").is_err(), "{bad:?}");
+            assert!(input(".env", bad, "K", "d").is_err(), "{bad:?}");
+            assert!(input(".env", "p", "K", bad).is_err(), "{bad:?}");
+        }
+        assert!(input(".env", &"p".repeat(201), "K", "d").is_err());
+        for name in [
+            "PATH",
+            "path",
+            "Ld_Preload",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+            "git_ssh_command",
+        ] {
+            assert!(input(".env", "p", name, "d").is_err(), "{name}");
+        }
+        input(".env", "p", "DATABASE_PATH", "d").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_nowhere_is_refused_and_an_open_file_is_noticed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join(".env");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+        assert!(read(&link).is_err());
+        let file = dir.path().join("open.env");
+        std::fs::write(&file, "A=1\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(others_can_read(&file));
+        write(&file, "A=2\n").unwrap();
+        assert!(others_can_read(&file), "the mode is kept");
+        write(&dir.path().join("new.env"), "A=1\n").unwrap();
+        assert!(!others_can_read(&dir.path().join("new.env")));
+    }
 }

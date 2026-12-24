@@ -395,6 +395,12 @@ impl SharedBridge {
             request_id: id.clone(),
             request,
         });
+        let line = |frame: &Frame| self.out.line(frame);
+        let _open = crate::rpc::Abandoned {
+            line: &line,
+            waiting: &self.waiting,
+            id: id.clone(),
+        };
         let mut tui = std::pin::pin!(tui);
         let outcome = tokio::select! {
             got = &mut answer => match got {

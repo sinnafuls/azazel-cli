@@ -3602,6 +3602,11 @@
             "string",
             "null"
           ]
+        },
+        "redact": {
+          "type": "boolean",
+          "description": "Whether the value is hidden from the model in later results. When it is false, tell the\nuser that the model may see this one.",
+          "default": true
         }
       },
       "required": [

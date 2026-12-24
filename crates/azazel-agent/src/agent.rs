@@ -2072,7 +2072,7 @@ impl Core {
             cwd: self.cwd.clone(),
             cancel: cancel.clone(),
             update: UpdateSink::live(move |text, replace| {
-                let text = match redactor.as_ref().map(|redactor| redactor.redact(&text)) {
+                let text = match redactor.as_ref().map(|redactor| redactor.redact_view(&text)) {
                     Some(std::borrow::Cow::Owned(clean)) => clean,
                     _ => text,
                 };

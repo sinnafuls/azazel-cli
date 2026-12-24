@@ -12,7 +12,10 @@ const request = {
 		kind: 'secrets' as const,
 		purpose: 'Call the billing API',
 		path: '/work/project/.env',
-		fields: [{ name: 'BILLING_KEY', description: 'From the dashboard' }, { name: 'BILLING_ID' }],
+		fields: [
+			{ name: 'BILLING_KEY', description: 'From the dashboard', redact: true },
+			{ name: 'BILLING_ID', redact: false }
+		],
 		warnings: ['git does not ignore this file: it could be committed by accident']
 	}
 };
@@ -39,7 +42,7 @@ describe('the credentials form', () => {
 		expect(screen.getByText(/does not ignore this file/)).toBeTruthy();
 		const key = input('BILLING_KEY');
 		expect(key.type).toBe('password');
-		expect(key.getAttribute('autocomplete')).toBe('off');
+		expect(key.getAttribute('autocomplete')).toBe('new-password');
 
 		const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save to file' });
 		await fireEvent.input(key, { target: { value: typed } });
@@ -55,6 +58,13 @@ describe('the credentials form', () => {
 		expect(input('BILLING_KEY').value).toBe('');
 		expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toContain(typed);
 		expect(document.body.innerHTML).not.toContain(typed);
+	});
+
+	it('shows the path before what the model wrote, and which value is not hidden', () => {
+		mount();
+		const shown = document.body.textContent ?? '';
+		expect(shown.indexOf('/work/project/.env')).toBeLessThan(shown.indexOf(request.frame.purpose));
+		expect(screen.getAllByText(/Not hidden: the model may see/)).toHaveLength(1);
 	});
 
 	it('answers null when cancelled', async () => {

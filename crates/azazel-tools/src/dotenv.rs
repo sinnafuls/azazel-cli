@@ -120,7 +120,7 @@ fn read_back(value: &str) -> String {
 /// same text back. `None` when no quoting does that for all of them.
 // shortcut: two backslashes in a row between single quotes are read as one by python-dotenv;
 // upgrade when a credential with them is reported.
-fn quoted(value: &str) -> Option<String> {
+pub fn quoted(value: &str) -> Option<String> {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,=".contains(c);
     if value.chars().all(plain) {
         Some(value.to_string())
@@ -164,10 +164,63 @@ fn assignments<'a>(lines: &[&'a str]) -> Vec<(usize, Assignment<'a>)> {
     found
 }
 
-/// Why the assignments of `names` in `text` cannot be edited.
+/// Whether a line that is not blank or a comment can be a variable of a dotenv file.
+fn is_key(name: &str) -> bool {
+    name.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+}
+
+/// The first line that keeps `lines` from being a dotenv file, counted from 1.
+fn foreign_line(lines: &[&str]) -> Option<usize> {
+    let mut at = 0;
+    while at < lines.len() {
+        let body = split_ending(lines[at]).0;
+        let text = body.trim_start();
+        if !text.is_empty() && !text.starts_with('#') {
+            let Some(assignment) = assignment(body).filter(|a| is_key(a.name)) else {
+                return Some(at + 1);
+            };
+            if assignment.open {
+                let quote = assignment.value.chars().next().unwrap_or('"');
+                let Some(more) = lines[at + 1..]
+                    .iter()
+                    .position(|line| closing(split_ending(line).0, quote).is_some())
+                else {
+                    return Some(at + 1);
+                };
+                at += 1 + more;
+            }
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Every assignment of `text`: its name, the value a parser reads and the value without its
+/// quotes, as the file has it.
+pub fn values(text: &str) -> Vec<(String, String, String)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    assignments(&lines)
+        .into_iter()
+        .filter(|(_, a)| !a.open)
+        .map(|(_, a)| {
+            let written = a.value.trim_matches(['"', '\'', '`']);
+            (a.name.to_string(), read_back(a.value), written.to_string())
+        })
+        .collect()
+}
+
+/// Why `text` is not a file the assignments of `names` can be edited in.
 pub fn check(text: &str, names: &[&str]) -> Result<(), String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if let Some(line) = foreign_line(&lines) {
+        return Err(format!(
+            "line {line} is neither blank, a comment nor an assignment, so this is not a dotenv file \
+             to write credentials into"
+        ));
+    }
     let found = assignments(&lines);
     for name in names {
         let mine: Vec<&(usize, Assignment<'_>)> = found.iter().filter(|(_, a)| a.name == *name).collect();
@@ -185,13 +238,24 @@ pub fn check(text: &str, names: &[&str]) -> Result<(), String> {
                 line + 1
             ));
         }
+        let trails = |after: &str| {
+            !after.trim().is_empty()
+                && !(after.starts_with([' ', '\t']) && after.trim_start().starts_with('#'))
+        };
+        if let Some((line, _)) = mine.iter().find(|(_, a)| trails(a.after)) {
+            return Err(format!(
+                "line {} has text after the value of `{name}` that is not a comment, which a shell \
+                 would join to the new value; remove it",
+                line + 1
+            ));
+        }
     }
     Ok(())
 }
 
-/// `text` with every name of `values` set to its value, and the forms the values were written
-/// in. Lines that change nothing are kept byte for byte.
-pub fn set(text: &str, values: &[(&str, &str)]) -> Result<(String, Changes, Vec<String>), String> {
+/// `text` with every name of `values` set to its value. Lines that change nothing are kept byte
+/// for byte; a new one has `export` when every assignment of the file has it.
+pub fn set(text: &str, values: &[(&str, &str)]) -> Result<(String, Changes), String> {
     let names: Vec<&str> = values.iter().map(|(name, _)| *name).collect();
     check(text, &names)?;
     let mark = if text.starts_with('\u{feff}') {
@@ -204,8 +268,12 @@ pub fn set(text: &str, values: &[(&str, &str)]) -> Result<(String, Changes, Vec<
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
     let found = assignments(&lines);
     let mut out: Vec<String> = lines.iter().map(ToString::to_string).collect();
+    let exported = !found.is_empty()
+        && found
+            .iter()
+            .all(|(_, a)| a.before.trim_start().starts_with("export"));
+    let export = if exported { "export " } else { "" };
     let mut changes = Changes::default();
-    let mut written = Vec::new();
     let mut appended = String::new();
     for &(name, value) in values {
         let old = found.iter().find(|(_, a)| a.name == name);
@@ -226,11 +294,10 @@ pub fn set(text: &str, values: &[(&str, &str)]) -> Result<(String, Changes, Vec<
                 changes.updated.push(name.to_string());
             }
             None => {
-                appended.push_str(&format!("{name}={new}{eol}"));
+                appended.push_str(&format!("{export}{name}={new}{eol}"));
                 changes.added.push(name.to_string());
             }
         }
-        written.push(new);
     }
     let mut result = format!("{mark}{}", out.concat());
     if !appended.is_empty() {
@@ -239,7 +306,7 @@ pub fn set(text: &str, values: &[(&str, &str)]) -> Result<(String, Changes, Vec<
         }
         result.push_str(&appended);
     }
-    Ok((result, changes, written))
+    Ok((result, changes))
 }
 
 #[cfg(test)]
@@ -247,7 +314,7 @@ mod tests {
     use super::*;
 
     fn run(text: &str, values: &[(&str, &str)]) -> (String, Changes) {
-        let (text, changes, _) = set(text, values).unwrap();
+        let (text, changes) = set(text, values).unwrap();
         (text, changes)
     }
 
@@ -302,6 +369,32 @@ mod tests {
         // A line inside another value is not an assignment, and a comment is not one either.
         check("P=\"-----\nA=1\n-----\"\n# A=2\nA=3\n", &["A"]).unwrap();
         check("A=1\nB=2\nB=3\n", &["A"]).unwrap();
+    }
+
+    #[test]
+    fn only_a_dotenv_file_is_written_to() {
+        for text in [
+            "Host example\n  User me\n",
+            "[core]\n\tbare = false\n",
+            "A=\"never closed\n",
+            "alias l='ls'\n",
+        ] {
+            assert!(check(text, &["A"]).is_err(), "{text}");
+        }
+        check("# c\n\nexport A=1\napp.name = x\nB=\"one\ntwo\"\n", &["A"]).unwrap();
+        for text in ["A=\"x\"$TAIL\n", "A=\"x\"'y'\n", "A='x'#y\n"] {
+            let why = check(text, &["A"]).unwrap_err();
+            assert!(why.contains("after the value"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_new_line_follows_the_files_export_convention() {
+        assert_eq!(run("export A=1\n", &[("B", "2")]).0, "export A=1\nexport B=2\n");
+        assert_eq!(
+            run("export A=1\nC=3\n", &[("B", "2")]).0,
+            "export A=1\nC=3\nB=2\n"
+        );
     }
 
     #[test]
