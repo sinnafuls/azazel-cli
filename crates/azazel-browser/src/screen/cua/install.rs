@@ -1,7 +1,7 @@
 //! Installs the pinned Cua Driver into `<home>/cua-driver/<version>/` and checks it at every use.
 //! Nothing here runs the driver.
 
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -30,6 +30,7 @@ const NOTICES: [(&str, &str); 2] = [
 /// directories there are left over.
 const LOCK: &str = ".lock";
 const STAGING: &str = ".staging-";
+const LOCK_RETRY: Duration = Duration::from_millis(100);
 
 /// Checks who signed a file; `Ok` only for [`PUBLISHER`].
 type Publisher = fn(PathBuf) -> BoxFuture<'static, Result<(), String>>;
@@ -41,6 +42,8 @@ pub struct Install {
     pin: Option<&'static Pin>,
     base: String,
     publisher: Publisher,
+    /// [`found`]; a test makes it see a file that cannot be read for a while.
+    look: fn(&Pin, &Path) -> Found,
 }
 
 impl Install {
@@ -51,6 +54,7 @@ impl Install {
             pin: pin::pin(),
             base: BASE_URL.to_string(),
             publisher,
+            look: found,
         }
     }
 
@@ -79,8 +83,11 @@ impl Install {
         if let Ok(Some(path)) = self.verified().await {
             return Ok(path);
         }
-        let root = self.root.clone();
-        let staging = blocking(move || Staging::new(&root)).await?;
+        let staging = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(CANCELLED.to_string()),
+            staging = Staging::new(self.root.clone()) => staging?,
+        };
         let archive = staging.dir.path().join(pin.file);
         tokio::select! {
             biased;
@@ -119,8 +126,8 @@ impl Install {
         let Some(pin) = self.pin else {
             return Ok(Found::Missing);
         };
-        let dir = self.root.join(VERSION);
-        blocking(move || Ok(found(pin, &dir))).await
+        let (look, dir) = (self.look, self.root.join(VERSION));
+        blocking(move || Ok(look(pin, &dir))).await
     }
 
     /// Writes the pinned archive to `into`, and fails unless it has the pinned digest.
@@ -235,7 +242,9 @@ fn found(pin: &Pin, dir: &Path) -> Found {
     };
     for entry in entries {
         let name = entry.file_name();
-        if name != pin.binary && !NOTICES.iter().any(|(notice, _)| name == *notice) {
+        // The type of the entry itself: a link is not a file here.
+        let file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        if !file || (name != pin.binary && !NOTICES.iter().any(|(notice, _)| name == *notice)) {
             return changed(&entry.path());
         }
     }
@@ -270,31 +279,55 @@ struct Staging {
 }
 
 impl Staging {
-    /// Also clears what killed installs left, when no install is under way.
-    fn new(root: &Path) -> Result<Staging, String> {
-        let failed = |e: std::io::Error| format!("cannot write to {}: {e}", root.display());
-        std::fs::create_dir_all(root).map_err(failed)?;
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(root.join(LOCK))
-            .map_err(failed)?;
-        if lock.try_lock().is_ok() {
-            for (name, path) in own_directories(root) {
-                if name.starts_with(STAGING) {
-                    let _ = std::fs::remove_dir_all(path);
-                }
+    /// Also clears what killed installs left, when no install is under way. The lock is asked
+    /// for rather than waited on, so that dropping the call ends the wait.
+    async fn new(root: PathBuf) -> Result<Staging, String> {
+        let failed = {
+            let root = root.clone();
+            move |e: std::io::Error| format!("cannot write to {}: {e}", root.display())
+        };
+        let (lock, root) = blocking(move || clear_left_overs(&root).map(|lock| (lock, root))).await?;
+        loop {
+            match lock.try_lock_shared() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => tokio::time::sleep(LOCK_RETRY).await,
+                Err(TryLockError::Error(e)) => return Err(failed(e)),
             }
-            lock.unlock().map_err(failed)?;
         }
-        lock.lock_shared().map_err(failed)?;
         let dir = tempfile::Builder::new()
             .prefix(STAGING)
-            .tempdir_in(root)
+            .tempdir_in(&root)
             .map_err(failed)?;
         Ok(Staging { dir, _lock: lock })
     }
+}
+
+/// Makes the driver's directory and returns its lock file, not locked.
+fn clear_left_overs(root: &Path) -> Result<File, String> {
+    let failed = |e: std::io::Error| format!("cannot write to {}: {e}", root.display());
+    std::fs::create_dir_all(root).map_err(failed)?;
+    // Through a link, an install would replace a directory of the same name at its target.
+    if !std::fs::symlink_metadata(root).map_err(failed)?.is_dir() {
+        return Err(format!(
+            "{} is a link; `azazel screen remove` deletes the link",
+            root.display()
+        ));
+    }
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(LOCK))
+        .map_err(failed)?;
+    if lock.try_lock().is_ok() {
+        for (name, path) in own_directories(root) {
+            if name.starts_with(STAGING) {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+        lock.unlock().map_err(failed)?;
+    }
+    Ok(lock)
 }
 
 /// Reads the driver, and nothing else, out of the archive into a directory of its own, checks its
@@ -406,6 +439,7 @@ async fn signed_by(_file: PathBuf, signer: &'static str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -460,6 +494,7 @@ mod tests {
             pin: Some(Box::leak(Box::new(pin))),
             base: format!("{}/", server.uri()),
             publisher: accept,
+            look: found,
         };
         (server, install)
     }
@@ -580,7 +615,7 @@ mod tests {
         let (_server, install) = served(home.path(), Duration::ZERO, |_| {}).await;
         let left = home.path().join(".staging-killed");
         std::fs::create_dir(&left).unwrap();
-        let live = Staging::new(home.path()).unwrap();
+        let live = Staging::new(home.path().to_path_buf()).await.unwrap();
         assert!(!left.exists());
 
         std::fs::create_dir(&left).unwrap();
@@ -614,17 +649,20 @@ mod tests {
     async fn nothing_is_deleted_through_a_link_or_by_a_name_that_is_no_version() {
         let home = tempfile::tempdir().unwrap();
         let documents = home.path().join("documents");
-        for dir in ["0.1.0", "2024 taxes", ".staging-notes"] {
+        for dir in ["0.1.0", VERSION, "2024 taxes", ".staging-notes"] {
             std::fs::create_dir_all(documents.join(dir)).unwrap();
             std::fs::write(documents.join(dir).join("kept"), b"kept").unwrap();
         }
         let kept = entries(&documents);
 
-        // The driver's directory is itself a link to them.
+        // The driver's directory is itself a link to them: nothing is installed through it, as
+        // that would replace their directory of the version's name.
         let root = home.path().join("cua-driver");
         link(&root, &documents);
         let (_server, install) = served(&root, Duration::ZERO, |_| {}).await;
-        install.install(&CancellationToken::new()).await.unwrap();
+        let refused = install.install(&CancellationToken::new()).await.unwrap_err();
+        assert!(refused.contains("azazel screen remove"), "{refused}");
+        assert_eq!(entries(&documents), kept);
         for dir in &kept {
             assert!(documents.join(dir).join("kept").exists(), "{dir}");
         }
@@ -641,23 +679,72 @@ mod tests {
         assert!(documents.join("0.1.0").join("kept").exists());
     }
 
-    /// Another program, such as a virus scanner, holds the installed driver for a moment.
-    #[cfg(windows)]
     #[tokio::test]
-    async fn a_driver_that_cannot_be_read_for_a_moment_is_waited_for() {
-        use std::os::windows::fs::OpenOptionsExt;
+    async fn only_plain_files_pass_under_the_names_an_install_uses() {
         let home = tempfile::tempdir().unwrap();
         let (_server, install) = served(home.path(), Duration::ZERO, |_| {}).await;
-        let installed = install.install(&CancellationToken::new()).await.unwrap();
-        let held = File::options().read(true).share_mode(0).open(&installed).unwrap();
-        assert!(install.verified().await.unwrap_err().starts_with("cannot read"));
-        let release = async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            drop(held);
-        };
         let cancel = CancellationToken::new();
-        let (result, ()) = tokio::join!(install.install(&cancel), release);
+        let installed = install.install(&cancel).await.unwrap();
+
+        let license = installed.with_file_name("LICENSE.md");
+        std::fs::remove_file(&license).unwrap();
+        std::fs::create_dir(&license).unwrap();
+        let refused = install.verified().await.unwrap_err();
+        assert!(refused.contains("LICENSE.md"), "{refused}");
+        install.install(&cancel).await.unwrap();
+        assert!(license.is_file());
+
+        // A link to a genuine copy: the program would look for libraries beside the link.
+        let copy = home.path().join("copy");
+        std::fs::rename(&installed, &copy).unwrap();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&copy, &installed);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&copy, &installed);
+        // Windows allows it only with developer mode or as an administrator.
+        if linked.is_ok() {
+            assert!(install.verified().await.is_err());
+        }
+    }
+
+    /// Another session's copy that cannot be read for a moment is waited for, not replaced.
+    #[tokio::test]
+    async fn a_copy_that_cannot_be_read_for_a_moment_is_waited_for() {
+        static LOOKS: AtomicU32 = AtomicU32::new(0);
+        fn held_at_first(pin: &Pin, dir: &Path) -> Found {
+            if LOOKS.fetch_add(1, Ordering::SeqCst) < 3 {
+                return Found::Unreadable("held by another program".to_string());
+            }
+            found(pin, dir)
+        }
+        let home = tempfile::tempdir().unwrap();
+        let (_server, mut install) = served(home.path(), Duration::ZERO, |_| {}).await;
+        let installed = install.install(&CancellationToken::new()).await.unwrap();
+        let staging = Staging::new(home.path().to_path_buf()).await.unwrap();
+        let ready = staging.dir.path().join("ready");
+        std::fs::create_dir(&ready).unwrap();
+        std::fs::write(ready.join(BINARY), CONTENT).unwrap();
+
+        install.look = held_at_first;
+        let result = install.put_in_place(&ready, staging.dir.path()).await;
         assert_eq!(result, Ok(installed));
+        assert_eq!(LOOKS.load(Ordering::SeqCst), 4);
+        // Ours was not needed, and theirs was not moved.
+        assert!(ready.exists());
+        assert_eq!(entries(staging.dir.path()), ["ready"]);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_ends_the_wait_for_the_lock() {
+        let home = tempfile::tempdir().unwrap();
+        let (_server, install) = served(home.path(), Duration::ZERO, |_| {}).await;
+        // Another process that was stopped while it cleared left-overs.
+        let held = File::create(home.path().join(LOCK)).unwrap();
+        held.lock().unwrap();
+        let cancel = CancellationToken::new();
+        let (result, ()) = tokio::join!(install.install(&cancel), async { cancel.cancel() });
+        assert_eq!(result, Err(CANCELLED.to_string()));
+        assert_eq!(entries(home.path()), [LOCK]);
     }
 
     /// The real check, on files Windows itself ships.
