@@ -177,6 +177,10 @@ turn cuts it short, and nothing is clicked. The applications of `allow_apps` are
 A key press is named only when `Ctrl`, `Alt` or `Meta` is held or the key has a name (`Enter`, `Tab`, an arrow,
 `F5`); a single character shows as `key`, and typed text is never shown.
 
+A `screen` call that a script makes outside an agent's run holds the desktop only until it returns. `Esc`
+stops it too: a background `eval` script is cancelled, and an extension whose call was stopped gets no more
+input until the session ends.
+
 The overlay stays between the actions of a turn and goes when the run ends, however it ends, on `Esc`, when
 an input action fails and at the end of the session. With several agents at the desktop it stays as long as
 one of them is acting. It takes no clicks or keys, never gets the focus, is not in the taskbar or Alt+Tab, and

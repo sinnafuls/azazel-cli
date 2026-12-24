@@ -2,7 +2,7 @@
 //! the list of applications input may go to, and the Esc key. The overlay that shows the user an
 //! agent is at work follows the same life: up with input, gone when the desktop is let go.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -98,6 +98,9 @@ pub struct Safety {
     /// Deciding whether the lock and the watch are still wanted, and taking or dropping them,
     /// happens under this one guard.
     holders: Mutex<HashMap<String, Holder>>,
+    /// The agents with a run under way. A call for any other (a script's) holds the desktop
+    /// only until it returns. Locked after `holders` where both are.
+    running: Mutex<HashSet<String>>,
 }
 
 #[derive(Default)]
@@ -228,6 +231,7 @@ impl Safety {
             lock: Arc::default(),
             monitor: Mutex::new(None),
             holders: Mutex::default(),
+            running: Mutex::default(),
         }
     }
 
@@ -414,26 +418,51 @@ impl Safety {
         Ok(())
     }
 
-    /// `agent`'s run is over. The last one to leave takes the Esc watch, the lock and the
-    /// overlay with it; an abort stays until the user asks for something new.
-    pub fn release(&self, agent: &str) {
+    /// A run of `agent` begins: what its calls take stays with it until the run is over.
+    pub fn run_started(&self, agent: &str) {
+        locked(&self.running).insert(agent.to_string());
+    }
+
+    pub fn run_ended(&self, agent: &str) {
         let mut holders = locked(&self.holders);
-        if let Some(holder) = holders.remove(agent) {
-            holder.stop_watching();
-            self.abort.forget(agent);
-            self.left(&holders, agent);
-        }
+        locked(&self.running).remove(agent);
+        self.drop_holder(&mut holders, agent, |_| true);
+    }
+
+    /// `agent` stopped. The last one to leave takes the Esc watch, the lock and the overlay
+    /// with it; an abort stays until the user asks for something new.
+    pub fn release(&self, agent: &str) {
+        self.drop_holder(&mut locked(&self.holders), agent, |_| true);
     }
 
     /// Gives back what a refused call of `agent` took, unless input of that agent went through.
     fn give_back(&self, agent: &str) {
         let mut holders = locked(&self.holders);
-        if holders.get(agent).is_some_and(|holder| !holder.delivered) {
-            if let Some(holder) = holders.remove(agent) {
-                holder.stop_watching();
-            }
+        self.drop_holder(&mut holders, agent, |holder| !holder.delivered);
+    }
+
+    /// A call of `agent` returned: without a run nothing else would ever give back its hold.
+    fn call_ended(&self, agent: &str) {
+        let mut holders = locked(&self.holders);
+        if !locked(&self.running).contains(agent) {
+            self.drop_holder(&mut holders, agent, |_| true);
+        }
+    }
+
+    /// Removes the holder of `agent` if `wanted`, but never one with a call in flight.
+    fn drop_holder(
+        &self,
+        holders: &mut HashMap<String, Holder>,
+        agent: &str,
+        wanted: impl Fn(&Holder) -> bool,
+    ) {
+        let free = holders
+            .get(agent)
+            .is_some_and(|holder| Arc::strong_count(&holder.calls) == 1 && wanted(holder));
+        if free && let Some(holder) = holders.remove(agent) {
+            holder.stop_watching();
             self.abort.forget(agent);
-            self.left(&holders, agent);
+            self.left(holders, agent);
         }
     }
 
@@ -451,11 +480,7 @@ impl Safety {
         self.cues.hide();
     }
 
-    /// Lets go of the desktop, whoever holds it.
-    fn idle(&self) {
-        self.drop_all(&mut locked(&self.holders));
-    }
-
+    /// Lets go of the desktop, whoever holds it. No call may be in flight (see `new_request`).
     fn drop_all(&self, holders: &mut HashMap<String, Holder>) {
         for (agent, holder) in holders.drain() {
             holder.stop_watching();
@@ -477,26 +502,63 @@ impl Safety {
         self.abort.reset();
     }
 
-    /// The session ended.
+    /// The session ended. A call still in flight keeps the watch and the lock until it
+    /// returns, as no run is left to hold them.
     pub fn reset(&self) {
-        self.idle();
+        let mut holders = locked(&self.holders);
+        locked(&self.running).clear();
+        let agents: Vec<String> = holders.keys().cloned().collect();
+        for agent in agents {
+            self.drop_holder(&mut holders, &agent, |_| true);
+        }
+        if holders.is_empty() {
+            self.let_go();
+        }
         self.abort.reset();
+        self.abort.forget_shut_out();
     }
 }
 
 /// What one `screen` call needs while it acts.
 pub struct Run {
-    safety: Arc<Safety>,
+    pub(super) safety: Arc<Safety>,
     cancel: CancellationToken,
     session: String,
     agent: String,
     /// Held from the first passed check on, so that the call counts as in flight.
     in_flight: Mutex<Option<Arc<()>>>,
+    /// The extension script that makes this call, when one does.
+    pub(super) script: Option<String>,
+}
+
+/// The extension behind a call id of `azazel.tools.call`, `lua-<script>-<number>`.
+pub(super) fn script_of(call_id: &str) -> Option<String> {
+    let (script, _) = call_id.strip_prefix("lua-")?.rsplit_once('-')?;
+    Some(script.to_string())
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.end_call();
+    }
 }
 
 impl Run {
+    /// The call no longer counts as in flight; nothing when it already does not.
+    fn end_call(&self) {
+        if locked(&self.in_flight).take().is_none() {
+            return;
+        }
+        if let Some(script) = &self.script {
+            self.safety.abort.script_done(script);
+        }
+        self.safety.call_ended(&self.agent);
+    }
+
     pub fn new(safety: &Arc<Safety>, ctx: &ToolCtx) -> Run {
-        Run::of(safety.clone(), ctx.cancel.clone(), &ctx.session_id, &ctx.agent_id)
+        let mut run = Run::of(safety.clone(), ctx.cancel.clone(), &ctx.session_id, &ctx.agent_id);
+        run.script = script_of(&ctx.call_id);
+        run
     }
 
     pub(super) fn of(safety: Arc<Safety>, cancel: CancellationToken, session: &str, agent: &str) -> Run {
@@ -506,6 +568,7 @@ impl Run {
             session: session.to_string(),
             agent: agent.to_string(),
             in_flight: Mutex::default(),
+            script: None,
         }
     }
 
@@ -516,12 +579,17 @@ impl Run {
 
     /// Whether the call must stop: the run was cancelled or the user pressed Esc.
     pub fn stopped(&self) -> bool {
-        self.cancel.is_cancelled() || self.safety.abort.is_aborted()
+        self.cancel.is_cancelled() || self.safety.abort.is_aborted() || self.shut_out()
+    }
+
+    fn shut_out(&self) -> bool {
+        let script = self.script.as_deref();
+        script.is_some_and(|script| self.safety.abort.is_shut_out(script))
     }
 
     /// The error that says why the call stopped.
     pub fn why_stopped(&self) -> String {
-        if self.safety.abort.is_aborted() {
+        if self.safety.abort.is_aborted() || self.shut_out() {
             ABORTED_BY_ESC.to_string()
         } else {
             ABORTED_TEXT.to_string()
@@ -535,10 +603,22 @@ impl Run {
         window: Option<u32>,
         focus: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
+        if self.shut_out() {
+            return Err(ABORTED_BY_ESC.to_string());
+        }
         let call = self
             .safety
             .check(&self.session, &self.agent, &self.cancel, window)?;
-        *locked(&self.in_flight) = Some(call);
+        let first = locked(&self.in_flight).replace(call).is_none();
+        if let Some(script) = self.script.as_ref().filter(|_| first) {
+            self.safety.abort.watch_script(script);
+            // An Esc since the check did not know the script yet.
+            if self.safety.abort.is_aborted() {
+                self.safety.abort.shut_out(script);
+                self.give_back();
+                return Err(ABORTED_BY_ESC.to_string());
+            }
+        }
         focus().inspect_err(|_| self.give_back())
     }
 
@@ -577,7 +657,15 @@ impl Run {
 
     /// Gives back what this agent took, unless input of it went through.
     pub fn give_back(&self) {
+        // Off the count first, or the call would keep its own holder.
+        let counted = locked(&self.in_flight).take().is_some();
         self.safety.give_back(&self.agent);
+        if counted {
+            if let Some(script) = &self.script {
+                self.safety.abort.script_done(script);
+            }
+            self.safety.call_ended(&self.agent);
+        }
     }
 
     /// A new sender of input.
@@ -790,6 +878,7 @@ mod tests {
         let front = Arc::new(Mutex::new(front));
         let mut safety = Safety::new(home, vec!["game".to_string()]);
         safety.apps = Box::new(Fake { front: front.clone() });
+        safety.run_started("lead");
         let run = Run::of(Arc::new(safety), CancellationToken::new(), "s1", "lead");
         (run, front)
     }
@@ -828,7 +917,7 @@ mod tests {
         })
         .unwrap();
         run.allow_delivery(&[]).unwrap();
-        run.safety.idle();
+        run.safety.reset();
 
         // Something else came to the front in between: nothing is sent, nothing stays locked.
         *locked(&front) = "game.exe";
@@ -898,6 +987,8 @@ mod tests {
 
     /// An input call that passes its checks and goes through.
     fn act(run: &Run) {
+        let run = &Run::of(run.safety.clone(), run.cancel.clone(), "s1", &run.agent);
+        run.safety.run_started(&run.agent);
         run.allow_input(None, || Ok(())).unwrap();
         run.allow_delivery(&[]).unwrap();
         run.showing(None).done();
@@ -907,9 +998,12 @@ mod tests {
     fn input_shows_the_overlay_and_letting_go_hides_it() {
         let home = tempfile::tempdir().unwrap();
         let (fake, run) = watched(home.path(), "coder-2");
-        run.allow_input(None, || Ok(())).unwrap();
-        run.showing(Some((1, 2))).done();
-        run.cursor((3, 4));
+        run.safety.run_started("coder-2");
+        let call = also(&run, "coder-2");
+        call.allow_input(None, || Ok(())).unwrap();
+        call.showing(Some((1, 2))).done();
+        call.cursor((3, 4));
+        drop(call);
         // A sub-agent works under its own name.
         assert_eq!(fake.take(), [Cue::Frame(Some((1, 2))), cursor("coder-2")]);
         run.safety.release("coder-2");
@@ -1011,7 +1105,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(fake.take(), [Cue::Hide]);
-        lead.safety.idle();
+        lead.safety.reset();
     }
 
     #[test]
@@ -1116,6 +1210,77 @@ mod tests {
         assert!(!locked(&next.safety.holders).contains_key("lead"));
         assert!(next.safety.cues.escape(Instant::now()));
         assert!(next.cancel.is_cancelled() && cancel.is_cancelled());
+    }
+
+    #[test]
+    fn a_call_without_a_run_gives_everything_back_when_it_returns() {
+        let home = tempfile::tempdir().unwrap();
+        let lock = home.path().join("screen.lock");
+        let front = Arc::new(Mutex::new("game.exe"));
+        let mut safety = Safety::new(home.path(), vec!["game".to_string()]);
+        safety.apps = Box::new(Fake { front: front.clone() });
+        let up = counted(&mut safety);
+        let safety = Arc::new(safety);
+        let call = || Run::of(safety.clone(), CancellationToken::new(), "s1", "lead");
+        let free = |how: &str| {
+            assert_eq!(*locked(&up), 0, "{how}");
+            assert!(!lock.exists(), "{how}");
+        };
+
+        let run = call();
+        run.allow_input(None, || Ok(())).unwrap();
+        run.allow_delivery(&[]).unwrap();
+        assert!(lock.exists());
+        drop(run);
+        free("success");
+
+        // Input went through, then something failed.
+        let run = call();
+        run.allow_delivery(&[]).unwrap();
+        run.give_back();
+        drop(run);
+        free("error");
+
+        let run = call();
+        run.allow_input(None, || Ok(())).unwrap();
+        *locked(&front) = "mail.exe";
+        run.allow_delivery(&[]).unwrap_err();
+        drop(run);
+        free("refusal");
+        *locked(&front) = "game.exe";
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let run = call();
+            run.allow_delivery(&[]).unwrap();
+            panic!("in the middle of an action");
+        }));
+        assert!(panicked.is_err());
+        free("panic");
+    }
+
+    #[test]
+    fn a_run_or_session_ending_under_a_call_keeps_watch_and_lock_until_it_returns() {
+        for session_ends in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let lock = home.path().join("screen.lock");
+            let mut safety = Safety::new(home.path(), Vec::new());
+            let up = counted(&mut safety);
+            let safety = Arc::new(safety);
+            safety.run_started("lead");
+            let script = Run::of(safety.clone(), CancellationToken::new(), "s1", "lead");
+            script.allow_delivery(&[]).unwrap();
+            if session_ends {
+                safety.reset();
+            } else {
+                safety.release("lead");
+                safety.run_ended("lead");
+            }
+            assert_eq!(*locked(&up), 1);
+            assert!(lock.exists());
+            drop(script);
+            assert_eq!(*locked(&up), 0);
+            assert!(!lock.exists());
+        }
     }
 
     #[test]

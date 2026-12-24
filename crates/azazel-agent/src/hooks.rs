@@ -40,6 +40,9 @@ pub trait AgentHooks: Send + Sync {
     ) {
     }
 
+    /// A run of the agent begins: from here until `run_end`, its tool calls belong to it.
+    fn run_start(&self, _: &AgentInfo) {}
+
     /// A run of the agent is over, however it ended: finished, cancelled, out of turns or in an
     /// error. For letting go of what the run held.
     fn run_end(&self, _: &AgentInfo) {}

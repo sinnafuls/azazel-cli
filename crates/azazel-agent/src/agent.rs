@@ -470,6 +470,7 @@ impl Agent {
         let steering_tx = Arc::new(steering_tx);
         let waiting: Waiting = Arc::default();
         let actor = Actor {
+            running: None,
             inbox: Inbox {
                 rx,
                 follow_up: waiting.clone(),
@@ -682,7 +683,29 @@ struct SeenRead {
 /// Most calls the agent remembers results of.
 const MAX_SEEN_READS: usize = 256;
 
+/// Reports a run as started, and as over when dropped: the two stay paired also when the
+/// agent's task is dropped or panics in the middle of one.
+struct RunMark {
+    hooks: Arc<dyn AgentHooks>,
+    agent: AgentInfo,
+}
+
+impl RunMark {
+    fn new(hooks: Arc<dyn AgentHooks>, agent: AgentInfo) -> RunMark {
+        hooks.run_start(&agent);
+        RunMark { hooks, agent }
+    }
+}
+
+impl Drop for RunMark {
+    fn drop(&mut self) {
+        self.hooks.run_end(&self.agent);
+    }
+}
+
 struct Actor {
+    /// Set while a run is under way.
+    running: Option<RunMark>,
     inbox: Inbox,
     core: Core,
 }
@@ -828,6 +851,7 @@ impl Actor {
         let cancel = CancellationToken::new();
         self.inbox.turn_cancel = cancel.clone();
         locked(&self.core.status).busy = true;
+        self.running = Some(RunMark::new(self.core.hooks.clone(), self.core.info.clone()));
         self.core.emit(AgentEvent::AgentStart);
         cancel
     }
@@ -838,7 +862,7 @@ impl Actor {
             status.busy = false;
             status.context_tokens = self.core.estimate();
         }
-        self.core.hooks.run_end(&self.core.info);
+        self.running = None;
         self.core.sink.run_ended(
             run_id,
             match &outcome {

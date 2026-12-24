@@ -2286,35 +2286,50 @@ async fn stop_hook_keeps_the_agent_going_and_withdrawn_tools_cannot_be_called() 
     assert_eq!(kinds(&events).iter().filter(|k| *k == "idle").count(), 1);
 }
 
-/// Counts the runs reported as over.
+/// Counts the runs reported as begun and as over.
 #[derive(Default)]
-struct RunEnds(std::sync::atomic::AtomicU32);
+struct RunMarks {
+    started: std::sync::atomic::AtomicU32,
+    ended: std::sync::atomic::AtomicU32,
+}
+
+impl RunMarks {
+    fn count(&self) -> (u32, u32) {
+        let order = std::sync::atomic::Ordering::SeqCst;
+        (self.started.load(order), self.ended.load(order))
+    }
+}
 
 #[async_trait]
-impl AgentHooks for RunEnds {
+impl AgentHooks for RunMarks {
+    fn run_start(&self, _: &AgentInfo) {
+        self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn run_end(&self, _: &AgentInfo) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 #[tokio::test]
-async fn a_run_is_reported_over_when_it_finishes_and_when_it_fails() {
-    let hooks = Arc::new(RunEnds::default());
+async fn a_run_is_reported_begun_and_over_when_it_finishes_and_when_it_fails() {
+    let hooks = Arc::new(RunMarks::default());
     let mut session = start(Setup {
         hooks: hooks.clone(),
         ..Setup::default()
     });
     session.mock.push("a", MockStep::text("done"));
     session.run("go").await;
-    assert_eq!(hooks.0.load(std::sync::atomic::Ordering::SeqCst), 1);
-    // The script is exhausted: the request fails, and no `stop` is called for the run.
+    assert_eq!(hooks.count(), (1, 1));
+    // A second prompt to the same agent, as when a sub-agent is woken again. The script is
+    // exhausted: the request fails at once, and no `stop` is called for the run.
     let events = session.run("again").await;
     assert!(
         kinds(&events).iter().any(|kind| kind == "failed"),
         "{:?}",
         kinds(&events)
     );
-    assert_eq!(hooks.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(hooks.count(), (2, 2));
 }
 
 /// Lets one turn start, then refuses the next ones, like a spending limit that is reached.

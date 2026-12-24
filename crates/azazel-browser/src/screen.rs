@@ -1687,8 +1687,9 @@ impl azazel_core::Extension for ScreenExt {
             r.on(kind, Arc::new(safety::Lifecycle(safety.clone())));
         }
         // A run that is cancelled, fails or runs out of turns ends without a `Stop`.
-        let ended = safety.clone();
-        r.on_run_end(move |agent| ended.release(&agent.id));
+        let (started, ended) = (safety.clone(), safety.clone());
+        r.on_run_start(move |agent| started.run_started(&agent.id));
+        r.on_run_end(move |agent| ended.run_ended(&agent.id));
         r.tool(Arc::new(ScreenTool {
             state: Arc::default(),
             safety,
@@ -2144,6 +2145,8 @@ mod tests {
         front: Arc<Mutex<Option<&'static str>>>,
         /// The keyboard watch, which sees the tool's own Esc as the real one would.
         hook: Arc<Mutex<Option<hook::OnEscape>>>,
+        /// The user presses Esc while the tool holds a key down.
+        escapes: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Log {
@@ -2215,8 +2218,10 @@ mod tests {
         fn key(&mut self, key: enigo::Key, direction: Direction) -> enigo::InputResult<()> {
             self.add(format!("key {direction:?}"));
             let hook = self.hook.lock().unwrap().clone();
+            let users = direction == Direction::Press
+                && self.escapes.swap(false, std::sync::atomic::Ordering::SeqCst);
             if let Some(hook) = hook
-                && key == enigo::Key::Escape
+                && (key == enigo::Key::Escape || users)
             {
                 hook();
             }
@@ -2369,6 +2374,44 @@ mod tests {
             serde_json::from_value(json!({"action": "focus", "window": "no such window"})).unwrap();
         let refused = ScreenTool::act(&State::default(), &input, None, &run).unwrap_err();
         assert_eq!(refused, abort::ABORTED_BY_ESC);
+    }
+
+    #[test]
+    fn escape_stops_a_call_without_a_run_and_its_script_stays_stopped() {
+        let home = tempfile::tempdir().unwrap();
+        let (log, run) = logged(home.path());
+        let safety = run.safety.clone();
+        // What `azazel.tools.call` of an extension looks like: no run, a token of its own.
+        let call = |call_id: &str| {
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let mut run = Run::of(safety.clone(), cancel.clone(), "s1", "lead");
+            run.script = safety::script_of(call_id);
+            (run, cancel)
+        };
+        let hold: Input =
+            serde_json::from_value(json!({"action": "key", "keys": "q", "hold_ms": 60_000})).unwrap();
+        let press: Input = serde_json::from_value(json!({"action": "key", "keys": "q"})).unwrap();
+        let act = |input: &Input, run: &Run| ScreenTool::act(&State::default(), input, None, run);
+
+        log.escapes.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (held, cancel) = call("lua-auto-clicker-1");
+        assert_eq!(act(&hold, &held).unwrap_err(), abort::ABORTED_BY_ESC);
+        assert!(log.take().contains(&"key Release".to_string()));
+        assert!(cancel.is_cancelled());
+        drop(held);
+        assert!(!home.path().join("screen.lock").exists());
+
+        // The user's next request lifts the abort, but not for the script that was stopped.
+        safety.new_request();
+        let (again, _) = call("lua-auto-clicker-2");
+        assert_eq!(act(&press, &again).unwrap_err(), abort::ABORTED_BY_ESC);
+        assert!(!log.take().contains(&"key Press".to_string()));
+        let (other, _) = call("lua-helper-3");
+        act(&press, &other).unwrap();
+        // The session's end forgets it.
+        safety.reset();
+        let (later, _) = call("lua-auto-clicker-4");
+        act(&press, &later).unwrap();
     }
 
     #[test]

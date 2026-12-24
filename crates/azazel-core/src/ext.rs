@@ -232,15 +232,16 @@ struct Registered {
     bounded: bool,
 }
 
-/// Told that a run of an agent is over (`AgentHooks::run_end`).
-type RunEnd = Arc<dyn Fn(&AgentInfo) + Send + Sync>;
+/// Told that a run of an agent begins or is over (`AgentHooks::run_start`, `run_end`).
+type RunHook = Arc<dyn Fn(&AgentInfo) + Send + Sync>;
 
 /// Dispatches events to handlers in registration order, one at a time; the first `Block` stops
 /// the chain.
 pub struct EventBus {
     handlers: RwLock<HashMap<EventKind, Vec<Registered>>>,
-    /// Built-in features only: not an event that hooks or scripts can listen to.
-    run_end: RwLock<Vec<(String, RunEnd)>>,
+    /// Built-in features only: not events that hooks or scripts can listen to.
+    run_start: RwLock<Vec<(String, RunHook)>>,
+    run_end: RwLock<Vec<(String, RunHook)>>,
     ctx: RwLock<ExtCtx>,
 }
 
@@ -248,6 +249,7 @@ impl EventBus {
     pub fn new(ctx: ExtCtx) -> Self {
         EventBus {
             handlers: RwLock::default(),
+            run_start: RwLock::default(),
             run_end: RwLock::default(),
             ctx: RwLock::new(ctx),
         }
@@ -282,6 +284,16 @@ impl EventBus {
             });
     }
 
+    /// Tells whoever asked that a run of `agent` begins.
+    pub fn run_started(&self, agent: &AgentInfo) {
+        let listeners = self
+            .run_start
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        listeners.iter().for_each(|(_, listener)| listener(agent));
+    }
+
     /// Tells whoever asked that a run of `agent` is over.
     pub fn run_ended(&self, agent: &AgentInfo) {
         let listeners = self
@@ -294,10 +306,11 @@ impl EventBus {
 
     /// Drops every handler `owner` registered (extension reload).
     pub fn remove_owner(&self, owner: &str) {
-        self.run_end
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(by, _)| by != owner);
+        for list in [&self.run_start, &self.run_end] {
+            list.write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(by, _)| by != owner);
+        }
         let mut handlers = self.handlers.write().unwrap_or_else(PoisonError::into_inner);
         for list in handlers.values_mut() {
             list.retain(|r| r.owner != owner);
@@ -1050,6 +1063,16 @@ impl Registrar<'_> {
         self.registry.bus.on(kind, &self.owner, h);
     }
 
+    /// Calls `f` whenever a run of an agent begins.
+    pub fn on_run_start(&mut self, f: impl Fn(&AgentInfo) + Send + Sync + 'static) {
+        self.registry
+            .bus
+            .run_start
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((self.owner.clone(), Arc::new(f)));
+    }
+
     /// Calls `f` whenever a run of an agent ends, also in the ways that emit no `Stop`.
     pub fn on_run_end(&mut self, f: impl Fn(&AgentInfo) + Send + Sync + 'static) {
         self.registry
@@ -1118,6 +1141,10 @@ struct BusHooks {
 
 #[async_trait]
 impl AgentHooks for BusHooks {
+    fn run_start(&self, agent: &AgentInfo) {
+        self.bus.run_started(agent);
+    }
+
     fn run_end(&self, agent: &AgentInfo) {
         self.bus.run_ended(agent);
     }
