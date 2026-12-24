@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use crate::page::{self, ALT, CONTROL, META, SHIFT};
 
 mod abort;
+pub mod cua;
 mod hook;
 mod lock;
 mod overlay;

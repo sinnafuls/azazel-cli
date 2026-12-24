@@ -969,8 +969,10 @@ dependencies = [
  "image",
  "jiff",
  "process-wrap",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
@@ -978,6 +980,8 @@ dependencies = [
  "tracing",
  "which",
  "windows-sys 0.61.2",
+ "winsafe",
+ "wiremock",
  "xcap",
 ]
 

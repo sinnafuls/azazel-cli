@@ -7,6 +7,7 @@ GitHub are its section here.
 
 ### Added
 
+- `azazel screen status`, `install` and `remove` (Windows): install Cua Driver 0.85.0, checked against digests built into azazel and its publisher's signature, into `~/.azazel/cua-driver`. The `screen` tool does not use it yet.
 - On Windows, you now see when an agent drives the desktop with the `screen` tool: a glow round the monitor it works on, a note at the top that `Esc` stops it, and its own cursor with its name, which travels to the target (150 to 250 ms) before the pointer jumps there and shows clicks, drags and typing. The overlay takes no input and does not appear in the agent's captures. `[screen] overlay = false` turns it off.
 
 ### Fixed

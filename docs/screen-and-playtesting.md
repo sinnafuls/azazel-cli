@@ -208,6 +208,18 @@ macOS and Linux have no overlay yet.
 - A build made without the `screen` feature has no `screen` tool; `browser` still works.
 - The Linux release archives (x86_64 and ARM64) are built without `screen`, so that they start on a server without `libgbm`, `libwayland-client` and `libxcb`; they have the `browser` tool but no `screen` tool. To get it on Linux, build from source with the default features.
 
+## Cua Driver
+
+Cua Driver is a program by Cua AI that azazel will use to work with the elements of windows. The `screen` tool does not use it yet: for now you can only install, check and remove it.
+
+```sh
+azazel screen status    # installed, not installed, or changed
+azazel screen install   # download, check and install
+azazel screen remove    # delete ~/.azazel/cua-driver
+```
+
+azazel takes one release, 0.85.0, on Windows (x64 and ARM64). `install` downloads it from Cua's GitHub releases, checks the archive and the program inside against SHA-256 digests built into azazel, checks that Windows finds a valid signature of `Cua AI, Inc.`, and puts `cua-driver.exe` in `~/.azazel/cua-driver/0.85.0/`. If a check fails, nothing is installed. `status` hashes the installed file again, and `install` replaces one that changed. The release archive holds no licence file, so none is installed; Cua's licence and notices are in [its repository](https://github.com/trycua/cua).
+
 ## The `playtester` agent
 
 A built-in agent definition for running and playing a build.

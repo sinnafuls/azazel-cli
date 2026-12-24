@@ -630,6 +630,7 @@ A bad flag value exits with status 2: an unknown tool, a model name that matches
 | `azazel pkg` | `add`, `list`, `update`, `remove` | Install and manage packages; see [packages](packages.md) |
 | `azazel skills` | `add`, `list`, `remove`, `pin`, `unpin`, `archive`, `restore`, `curate` | Install, list and lock skills, move them to and from the archive, and archive unused agent-made ones (`curate [--dry-run]`); see [packages](packages.md#azazel-skills) and [skills agents write](skills-and-commands.md#skills-agents-write) |
 | `azazel browser` | `open` | Show the agents' browser profile in a window to sign in to sites: `azazel browser open [URL]`; see [signing in](web-and-browser.md#signing-in) |
+| `azazel screen` | `status`, `install`, `remove` | Say whether [Cua Driver](screen-and-playtesting.md#cua-driver) is installed and unchanged, install the pinned release, or delete it; builds with the `screen` tool only |
 | `azazel lsp` | `list`, `install` | List the language servers and install the ones azazel can; see [installing servers](lsp.md#installing-servers) |
 | `azazel rules` | `list`, `test` | Show the rule files of the project and test one; see [rules](rules.md) |
 | `azazel scripts` | `list`, `show`, `delete` | List, print and delete the saved Luau scripts that `eval` scripts run with `tools.run`; see [saved scripts](skills-and-commands.md#saved-scripts) |

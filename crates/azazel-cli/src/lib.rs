@@ -63,6 +63,8 @@ pub mod rules;
 pub mod running;
 #[cfg(feature = "detach")]
 pub mod schedule;
+#[cfg(feature = "screen")]
+mod screen_cli;
 pub mod scripts_cli;
 pub mod secrets;
 #[cfg(feature = "serve")]
@@ -399,6 +401,8 @@ async fn run(cli: Cli, extensions: Vec<Box<dyn Extension>>) -> u8 {
         Some(Sub::Scripts { action }) => return scripts_cli::run(action, &paths, trusted),
         #[cfg(feature = "lsp")]
         Some(Sub::Lsp { action }) => return lsp_cli::run(action, &paths, trusted).await,
+        #[cfg(feature = "screen")]
+        Some(Sub::Screen { action }) => return screen_cli::run(action, &paths).await,
         #[cfg(feature = "browser")]
         Some(Sub::Browser { action }) => {
             let Some(config) = load_config(&cli, &paths, trusted) else {

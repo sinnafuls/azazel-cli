@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use azazel_core::Paths;
+use azazel_core::archive::unpack;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -165,34 +166,6 @@ fn expected_digest(text: &str) -> Option<String> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Unpacks `archive` into `into` with the system `tar`, which reads zip on Windows (bsdtar, shipped
-/// since Windows 10) and gzip archives everywhere else.
-fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
-    let program = if cfg!(windows) {
-        let system = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        system.join("System32").join("tar.exe")
-    } else {
-        PathBuf::from("tar")
-    };
-    let flags = if cfg!(windows) { "-xf" } else { "-xzf" };
-    let output = std::process::Command::new(&program)
-        .arg(flags)
-        .arg(archive)
-        .arg("-C")
-        .arg(into)
-        .output()
-        .map_err(|e| format!("could not run {}: {e}", program.display()))?;
-    if !output.status.success() {
-        return Err(format!(
-            "could not unpack the release: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(())
 }
 
 /// The binary inside an unpacked release: at the top or one directory down.

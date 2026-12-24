@@ -607,6 +607,12 @@ pub enum Sub {
         #[command(subcommand)]
         action: BrowserAction,
     },
+    /// Install and remove Cua Driver, the helper of the `screen` tool
+    #[cfg(feature = "screen")]
+    Screen {
+        #[command(subcommand)]
+        action: ScreenAction,
+    },
     /// Show the rule files of this project and test one
     Rules {
         #[command(subcommand)]
@@ -829,6 +835,17 @@ pub enum BrowserAction {
         /// An http or https address to open the window on
         url: Option<String>,
     },
+}
+
+#[cfg(feature = "screen")]
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum ScreenAction {
+    /// Say whether Cua Driver is installed and unchanged
+    Status,
+    /// Download the pinned Cua Driver into ~/.azazel/cua-driver, check it and install it
+    Install,
+    /// Delete ~/.azazel/cua-driver
+    Remove,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]

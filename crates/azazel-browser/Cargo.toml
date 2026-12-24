@@ -14,7 +14,18 @@ expect_used = "deny"
 [features]
 # Lets the tests of other crates put a picture into the live view without a browser.
 test-support = []
-screen = ["dep:arboard", "dep:enigo", "dep:image", "dep:jiff", "dep:xcap", "dep:windows-sys"]
+screen = [
+    "dep:arboard",
+    "dep:enigo",
+    "dep:image",
+    "dep:jiff",
+    "dep:reqwest",
+    "dep:sha2",
+    "dep:tempfile",
+    "dep:winsafe",
+    "dep:xcap",
+    "dep:windows-sys",
+]
 
 [dependencies]
 arboard = { workspace = true, optional = true }
@@ -28,8 +39,11 @@ enigo = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
 process-wrap.workspace = true
+reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
@@ -39,7 +53,9 @@ xcap = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, optional = true }
+winsafe = { workspace = true, optional = true }
 
 [dev-dependencies]
 image.workspace = true
 tempfile.workspace = true
+wiremock.workspace = true
