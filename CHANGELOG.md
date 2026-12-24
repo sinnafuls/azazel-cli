@@ -5,6 +5,10 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Added
+
+- On Windows, you now see when an agent drives the desktop with the `screen` tool: a glow round the monitor it works on, a note at the top that `Esc` stops it, and its own cursor with its name, which shows clicks, drags and typing. The pointer glides to its target (150 to 250 ms) instead of jumping. The overlay takes no input and does not appear in the agent's captures. `[screen] overlay = false` turns it off.
+
 ### Fixed
 
 - `[screen] allow_apps` held only for the application in front when a `screen` call began: a call that named another window focused it and typed or clicked there. The named window is now checked before it is focused, the application in front again before the input is sent, and on Windows also the window under the pointer and the top-level window it is in. A Windows Store app is matched by its own program, not by the frame around it.

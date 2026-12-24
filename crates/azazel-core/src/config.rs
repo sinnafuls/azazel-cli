@@ -676,6 +676,9 @@ config_table!(ScreenConfig {
     /// Applications the `screen` tool may send mouse and keyboard input to, by program file or
     /// app name; empty permits any application.
     allow_apps: Vec<String> = Vec::new(),
+    /// While an agent sends input, show it on screen: a glow round the monitor, a note that Esc
+    /// stops it and the agent's cursor, to which the pointer glides. Windows only.
+    overlay: bool = true,
 });
 config_table!(BrowserConfig {
     path: String = String::new(),

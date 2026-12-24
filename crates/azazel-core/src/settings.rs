@@ -479,6 +479,8 @@ settings! {
     Tools / "Screen" {
         "screen.allow_apps": List, "Apps screen input may go to",
             "Program files or app names (notepad.exe, Notepad) the screen tool may send mouse and keyboard input to; empty permits any application.";
+        "screen.overlay": Switch, "Screen overlay",
+            "While an agent uses the mouse or keyboard, show a glow round the screen, the agent's cursor and how to stop it (Windows).";
     }
     Tools / "Media" {
         "media.output_dir": Text, "Output directory", "Where generated files go, relative to the project.";

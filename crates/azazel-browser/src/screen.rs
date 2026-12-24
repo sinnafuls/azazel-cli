@@ -27,9 +27,11 @@ use crate::page::{self, ALT, CONTROL, META, SHIFT};
 mod abort;
 mod hook;
 mod lock;
+mod overlay;
 mod safety;
 mod scope;
 
+use overlay::Cue;
 use safety::{Run, Safety};
 
 pub const NO_CAPTURE: &str = "capture first: coordinates refer to the last capture";
@@ -1114,8 +1116,14 @@ impl ScreenTool {
         }
         match input.action.as_str() {
             "windows" => say(list_windows()?),
-            "capture" => Self::capture(state, input, store.ok_or("there is nowhere to save the capture")?),
-            "zoom" => Self::zoom(state, input, store.ok_or("there is nowhere to save the zoom")?),
+            "capture" => {
+                let _hidden = run.conceal();
+                Self::capture(state, input, store.ok_or("there is nowhere to save the capture")?)
+            }
+            "zoom" => {
+                let _hidden = run.conceal();
+                Self::zoom(state, input, store.ok_or("there is nowhere to save the zoom")?)
+            }
             "cursor" => {
                 let at = pointer()?;
                 let pick = Pick::of(input)?;
@@ -1162,13 +1170,25 @@ impl ScreenTool {
                 let names = input.modifiers.as_deref().unwrap_or_default();
                 let held = held_modifiers(modifier_bits(names)?);
                 run.allow_delivery(&[Some((x, y))])?;
-                inject(|enigo| {
+                let showing = run.showing(Some((x, y)), pointer().ok());
+                let stopped = inject(|enigo| {
+                    if run.glide(enigo, (x, y))? {
+                        return Ok(true);
+                    }
                     holding(enigo, &held, |enigo| {
                         enigo.move_mouse(x, y, Coordinate::Abs)?;
                         std::thread::sleep(MOVE_SETTLE);
+                        if presses > 0 {
+                            run.cue(Cue::Click);
+                        }
                         (0..presses).try_for_each(|_| enigo.button(button, Direction::Click))
-                    })
+                    })?;
+                    Ok(false)
                 })?;
+                if stopped {
+                    return Err(run.why_stopped());
+                }
+                showing.done();
                 let with = if held.is_empty() {
                     String::new()
                 } else {
@@ -1196,15 +1216,21 @@ impl ScreenTool {
                 let duration = Duration::from_millis(input.duration_ms.unwrap_or(300)).min(MAX_DRAG);
                 let steps = (duration.as_millis() / 16).max(1) as i32;
                 run.allow_delivery(&[start, Some(end)])?;
+                let showing = run.showing(Some(start.unwrap_or(end)), pointer().ok());
                 let (begun, stopped) = inject(|enigo| {
                     let begin = match start {
                         Some(start) => {
+                            if run.glide(enigo, start)? {
+                                return Ok((start, true));
+                            }
                             enigo.move_mouse(start.0, start.1, Coordinate::Abs)?;
                             start
                         }
                         None => enigo.location()?,
                     };
                     std::thread::sleep(MOVE_SETTLE);
+                    run.cursor(begin);
+                    run.cue(Cue::Drag(true));
                     enigo.button(Button::Left, Direction::Press)?;
                     // Applications follow a drag by the moves in between, not by its ends.
                     let moved = (1..=steps).try_for_each(|step| {
@@ -1212,10 +1238,13 @@ impl ScreenTool {
                             return Err(enigo::InputError::Simulate("stopped"));
                         }
                         let along = |a: i32, b: i32| a + (b - a) * step / steps;
-                        enigo.move_mouse(along(begin.0, end.0), along(begin.1, end.1), Coordinate::Abs)
+                        let at = (along(begin.0, end.0), along(begin.1, end.1));
+                        run.cursor(at);
+                        enigo.move_mouse(at.0, at.1, Coordinate::Abs)
                     });
                     // The button comes up whether the drag finished or was stopped.
                     enigo.button(Button::Left, Direction::Release)?;
+                    run.cue(Cue::Drag(false));
                     match moved {
                         Err(enigo::InputError::Simulate("stopped")) => Ok((begin, true)),
                         other => other.map(|()| (begin, false)),
@@ -1224,6 +1253,9 @@ impl ScreenTool {
                 if stopped {
                     return Err(run.why_stopped());
                 }
+                // The drag may have ended on another monitor.
+                run.cue(Cue::Frame(Some(end)));
+                showing.done();
                 say(format!(
                     "dragged from screen {},{} to {},{}",
                     begun.0, begun.1, end.0, end.1
@@ -1237,15 +1269,25 @@ impl ScreenTool {
                     (x, y) => Some(state.screen(Pick::of(input)?, x, y, "scroll")?),
                 };
                 run.allow_delivery(&[at])?;
-                inject(|enigo| {
+                let from = pointer().ok();
+                let showing = run.showing(at.or(from), from);
+                let stopped = inject(|enigo| {
                     if let Some((x, y)) = at {
+                        if run.glide(enigo, (x, y))? {
+                            return Ok(true);
+                        }
                         enigo.move_mouse(x, y, Coordinate::Abs)?;
                         std::thread::sleep(MOVE_SETTLE);
                     }
                     turns
                         .iter()
-                        .try_for_each(|(axis, notches)| enigo.scroll(*notches, *axis))
+                        .try_for_each(|(axis, notches)| enigo.scroll(*notches, *axis))?;
+                    Ok(false)
                 })?;
+                if stopped {
+                    return Err(run.why_stopped());
+                }
+                showing.done();
                 let (dx, dy) = (input.dx.unwrap_or(0), input.dy.unwrap_or(0));
                 match at {
                     Some((x, y)) => say(format!("scrolled dx {dx}, dy {dy} at screen {x},{y}")),
@@ -1261,6 +1303,8 @@ impl ScreenTool {
                 let times = key_repeats(input.repeat, hold)?;
                 run.allow_delivery(&[])?;
                 run.expect_escape(keys, hold * times);
+                let showing = run.showing(None, pointer().ok());
+                run.cue(Cue::Keys(keys.to_string()));
                 let stopped = inject(|enigo| {
                     holding(enigo, &modifiers, |enigo| {
                         for time in 0..times {
@@ -1283,6 +1327,7 @@ impl ScreenTool {
                 if stopped {
                     return Err(run.why_stopped());
                 }
+                showing.done();
                 say(if times > 1 {
                     format!("pressed {keys} {times} times")
                 } else {
@@ -1293,12 +1338,16 @@ impl ScreenTool {
                 let text = input.text.as_deref().ok_or("`type` needs `text`")?;
                 let count = text.chars().count();
                 run.allow_delivery(&[])?;
-                if wants_paste(text) {
-                    say(format!("typed {count} characters {}", paste(text)?))
+                let showing = run.showing(None, pointer().ok());
+                run.cue(Cue::Keys("typing…".to_string()));
+                let how = if wants_paste(text) {
+                    format!(" {}", paste(text)?)
                 } else {
                     inject(|enigo| enigo.text(text))?;
-                    say(format!("typed {count} characters"))
-                }
+                    String::new()
+                };
+                showing.done();
+                say(format!("typed {count} characters{how}"))
             }
             other => Err(format!(
                 "unknown action `{other}`; actions: windows, capture, zoom, cursor, focus, open, click, move, \
@@ -1340,8 +1389,11 @@ impl ScreenTool {
             let path = dir.join(format!("{:04}.png", written.len() + 1));
             let (window, display, region, file) =
                 (input.window.clone(), input.display, input.region, path.clone());
+            let safety = self.safety.clone();
             tokio::task::spawn_blocking(move || {
+                let hidden = safety.conceal();
                 let frame = grab(window.as_ref(), display, region)?;
+                drop(hidden);
                 std::fs::write(&file, png(&frame.image)?).map_err(|e| format!("{}: {e}", file.display()))
             })
             .await
@@ -1512,6 +1564,9 @@ impl Tool for ScreenTool {
             _ => {
                 let state = self.state.clone();
                 let run = Run::new(&self.safety, ctx);
+                if safety::is_input(&input.action) {
+                    self.safety.hide_on_cancel(ctx.cancel.clone());
+                }
                 tokio::task::spawn_blocking(move || Self::act(&state, &input, store.as_deref(), &run))
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()))
@@ -1534,6 +1589,8 @@ pub struct ScreenExt {
     pub home: PathBuf,
     /// `[screen] allow_apps`.
     pub allow_apps: Vec<String>,
+    /// `[screen] overlay`: show on screen that an agent is using it.
+    pub overlay: bool,
 }
 
 impl azazel_core::Extension for ScreenExt {
@@ -1542,11 +1599,14 @@ impl azazel_core::Extension for ScreenExt {
     }
 
     fn register(&self, r: &mut azazel_core::Registrar) -> Result<(), azazel_core::ExtError> {
-        let safety = Arc::new(Safety::new(&self.home, self.allow_apps.clone()));
+        let safety = Arc::new(
+            Safety::new(&self.home, self.allow_apps.clone()).with_overlay(overlay::start(self.overlay)),
+        );
         for kind in [
             azazel_core::EventKind::SessionEnd,
             azazel_core::EventKind::UserPrompt,
             azazel_core::EventKind::Stop,
+            azazel_core::EventKind::AgentEnd,
         ] {
             r.on(kind, Arc::new(safety::Lifecycle(safety.clone())));
         }

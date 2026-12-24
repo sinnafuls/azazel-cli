@@ -1,5 +1,6 @@
 //! What stands between the model and the user's mouse and keyboard: the lock between sessions,
-//! the list of applications input may go to, and the Esc key.
+//! the list of applications input may go to, and the Esc key. The overlay that shows the user an
+//! agent is at work follows the same life: up with input, gone when the desktop is let go.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,12 +12,17 @@ use azazel_agent::ToolCtx;
 use azazel_agent::agent::ABORTED_TEXT;
 use azazel_core::ext::{Event, EventHandler, ExtCtx, Outcome};
 use azazel_core::process::pid_alive;
+use enigo::{Coordinate, Enigo, Mouse};
 use tokio_util::sync::CancellationToken;
 
 use super::abort::{ABORTED_BY_ESC, Abort, sends_escape};
 use super::hook::Monitor;
 use super::lock::Lock;
+use super::overlay::{Cue, NoOverlay, Overlay, Point, glide_point, glide_time};
 use super::scope::{self, Apps};
+
+/// Between the steps of a glide.
+const GLIDE_STEP: Duration = Duration::from_millis(8);
 
 /// The actions that move the mouse or press keys. `focus` is not one: it changes which window
 /// has the keyboard, and the next input action is checked against that window.
@@ -33,6 +39,72 @@ pub struct Safety {
     abort: Arc<Abort>,
     lock: Arc<Mutex<Option<Lock>>>,
     monitor: Mutex<Option<Monitor>>,
+    cues: Arc<Cues>,
+    /// Hides the overlay when the run that last sent input is cancelled.
+    watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// The way to the overlay. Nothing is shown for a run that must stop, and the gate keeps a cue
+/// sent at that moment from arriving after the hide. It is only held to hand a message on, so
+/// the keyboard hook's thread never waits for the overlay.
+struct Cues {
+    abort: Arc<Abort>,
+    overlay: Arc<dyn Overlay>,
+    /// Held while a cue is handed on; names the agent that showed something last.
+    gate: Mutex<String>,
+}
+
+impl Cues {
+    fn show(&self, agent: &str, cancel: &CancellationToken, cue: Cue) {
+        let mut last = locked(&self.gate);
+        if !self.abort.is_aborted() && !cancel.is_cancelled() {
+            agent.clone_into(&mut last);
+            self.overlay.cue(cue);
+        }
+    }
+
+    fn hide(&self) {
+        let _gate = locked(&self.gate);
+        self.overlay.cue(Cue::Hide);
+    }
+
+    /// `agent` is gone; another agent ending says nothing about what is on screen.
+    fn ended(&self, agent: &str) {
+        let last = locked(&self.gate);
+        if *last == agent {
+            self.overlay.cue(Cue::Hide);
+        }
+    }
+
+    /// An Esc went down; returns whether it was the user's.
+    fn escape(&self, now: Instant) -> bool {
+        let users = self.abort.escape_pressed(now);
+        if users {
+            self.hide();
+        }
+        users
+    }
+}
+
+/// Hides the overlay when dropped, unless the input it announced went through: an error or a
+/// panic leaves nothing behind.
+pub struct Showing<'a> {
+    cues: &'a Cues,
+    done: bool,
+}
+
+impl Showing<'_> {
+    pub fn done(mut self) {
+        self.done = true;
+    }
+}
+
+impl Drop for Showing<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.cues.hide();
+        }
+    }
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -48,15 +120,50 @@ fn release(lock: &Mutex<Option<Lock>>) {
 impl Safety {
     /// `home` is the azazel home, where the lock file lives; `allow_apps` is `[screen] allow_apps`.
     pub fn new(home: &std::path::Path, allow_apps: Vec<String>) -> Safety {
+        let abort: Arc<Abort> = Arc::default();
         Safety {
             lock_file: home.join("screen.lock"),
             allow_apps,
             apps: Box::new(scope::Desktop),
             used: AtomicBool::new(false),
-            abort: Arc::default(),
+            cues: Arc::new(Cues {
+                abort: abort.clone(),
+                overlay: Arc::new(NoOverlay),
+                gate: Mutex::default(),
+            }),
+            abort,
             lock: Arc::default(),
             monitor: Mutex::new(None),
+            watcher: Mutex::new(None),
         }
+    }
+
+    /// Shows the user what input does, through `overlay`.
+    pub fn with_overlay(mut self, overlay: Arc<dyn Overlay>) -> Safety {
+        self.cues = Arc::new(Cues {
+            abort: self.abort.clone(),
+            overlay,
+            gate: Mutex::default(),
+        });
+        self
+    }
+
+    /// Takes the overlay down when `cancel` fires: a cancelled run ends without a `Stop` event,
+    /// and may do so while no `screen` call runs.
+    pub fn hide_on_cancel(&self, cancel: CancellationToken) {
+        let cues = self.cues.clone();
+        let task = tokio::spawn(async move {
+            cancel.cancelled().await;
+            cues.hide();
+        });
+        if let Some(old) = locked(&self.watcher).replace(task) {
+            old.abort();
+        }
+    }
+
+    /// Keeps the overlay out of a capture for as long as the guard lives.
+    pub fn conceal(&self) -> Option<Box<dyn Send + '_>> {
+        self.cues.overlay.conceal()
     }
 
     fn stopped(&self, cancel: &CancellationToken) -> Result<(), String> {
@@ -165,10 +272,10 @@ impl Safety {
         if monitor.is_some() {
             return Ok(());
         }
-        let (abort, lock) = (self.abort.clone(), self.lock.clone());
+        let (cues, lock) = (self.cues.clone(), self.lock.clone());
         let started = Monitor::start(Arc::new(move || {
             // The lock goes at once: whoever aborts has taken the desktop back.
-            if abort.escape_pressed(Instant::now()) {
+            if cues.escape(Instant::now()) {
                 release(&lock);
             }
         }));
@@ -191,6 +298,10 @@ impl Safety {
         *locked(&self.monitor) = None;
         release(&self.lock);
         self.used.store(false, Ordering::SeqCst);
+        if let Some(watcher) = locked(&self.watcher).take() {
+            watcher.abort();
+        }
+        self.cues.hide();
     }
 
     /// The user asked for something new, or the session ended: an abort is over.
@@ -216,6 +327,11 @@ impl Run {
             session: ctx.session_id.clone(),
             agent: ctx.agent_id.clone(),
         }
+    }
+
+    /// Keeps the overlay out of a capture for as long as the guard lives.
+    pub fn conceal(&self) -> Option<Box<dyn Send + '_>> {
+        self.safety.conceal()
     }
 
     /// Whether the call must stop: the run was cancelled or the user pressed Esc.
@@ -266,6 +382,64 @@ impl Run {
         }
     }
 
+    /// Input is about to happen: shows the frame on the monitor of `target` (without one, of the
+    /// window in front) and the agent's cursor at `pointer`.
+    pub fn showing(&self, target: Option<Point>, pointer: Option<Point>) -> Showing<'_> {
+        self.cue(Cue::Frame(target));
+        if let Some(at) = pointer {
+            self.cursor(at);
+        }
+        Showing {
+            cues: &self.safety.cues,
+            done: false,
+        }
+    }
+
+    pub fn cue(&self, cue: Cue) {
+        self.safety.cues.show(&self.agent, &self.cancel, cue);
+    }
+
+    /// Puts the agent's cursor at `at`, under its name.
+    pub fn cursor(&self, at: Point) {
+        let name = if self.agent == "lead" {
+            "azazel"
+        } else {
+            &self.agent
+        };
+        self.cue(Cue::Cursor {
+            at,
+            name: name.to_string(),
+        });
+    }
+
+    /// Takes the pointer to `to` along an eased path where the overlay asks for it; `true` when
+    /// the call must stop, with the pointer left on the way.
+    pub fn glide(&self, enigo: &mut Enigo, to: Point) -> enigo::InputResult<bool> {
+        if !self.safety.cues.overlay.glides() {
+            return Ok(false);
+        }
+        // Without a starting point there is no path to show: the action jumps, as without this.
+        let Ok(from) = enigo.location() else {
+            return Ok(false);
+        };
+        let time = glide_time(from, to);
+        let begun = Instant::now();
+        while !time.is_zero() {
+            if self.pause(GLIDE_STEP) {
+                return Ok(true);
+            }
+            let part = begun.elapsed().as_secs_f64() / time.as_secs_f64();
+            let at = glide_point(from, to, part);
+            enigo.move_mouse(at.0, at.1, Coordinate::Abs)?;
+            self.cursor(at);
+            if part >= 1.0 {
+                break;
+            }
+        }
+        self.cursor(to);
+        Ok(self.stopped())
+    }
+
     /// The tool is about to press `keys` for `hold`: if that is Esc, it is not the user's.
     pub fn expect_escape(&self, keys: &str, hold: Duration) {
         if sends_escape(keys) {
@@ -284,6 +458,8 @@ impl EventHandler for Lifecycle {
         match ev {
             Event::SessionEnd | Event::UserPrompt { .. } => self.0.reset(),
             Event::Stop { .. } => self.0.idle(),
+            // An agent that failed ends without a `Stop`.
+            Event::AgentEnd { agent, .. } => self.0.cues.ended(&agent.id),
             _ => {}
         }
         Outcome::Continue
@@ -463,6 +639,124 @@ mod tests {
         // The lock of the input that was sent before stays.
         assert!(home.path().join("screen.lock").exists());
         run.safety.reset();
+    }
+
+    /// Remembers what it was asked to show.
+    #[derive(Default)]
+    struct Shown(Mutex<Vec<Cue>>);
+
+    impl Overlay for Shown {
+        fn cue(&self, cue: Cue) {
+            locked(&self.0).push(cue);
+        }
+    }
+
+    impl Shown {
+        fn take(&self) -> Vec<Cue> {
+            std::mem::take(&mut *locked(&self.0))
+        }
+    }
+
+    fn watched(home: &std::path::Path, agent: &str) -> (Arc<Shown>, Run) {
+        let fake = Arc::new(Shown::default());
+        let run = Run {
+            safety: Arc::new(Safety::new(home, Vec::new()).with_overlay(fake.clone())),
+            cancel: CancellationToken::new(),
+            session: "s1".to_string(),
+            agent: agent.to_string(),
+        };
+        (fake, run)
+    }
+
+    fn cursor(name: &str) -> Cue {
+        Cue::Cursor {
+            at: (3, 4),
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn input_shows_the_overlay_and_letting_go_hides_it() {
+        let home = tempfile::tempdir().unwrap();
+        let (fake, run) = watched(home.path(), "lead");
+        run.showing(Some((1, 2)), Some((3, 4))).done();
+        assert_eq!(fake.take(), [Cue::Frame(Some((1, 2))), cursor("azazel")]);
+        // The turn ends.
+        run.safety.idle();
+        assert_eq!(fake.take(), [Cue::Hide]);
+        run.safety.reset();
+        assert_eq!(fake.take(), [Cue::Hide]);
+
+        // A sub-agent works under its own name, and keys alone leave the cursor out.
+        let (fake, run) = watched(home.path(), "coder-2");
+        run.showing(None, Some((3, 4))).done();
+        run.showing(None, None).done();
+        assert_eq!(
+            fake.take(),
+            [Cue::Frame(None), cursor("coder-2"), Cue::Frame(None)]
+        );
+        // Only the end of the agent that is at work takes it down.
+        run.safety.cues.ended("scout-1");
+        assert_eq!(fake.take(), []);
+        run.safety.cues.ended("coder-2");
+        assert_eq!(fake.take(), [Cue::Hide]);
+    }
+
+    #[test]
+    fn input_that_fails_or_panics_leaves_nothing_on_screen() {
+        let home = tempfile::tempdir().unwrap();
+        let (fake, run) = watched(home.path(), "lead");
+        let failing = || -> Result<(), String> {
+            let showing = run.showing(None, None);
+            Err::<(), _>("injection failed".to_string())?;
+            showing.done();
+            Ok(())
+        };
+        assert!(failing().is_err());
+        assert_eq!(fake.take(), [Cue::Frame(None), Cue::Hide]);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _showing = run.showing(None, None);
+            panic!("in the middle of an action");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(fake.take(), [Cue::Frame(None), Cue::Hide]);
+    }
+
+    #[test]
+    fn the_users_escape_hides_the_overlay_and_nothing_brings_it_back() {
+        let home = tempfile::tempdir().unwrap();
+        let (fake, run) = watched(home.path(), "lead");
+        run.showing(None, None).done();
+        fake.take();
+        assert!(run.safety.cues.escape(Instant::now()));
+        assert_eq!(fake.take(), [Cue::Hide]);
+        run.cue(Cue::Click);
+        run.showing(None, Some((3, 4))).done();
+        assert_eq!(fake.take(), []);
+
+        // The tool's own Esc hides nothing.
+        let (fake, run) = watched(home.path(), "lead");
+        run.expect_escape("Escape", Duration::ZERO);
+        assert!(!run.safety.cues.escape(Instant::now()));
+        assert_eq!(fake.take(), []);
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_run_hides_the_overlay() {
+        let home = tempfile::tempdir().unwrap();
+        let (fake, run) = watched(home.path(), "lead");
+        run.showing(None, None).done();
+        fake.take();
+        run.safety.hide_on_cancel(run.cancel.clone());
+        run.cancel.cancel();
+        for _ in 0..100 {
+            if !locked(&fake.0).is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fake.take(), [Cue::Hide]);
     }
 
     #[test]

@@ -155,6 +155,36 @@ and `record` are not.
   that comes up during it (a long `hold_ms`, a `repeat`, a `drag`) still receives the rest; the middle of a drag is
   not checked; and keys the system takes for itself (Alt+Tab, the Windows or Command key) act whatever is in front.
 
+### What you see
+
+On Windows, the first input action of a turn puts an overlay on the screen:
+
+- a soft green glow round the edge of the monitor the agent works on, which follows it to another monitor;
+- a pill at the top of that monitor: "azazel is using this screen · Esc to stop";
+- the agent's cursor, an arrow with a name tag (`azazel`, or the sub-agent's id) drawn at the pointer. It
+  ripples on a click, shows a ring while a button is held for a drag, and notes `typing…` or the key pressed.
+
+Before `click`, `move`, `scroll` at a point and `drag` from a point, the pointer glides to its target in 150 to
+250 ms, by distance, instead of jumping, so those actions take that much longer. There is no glide when the
+pointer is already there, and `drag` keeps its own `duration_ms`. `Esc` or a cancelled turn cuts the glide
+short, and nothing is clicked.
+
+The overlay stays between the actions of a turn and fades out when the agent stops, on `Esc`, on a cancelled
+turn, when an input action fails and at the end of the session. After a turn that ends in an error it can stay
+until your next message, at most two minutes after the last input. It takes no clicks or keys, never gets the
+focus, is not in the taskbar or Alt+Tab, and is left out of `capture`, `zoom`, `record` and `windows`; on
+Windows before version 2004, which cannot leave a window out of captures, it is hidden while the agent takes
+one. From version 2004 on it is also left out of your own screenshots and screen sharing.
+
+To turn it off, which also turns off the glide:
+
+```toml
+[screen]
+overlay = false
+```
+
+macOS and Linux have no overlay yet.
+
 ### Platform notes
 
 - **Windows.** The process declares itself DPI-aware so that window positions, capture pixels and input coordinates

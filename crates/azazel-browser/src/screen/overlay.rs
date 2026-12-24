@@ -1,0 +1,133 @@
+//! What the user sees while an agent has the desktop: a glow round the screen it works on, a
+//! pill that says so, and the agent's own cursor. Windows only; elsewhere nothing is drawn.
+//!
+//! The frame (glow and pill) and the cursor are separate: either can be shown without the other,
+//! and the cursor goes where the caller says, not where the system pointer is.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+#[cfg(windows)]
+mod draw;
+#[cfg(windows)]
+mod scene;
+#[cfg(windows)]
+mod win;
+
+/// A point on the desktop, in the units input events use.
+pub type Point = (i32, i32);
+
+/// One thing to show.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Cue {
+    /// The glow and the pill, on the monitor that holds this point; without one, on the monitor
+    /// of the window in front, which is where the keys go.
+    Frame(Option<Point>),
+    /// The agent's cursor with its name, its tip at this point.
+    Cursor { at: Point, name: String },
+    /// A button went down at the cursor.
+    Click,
+    /// The button is being held, or was let go.
+    Drag(bool),
+    /// Keys are going out: what to say about it.
+    Keys(String),
+    /// Fade everything out.
+    Hide,
+}
+
+pub trait Overlay: Send + Sync {
+    /// Shows `cue`. Returns at once and never fails: what cannot be drawn is logged.
+    fn cue(&self, cue: Cue);
+
+    /// Whether the pointer should travel to its target, so that it can be followed by eye.
+    fn glides(&self) -> bool {
+        false
+    }
+
+    /// Takes the overlay off the screen until the returned guard is dropped, where it cannot be
+    /// kept out of captures otherwise. `None` when nothing needs to be done.
+    fn conceal(&self) -> Option<Box<dyn Send + '_>> {
+        None
+    }
+}
+
+/// No overlay: `[screen] overlay = false`, and every platform but Windows.
+pub struct NoOverlay;
+
+impl Overlay for NoOverlay {
+    fn cue(&self, _: Cue) {}
+}
+
+/// The overlay of this platform. Nothing is created until the first cue.
+pub fn start(enabled: bool) -> Arc<dyn Overlay> {
+    #[cfg(windows)]
+    if enabled {
+        return Arc::new(win::WindowsOverlay::default());
+    }
+    // shortcut: nothing is drawn on macOS and Linux; upgrade when a click-through window kept out
+    // of captures (NSWindow with `sharingType = none`; an X11 override-redirect or layer-shell
+    // surface) is written for them
+    let _ = enabled;
+    Arc::new(NoOverlay)
+}
+
+const SHORTEST_GLIDE: Duration = Duration::from_millis(150);
+const LONGEST_GLIDE: Duration = Duration::from_millis(250);
+/// The distance from which a glide takes the longest time.
+const FAR: f64 = 1500.0;
+
+/// How long the pointer takes from `from` to `to`; nothing when it is there already.
+pub fn glide_time(from: Point, to: Point) -> Duration {
+    let distance = f64::from(to.0 - from.0).hypot(f64::from(to.1 - from.1));
+    if distance < 3.0 {
+        return Duration::ZERO;
+    }
+    SHORTEST_GLIDE + (LONGEST_GLIDE - SHORTEST_GLIDE).mul_f64((distance / FAR).min(1.0))
+}
+
+/// Where the pointer is after the part `t` (0 to 1) of its glide: slow, fast, slow (cubic).
+pub fn glide_point(from: Point, to: Point, t: f64) -> Point {
+    let t = t.clamp(0.0, 1.0);
+    let eased = if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    };
+    let along = |a: i32, b: i32| (f64::from(a) + f64::from(b - a) * eased).round() as i32;
+    (along(from.0, to.0), along(from.1, to.1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_glide_is_longer_for_farther_targets_within_its_bounds() {
+        assert_eq!(glide_time((10, 10), (11, 11)), Duration::ZERO);
+        let near = glide_time((0, 0), (30, 0));
+        let middle = glide_time((0, 0), (750, 0));
+        assert!(near >= SHORTEST_GLIDE && near < middle);
+        assert_eq!(middle, Duration::from_millis(200));
+        assert_eq!(glide_time((-3000, -500), (3000, 900)), LONGEST_GLIDE);
+    }
+
+    #[test]
+    fn a_glide_eases_from_its_start_to_exactly_its_target() {
+        // Across monitors left of and above the primary one.
+        let (from, to) = ((-1900, -300), (400, 700));
+        assert_eq!(glide_point(from, to, 0.0), from);
+        assert_eq!(glide_point(from, to, 1.0), to);
+        assert_eq!(glide_point(from, to, 7.0), to);
+        assert_eq!(glide_point(from, to, 0.5), (-750, 200));
+        // Slow at the ends: a tenth of the time covers far less than a tenth of the way.
+        assert!(glide_point((0, 0), (1000, 0), 0.1).0 < 10);
+        assert!(glide_point((0, 0), (1000, 0), 0.9).0 > 990);
+        let mut last = 0;
+        for step in 0..=20 {
+            let x = glide_point((0, 0), (1000, 0), f64::from(step) / 20.0).0;
+            assert!(x >= last, "{x} after {last}");
+            last = x;
+        }
+    }
+}

@@ -1174,6 +1174,7 @@ impl App {
             registry.load(&azazel_browser::screen::ScreenExt {
                 home: paths.home.clone(),
                 allow_apps: config.screen.allow_apps.clone(),
+                overlay: config.screen.overlay,
             })?;
         }
         #[cfg(feature = "media")]
