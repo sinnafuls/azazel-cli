@@ -838,6 +838,7 @@ impl Actor {
             status.busy = false;
             status.context_tokens = self.core.estimate();
         }
+        self.core.hooks.run_end(&self.core.info);
         self.core.sink.run_ended(
             run_id,
             match &outcome {

@@ -40,6 +40,10 @@ pub trait AgentHooks: Send + Sync {
     ) {
     }
 
+    /// A run of the agent is over, however it ended: finished, cancelled, out of turns or in an
+    /// error. For letting go of what the run held.
+    fn run_end(&self, _: &AgentInfo) {}
+
     /// The agent has no more tool calls. Returning a reason keeps it going with that reason as a user
     /// message; `stop_hook_active` is true when a previous reason already did so for this prompt.
     async fn stop(&self, _agent: &AgentInfo, _stop_hook_active: bool) -> Option<String> {

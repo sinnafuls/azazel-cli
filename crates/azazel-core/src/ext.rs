@@ -234,8 +234,13 @@ struct Registered {
 
 /// Dispatches events to handlers in registration order, one at a time; the first `Block` stops
 /// the chain.
+/// Told that a run of an agent is over (`AgentHooks::run_end`).
+type RunEnd = Arc<dyn Fn(&AgentInfo) + Send + Sync>;
+
 pub struct EventBus {
     handlers: RwLock<HashMap<EventKind, Vec<Registered>>>,
+    /// Built-in features only: not an event that hooks or scripts can listen to.
+    run_end: RwLock<Vec<(String, RunEnd)>>,
     ctx: RwLock<ExtCtx>,
 }
 
@@ -243,6 +248,7 @@ impl EventBus {
     pub fn new(ctx: ExtCtx) -> Self {
         EventBus {
             handlers: RwLock::default(),
+            run_end: RwLock::default(),
             ctx: RwLock::new(ctx),
         }
     }
@@ -276,8 +282,22 @@ impl EventBus {
             });
     }
 
+    /// Tells whoever asked that a run of `agent` is over.
+    pub fn run_ended(&self, agent: &AgentInfo) {
+        let listeners = self
+            .run_end
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        listeners.iter().for_each(|(_, listener)| listener(agent));
+    }
+
     /// Drops every handler `owner` registered (extension reload).
     pub fn remove_owner(&self, owner: &str) {
+        self.run_end
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(by, _)| by != owner);
         let mut handlers = self.handlers.write().unwrap_or_else(PoisonError::into_inner);
         for list in handlers.values_mut() {
             list.retain(|r| r.owner != owner);
@@ -1030,6 +1050,16 @@ impl Registrar<'_> {
         self.registry.bus.on(kind, &self.owner, h);
     }
 
+    /// Calls `f` whenever a run of an agent ends, also in the ways that emit no `Stop`.
+    pub fn on_run_end(&mut self, f: impl Fn(&AgentInfo) + Send + Sync + 'static) {
+        self.registry
+            .bus
+            .run_end
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((self.owner.clone(), Arc::new(f)));
+    }
+
     /// Registers a `Stop` handler that limits its own blocks (a nudge it gives up on, a question
     /// it asks once per prompt). Only these are left out of `[limits] stop_hook_retries`; every
     /// other `Stop` handler, a script's included, counts toward it.
@@ -1088,6 +1118,10 @@ struct BusHooks {
 
 #[async_trait]
 impl AgentHooks for BusHooks {
+    fn run_end(&self, agent: &AgentInfo) {
+        self.bus.run_ended(agent);
+    }
+
     async fn turn_start(&self, agent: &AgentInfo) -> Result<(), String> {
         match self
             .bus

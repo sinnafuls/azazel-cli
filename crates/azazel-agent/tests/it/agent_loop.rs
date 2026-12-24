@@ -2286,6 +2286,37 @@ async fn stop_hook_keeps_the_agent_going_and_withdrawn_tools_cannot_be_called() 
     assert_eq!(kinds(&events).iter().filter(|k| *k == "idle").count(), 1);
 }
 
+/// Counts the runs reported as over.
+#[derive(Default)]
+struct RunEnds(std::sync::atomic::AtomicU32);
+
+#[async_trait]
+impl AgentHooks for RunEnds {
+    fn run_end(&self, _: &AgentInfo) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn a_run_is_reported_over_when_it_finishes_and_when_it_fails() {
+    let hooks = Arc::new(RunEnds::default());
+    let mut session = start(Setup {
+        hooks: hooks.clone(),
+        ..Setup::default()
+    });
+    session.mock.push("a", MockStep::text("done"));
+    session.run("go").await;
+    assert_eq!(hooks.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The script is exhausted: the request fails, and no `stop` is called for the run.
+    let events = session.run("again").await;
+    assert!(
+        kinds(&events).iter().any(|kind| kind == "failed"),
+        "{:?}",
+        kinds(&events)
+    );
+    assert_eq!(hooks.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
 /// Lets one turn start, then refuses the next ones, like a spending limit that is reached.
 #[derive(Default)]
 struct Budget {
