@@ -10,8 +10,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
+use std::fs::{File, TryLockError};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use azazel_agent::{Access, AgentInfo, ArtifactSink, OutputRedactor};
 use azazel_core::artifacts::ArtifactStore;
@@ -20,13 +22,13 @@ use azazel_core::permissions::shell::analyze;
 use azazel_core::permissions::{Call, PermissionState};
 use azazel_core::process::{SPILL_KEEP_BYTES, SPILL_LINE_CHARS};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
 use crate::checker::{Checker, CommandResult};
 use crate::worktree::{
-    self, ApplyError, RESET_BATCH_BYTES, Worktree, batches, checked_name, failure, hookless, nul_terminated,
-    os_string, relative_to_prefix, same_path, top_level,
+    self, ApplyError, RESET_BATCH_BYTES, Worktree, batches, checked_name, failure, hookless, hookless_to_end,
+    nul_terminated, os_string, relative_to_prefix, same_path, top_level,
 };
 
 /// Lines of a failed check's output that go back with the outcome.
@@ -42,6 +44,10 @@ const IDENTITY: [(&str, &str); 4] = [
     ("GIT_COMMITTER_NAME", "azazel"),
     ("GIT_COMMITTER_EMAIL", "azazel@localhost"),
 ];
+
+/// Files that hold logins, left out of a first commit wherever they are; [`PermissionState::is_secret`]
+/// knows them only in the home directory.
+const CREDENTIAL_FILES: [&str; 5] = [".npmrc", ".netrc", "_netrc", ".pypirc", ".git-credentials"];
 
 /// Runs git in `dir` without hooks and with [`IDENTITY`], and returns its stdout.
 async fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>, String> {
@@ -81,13 +87,20 @@ fn lossy(bytes: &[u8]) -> String {
 }
 
 /// What a folder needs before a swarm can work in it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Readiness {
     Ready,
-    /// No git repository: `git init` and a first commit.
-    NeedsInit,
-    /// A repository without a commit: a first commit.
-    NeedsFirstCommit,
+    /// No git repository: `git init` and a first commit of `files` files in `top`.
+    NeedsInit {
+        top: PathBuf,
+        files: usize,
+    },
+    /// A repository without a commit: a first commit of `files` files. `top` is the top of the
+    /// repository, which may lie above the project.
+    NeedsFirstCommit {
+        top: PathBuf,
+        files: usize,
+    },
 }
 
 /// What [`prepare`] did.
@@ -99,103 +112,160 @@ pub struct Prepared {
     pub left_out: Vec<String>,
 }
 
+/// A file or directory of this process's own, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    /// A name in `dir` that no other call or process uses.
+    fn new(dir: &Path, what: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        Scratch(dir.join(format!("azazel-{what}-{}-{number}", std::process::id())))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        } else {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+/// Fails for a directory no first commit is made in.
+fn not_home(dir: &Path) -> Result<(), String> {
+    let home = std::env::home_dir().is_some_and(|home| same_path(&home, dir));
+    if dir.parent().is_none() || home {
+        return Err(format!(
+            "{} is your home directory or a filesystem root; no first commit is made there",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Splits what `git ls-files` listed in `top` into the files of a first commit and what stays out.
+fn first_files<'a>(
+    listed: &'a [u8],
+    top: &Path,
+    permissions: &PermissionState,
+) -> (BTreeSet<&'a [u8]>, Vec<String>) {
+    let mut add = BTreeSet::new();
+    let mut left_out = Vec::new();
+    for path in nul_terminated(listed) {
+        let name = lossy(path);
+        if name.split('/').any(|part| part == ".azazel") {
+            continue;
+        }
+        let file = top.join(&name);
+        let credentials = file.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            CREDENTIAL_FILES
+                .iter()
+                .any(|held| name.eq_ignore_ascii_case(held))
+        });
+        // A nested repository is listed as a directory.
+        if name.ends_with('/') || credentials || permissions.is_secret(&file) {
+            left_out.push(name);
+        } else if std::fs::symlink_metadata(&file).is_ok() {
+            add.insert(path);
+        }
+    }
+    (add, left_out)
+}
+
+const LIST_FILES: [&str; 5] = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"];
+
 /// What `project_root` needs. A folder inside another repository uses that repository.
-pub async fn readiness(project_root: &Path) -> Result<Readiness, String> {
-    let inside = worktree::run(project_root, &["rev-parse", "--is-inside-work-tree"]).await?;
+pub async fn readiness(project_root: &Path, permissions: &PermissionState) -> Result<Readiness, String> {
+    let inside = run_env(project_root, &["rev-parse", "--is-inside-work-tree"], &[]).await?;
     if inside.status.success() {
         if inside.stdout.trim_ascii() != b"true" {
             return Err(format!("{} is not in a git work tree", project_root.display()));
         }
-        let head = worktree::run(project_root, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
-        return Ok(if head.status.success() {
-            Readiness::Ready
-        } else {
-            Readiness::NeedsFirstCommit
-        });
+        let head = run_env(project_root, &["rev-parse", "--verify", "--quiet", "HEAD"], &[]).await?;
+        if head.status.success() {
+            return Ok(Readiness::Ready);
+        }
+        let (top, _) = hookless(top_level(project_root)).await?;
+        not_home(&top)?;
+        let listed = git(&top, &LIST_FILES).await?;
+        let files = first_files(&listed, &top, permissions).0.len();
+        let top = canonical(&top);
+        return Ok(Readiness::NeedsFirstCommit { top, files });
     }
     // A repository git will not work with (someone else's, say) must not get a second one inside it.
-    if canonical(project_root)
-        .ancestors()
-        .any(|dir| dir.join(".git").exists())
-    {
+    let top = canonical(project_root);
+    if top.ancestors().any(|dir| dir.join(".git").exists()) {
         return Err(lossy(&inside.stderr).trim().to_string());
     }
-    Ok(Readiness::NeedsInit)
+    not_home(&top)?;
+    // Listed through a throwaway repository elsewhere: nothing is made in the folder before the user
+    // agrees.
+    let scratch = Scratch::new(&std::env::temp_dir(), "readiness");
+    let init = [
+        OsStr::new("init"),
+        OsStr::new("--quiet"),
+        OsStr::new("--bare"),
+        scratch.0.as_os_str(),
+    ];
+    git(&top, &init).await?;
+    let mut list: Vec<OsString> = vec!["--git-dir".into(), scratch.0.clone().into()];
+    list.extend(["--work-tree", "."].map(OsString::from));
+    list.extend(LIST_FILES.map(OsString::from));
+    let listed = git(&top, &list).await?;
+    let files = first_files(&listed, &top, permissions).0.len();
+    Ok(Readiness::NeedsInit { top, files })
 }
 
 /// `git init` when there is no repository, then a first commit of what `.gitignore` does not leave
 /// out, without secret files and without `.azazel/`. Call it only once the user has agreed. A
 /// repository that has a commit is left alone.
 pub async fn prepare(project_root: &Path, permissions: &PermissionState) -> Result<Prepared, String> {
-    let needs = readiness(project_root).await?;
-    if needs == Readiness::Ready {
-        return Ok(Prepared::default());
-    }
-    let root = canonical(project_root);
-    let refuse = |dir: &Path| {
-        let home = std::env::home_dir().is_some_and(|home| same_path(&home, dir));
-        if dir.parent().is_none() || home {
-            return Err(format!(
-                "{} is your home directory or a filesystem root; no first commit is made there",
-                dir.display()
-            ));
-        }
-        Ok(())
+    let (top, init) = match readiness(project_root, permissions).await? {
+        Readiness::Ready => return Ok(Prepared::default()),
+        Readiness::NeedsInit { top, .. } => (top, true),
+        Readiness::NeedsFirstCommit { top, .. } => (top, false),
     };
-    if needs == Readiness::NeedsInit {
-        refuse(&root)?;
-        git(&root, &["init", "--quiet"]).await?;
+    if init {
+        git(&top, &["init", "--quiet"]).await?;
     }
-    let (top, _) = top_level(&root).await?;
-    refuse(&top)?;
-    let listed = git(
-        &top,
-        &["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-    )
-    .await?;
-    let staged = git(&top, &["ls-files", "-z", "--cached"]).await?;
-    let staged = nul_terminated(&staged);
+    let committed = first_commit(&top, permissions).await;
+    // There was no `.git` before, so this removes only what `git init` above made.
+    if init
+        && committed.is_err()
+        && let Err(e) = std::fs::remove_dir_all(top.join(".git"))
+    {
+        tracing::warn!(
+            "could not remove the repository just made in {}: {e}",
+            top.display()
+        );
+    }
+    committed
+}
 
-    let mut prepared = Prepared::default();
-    let mut add = BTreeSet::new();
-    for path in nul_terminated(&listed) {
-        let name = lossy(path);
-        if name.split('/').any(|part| part == ".azazel") {
-            continue;
-        }
-        let file = top.join(&name);
-        // A nested repository is listed as a directory.
-        if name.ends_with('/') || permissions.is_secret(&file) {
-            prepared.left_out.push(name);
-        } else if std::fs::symlink_metadata(&file).is_ok() {
-            add.insert(path);
-            prepared.committed.push(name);
-        }
-    }
+async fn first_commit(top: &Path, permissions: &PermissionState) -> Result<Prepared, String> {
+    let listed = git(top, &LIST_FILES).await?;
+    let staged = git(top, &["ls-files", "-z", "--cached"]).await?;
+    let staged = nul_terminated(&staged);
+    let (add, left_out) = first_files(&listed, top, permissions);
 
     // A private index, so that nothing the user had staged slips into the commit.
-    let git_dir = PathBuf::from(line(&top, &["rev-parse", "--absolute-git-dir"]).await?);
-    let index = git_dir.join("azazel-first-index");
-    let env = [("GIT_INDEX_FILE", index.as_os_str())];
-    let committed = async {
-        git_env(&top, &["read-tree", "--empty"], &env).await?;
-        for batch in batches(&add, RESET_BATCH_BYTES) {
-            let mut args: Vec<OsString> = ["--literal-pathspecs", "add", "-f", "--"].map(Into::into).into();
-            args.extend(batch.into_iter().map(os_string));
-            git_env(&top, &args, &env).await?;
-        }
-        let tree = git_env(&top, &["write-tree"], &env).await?;
-        let commit = line(
-            &top,
-            &["commit-tree", lossy(&tree).trim(), "-m", "Initial commit"],
-        )
-        .await?;
-        // The empty old value: only while there is still no commit.
-        git(&top, &["update-ref", "HEAD", &commit, ""]).await
+    let git_dir = PathBuf::from(line(top, &["rev-parse", "--absolute-git-dir"]).await?);
+    let index = Scratch::new(&git_dir, "first-index");
+    let env = [("GIT_INDEX_FILE", index.0.as_os_str())];
+    git_env(top, &["read-tree", "--empty"], &env).await?;
+    for batch in batches(&add, RESET_BATCH_BYTES) {
+        let mut args: Vec<OsString> = ["--literal-pathspecs", "add", "-f", "--"].map(Into::into).into();
+        args.extend(batch.into_iter().map(os_string));
+        git_env(top, &args, &env).await?;
     }
-    .await;
-    let _ = std::fs::remove_file(&index);
-    committed?;
+    let tree = git_env(top, &["write-tree"], &env).await?;
+    let commit = line(top, &["commit-tree", lossy(&tree).trim(), "-m", "Initial commit"]).await?;
+    // The empty old value: only while there is still no commit.
+    git(top, &["update-ref", "HEAD", &commit, ""]).await?;
 
     // The user's index learns of the committed files, and keeps what it had.
     let new: BTreeSet<&[u8]> = add.difference(&staged).copied().collect();
@@ -204,9 +274,12 @@ pub async fn prepare(project_root: &Path, permissions: &PermissionState) -> Resu
             .map(Into::into)
             .into();
         args.extend(batch.into_iter().map(os_string));
-        git(&top, &args).await?;
+        git(top, &args).await?;
     }
-    Ok(prepared)
+    Ok(Prepared {
+        committed: add.into_iter().map(lossy).collect(),
+        left_out,
+    })
 }
 
 /// What an integration branch is made of.
@@ -258,6 +331,13 @@ pub enum MergeOutcome {
     NoChanges,
     /// Files changed outside `owns` that were not accepted.
     Outside(Vec<String>),
+    /// Changed files that are protected; neither `owns` nor `accepted` lets them in.
+    Protected(Vec<String>),
+    /// Directories that hold a repository of their own (or a submodule), whose files would be lost.
+    Nested(Vec<String>),
+    /// Files the merge would change that the part did not: another part moved what it worked on. The
+    /// part has to be done again from the tip of the branch.
+    Moved(Vec<String>),
     Conflicts(Vec<String>),
     /// The permission rules refuse a check command; nothing was merged.
     Refused {
@@ -289,8 +369,101 @@ pub struct Integration {
     prefix: String,
     /// `base` is the user's commit the run started from.
     worktree: Worktree,
-    /// One merge, apply or removal at a time.
-    lock: Mutex<()>,
+    /// Where `setup.worktrees_dir` really was when the run was started or opened.
+    worktrees: PathBuf,
+    /// The git directory of the integration worktree, as found then.
+    admin: PathBuf,
+    /// One merge, apply or removal at a time, in this process (`lock`) and across processes
+    /// (`lock_file`, which the system releases when its holder dies).
+    lock: Arc<Mutex<()>>,
+    lock_file: PathBuf,
+}
+
+/// The right to change a run.
+struct Turn {
+    _file: File,
+    _mutex: OwnedMutexGuard<()>,
+}
+
+/// Locks `path`, or says that another process holds it.
+fn lock_run(path: &Path) -> Result<File, String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(fail)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err("another process is working on this swarm run".to_string()),
+        Err(TryLockError::Error(e)) => Err(fail(e)),
+    }
+}
+
+/// The repository's git directory, shared by all its worktrees.
+async fn common_dir(top: &Path) -> Result<PathBuf, String> {
+    Ok(top.join(line(top, &["rev-parse", "--git-common-dir"]).await?))
+}
+
+/// `path` with its parents resolved and its own name as it is, link or not.
+fn unfollowed(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => canonical(parent).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Whether `path` is a directory, not a link, that lies directly in `worktrees`.
+fn in_place(worktrees: &Path, path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+        && path
+            .file_name()
+            .is_some_and(|name| canonical(path) == worktrees.join(name))
+}
+
+/// The git directory of the worktree at `path`, provided it is still the linked worktree of `top`'s
+/// repository that was made there. Git commands in a directory that was swapped for another tree, or
+/// for a link to one, would act on that tree.
+async fn linked_git_dir(top: &Path, worktrees: &Path, path: &Path) -> Result<PathBuf, String> {
+    let lost = || format!("{} is no longer the worktree the swarm made", path.display());
+    let link = path.join(".git");
+    if !in_place(worktrees, path) || !std::fs::symlink_metadata(&link).is_ok_and(|meta| meta.is_file()) {
+        return Err(lost());
+    }
+    let git_dir = canonical(Path::new(
+        &line(path, &["rev-parse", "--absolute-git-dir"]).await?,
+    ));
+    let linked = common_dir(top).await?.join("worktrees");
+    let back = std::fs::read_to_string(git_dir.join("gitdir")).map_err(|_| lost())?;
+    // Relative with `worktree.useRelativePaths`.
+    let back = git_dir.join(back.trim());
+    let records = back
+        .parent()
+        .is_some_and(|dir| unfollowed(dir) == unfollowed(path));
+    if !git_dir.parent().is_some_and(|dir| same_path(dir, &linked)) || !records {
+        return Err(lost());
+    }
+    Ok(git_dir)
+}
+
+/// The first directory below `dir` that holds a repository of its own. Links are not followed.
+fn nested_repository(dir: &Path) -> Result<Option<PathBuf>, String> {
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(at) = pending.pop() {
+        let fail = |e: std::io::Error| format!("{}: {e}", at.display());
+        for entry in std::fs::read_dir(&at).map_err(fail)? {
+            let entry = entry.map_err(fail)?;
+            if entry.file_name().eq_ignore_ascii_case(".git") {
+                if at != dir {
+                    return Ok(Some(at));
+                }
+            } else if entry.file_type().map_err(fail)?.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// `path` as a relative path that stays below where it starts.
@@ -405,6 +578,9 @@ async fn not_in_use(top: &Path, branch: &str, ours: &Path) -> Result<(), String>
 
 /// Removes a worktree the harness made, and its branch whatever it holds.
 async fn discard(top: &Path, worktree: &Worktree) -> Result<(), String> {
+    if !worktree.branch.starts_with("azazel/") {
+        return Err(format!("`{}` is not a branch of the harness", worktree.branch));
+    }
     if hookless(worktree::remove(top, worktree, true)).await?.is_some() {
         git(top, &["branch", "-D", worktree.branch.as_str()]).await?;
     }
@@ -421,25 +597,43 @@ impl Integration {
         for (path, _) in contracts {
             allowed_contract(&setup, &project, path)?;
         }
+        let (top, prefix) = hookless(top_level(&project)).await?;
+        let lock_file = common_dir(&top).await?.join(format!("azazel-swarm-{run}.lock"));
+        let locked = lock_run(&lock_file)?;
         let create = worktree::create_at(&project, &setup.worktrees_dir, "swarm", &run, Some("HEAD"));
         let worktree = hookless(create).await?;
-        let (top, prefix) = top_level(&project).await?;
+        let worktrees = canonical(&setup.worktrees_dir);
+        let admin = match linked_git_dir(&top, &worktrees, &worktree.path).await {
+            Ok(admin) => admin,
+            Err(why) => {
+                if let Err(e) = discard(&top, &worktree).await {
+                    tracing::warn!("could not remove the integration worktree: {e}");
+                }
+                return Err(why);
+            }
+        };
         let this = Integration {
             setup,
             top,
             prefix,
             worktree,
-            lock: Mutex::new(()),
+            worktrees,
+            admin,
+            lock: Arc::default(),
+            lock_file,
         };
-        match this.commit_contracts(contracts).await {
-            Ok(()) => Ok(this),
+        let committed = this.commit_contracts(contracts).await;
+        let result = match committed {
+            Ok(()) => Ok(()),
             Err(why) => {
-                if let Err(e) = discard(&this.top, &this.worktree).await {
+                if let Err(e) = this.discard_own().await {
                     tracing::warn!("could not remove the integration worktree: {e}");
                 }
                 Err(why)
             }
-        }
+        };
+        drop(locked);
+        result.map(|()| this)
     }
 
     async fn commit_contracts(&self, contracts: &[(String, String)]) -> Result<(), String> {
@@ -473,7 +667,37 @@ impl Integration {
             &["commit-tree", &tree, "-p", &base, "-m", &message],
         )
         .await?;
-        self.move_to(&commit).await
+        self.move_to(&commit, &base).await
+    }
+
+    async fn turn(&self) -> Result<Turn, String> {
+        let mutex = self.lock.clone().lock_owned().await;
+        Ok(Turn {
+            _file: lock_run(&self.lock_file)?,
+            _mutex: mutex,
+        })
+    }
+
+    /// Removes the integration worktree and branch, unless something else is now where it was.
+    async fn discard_own(&self) -> Result<(), String> {
+        let path = &self.worktree.path;
+        if std::fs::symlink_metadata(path).is_ok() {
+            // A removal that was interrupted leaves a directory without `.git`.
+            let leftover =
+                in_place(&self.worktrees, path) && std::fs::symlink_metadata(path.join(".git")).is_err();
+            if !leftover {
+                self.own_git_dir().await?;
+            }
+        }
+        discard(&self.top, &self.worktree).await
+    }
+
+    /// Fails unless `worker` is still the worktree made for it, or is gone.
+    async fn check_worker(&self, worker: &Worktree) -> Result<(), String> {
+        if linked_git_dir(&self.top, &self.worktrees, &worker.path).await? == self.admin {
+            return Err(format!("{} is the integration worktree", worker.path.display()));
+        }
+        Ok(())
     }
 
     /// The integration branch of an earlier process, with its worktree cleaned or made again. `None`
@@ -481,10 +705,12 @@ impl Integration {
     pub async fn open(setup: Setup) -> Result<Option<Self>, String> {
         let run = checked_name("run id", &setup.run)?.to_string();
         let project = setup.checker.project_root.clone();
-        let (top, prefix) = top_level(&project).await?;
+        let (top, prefix) = hookless(top_level(&project)).await?;
+        let lock_file = common_dir(&top).await?.join(format!("azazel-swarm-{run}.lock"));
+        let locked = lock_run(&lock_file)?;
         let branch = branch_of(&run);
         let reference = format!("refs/heads/{branch}");
-        let found = worktree::run(&top, &["show-ref", "--verify", "--quiet", &reference]).await?;
+        let found = run_env(&top, &["show-ref", "--verify", "--quiet", &reference], &[]).await?;
         match found.status.code() {
             Some(0) => {}
             Some(1) => return Ok(None),
@@ -512,7 +738,7 @@ impl Integration {
         let path = std::path::absolute(setup.worktrees_dir.join(&run))
             .map_err(|e| format!("{}: {e}", setup.worktrees_dir.display()))?;
         not_in_use(&top, &branch, &path).await?;
-        if !path.exists() {
+        if std::fs::symlink_metadata(&path).is_err() {
             // `--force`: git may still list the directory that is gone.
             let add = [
                 OsStr::new("worktree"),
@@ -523,6 +749,8 @@ impl Integration {
             ];
             git(&top, &add).await?;
         }
+        let worktrees = canonical(&setup.worktrees_dir);
+        let admin = linked_git_dir(&top, &worktrees, &path).await?;
         let this = Integration {
             setup,
             top,
@@ -533,10 +761,14 @@ impl Integration {
                 base,
                 started_dirty: false,
             },
-            lock: Mutex::new(()),
+            worktrees,
+            admin,
+            lock: Arc::default(),
+            lock_file,
         };
         let tip = this.tip().await?;
         this.restore(&tip).await?;
+        drop(locked);
         Ok(Some(this))
     }
 
@@ -592,27 +824,17 @@ impl Integration {
         self.worktree.path.join(&self.prefix)
     }
 
-    /// Fails unless the integration worktree is still a linked worktree of the user's repository that
-    /// no other tree shares the branch with. What follows resets it, which anywhere else would destroy
-    /// the user's work. Returns its git directory.
+    /// Fails unless the integration worktree is still the one the run was started or opened with and no
+    /// other tree shares the branch. What follows resets it, which anywhere else would destroy the
+    /// user's work. Returns its git directory.
     async fn own_git_dir(&self) -> Result<PathBuf, String> {
         let path = &self.worktree.path;
-        let lost = || format!("{} is no longer the integration worktree", path.display());
-        let link = path.join(".git");
-        if !std::fs::symlink_metadata(&link).is_ok_and(|meta| meta.is_file()) {
-            return Err(lost());
-        }
-        let git_dir = PathBuf::from(line(path, &["rev-parse", "--absolute-git-dir"]).await?);
-        let common = self
-            .top
-            .join(line(&self.top, &["rev-parse", "--git-common-dir"]).await?);
-        let back = std::fs::read_to_string(git_dir.join("gitdir")).map_err(|_| lost())?;
-        let ours = git_dir
-            .parent()
-            .and_then(Path::parent)
-            .is_some_and(|dir| same_path(dir, &common));
-        if !ours || !same_path(Path::new(back.trim()), &link) {
-            return Err(lost());
+        let git_dir = linked_git_dir(&self.top, &self.worktrees, path).await?;
+        if git_dir != self.admin {
+            return Err(format!(
+                "{} is no longer the integration worktree",
+                path.display()
+            ));
         }
         not_in_use(&self.top, &self.worktree.branch, path).await?;
         Ok(git_dir)
@@ -632,12 +854,29 @@ impl Integration {
         Ok(())
     }
 
-    /// Moves the branch to `commit` and the worktree with it.
-    async fn move_to(&self, commit: &str) -> Result<(), String> {
+    /// Moves the branch from `before` to `commit` and the worktree with it; fails, moving nothing, when
+    /// the branch is no longer at `before`.
+    async fn move_to(&self, commit: &str, before: &str) -> Result<(), String> {
         self.own_git_dir().await?;
         let reference = format!("refs/heads/{}", self.worktree.branch);
-        git(&self.top, &["update-ref", &reference, commit]).await?;
+        git(&self.top, &["update-ref", &reference, commit, before])
+            .await
+            .map_err(|e| format!("branch {} was moved meanwhile: {e}", self.worktree.branch))?;
         self.restore(commit).await
+    }
+
+    /// The entries of `to` that differ from `from` and are repositories of their own.
+    async fn gitlinks(&self, from: &str, to: &str) -> Result<Vec<String>, String> {
+        let output = git(&self.top, &["diff-tree", "-r", "-z", "--no-renames", from, to]).await?;
+        // `:<old mode> <new mode> <old> <new> <status>`, then the path, each ended by a NUL.
+        let mut fields = output.split(|&byte| byte == 0);
+        let mut found = Vec::new();
+        while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+            if meta.split(|&byte| byte == b' ').nth(1) == Some(b"160000") {
+                found.push(relative_to_prefix(&self.prefix, &lossy(path)));
+            }
+        }
+        Ok(found)
     }
 
     /// The paths that differ between two trees, relative to the project root. A rename counts as both
@@ -724,7 +963,7 @@ impl Integration {
     /// in [`MergeOutcome::Merged`] leaves the branch and its worktree as they were. One merge runs at a
     /// time; the others wait.
     pub async fn merge(&self, merge: Merge<'_>, cancel: &CancellationToken) -> Result<MergeOutcome, String> {
-        let _turn = self.lock.lock().await;
+        let _turn = self.turn().await?;
         if cancel.is_cancelled() {
             return Ok(MergeOutcome::Cancelled);
         }
@@ -743,18 +982,33 @@ impl Integration {
         // The worker's work as one commit on what it started from, on no branch: its own stays as it is.
         let worker = merge.worker;
         let ancestor = ["merge-base", "--is-ancestor", &worker.base, &before];
-        if !worktree::run(&self.top, &ancestor).await?.status.success() {
+        if !run_env(&self.top, &ancestor, &[]).await?.status.success() {
             return Err(format!(
                 "the worktree at {} did not start from {}",
                 worker.path.display(),
                 self.worktree.branch
             ));
         }
+        self.check_worker(worker).await?;
         if hookless(worktree::changes(worker)).await?.is_none() {
             return Ok(MergeOutcome::NoChanges);
         }
         let tree = line(&worker.path, &["write-tree"]).await?;
+        let nested = self.gitlinks(&worker.base, &tree).await?;
+        if !nested.is_empty() {
+            return Ok(MergeOutcome::Nested(nested));
+        }
         let files = self.changed(&worker.base, &tree).await?;
+        let project = &self.setup.checker.project_root;
+        // Asked directly, so that `bypass` mode does not let them through.
+        let protected: Vec<String> = files
+            .iter()
+            .filter(|file| self.setup.permissions.is_protected("write", &project.join(file)))
+            .cloned()
+            .collect();
+        if !protected.is_empty() {
+            return Ok(MergeOutcome::Protected(protected));
+        }
         let outside: Vec<String> = files
             .iter()
             .filter(|file| file.starts_with("../") || !owns.is_match(file))
@@ -776,10 +1030,18 @@ impl Integration {
         // Detached, so that a check which commits does not move the branch.
         let detach = ["update-ref", "--no-deref", "HEAD", before.as_str()];
         git(&self.worktree.path, &detach).await?;
-        let outcome = self.merge_and_check(&merge, &before, &work, &tree, cancel).await;
+        let outcome = self
+            .merge_and_check(&merge, &before, &work, &tree, &files, cancel)
+            .await;
         match outcome {
             Ok(Ok(commit)) => {
-                self.move_to(&commit).await?;
+                if let Err(why) = self.move_to(&commit, &before).await {
+                    // Whoever moved the branch keeps it; only the worktree is cleaned.
+                    if let Err(e) = async { self.restore(&self.tip().await?).await }.await {
+                        tracing::warn!("could not clean the integration worktree: {e}");
+                    }
+                    return Err(why);
+                }
                 Ok(MergeOutcome::Merged { commit, files })
             }
             Ok(Err(outcome)) => {
@@ -804,6 +1066,7 @@ impl Integration {
         before: &str,
         work: &str,
         work_tree: &str,
+        files: &[String],
         cancel: &CancellationToken,
     ) -> Result<Result<String, MergeOutcome>, String> {
         let dir = &self.worktree.path;
@@ -830,6 +1093,16 @@ impl Integration {
         }
         // Taken before the checks: what they write or stage is not part of the merge.
         let tree = line(dir, &["write-tree"]).await?;
+        // `owns` was checked on the worker's changes; rename detection can carry them elsewhere.
+        let moved: Vec<String> = self
+            .changed(before, &tree)
+            .await?
+            .into_iter()
+            .filter(|path| !files.contains(path))
+            .collect();
+        if !moved.is_empty() {
+            return Ok(Err(MergeOutcome::Moved(moved)));
+        }
         let results = self.run_checks(merge.checks, cancel).await?;
         if cancel.is_cancelled() {
             return Ok(Err(MergeOutcome::Cancelled));
@@ -855,7 +1128,7 @@ impl Integration {
     /// uncommitted changes, through [`worktree::apply`]. When what the user committed or staged
     /// meanwhile conflicts, or the patch does not apply, their tree is left as it is.
     pub async fn apply(&self) -> Result<Applied, ApplyError> {
-        let _turn = self.lock.lock().await;
+        let turn = self.turn().await.map_err(ApplyError::Failed)?;
         let tip = self.tip().await.map_err(ApplyError::Failed)?;
         let base = self.worktree.base.as_str();
         let files = self.changed(base, &tip).await.map_err(ApplyError::Failed)?;
@@ -886,7 +1159,17 @@ impl Integration {
             .map_err(|e| ApplyError::Failed(format!("the patch could not be saved: {e}")))?;
         if !patch.is_empty() {
             self.would_conflict(&saved).await?;
-            hookless(worktree::apply(&self.setup.checker.project_root, &saved)).await?;
+            // A task of its own, holding the run: dropping this future must neither stop git half way
+            // through the user's files nor leave the changes staged.
+            let project = self.setup.checker.project_root.clone();
+            let patch = saved.clone();
+            let applied = tokio::spawn(async move {
+                let _turn = turn;
+                hookless_to_end(worktree::apply(&project, &patch)).await
+            });
+            applied
+                .await
+                .map_err(|e| ApplyError::Failed(format!("the patch was not applied: {e}")))??;
         }
         Ok(Applied { patch: saved, files })
     }
@@ -899,16 +1182,14 @@ impl Integration {
             .await
             .map_err(fail)?;
         let git_dir = PathBuf::from(git_dir);
-        let index = git_dir.join("azazel-apply-index");
-        match std::fs::copy(git_dir.join("index"), &index) {
+        let index = Scratch::new(&git_dir, "apply-index");
+        match std::fs::copy(git_dir.join("index"), &index.0) {
             Ok(_) => {}
             // A repository that never had anything staged.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let _ = std::fs::remove_file(&index);
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(fail(format!("the index could not be copied: {e}"))),
         }
-        let env = [("GIT_INDEX_FILE", index.as_os_str())];
+        let env = [("GIT_INDEX_FILE", index.0.as_os_str())];
         let command = [
             OsStr::new("apply"),
             OsStr::new("--3way"),
@@ -923,7 +1204,6 @@ impl Integration {
             Ok((tried, unmerged))
         }
         .await;
-        let _ = std::fs::remove_file(&index);
         let (tried, unmerged) = tried.map_err(fail)?;
         let conflicts: Vec<String> = nul_terminated(&unmerged)
             .into_iter()
@@ -939,11 +1219,25 @@ impl Integration {
     }
 
     /// Removes a worker's worktree and branch when the integration branch holds its work, or when
-    /// `discard_work` says it is not wanted.
+    /// `discard_work` says it is not wanted. A worktree that holds a repository of its own is only
+    /// removed in the second case.
     pub async fn remove_worker(&self, worker: &Worktree, discard_work: bool) -> Result<Removal, String> {
-        let _turn = self.lock.lock().await;
+        let _turn = self.turn().await?;
+        let present = std::fs::symlink_metadata(&worker.path).is_ok();
+        // A removal that was interrupted leaves a directory without `.git`.
+        let leftover = in_place(&self.worktrees, &worker.path)
+            && std::fs::symlink_metadata(worker.path.join(".git")).is_err();
+        if present && !leftover {
+            self.check_worker(worker).await?;
+        }
         if !discard_work {
-            let tree = if worker.path.exists() {
+            if present && let Some(nested) = nested_repository(&worker.path)? {
+                return Ok(Removal::Kept(format!(
+                    "{} is a repository of its own, whose files are not merged",
+                    nested.display()
+                )));
+            }
+            let tree = if present {
                 hookless(worktree::changes(worker)).await?;
                 line(&worker.path, &["write-tree"]).await?
             } else {
@@ -966,7 +1260,7 @@ impl Integration {
     /// Removes the integration worktree and branch when the user's files or a branch outside `azazel/`
     /// hold what they hold, or when `discard_work` says it is not wanted.
     pub async fn remove(&self, discard_work: bool) -> Result<Removal, String> {
-        let _turn = self.lock.lock().await;
+        let _turn = self.turn().await?;
         if !discard_work {
             let tip = self.tip().await?;
             // The workers' branches do not count: they go when the run is cleaned up.
@@ -988,7 +1282,7 @@ impl Integration {
                 )));
             }
         }
-        discard(&self.top, &self.worktree).await?;
+        self.discard_own().await?;
         Ok(Removal::Removed)
     }
 
@@ -1117,8 +1411,11 @@ mod tests {
         }
 
         fn permissions(&self, deny: &[&str]) -> Arc<PermissionState> {
+            self.permissions_with(deny, toml::Table::new())
+        }
+
+        fn permissions_with(&self, deny: &[&str], mut table: toml::Table) -> Arc<PermissionState> {
             let paths = self.paths();
-            let mut table = toml::Table::new();
             table.insert("mode".into(), "auto".into());
             table.insert("deny".into(), strings(deny).into());
             let options = LoadOptions {
@@ -1472,6 +1769,10 @@ mod tests {
         merge(&integration, "w", &worker, &["a.txt"], &["false"]).await;
         merge(&integration, "w", &worker, &["a.txt"], &[]).await;
         assert!(!ran.exists(), "{:?}", read(fixture.tmp.path(), "hook ran"));
+        // In the user's own tree too. Looked at before any git call of the test's own.
+        integration.apply().await.unwrap();
+        assert_eq!(read(&fixture.root, "a.txt").as_deref(), Some("by the swarm\n"));
+        assert!(!ran.exists(), "{:?}", read(fixture.tmp.path(), "hook ran"));
 
         // Uncommitted changes to a file the run changed: the apply is refused as a whole.
         write(&fixture.root, "a.txt", "the user's own\n");
@@ -1545,9 +1846,336 @@ mod tests {
         assert!(!integration.path().join("out").exists());
         assert_eq!(read(&outside, "precious.txt").as_deref(), Some("keep\n"));
         let again = format!("{} && true", link_command(&outside, "out"));
-        merge(&integration, "w", &worker, &["w.txt"], &[&again]).await;
+        let outcome = merge(&integration, "w", &worker, &["w.txt"], &[&again]).await;
+        assert!(matches!(outcome, MergeOutcome::Merged { .. }), "{outcome:?}");
         integration.remove(true).await.unwrap();
         assert_eq!(read(&outside, "precious.txt").as_deref(), Some("keep\n"));
+    }
+
+    /// A link to the directory `target` at `link`; on Windows a junction, which needs no privilege.
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([link, target])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+        assert!(std::fs::symlink_metadata(link).unwrap().is_symlink());
+    }
+
+    /// Moves `path` away and puts a link to `target` in its place.
+    fn swap_for_link(path: &Path, target: &Path) {
+        std::fs::rename(path, path.with_extension("moved")).unwrap();
+        link_dir(target, path);
+    }
+
+    async fn try_merge(
+        integration: &Integration,
+        worker: &Worktree,
+        checks: &[&str],
+    ) -> Result<MergeOutcome, String> {
+        let owns = strings(&["**"]);
+        let checks = strings(checks);
+        let work = Merge {
+            part: "w",
+            worker,
+            owns: &owns,
+            accepted: &[],
+            checks: &checks,
+        };
+        integration.merge(work, &CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn a_link_in_place_of_the_integration_worktree_leaves_the_other_tree_alone() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "w.txt", "w\n");
+        let other = fixture.tmp.path().join("other tree");
+        let add = ["worktree", "add", "--quiet", "-b", "feature"];
+        git_ok(&fixture.root, &[&add[..], &[other.to_str().unwrap()]].concat());
+        write(&other, "a.txt", "uncommitted\n");
+        write(&other, "untracked.txt", "untracked\n");
+        let look = || {
+            (
+                git_ok(&other, &["symbolic-ref", "HEAD"]),
+                git_ok(&other, &["status", "--porcelain", "--untracked-files=all"]),
+                read(&other, "a.txt"),
+            )
+        };
+        let before = look();
+        swap_for_link(integration.path(), &other);
+
+        let refused = try_merge(&integration, &worker, &[]).await;
+
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(Integration::open(fixture.setup()).await.is_err());
+        assert!(integration.remove(true).await.is_err());
+        assert_eq!(look(), before);
+    }
+
+    #[tokio::test]
+    async fn a_link_in_place_of_a_worker_worktree_stages_nothing_in_the_other_tree() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        fixture.make_dirty();
+        let user = fixture.snapshot();
+        swap_for_link(&worker.path, &fixture.root);
+
+        let refused = try_merge(&integration, &worker, &[]).await;
+
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(integration.remove_worker(&worker, false).await.is_err());
+        assert!(integration.remove_worker(&worker, true).await.is_err());
+        assert_eq!(fixture.snapshot(), user);
+    }
+
+    #[tokio::test]
+    async fn one_process_at_a_time_and_a_moved_branch_is_not_overwritten() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let second = Integration::open(fixture.setup()).await.unwrap().unwrap();
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "w.txt", "w\n");
+
+        // As if another process were in the middle of a merge.
+        let turn = integration.turn().await.unwrap();
+        let busy = try_merge(&second, &worker, &[]).await.unwrap_err();
+        assert!(busy.contains("another process"), "{busy}");
+        assert!(second.apply().await.is_err());
+        assert!(Integration::open(fixture.setup()).await.is_err());
+        drop(turn);
+
+        let check = "git update-ref refs/heads/azazel/swarm/r1 \
+                     $(git commit-tree 'HEAD^{tree}' -p HEAD -m elsewhere)";
+        let moved = try_merge(&integration, &worker, &[check]).await.unwrap_err();
+        assert!(moved.contains("moved meanwhile"), "{moved}");
+        let subject = git_ok(&fixture.root, &["log", "-1", "--format=%s", integration.branch()]);
+        assert_eq!(subject, "elsewhere");
+    }
+
+    #[tokio::test]
+    async fn a_repository_inside_a_part_is_refused_and_not_thrown_away() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        let nest = |dir: &str| {
+            let dir = worker.path.join(dir);
+            write(&dir, "only here.txt", "x\n");
+            git_ok(&dir, &["init", "--quiet"]);
+            git_ok(&dir, &["add", "-A"]);
+            let identity = ["-c", "user.name=T", "-c", "user.email=t@localhost"];
+            git_ok(
+                &dir,
+                &[&identity[..], &["commit", "--quiet", "-m", "in"]].concat(),
+            );
+        };
+        nest("mine/tool");
+        let outcome = merge(&integration, "w", &worker, &["mine"], &[]).await;
+        assert_eq!(outcome, MergeOutcome::Nested(strings(&["mine/tool"])));
+        assert!(matches!(
+            integration.remove_worker(&worker, false).await.unwrap(),
+            Removal::Kept(_)
+        ));
+
+        // One that git ignores leaves no gitlink, and is still not thrown away with merged work.
+        git_ok(
+            &worker.path,
+            &["rm", "-r", "--quiet", "--cached", "-f", "mine/tool"],
+        );
+        std::fs::rename(worker.path.join("mine"), worker.path.join(".azazel")).unwrap();
+        write(&worker.path, "w.txt", "w\n");
+        let outcome = merge(&integration, "w", &worker, &["w.txt"], &[]).await;
+        assert!(matches!(outcome, MergeOutcome::Merged { .. }), "{outcome:?}");
+        assert!(matches!(
+            integration.remove_worker(&worker, false).await.unwrap(),
+            Removal::Kept(_)
+        ));
+        assert!(worker.path.join(".azazel/tool/only here.txt").exists());
+
+        let renamed = Worktree {
+            branch: "feature".to_string(),
+            ..worker.clone()
+        };
+        assert!(integration.remove_worker(&renamed, true).await.is_err());
+        assert_eq!(
+            integration.remove_worker(&worker, true).await.unwrap(),
+            Removal::Removed
+        );
+    }
+
+    #[tokio::test]
+    async fn protected_files_are_refused_whatever_owns_and_accepted_say() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        let protected = ".azazel/extensions/x.luau";
+        write(&worker.path, protected, "-- runs in the user's session\n");
+        git_ok(&worker.path, &["add", "-f", protected]);
+        let owns = strings(&["**"]);
+        let accepted = strings(&[protected]);
+        let work = Merge {
+            part: "w",
+            worker: &worker,
+            owns: &owns,
+            accepted: &accepted,
+            checks: &[],
+        };
+
+        let outcome = integration.merge(work, &CancellationToken::new()).await.unwrap();
+
+        assert_eq!(outcome, MergeOutcome::Protected(accepted.clone()));
+        assert!(!integration.path().join(protected).exists());
+    }
+
+    #[tokio::test]
+    async fn a_change_that_a_rename_carries_elsewhere_is_refused() {
+        let fixture = Fixture::repository();
+        let text = "1\n2\n3\n4\n5\n6\n7\n8\n";
+        write(&fixture.root, "shared.txt", text);
+        git_ok(&fixture.root, &["add", "-A"]);
+        git_ok(&fixture.root, &["commit", "--quiet", "-m", "shared"]);
+        let integration = fixture.integration().await;
+        let mover = integration.worker_worktree("s1", "mover").await.unwrap();
+        let editor = integration.worker_worktree("s1", "editor").await.unwrap();
+        std::fs::rename(mover.path.join("shared.txt"), mover.path.join("moved.txt")).unwrap();
+        merge(&integration, "mover", &mover, &["**"], &[]).await;
+        let before = state(&integration).await;
+        write(&editor.path, "shared.txt", &text.replace('8', "eight"));
+
+        let outcome = merge(&integration, "editor", &editor, &["shared.txt"], &[]).await;
+
+        assert_eq!(outcome, MergeOutcome::Moved(strings(&["moved.txt"])));
+        assert_eq!(state(&integration).await, before);
+    }
+
+    #[tokio::test]
+    async fn checks_that_the_kill_guard_or_the_destructive_policy_refuse_do_not_run() {
+        let fixture = Fixture::repository();
+        let mut setup = fixture.setup();
+        let table = toml::Table::from_iter([("destructive".to_string(), "deny".into())]);
+        setup.permissions = fixture.permissions_with(&[], table);
+        let integration = Integration::start(setup, &[]).await.unwrap();
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "w.txt", "w\n");
+        // `false &&`: nothing runs even if the refusal were lost.
+        for check in ["false && pkill azazel", "false && git reset --hard"] {
+            let outcome = try_merge(&integration, &worker, &[check]).await.unwrap();
+            assert!(
+                matches!(&outcome, MergeOutcome::Refused { command, .. } if command == check),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_contract_is_checked_against_the_committed_tree_too() {
+        let fixture = Fixture::repository();
+        let outside = fixture.tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        git_ok(&fixture.root, &["config", "core.symlinks", "true"]);
+        let link = fixture.root.join("api");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&outside, &link).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        git_ok(&fixture.root, &["add", "api"]);
+        git_ok(&fixture.root, &["commit", "--quiet", "-m", "link"]);
+        // Uncommitted, the user's tree has a real directory there.
+        #[cfg(unix)]
+        std::fs::remove_file(&link).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::create_dir(&link).unwrap();
+        let contracts = [("api/c.txt".to_string(), "c\n".to_string())];
+
+        let refused = Integration::start(fixture.setup(), &contracts).await;
+
+        assert!(refused.is_err());
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+        assert_eq!(git_ok(&fixture.root, &["branch", "--list", "azazel/*"]), "");
+        assert!(!fixture.root.join(".azazel/worktrees/r1").exists());
+    }
+
+    #[tokio::test]
+    async fn a_run_works_where_git_has_no_identity() {
+        let fixture = Fixture::empty();
+        git_ok(&fixture.root, &["init", "--quiet"]);
+        // An empty local identity hides any global one: a commit without its own would fail.
+        for (key, value) in [("user.name", ""), ("user.email", ""), ("core.autocrlf", "false")] {
+            git_ok(&fixture.root, &["config", key, value]);
+        }
+        write(&fixture.root, ".gitignore", ".azazel/\n");
+        write(&fixture.root, "a.txt", "a\n");
+        prepare(&fixture.root, &fixture.permissions(&[])).await.unwrap();
+
+        let contracts = [("c.txt".to_string(), "c\n".to_string())];
+        let integration = Integration::start(fixture.setup(), &contracts).await.unwrap();
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "w.txt", "w\n");
+        let outcome = merge(&integration, "w", &worker, &["w.txt"], &[]).await;
+        assert!(matches!(outcome, MergeOutcome::Merged { .. }), "{outcome:?}");
+        integration.apply().await.unwrap();
+
+        assert_eq!(read(&fixture.root, "w.txt").as_deref(), Some("w\n"));
+        assert_eq!(git_ok(&fixture.root, &["log", "--format=%s"]), "Initial commit");
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_commit_leaves_no_repository_behind() {
+        let fixture = Fixture::empty();
+        // git refuses to add a file that lacks the byte order mark its encoding needs.
+        write(
+            &fixture.root,
+            ".gitattributes",
+            "*.txt working-tree-encoding=UTF-16\n",
+        );
+        write(&fixture.root, "a.txt", "plain\n");
+
+        let failed = prepare(&fixture.root, &fixture.permissions(&[])).await;
+
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(!fixture.root.join(".git").exists());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_apply_still_finishes_and_leaves_nothing_staged() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "a.txt", "by the swarm\n");
+        merge(&integration, "w", &worker, &["a.txt"], &[]).await;
+        // A filter that runs while git writes the user's file, and takes its time.
+        let started = fixture.tmp.path().join("writing");
+        let smudge = format!(
+            "touch '{}'; sleep 1; cat",
+            started.to_string_lossy().replace('\\', "/")
+        );
+        git_ok(&fixture.root, &["config", "filter.slow.smudge", &smudge]);
+        write(&fixture.root, ".git/info/attributes", "a.txt filter=slow\n");
+
+        let writing = async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            applied = integration.apply() => panic!("{applied:?}"),
+            () = writing => {}
+        }
+        // The run stays taken until the apply is over.
+        let _turn = integration.turn().await.unwrap();
+
+        assert_eq!(read(&fixture.root, "a.txt").as_deref(), Some("by the swarm\n"));
+        assert_eq!(git_ok(&fixture.root, &["diff", "--cached", "--name-only"]), "");
     }
 
     #[tokio::test]
@@ -1637,14 +2265,29 @@ mod tests {
         write(&fixture.root, "build/out.bin", "x");
         write(&fixture.root, ".env", "TOKEN=1\n");
         write(&fixture.root, ".azazel/state", "x");
-        assert_eq!(readiness(&fixture.root).await.unwrap(), Readiness::NeedsInit);
+        for name in [".npmrc", "web/.netrc", ".pypirc", ".git-credentials"] {
+            write(&fixture.root, name, "password=1\n");
+        }
         let permissions = fixture.permissions(&[]);
+        let needs = Readiness::NeedsInit {
+            top: fixture.root.clone(),
+            files: 2,
+        };
+        assert_eq!(readiness(&fixture.root, &permissions).await.unwrap(), needs);
+        // Asking makes nothing in the folder.
+        assert!(!fixture.root.join(".git").exists());
 
         let prepared = prepare(&fixture.root, &permissions).await.unwrap();
 
         assert_eq!(prepared.committed, strings(&[".gitignore", "src/main file.rs"]));
-        assert_eq!(prepared.left_out, strings(&[".env"]));
-        assert_eq!(readiness(&fixture.root).await.unwrap(), Readiness::Ready);
+        assert_eq!(
+            prepared.left_out,
+            strings(&[".env", ".git-credentials", ".npmrc", ".pypirc", "web/.netrc"])
+        );
+        assert_eq!(
+            readiness(&fixture.root, &permissions).await.unwrap(),
+            Readiness::Ready
+        );
         assert_eq!(
             git_ok(&fixture.root, &["ls-tree", "-r", "--name-only", "HEAD"]),
             ".gitignore\nsrc/main file.rs"
@@ -1658,10 +2301,8 @@ mod tests {
         let config = read(&fixture.root, ".git/config").unwrap();
         assert!(!config.contains("azazel"), "{config}");
         // A folder inside the repository uses it.
-        assert_eq!(
-            readiness(&fixture.root.join("src")).await.unwrap(),
-            Readiness::Ready
-        );
+        let inner = readiness(&fixture.root.join("src"), &permissions).await.unwrap();
+        assert_eq!(inner, Readiness::Ready);
     }
 
     #[tokio::test]
@@ -1672,8 +2313,11 @@ mod tests {
         write(&fixture.root, "a.txt", "a\n");
         git_ok(&fixture.root, &["add", "id_rsa"]);
         assert_eq!(
-            readiness(&fixture.root).await.unwrap(),
-            Readiness::NeedsFirstCommit
+            readiness(&fixture.root, &fixture.permissions(&[])).await.unwrap(),
+            Readiness::NeedsFirstCommit {
+                top: fixture.root.clone(),
+                files: 1
+            }
         );
 
         prepare(&fixture.root, &fixture.permissions(&[])).await.unwrap();

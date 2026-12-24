@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
+use std::time::Duration;
 
 use tokio::process::Command;
 
@@ -42,14 +43,25 @@ const QUIET_GIT: [&str; 10] = [
     "submodule.recurse=false",
 ];
 
+/// Longest a swarm's git call may take, so that a filter or merge driver that hangs cannot hold the
+/// run for good.
+const GIT_TIMEOUT: Duration = Duration::from_secs(600);
+
 tokio::task_local! {
-    static HOOKLESS: ();
+    /// Set inside [`hookless`] and [`hookless_to_end`]; the time each git call may take.
+    static HOOKLESS: Option<Duration>;
 }
 
 /// Runs `work` with every git call this module makes for it given [`QUIET_GIT`]: for what the
-/// harness does on its own behalf, such as a swarm's integration.
+/// harness does on its own behalf, such as a swarm's integration. A call is stopped when its future
+/// is dropped or it takes longer than [`GIT_TIMEOUT`].
 pub(crate) async fn hookless<F: Future>(work: F) -> F::Output {
-    HOOKLESS.scope((), work).await
+    HOOKLESS.scope(Some(GIT_TIMEOUT), work).await
+}
+
+/// [`hookless`] for calls that write the user's files, which must not be stopped half way.
+pub(crate) async fn hookless_to_end<F: Future>(work: F) -> F::Output {
+    HOOKLESS.scope(None, work).await
 }
 
 /// Most path bytes handed to one `git reset`, far below the Windows command-line limit of 32767 characters.
@@ -103,12 +115,10 @@ pub(crate) async fn run_env<S: AsRef<OsStr>>(
     args: &[S],
     env: &[(&str, &OsStr)],
 ) -> Result<Output, String> {
-    let quiet: &[&str] = if HOOKLESS.try_with(|()| ()).is_ok() {
-        &QUIET_GIT
-    } else {
-        &[]
-    };
-    Command::new("git")
+    let swarm = HOOKLESS.try_with(|limit| *limit).ok();
+    let quiet: &[&str] = if swarm.is_some() { &QUIET_GIT } else { &[] };
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(dir)
         .args(quiet)
@@ -124,10 +134,14 @@ pub(crate) async fn run_env<S: AsRef<OsStr>>(
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("could not run git: {e}"))
+        .stderr(Stdio::piped());
+    let output = match swarm.flatten() {
+        None => command.output().await,
+        Some(limit) => tokio::time::timeout(limit, command.kill_on_drop(true).output())
+            .await
+            .map_err(|_| format!("git took longer than {} s and was stopped", limit.as_secs()))?,
+    };
+    output.map_err(|e| format!("could not run git: {e}"))
 }
 
 /// Runs git in `dir` and returns its stdout; a non-zero exit is an error carrying git's stderr.
@@ -836,6 +850,15 @@ mod tests {
         }
         assert!(!repo.worktrees().exists());
         assert_eq!(repo.branches(), "");
+    }
+
+    #[tokio::test]
+    async fn a_swarms_git_call_that_hangs_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let hang = ["-c", "alias.hang=!sleep 3", "hang"];
+        let limit = Some(Duration::from_millis(200));
+        let error = HOOKLESS.scope(limit, run(dir.path(), &hang)).await.unwrap_err();
+        assert!(error.contains("was stopped"), "{error}");
     }
 
     #[tokio::test]
