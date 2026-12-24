@@ -1291,11 +1291,15 @@ impl ScreenTool {
                 })
             }
             "focus" => {
+                // After the user's Esc, or in a cancelled run, the focus stays where it is.
+                if run.stopped() {
+                    return Err(run.why_stopped());
+                }
                 let window = find_window(input.window.as_ref().ok_or("`focus` needs `window`")?)?;
                 if run.restricted() {
                     run.window_listed(window.id().map_err(|e| e.to_string())?)?;
                 }
-                focus(&window, || run.front_listed())?;
+                focus(&window, || run.may_deliver(&[]))?;
                 say(format!("focused \"{}\"", window.title().unwrap_or_default()))
             }
             "open" => {
@@ -1375,7 +1379,6 @@ impl ScreenTool {
                 let times = key_repeats(input.repeat, hold)?;
                 Self::admit(input, run)?;
                 run.allow_delivery(&delivery_points("key", None, None))?;
-                run.expect_escape(keys, hold * times);
                 let showing = run.showing(None);
                 run.cue(Cue::Keys(key_cue(keys, &parsed)));
                 let stopped = inject(run, |enigo| {
@@ -1384,6 +1387,9 @@ impl ScreenTool {
                             if time > 0 && run.pause(KEY_GAP) {
                                 return Ok(true);
                             }
+                            // Said before each press: the pauses between repeats add up, and a
+                            // late hook event of the tool's own must not count as the user's.
+                            run.expect_escape(keys, hold);
                             let pressed = enigo.key(key, Direction::Press);
                             let stopped = pressed.is_ok() && run.pause(hold);
                             // Released even when the press failed or the hold was cut short, so
@@ -2136,14 +2142,17 @@ mod tests {
         /// The application in front changes to this once the cursor is drawn at (50, 40).
         arrives: Arc<Mutex<Option<&'static str>>>,
         front: Arc<Mutex<Option<&'static str>>>,
+        /// The keyboard watch, which sees the tool's own Esc as the real one would.
+        hook: Arc<Mutex<Option<hook::OnEscape>>>,
     }
 
     impl Log {
         fn add(&self, entry: impl Into<String>) {
             let entry = entry.into();
             let mut entries = self.entries.lock().unwrap();
-            // A glide is many cursor cues and a check several questions: once says it.
-            if entries.last() != Some(&entry) {
+            // A glide is many cursor cues: once says it. Everything else is counted, so that a
+            // check that is left out shows.
+            if entry != "cue Cursor" || entries.last() != Some(&entry) {
                 entries.push(entry);
             }
         }
@@ -2162,7 +2171,9 @@ mod tests {
             self.foreground()
         }
         fn at(&self, _: Option<Point>) -> Option<Result<[scope::Names; 2], String>> {
-            Some(self.foreground().map(|names| [names.clone(), names]))
+            // Part of the check that already asked for the application in front.
+            let names = vec![self.front.lock().unwrap().unwrap_or("game").to_string()];
+            Some(Ok([names.clone(), names]))
         }
     }
 
@@ -2201,8 +2212,14 @@ mod tests {
         fn location(&self) -> enigo::InputResult<Point> {
             Ok((0, 0))
         }
-        fn key(&mut self, _: enigo::Key, direction: Direction) -> enigo::InputResult<()> {
+        fn key(&mut self, key: enigo::Key, direction: Direction) -> enigo::InputResult<()> {
             self.add(format!("key {direction:?}"));
+            let hook = self.hook.lock().unwrap().clone();
+            if let Some(hook) = hook
+                && key == enigo::Key::Escape
+            {
+                hook();
+            }
             Ok(())
         }
         fn text(&mut self, _: &str) -> enigo::InputResult<()> {
@@ -2217,6 +2234,11 @@ mod tests {
         safety.apps = Box::new(log.clone());
         let hands = log.clone();
         safety.hands = Box::new(move || Ok(Box::new(hands.clone())));
+        let hook = log.hook.clone();
+        safety.watch = Box::new(move |on_escape| {
+            *hook.lock().unwrap() = Some(on_escape);
+            Ok(Box::new(()))
+        });
         let cancel = tokio_util::sync::CancellationToken::new();
         (log, Run::of(Arc::new(safety), cancel, "s1", "lead"))
     }
@@ -2276,7 +2298,14 @@ mod tests {
         assert!(error.contains("`mail`"), "{error}");
         assert_eq!(
             log.take(),
-            ["check", "cue Frame", "cue Cursor", "check", "cue Hide"]
+            [
+                "check",
+                "cue Frame",
+                "cue Cursor",
+                "check",
+                "cue Hide",
+                "cue Hide"
+            ]
         );
         assert!(!home.path().join("screen.lock").exists());
     }
@@ -2292,9 +2321,13 @@ mod tests {
         };
         act(json!({"action": "type", "text": "hunter2"}));
         let seen = log.take();
+        // Checked when the call is admitted and again right before the input.
+        let checked = ["check", "check", "cue Frame", "cue Cursor"];
+        assert_eq!(seen, [&checked[..], &["cue Keys typing…", "text"]].concat());
+        act(json!({"action": "key", "keys": "q"}));
         assert_eq!(
-            seen,
-            ["check", "cue Frame", "cue Cursor", "cue Keys typing…", "text"]
+            log.take(),
+            [&checked[..], &["cue Keys key", "key Press", "key Release"]].concat()
         );
         for (keys, said) in [
             ("p", "key"),
@@ -2309,6 +2342,33 @@ mod tests {
             assert!(log.take().contains(&cue), "{keys} should say {said}");
         }
         run.give_back();
+    }
+
+    #[test]
+    fn a_repeated_escape_of_the_tools_own_does_not_abort() {
+        let home = tempfile::tempdir().unwrap();
+        let (log, run) = logged(home.path());
+        // The pauses between forty presses are longer than the slack after one.
+        let input: Input =
+            serde_json::from_value(json!({"action": "key", "keys": "Escape", "repeat": 40})).unwrap();
+        ScreenTool::act(&State::default(), &input, None, &run).unwrap();
+        assert_eq!(log.take().iter().filter(|e| *e == "key Press").count(), 40);
+        assert!(!run.stopped());
+        run.give_back();
+    }
+
+    #[test]
+    fn focus_does_nothing_after_the_users_escape() {
+        let home = tempfile::tempdir().unwrap();
+        let (log, run) = logged(home.path());
+        run.allow_input(None, || Ok(())).unwrap();
+        log.take();
+        let hook = log.hook.lock().unwrap().clone().unwrap();
+        hook();
+        let input: Input =
+            serde_json::from_value(json!({"action": "focus", "window": "no such window"})).unwrap();
+        let refused = ScreenTool::act(&State::default(), &input, None, &run).unwrap_err();
+        assert_eq!(refused, abort::ABORTED_BY_ESC);
     }
 
     #[test]

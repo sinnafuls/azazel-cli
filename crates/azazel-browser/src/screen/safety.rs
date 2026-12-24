@@ -89,7 +89,7 @@ pub struct Safety {
     allow_apps: Vec<String>,
     pub(super) apps: Box<dyn Apps>,
     pub(super) hands: NewHands,
-    watch: Watch,
+    pub(super) watch: Watch,
     abort: Arc<Abort>,
     lock: Arc<Mutex<Option<Lock>>>,
     monitor: Mutex<Option<Box<dyn Send>>>,
@@ -104,6 +104,9 @@ pub struct Safety {
 struct Holder {
     /// A call passed the last check before its input: a later refusal gives nothing back.
     delivered: bool,
+    /// Every call in flight keeps a clone, from its first passed check until its `Run` goes,
+    /// however it ends.
+    calls: Arc<()>,
     /// Takes the agent's overlay down when its run is cancelled.
     watcher: Option<JoinHandle<()>>,
 }
@@ -309,14 +312,14 @@ impl Safety {
     }
 
     /// Takes the lock and starts watching for Esc, unless both are done, and only then counts
-    /// `agent` among those that hold the desktop.
+    /// `agent` among those that hold the desktop. Returns what marks a call as in flight.
     fn hold(
         &self,
         holders: &mut HashMap<String, Holder>,
         session: &str,
         agent: &str,
         cancel: &CancellationToken,
-    ) -> Result<(), String> {
+    ) -> Result<Arc<()>, String> {
         {
             let mut held = locked(&self.lock);
             if held.is_none() {
@@ -325,8 +328,7 @@ impl Safety {
         }
         self.arm()?;
         self.abort.watch(agent, cancel);
-        holders.entry(agent.to_string()).or_default();
-        Ok(())
+        Ok(holders.entry(agent.to_string()).or_default().calls.clone())
     }
 
     /// What must hold before a call touches the desktop for input, which the run `cancel` of
@@ -338,7 +340,7 @@ impl Safety {
         agent: &str,
         cancel: &CancellationToken,
         window: Option<u32>,
-    ) -> Result<(), String> {
+    ) -> Result<Arc<()>, String> {
         self.stopped(cancel)?;
         match window {
             Some(id) => self.window_listed(id)?,
@@ -375,15 +377,15 @@ impl Safety {
         agent: &str,
         cancel: &CancellationToken,
         points: &[Option<Point>],
-    ) -> Result<(), String> {
+    ) -> Result<Arc<()>, String> {
         self.stopped(cancel)?;
         self.receivers(points)?;
         let mut holders = locked(&self.holders);
-        self.hold(&mut holders, session, agent, cancel)?;
+        let call = self.hold(&mut holders, session, agent, cancel)?;
         if let Some(holder) = holders.get_mut(agent) {
             holder.delivered = true;
         }
-        Ok(())
+        Ok(call)
     }
 
     /// Starts watching the keyboard for the user's Esc.
@@ -418,6 +420,7 @@ impl Safety {
         let mut holders = locked(&self.holders);
         if let Some(holder) = holders.remove(agent) {
             holder.stop_watching();
+            self.abort.forget(agent);
             self.left(&holders, agent);
         }
     }
@@ -429,6 +432,7 @@ impl Safety {
             if let Some(holder) = holders.remove(agent) {
                 holder.stop_watching();
             }
+            self.abort.forget(agent);
             self.left(&holders, agent);
         }
     }
@@ -449,16 +453,26 @@ impl Safety {
 
     /// Lets go of the desktop, whoever holds it.
     fn idle(&self) {
-        let mut holders = locked(&self.holders);
-        holders.drain().for_each(|(_, holder)| holder.stop_watching());
+        self.drop_all(&mut locked(&self.holders));
+    }
+
+    fn drop_all(&self, holders: &mut HashMap<String, Holder>) {
+        for (agent, holder) in holders.drain() {
+            holder.stop_watching();
+            self.abort.forget(&agent);
+        }
         self.let_go();
     }
 
-    /// The user asked for something new: an abort is over. An agent that is in the middle of
-    /// input keeps the watch and the overlay.
+    /// The user asked for something new: an abort is over. A call that is in flight keeps the
+    /// lock, the watch and the overlay, and the next Esc still cancels its run.
     pub fn new_request(&self) {
-        if locked(&self.cues.gate).acting.is_empty() {
-            self.idle();
+        let mut holders = locked(&self.holders);
+        if holders
+            .values()
+            .all(|holder| Arc::strong_count(&holder.calls) == 1)
+        {
+            self.drop_all(&mut holders);
         }
         self.abort.reset();
     }
@@ -476,6 +490,8 @@ pub struct Run {
     cancel: CancellationToken,
     session: String,
     agent: String,
+    /// Held from the first passed check on, so that the call counts as in flight.
+    in_flight: Mutex<Option<Arc<()>>>,
 }
 
 impl Run {
@@ -489,6 +505,7 @@ impl Run {
             cancel,
             session: session.to_string(),
             agent: agent.to_string(),
+            in_flight: Mutex::default(),
         }
     }
 
@@ -518,8 +535,10 @@ impl Run {
         window: Option<u32>,
         focus: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
-        self.safety
+        let call = self
+            .safety
             .check(&self.session, &self.agent, &self.cancel, window)?;
+        *locked(&self.in_flight) = Some(call);
         focus().inspect_err(|_| self.give_back())
     }
 
@@ -552,6 +571,7 @@ impl Run {
     pub fn allow_delivery(&self, points: &[Option<Point>]) -> Result<(), String> {
         self.safety
             .deliver(&self.session, &self.agent, &self.cancel, points)
+            .map(|call| *locked(&self.in_flight) = Some(call))
             .inspect_err(|_| self.give_back())
     }
 
@@ -1068,6 +1088,34 @@ mod tests {
         } else {
             outcome.unwrap();
         }
+    }
+
+    #[test]
+    fn a_prompt_during_input_keeps_the_desktop_and_esc_still_cancels_the_run() {
+        let home = tempfile::tempdir().unwrap();
+        let mut safety = Safety::new(home.path(), Vec::new());
+        let up = counted(&mut safety);
+        let run = Run::of(Arc::new(safety), CancellationToken::new(), "s1", "lead");
+        // Past the first check only: nothing is shown yet, and the call already counts.
+        run.allow_input(None, || Ok(())).unwrap();
+        run.safety.new_request();
+        assert_eq!(*locked(&up), 1);
+        assert!(home.path().join("screen.lock").exists());
+        assert!(run.safety.cues.escape(Instant::now()));
+        assert!(run.cancel.is_cancelled());
+
+        // Once the call is over, the next request lets go.
+        let (safety, cancel) = (run.safety.clone(), run.cancel.clone());
+        drop(run);
+        safety.new_request();
+        assert_eq!(*locked(&up), 0);
+        assert!(!home.path().join("screen.lock").exists());
+        // And an Esc is no longer about that run.
+        let next = Run::of(safety, CancellationToken::new(), "s1", "scout-1");
+        next.allow_input(None, || Ok(())).unwrap();
+        assert!(!locked(&next.safety.holders).contains_key("lead"));
+        assert!(next.safety.cues.escape(Instant::now()));
+        assert!(next.cancel.is_cancelled() && cancel.is_cancelled());
     }
 
     #[test]

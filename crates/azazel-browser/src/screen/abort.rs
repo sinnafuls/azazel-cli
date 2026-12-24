@@ -30,10 +30,18 @@ impl Abort {
         self.aborted.load(Ordering::SeqCst)
     }
 
-    /// Forgets an abort and the runs it covered; the user has asked for something new.
+    /// Forgets an abort; the user has asked for something new. The runs stay watched: one may
+    /// still be sending input.
     pub fn reset(&self) {
         self.aborted.store(false, Ordering::SeqCst);
-        self.runs.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
+    /// `agent` no longer holds the desktop: an Esc is not about its run any more.
+    pub fn forget(&self, agent: &str) {
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(agent);
     }
 
     /// The tool is about to send an Esc that is held for `hold`: it is not the user's.
