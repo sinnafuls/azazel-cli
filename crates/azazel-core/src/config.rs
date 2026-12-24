@@ -1847,9 +1847,18 @@ pub fn is_trust_gated(path: &str) -> bool {
         || path == "permissions.mode"
 }
 
+/// Released versions of `azazel init` wrote `verify.commands = []` into projects in which they
+/// detected no command. An untrusted project's empty list is therefore dropped without a word:
+/// asking for trust over a line azazel wrote itself would only teach people to say yes.
+fn left_by_init(table: &Table) -> bool {
+    let commands = table.get("verify").and_then(|verify| verify.get("commands"));
+    commands.and_then(Value::as_array).is_some_and(Vec::is_empty)
+}
+
 /// The trust-gated settings a configuration file gives a value to, as they are written in
 /// messages (`hooks`, `permissions.allow`). Any value counts, empty or `false` included, as it
-/// replaces the one below; only what [`merge`] adds nothing for does not.
+/// replaces the one below; only what [`merge`] adds nothing for does not, nor what
+/// [`left_by_init`] describes.
 pub fn gated_settings(table: &Table) -> Vec<String> {
     fn adds_nothing(path: &mut Vec<String>, value: &Value) -> bool {
         match value {
@@ -1875,6 +1884,7 @@ pub fn gated_settings(table: &Table) -> Vec<String> {
                 }
             });
             value.is_some_and(|value| !adds_nothing(&mut path, value))
+                && !(path == ["verify", "commands"] && left_by_init(table))
         })
         .map(|(name, key)| match key {
             Some(key) => format!("{name}.{key}"),
@@ -1958,6 +1968,12 @@ fn tighten(below: &Table, layer: &mut Table, written: &mut Table, file: &Path, i
 
 /// Removes what an untrusted project may not set and notes each removal.
 fn strip_untrusted(table: &mut Table, file: &Path, ignored: &mut Vec<String>) {
+    // Not among `gated_settings`, yet it must not replace the user's commands either.
+    if left_by_init(table)
+        && let Some(Value::Table(verify)) = table.get_mut("verify")
+    {
+        verify.remove("commands");
+    }
     for setting in gated_settings(table) {
         match setting.split_once('.') {
             None => {
@@ -2568,7 +2584,6 @@ on_reset = \"sometimes\"
             ("screen", "allow_apps", r#"["notepad"]"#, r#"["notepad", "mail"]"#),
             ("screen", "allow_apps", r#"["notepad"]"#, "[]"),
             ("triggers", "github_authors", r#"["me"]"#, "[]"),
-            ("verify", "commands", r#"["cargo check"]"#, "[]"),
             ("tools", "shell", r#""restricted-sh""#, r#""""#),
             ("browser", "path", r#""my-browser""#, r#""""#),
             ("voice", "stt_command", r#""whisper {file}""#, r#""""#),
@@ -2600,6 +2615,36 @@ on_reset = \"sometimes\"
         let f = fixture("", project, "");
         let loaded = Config::load(&f.paths, &LoadOptions::default()).unwrap();
         assert!(loaded.ignored.is_empty(), "{:?}", loaded.ignored);
+    }
+
+    #[test]
+    fn the_empty_verify_commands_init_wrote_asks_for_nothing_and_replaces_nothing() {
+        let user = "[verify]\ncommands = [\"cargo check\"]\n";
+        let left = "[verify]\ncommands = []\n";
+        for (in_project, local) in [(left, ""), ("", left)] {
+            let f = fixture(user, in_project, local);
+            let loaded = Config::load(&f.paths, &LoadOptions::default()).unwrap();
+            assert_eq!(loaded.config.verify.commands, ["cargo check"]);
+            assert!(loaded.ignored.is_empty(), "{:?}", loaded.ignored);
+            let reasons = crate::trust::needs_trust(&f.paths, true, &Default::default());
+            assert!(reasons.is_empty(), "{reasons:?}");
+        }
+
+        for (project, asked) in [
+            ("[verify]\ncommands = [\"make\"]\n", "verify.commands"),
+            ("[verify]\ncommands = []\n[tools]\nshell = \"\"\n", "tools.shell"),
+        ] {
+            let f = fixture(user, project, "");
+            let loaded = Config::load(&f.paths, &LoadOptions::default()).unwrap();
+            assert_eq!(loaded.config.verify.commands, ["cargo check"], "{project}");
+            assert!(
+                loaded.ignored.len() == 1 && loaded.ignored[0].ends_with(&format!(": {asked}")),
+                "{:?}",
+                loaded.ignored
+            );
+            let reasons = crate::trust::needs_trust(&f.paths, true, &Default::default());
+            assert_eq!(reasons, [format!("`{asked}` in .azazel/config.toml")]);
+        }
     }
 
     #[test]

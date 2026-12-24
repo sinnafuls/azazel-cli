@@ -473,6 +473,8 @@ is `bypass`, `lsp`, `debug.adapters`, `verify.commands`,
 
 Any value counts, `false` and an empty string or list included, since it would replace yours. Only what adds
 nothing is not mentioned: an empty table, or an empty list that is appended (`permissions.allow`, `hooks`).
+One more case is silent: an empty `verify.commands`, which earlier versions of `azazel init` wrote where they
+detected no command. It asks for no trust and is not reported, and it does not replace your commands.
 
 Some settings are not gated, but an untrusted project can only make them stricter. Its `tools.disabled` and
 `permissions.secret_paths` entries are added to yours, it can turn `tools.redact_output` on but not off, and its
