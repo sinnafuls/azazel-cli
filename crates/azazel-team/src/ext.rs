@@ -19,6 +19,7 @@ use azazel_core::{
 use tokio_util::sync::CancellationToken;
 
 use crate::report::{REPORT_TOOL, Reminder};
+use crate::swarm::BoardTools;
 use crate::team::{LEAD, MemberState, SpawnRequest, Team};
 use crate::tools::{
     AgentListTool, AgentSendTool, AgentStatusTool, AgentStopTool, AgentWaitTool, TaskTool, WorktreeApplyTool,
@@ -666,6 +667,7 @@ impl Extension for TeamExt {
         r.tool(Arc::new(AgentStatusTool));
         r.tool(Arc::new(WorktreeApplyTool));
         r.tool(Arc::new(WorktreeDiscardTool));
+        r.tool_source(Arc::new(BoardTools(Arc::downgrade(&services))));
         r.scheme(Arc::new(AgentScheme));
         r.system_part(
             "identity",

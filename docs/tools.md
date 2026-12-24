@@ -1102,6 +1102,14 @@ Starting a program and evaluating an expression (which may call functions of the
 asked about in `manual` mode like `shell` and refused in plan mode. The other actions only read. Without the
 `debug` Cargo feature the tool is not registered.
 
+## The swarm's board
+
+Offered to the lead and to the workers of a [swarm](team.md#messages-in-a-swarm), and only while there is one.
+
+| Tool | Parameters | What it does |
+|---|---|---|
+| `board` | `action` (`read` or `post`), `since?`, `kind?` (`note`, `question`, `decision`, `contract_change`), `part?`, `text?` | `read` returns the notes numbered after `since`, at most 50 and 16,000 characters at a time. `post` adds a note of at most 4000 characters; only the lead posts `decision` and `contract_change` |
+
 ## Skills
 
 | Tool | Input | Behaviour |

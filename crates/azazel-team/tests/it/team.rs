@@ -153,13 +153,13 @@ You delegate.
 const FRAGILE: &str = "---\nname: fragile\ndescription: Has a fallback model.\nmodel: [\"mock/a\", \"mock/b\"]\n\
                        tools: nap\n---\nYou answer.\n";
 
-struct Bench {
-    dir: tempfile::TempDir,
-    team: Arc<Team>,
+pub(crate) struct Bench {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) team: Arc<Team>,
     registry: Arc<Registry>,
-    mock: Arc<MockProvider>,
-    lead: AgentHandle,
-    session: Arc<SessionStore>,
+    pub(crate) mock: Arc<MockProvider>,
+    pub(crate) lead: AgentHandle,
+    pub(crate) session: Arc<SessionStore>,
     events: UnboundedReceiver<AgentEvent>,
     nap_cancelled: Arc<AtomicBool>,
 }
@@ -174,7 +174,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 impl Bench {
-    async fn new(max_parallel: usize, repository: bool) -> Bench {
+    pub(crate) async fn new(max_parallel: usize, repository: bool) -> Bench {
         Bench::build(max_parallel, repository, None, Duration::ZERO).await
     }
 
@@ -378,17 +378,17 @@ impl Bench {
         }
     }
 
-    fn project(&self) -> std::path::PathBuf {
+    pub(crate) fn project(&self) -> std::path::PathBuf {
         self.dir.path().join("project")
     }
 
     /// Queues one tool call of the lead.
-    fn lead_calls(&self, id: &str, tool: &str, input: Value) {
+    pub(crate) fn lead_calls(&self, id: &str, tool: &str, input: Value) {
         self.mock.push("lead", MockStep::tools("", &[(id, tool, input)]));
     }
 
     /// Runs the lead until it goes idle; returns `(call id, error?, text, duration)` of its tool calls.
-    async fn run(&mut self, prompt: &str) -> Vec<(String, bool, String, Duration)> {
+    pub(crate) async fn run(&mut self, prompt: &str) -> Vec<(String, bool, String, Duration)> {
         assert!(self.lead.prompt(UserInput::text(prompt)));
         self.until_idle().await
     }
@@ -438,7 +438,7 @@ impl Bench {
     }
 }
 
-fn user_texts(messages: &[Message]) -> Vec<String> {
+pub(crate) fn user_texts(messages: &[Message]) -> Vec<String> {
     messages
         .iter()
         .filter(|m| m.role == azazel_ai::Role::User)
@@ -977,7 +977,7 @@ async fn a_mention_starts_an_agent_from_a_definition_or_reaches_the_agent_of_tha
     );
 }
 
-fn tool_names(request: &azazel_ai::Request) -> Vec<String> {
+pub(crate) fn tool_names(request: &azazel_ai::Request) -> Vec<String> {
     let mut names: Vec<String> = request.tools.iter().map(|tool| tool.name.clone()).collect();
     names.sort();
     names
@@ -1162,7 +1162,7 @@ async fn a_schema_that_cannot_be_used_starts_no_agent() {
 }
 
 /// Starts `def` for the lead on `mock/<model>`, its result left for a wait to collect.
-async fn spawn_for_lead(bench: &Bench, def: &str, prompt: &str, model: &str) -> String {
+pub(crate) async fn spawn_for_lead(bench: &Bench, def: &str, prompt: &str, model: &str) -> String {
     let request = azazel_team::SpawnRequest {
         def: def.to_string(),
         prompt: prompt.to_string(),
@@ -1176,7 +1176,7 @@ async fn spawn_for_lead(bench: &Bench, def: &str, prompt: &str, model: &str) -> 
 }
 
 /// Waits until agent `id` exists and `check` holds for its state.
-async fn until_state(bench: &Bench, id: &str, check: impl Fn(&MemberState) -> bool) {
+pub(crate) async fn until_state(bench: &Bench, id: &str, check: impl Fn(&MemberState) -> bool) {
     let started = Instant::now();
     let state = || {
         bench

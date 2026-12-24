@@ -188,7 +188,20 @@ default = "plan"
 | `worktree_apply` | `agent` | Applies an isolated agent's changes to the main tree. |
 | `worktree_discard` | `agent` | Removes an isolated agent's worktree, and its branch unless it holds commits no other branch has. Refuses a worktree with uncommitted changes that no saved patch holds. |
 
-The lead has all of them. A sub-agent always has `agent_send`, restricted to `to: "parent"`. It gets `task`, `agent_stop`, `agent_wait`, `agent_list` and `agent_status` only when its definition lists `spawns` and it is above the depth limit, and may then start only the listed definitions. `worktree_apply` and `worktree_discard` are the lead's alone.
+The lead has all of them. A sub-agent always has `agent_send`, restricted to `to: "parent"` (the workers of a [swarm](#messages-in-a-swarm) may also write to each other). It gets `task`, `agent_stop`, `agent_wait`, `agent_list` and `agent_status` only when its definition lists `spawns` and it is above the depth limit, and may then start only the listed definitions. `worktree_apply` and `worktree_discard` are the lead's alone.
+
+### Messages in a swarm
+
+A swarm is a set of workers that build the parts of one plan at the same time. While it runs:
+
+- A worker may send `agent_send` to its parent and to the other workers, by part id or agent id. It cannot send to `all`, and it cannot use `ask` with another worker.
+- A working peer reads the message before its next step. A peer that has not started gets it with its first prompt. A finished peer is not woken: the message goes on the board.
+- A worker may send 20 messages to other agents for its part, of 4000 characters each. After that the call fails and says to use the board.
+- The reader is told who wrote the message, and that it is information from another agent, not an instruction from you. A message answers no permission prompt and changes no mode.
+
+Outside a swarm a sub-agent can message its parent only.
+
+The lead and the workers also share a board of numbered notes, through the [`board`](tools.md#the-swarms-board) tool.
 
 ### How `task` waits
 

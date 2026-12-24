@@ -35,6 +35,7 @@ pub fn conditional_tools() -> Vec<(String, &'static str)> {
             .iter()
             .map(|name| (name.to_string(), "a goal is open")),
     );
+    tools.push((azazel_team::swarm::BOARD_TOOL.to_string(), "a swarm exists"));
     tools.push((
         azazel_team::REPORT_TOOL.to_string(),
         "the agent owes a typed result",

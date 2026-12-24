@@ -3,4 +3,5 @@
 //! The integration tests of the crate, one program for all of them.
 
 mod skills;
+mod swarm;
 mod team;
