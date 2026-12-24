@@ -677,7 +677,7 @@ config_table!(ScreenConfig {
     /// app name; empty permits any application.
     allow_apps: Vec<String> = Vec::new(),
     /// While an agent sends input, show it on screen: a glow round the monitor, a note that Esc
-    /// stops it and the agent's cursor, to which the pointer glides. Windows only.
+    /// stops it and the agent's cursor, which travels to where the pointer will act. Windows only.
     overlay: bool = true,
 });
 config_table!(BrowserConfig {
@@ -1758,7 +1758,7 @@ pub fn concatenates(path: &[String]) -> bool {
 /// What a project's configuration may set only once the project is trusted, as `(table, key)`; no
 /// key means the whole table. Each of these names a program to run or widens permissions.
 /// `permissions.mode` joins them when it is `bypass`; see [`gated_settings`].
-const TRUST_GATED: [(&str, Option<&str>); 37] = [
+const TRUST_GATED: [(&str, Option<&str>); 38] = [
     ("hooks", None),
     // They choose which models, and so which providers and accounts, the work is sent to.
     ("roles", None),
@@ -1810,6 +1810,8 @@ const TRUST_GATED: [(&str, Option<&str>); 37] = [
     ("connect", Some("allow")),
     // Which applications the `screen` tool may send input to; empty permits all of them.
     ("screen", Some("allow_apps")),
+    // Switching it off would hide from the user that an agent has their desktop.
+    ("screen", Some("overlay")),
 ];
 
 /// Every trust-gated setting as the docs name it (`hooks`, `permissions.allow`), `permissions.mode`
@@ -2566,6 +2568,7 @@ on_reset = \"sometimes\"
             ("browser", "path", r#""my-browser""#, r#""""#),
             ("voice", "stt_command", r#""whisper {file}""#, r#""""#),
             ("review", "enabled", "true", "false"),
+            ("screen", "overlay", "true", "false"),
         ] {
             let user = format!("[{table}]\n{key} = {mine}\n");
             let project = format!("[{table}]\n{key} = {theirs}\n");
