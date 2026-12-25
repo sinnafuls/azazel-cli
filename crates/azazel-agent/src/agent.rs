@@ -2286,15 +2286,7 @@ impl Core {
             if entry.summary || entry.message.role != Role::User || self.notes.contains(&entry.id) {
                 return None;
             }
-            let text: Vec<&str> = entry
-                .message
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    Block::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
+            let text: Vec<&str> = compaction::users_blocks(&entry.message).collect();
             // A resumed session has forgotten which entries were notes: their text still tells.
             Some(text.join("\n")).filter(|text| !text.is_empty() && !compaction::is_harness_text(text))
         })

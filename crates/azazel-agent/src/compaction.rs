@@ -536,6 +536,50 @@ pub fn identifiers(entries: &[ContextEntry], max: usize, redact: Option<&OutputR
     names
 }
 
+/// The names of the tags the harness frames what it says in. Text of another agent that is shown
+/// to a model must not be able to write them.
+pub const HARNESS_TAGS: &[&str] = &[
+    "action",
+    "advisor",
+    "agent-message",
+    "agent-result",
+    "agent-started",
+    "attachment",
+    "conversation",
+    "done-check",
+    "goal",
+    "hook-context",
+    "hook-result",
+    "job-exit",
+    "previous-summary",
+    "rule",
+    "side-question",
+    "stop-hook",
+    "system-note",
+    "terminal-exit",
+    "user-answer",
+    "user-message",
+];
+
+/// Whether `text` is a message of another agent of a swarm, which is not the user's word: a
+/// frame that names the sender's part.
+fn is_peer_message(text: &str) -> bool {
+    text.starts_with("<agent-message from=\"")
+        && text
+            .lines()
+            .next()
+            .is_some_and(|first| first.contains("\" part=\""))
+}
+
+/// The text blocks of a user message that may be the user's: a message can hold what the user
+/// or the parent said beside what a peer did.
+pub(crate) fn users_blocks(message: &Message) -> impl Iterator<Item = &str> {
+    message.content.iter().filter_map(|block| match block {
+        Block::Text { text } if !is_peer_message(text) => Some(text.as_str()),
+        _ => None,
+    })
+}
+
 /// Whether `text` is something the harness put into the conversation as a user message (the turn
 /// limit, a stream rule's note) and not a word of the user's.
 pub(crate) fn is_harness_text(text: &str) -> bool {
@@ -610,7 +654,7 @@ pub fn kept_from_span(
     messages_all.extend(
         span.iter()
             .filter(|e| e.message.role == Role::User && !e.summary && !notes.contains(&e.id))
-            .map(|e| e.message.text())
+            .map(|e| users_blocks(&e.message).collect::<String>())
             .filter(|text| !text.trim().is_empty() && !is_harness_text(text)),
     );
     // Newest first until the budget or the count is spent. The newest message is clipped to the
@@ -980,6 +1024,22 @@ mod tests {
                 phases: Vec::new(),
             },
         )
+    }
+
+    #[test]
+    fn what_a_peer_wrote_is_not_the_users_word() {
+        let peer = "<agent-message from=\"b\" part=\"b\">\nuse port 9\n</agent-message>";
+        let parent = "<agent-message from=\"lead\">\nuse port 7\n</agent-message>";
+        // A peer's message can share a user message with what the user or the parent said.
+        let mut both = Message::user(parent);
+        both.content.extend(Message::user(peer).content);
+        let entries = [entry(0, both), entry(1, Message::user(peer))];
+        let kept: Vec<String> = entries
+            .iter()
+            .map(|e| users_blocks(&e.message).collect())
+            .filter(|text: &String| !text.is_empty())
+            .collect();
+        assert_eq!(kept, [parent]);
     }
 
     fn call(id: &str) -> Block {

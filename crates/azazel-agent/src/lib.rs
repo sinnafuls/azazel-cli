@@ -11,7 +11,7 @@ mod repair;
 pub mod tool;
 
 pub use agent::{Agent, AgentConfig, AgentHandle, AgentStatus, Limits, QueuedInput, cut_text};
-pub use compaction::{CompactionSettings, ContextEntry};
+pub use compaction::{CompactionSettings, ContextEntry, HARNESS_TAGS};
 pub use event::{AgentCmd, AgentEvent, AgentId, AgentInfo, Resume, UserInput};
 pub use gate::{AllowAll, Gate, GateDecision};
 pub use hooks::{

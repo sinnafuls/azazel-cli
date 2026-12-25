@@ -11,7 +11,7 @@ use azazel_agent::{
     Agent, AgentCmd, AgentConfig, AgentEvent, AgentHandle, AgentHooks, AgentInfo, ArtifactSink,
     CompactionSettings, Gate, Limits, Services, Tool, ToolSource, UserInput,
 };
-use azazel_ai::{ModelRef, ModelSpec, Router, StopReason, StreamEvent, Usage};
+use azazel_ai::{Block, ModelRef, ModelSpec, Router, StopReason, StreamEvent, Usage};
 use azazel_core::agents::{AgentDef, AgentDefs, Isolation};
 use azazel_core::config::ModelRouting;
 use azazel_core::side::{Btw, Side, SideQuestion};
@@ -366,6 +366,16 @@ pub struct TeamDeps {
     pub routing: RoutingSettings,
 }
 
+/// A message of a swarm worker to another.
+struct PeerMail {
+    from: String,
+    /// The part it was written to.
+    part: String,
+    text: String,
+    /// As the receiver reads it.
+    framed: String,
+}
+
 struct Member {
     info: AgentInfo,
     def: Arc<AgentDef>,
@@ -405,6 +415,8 @@ struct Member {
     tools: Option<Arc<dyn ToolSource>>,
     /// Messages that came before it started.
     pending: Vec<UserInput>,
+    /// Messages of swarm peers handed to it that no request of it has held yet.
+    unread: Vec<PeerMail>,
     /// What model routing made of its task, when it rated one.
     routing: Option<Routing>,
 }
@@ -822,6 +834,7 @@ The agent left these terminals running (use or stop them with the pty tool):
                 return;
             };
             member.state = state;
+            let unread = std::mem::take(&mut member.unread);
             member.report = Some(report);
             member.json = json;
             member.finished = Some(Instant::now());
@@ -847,14 +860,17 @@ The agent left these terminals running (use or stop them with the pty tool):
             });
             let deliver = member.notify_parent && !awaited;
             member.reported = deliver;
-            (
+            let recorded = (
                 member.info.clone(),
                 member.finished(),
                 member.transcript.clone(),
                 deliver,
                 member.routing.clone(),
                 run_saving,
-            )
+            );
+            drop(waiters);
+            self.post_unread(&mut members, unread);
+            recorded
         };
         let (info, finished, transcript, deliver, routed, run_saving) = recorded;
 
@@ -1106,6 +1122,7 @@ The agent left these terminals running (use or stop them with the pty tool):
                 }
                 AgentEvent::MessageStart | AgentEvent::ToolEnd { .. } => self.set_activity(&id, "thinking"),
                 AgentEvent::MessageEnd { message, .. } => {
+                    self.mark_read(&id, &handle);
                     let text = message.text();
                     if !text.trim().is_empty() {
                         said = text;
@@ -1245,8 +1262,9 @@ The agent left these terminals running (use or stop them with the pty tool):
     /// Hands a peer's `text` to agent `target` without ever starting a turn: it reads it before
     /// its next step while it works, and with its prompt when it has not started. `None` when it
     /// has finished.
-    fn deliver_peer(&self, target: &str, text: &str) -> Option<Delivery> {
-        let input = UserInput::text(text);
+    fn deliver_peer(&self, target: &str, mail: PeerMail) -> Option<Delivery> {
+        let text = mail.framed.clone();
+        let input = UserInput::text(&text);
         let mut members = self.members();
         let member = members.iter_mut().find(|member| member.info.id == target)?;
         if member.state.is_finished() {
@@ -1258,8 +1276,7 @@ The agent left these terminals running (use or stop them with the pty tool):
                 Delivery::Queued
             }
             // Appended, not steered: a steer that reaches an agent just as it stops starts a turn.
-            // shortcut: a message that lands in that moment is read only if the agent is picked up
-            // again; upgrade when a lost peer message is seen in a run.
+            // What it then does not read is found when its run ends.
             Some(handle) => {
                 if !handle.send(AgentCmd::Append(input)) {
                     return None;
@@ -1268,13 +1285,65 @@ The agent left these terminals running (use or stop them with the pty tool):
             }
         };
         member.mail = true;
+        member.unread.push(mail);
         drop(members);
         let _ = self.events.send(TeamEvent::Input {
             id: target.to_string(),
-            text: text.to_string(),
+            text,
         });
         self.announce();
         Some(delivery)
+    }
+
+    /// Forgets the peer messages of `id` that its last request held.
+    fn mark_read(&self, id: &str, handle: &AgentHandle) {
+        let mut members = self.members();
+        let Some(member) = members.iter_mut().find(|member| member.info.id == id) else {
+            return;
+        };
+        if member.unread.is_empty() {
+            return;
+        }
+        let Some(sent) = handle.last_request() else {
+            return;
+        };
+        member.unread.retain(|mail| {
+            !sent.request.messages.iter().any(|message| {
+                message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, Block::Text { text } if *text == mail.framed))
+            })
+        });
+    }
+
+    /// Puts the peer messages a finished worker never read on the board and tells each sender,
+    /// without waking anyone. Runs with the roster held, so that nobody sees the worker finished
+    /// and the board without them.
+    fn post_unread(&self, members: &mut [Member], unread: Vec<PeerMail>) {
+        for mail in unread {
+            let outcome = match self.swarm.put_message(&mail.from, &mail.part, &mail.text) {
+                Ok(seq) => format!("It is on the board as #{seq}."),
+                Err(why) => format!("It could not be put on the board: {why}."),
+            };
+            let Some(sender) = members
+                .iter_mut()
+                .find(|member| member.info.id == mail.from && !member.state.is_finished())
+            else {
+                continue;
+            };
+            let note = UserInput::text(format!(
+                "<system-note>Your message to part `{}` was not read: its worker finished first. \
+                 {outcome}</system-note>",
+                mail.part
+            ));
+            match &sender.handle {
+                Some(handle) => {
+                    handle.send(AgentCmd::Append(note));
+                }
+                None => sender.pending.push(note),
+            }
+        }
     }
 }
 
@@ -1378,7 +1447,10 @@ impl Team {
 
     /// Makes `lead` the agent sub-agents report to and `session` the transcript they are recorded in.
     pub fn attach(&self, lead: AgentHandle, session: Arc<SessionStore>) {
-        self.inner.swarm.attach(session.clone());
+        let deps = &self.inner.deps;
+        self.inner
+            .swarm
+            .attach(session.clone(), &deps.paths.project_root, &deps.permissions);
         *self.inner.lead.write().unwrap_or_else(PoisonError::into_inner) = Some(Lead {
             handle: lead,
             session,
@@ -1646,6 +1718,7 @@ impl Team {
             store: None,
             tools: None,
             pending: held.into_iter().map(UserInput::text).collect(),
+            unread: Vec::new(),
             routing: None,
         });
         drop(members);
@@ -1942,13 +2015,21 @@ impl Team {
                     format!("<agent-message from=\"{}\">\n{safe}\n</agent-message>", from.id),
                 );
             }
-            Route::Agent { part: peer, agent } => match self.inner.deliver_peer(&agent, &framed) {
-                Some(delivery) => (agent, delivery),
-                None => {
-                    swarm.put_message(&from.id, &peer, message)?;
-                    (agent, Delivery::Board)
+            Route::Agent { part: peer, agent } => {
+                let mail = PeerMail {
+                    from: from.id.clone(),
+                    part: peer.clone(),
+                    text: message.to_string(),
+                    framed,
+                };
+                match self.inner.deliver_peer(&agent, mail) {
+                    Some(delivery) => (agent, delivery),
+                    None => {
+                        swarm.put_message(&from.id, &peer, message)?;
+                        (agent, Delivery::Board)
+                    }
                 }
-            },
+            }
             Route::Held { part: peer } => (peer, Delivery::Queued),
             Route::Board { part: peer } => {
                 swarm.put_message(&from.id, &peer, message)?;

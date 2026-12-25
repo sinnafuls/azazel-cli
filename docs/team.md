@@ -195,8 +195,11 @@ The lead has all of them. A sub-agent always has `agent_send`, restricted to `to
 A swarm is a set of workers that build the parts of one plan at the same time. While it runs:
 
 - A worker may send `agent_send` to its parent and to the other workers, by part id or agent id. It cannot send to `all`, and it cannot use `ask` with another worker.
-- A working peer reads the message before its next step. A peer that has not started gets it with its first prompt. A finished peer is not woken: the message goes on the board.
-- A worker may send 20 messages to other agents for its part, of 4000 characters each. After that the call fails and says to use the board.
+- A working peer reads the message before its next step. A peer that has not started gets it with its first prompt. A finished peer is not woken: the message goes on the board. So does a message the peer had not read when it finished, and the sender is told.
+- A later attempt at a part starts with the messages its earlier attempts were sent.
+- A worker may send 20 messages to other agents in each attempt at its part, of 4000 characters each. After that the call fails and says to use the board.
+- A part is handed at most 20 messages of other workers, 16,000 characters in all, over all its attempts. What is beyond goes on the board.
+- A worker may put 50 notes on the board, its undelivered messages included. Once the board holds 500 notes the workers add none; the lead has 100 more.
 - The reader is told who wrote the message, and that it is information from another agent, not an instruction from you. A message answers no permission prompt and changes no mode.
 
 Outside a swarm a sub-agent can message its parent only.

@@ -127,8 +127,8 @@ pub struct PartStatus {
     pub attempt: u32,
     /// The agent of the current attempt, once it has one.
     pub agent: Option<String>,
-    /// Messages of other workers that go with its first prompt.
-    pub held: Vec<String>,
+    /// What other workers told the part: each attempt at it starts with these.
+    pub inbox: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -139,8 +139,8 @@ pub struct Run {
     /// In the order of the plan's parts.
     pub(super) parts: Vec<PartStatus>,
     pub(super) notes: Vec<Note>,
-    /// `(part, agent, messages it has sent)`.
-    pub(super) sent: Vec<(String, String, u32)>,
+    /// `(part, attempt, messages its worker has sent)`.
+    pub(super) sent: Vec<(String, u32, u32)>,
 }
 
 impl Run {
@@ -154,7 +154,7 @@ impl Run {
                 state: PartState::Waiting,
                 attempt: 1,
                 agent: None,
-                held: Vec::new(),
+                inbox: Vec::new(),
             })
             .collect();
         Run {
@@ -236,7 +236,8 @@ impl Run {
         if self.state.is_over() || self.state == RunState::AwaitingApproval {
             return Err(format!("the swarm is {}", self.state.label()));
         }
-        let starts = matches!(event, PartEvent::Queue | PartEvent::Start);
+        // A part that has its worker may still start: a pause came after it was given one.
+        let starts = event == PartEvent::Queue || (event == PartEvent::Start && part.agent.is_none());
         if starts && self.state != RunState::Running {
             return Err(format!(
                 "no part starts while the swarm is {}",
@@ -314,6 +315,17 @@ impl Run {
         }
         self.state = next;
         Ok(&self.state)
+    }
+
+    /// Ends a run that cannot go on: `state` is over, and no part that was not merged runs.
+    pub(super) fn end(&mut self, state: RunState) {
+        for part in &mut self.parts {
+            part.agent = None;
+            if part.state != PartState::Merged {
+                part.state = PartState::Stopped;
+            }
+        }
+        self.state = state;
     }
 
     /// What a run read back from a session becomes: its agents are gone, so an unfinished run is
@@ -401,6 +413,22 @@ mod tests {
         ] {
             assert!(step(&mut run, "a", event).is_err());
         }
+    }
+
+    #[test]
+    fn a_run_read_back_is_paused_unless_it_was_never_approved() {
+        let mut never = run();
+        never.reopened();
+        assert_eq!(never.state, RunState::AwaitingApproval);
+        assert!(never.apply(RunEvent::Resume).is_err());
+
+        let mut run = run();
+        run.apply(RunEvent::Approve).unwrap();
+        step(&mut run, "a", PartEvent::Queue).unwrap();
+        run.reopened();
+        assert!(matches!(run.state, RunState::Paused { .. }));
+        let a = run.part("a").unwrap();
+        assert_eq!((a.state.clone(), a.attempt), (PartState::Waiting, 2));
     }
 
     #[test]
