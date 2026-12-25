@@ -2,6 +2,7 @@
 //! registrar and event bus, hooks, context files, skills, commands, agent definitions and URL schemes.
 
 pub mod agents;
+pub mod archive;
 pub mod artifacts;
 pub mod builtin;
 pub mod cache;

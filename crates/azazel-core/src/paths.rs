@@ -67,6 +67,10 @@ impl Paths {
     pub fn lsp_dir(&self) -> PathBuf {
         self.home.join("lsp")
     }
+    /// Where azazel installs Cua Driver, the program `screen` acts on elements with.
+    pub fn cua_driver_dir(&self) -> PathBuf {
+        self.home.join("cua-driver")
+    }
     /// Where azazel keeps the programs `azazel remote` needs, such as `cloudflared`.
     pub fn remote_dir(&self) -> PathBuf {
         self.home.join("remote")

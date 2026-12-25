@@ -19,17 +19,99 @@ pub fn permits(allowed: &[String], names: &[String]) -> bool {
         })
 }
 
+/// The process of the window `id`.
+#[cfg(windows)]
+pub(super) fn process_of_window(id: u32) -> Option<u32> {
+    win::process_of(id as i32 as isize as _)
+}
+
+/// What the process `pid` is called, for a message.
+#[cfg(windows)]
+pub(super) fn program(pid: u32) -> String {
+    let name = win::file_name(pid);
+    name.unwrap_or_else(|| format!("process {pid}"))
+}
+
 /// What the desktop says about who would receive input; a trait so that tests need no desktop.
 pub trait Apps: Send + Sync {
     /// The application that has the keyboard focus.
     fn foreground(&self) -> Result<Names, String>;
     /// The application of the window `id`, as `windows` lists it.
     fn window(&self, id: u32) -> Result<Names, String>;
+    /// The process of the window `id`; `None` when there is no such window.
+    fn owner(&self, id: u32) -> Option<u32>;
     /// The applications a click or a turn of the wheel at `x`,`y` of the screen reaches (`None`:
     /// wherever the pointer is): that of the window under the point and that of the top-level
     /// window it is in, which both have to be listed. The answer is `None` where the platform
     /// cannot tell.
     fn at(&self, point: Option<(i32, i32)>) -> Option<Result<[Names; 2], String>>;
+
+    // What input through the driver asks. Without an answer nothing is sent or drawn.
+
+    /// The window a selector names: an id, or part of a title.
+    fn find(&self, _selector: &serde_json::Value) -> Result<Window, String> {
+        Err("the windows of this desktop cannot be asked about".to_string())
+    }
+    /// Every window the selector names.
+    fn matching(&self, selector: &serde_json::Value) -> Result<Vec<Window>, String> {
+        self.find(selector).map(|window| vec![window])
+    }
+    /// The window class of `id`, then those of the windows inside it.
+    fn classes(&self, _id: u32) -> Result<Vec<String>, String> {
+        Err("the windows of this desktop cannot be asked about".to_string())
+    }
+    /// The application of the window inside `id` at this point of the screen; `None` where it
+    /// is `id` itself.
+    fn inner(&self, _id: u32, _point: (i32, i32)) -> Result<Option<Names>, String> {
+        Err("the windows of this desktop cannot be asked about".to_string())
+    }
+    /// Where the window `id` is now.
+    fn place(&self, _id: u32) -> Result<super::Placement, String> {
+        Err("the windows of this desktop cannot be asked about".to_string())
+    }
+    /// Whether the window `id` is what is seen at this point of the screen.
+    fn visible_at(&self, _id: u32, _point: (i32, i32)) -> bool {
+        false
+    }
+    /// Whether the element of the window `id` that `wanted` describes is a password field.
+    fn is_password(&self, _id: u32, _wanted: &Wanted) -> Result<bool, String> {
+        Err("this platform has no way to ask".to_string())
+    }
+    /// [`Apps::is_password`] of each, asked at once.
+    fn passwords(&self, id: u32, wanted: &[Wanted]) -> Vec<Result<bool, String>> {
+        wanted.iter().map(|one| self.is_password(id, one)).collect()
+    }
+    /// Whether the window `id` shows a password field.
+    fn shows_password(&self, _id: u32) -> Result<bool, String> {
+        Err("this platform has no way to ask".to_string())
+    }
+    /// The window in front and its process.
+    fn front(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// Brings the window `id` to the front; `may_tap` is the check before a key is pressed for it.
+    fn bring(&self, _id: u32, _may_tap: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+        Err("windows cannot be brought to the front here".to_string())
+    }
+}
+
+/// A window, as `Apps::find` names it.
+#[derive(Debug, Clone)]
+pub struct Window {
+    pub id: u32,
+    pub pid: u32,
+    pub title: String,
+}
+
+/// An element as the driver saw it, to be found again without it.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(windows), allow(dead_code, reason = "only Windows can ask"))]
+pub struct Wanted {
+    /// The control type by its UI Automation name, such as `Document`.
+    pub control: String,
+    /// `x`, `y`, width, height on screen.
+    pub frame: Option<(i32, i32, u32, u32)>,
+    pub automation_id: String,
 }
 
 /// The real desktop.
@@ -83,6 +165,85 @@ impl Apps for Desktop {
         identified(names, "of that window")
     }
 
+    fn find(&self, selector: &serde_json::Value) -> Result<Window, String> {
+        let window = super::find_window(selector)?;
+        let lib = |e: xcap::XCapError| e.to_string();
+        Ok(Window {
+            id: window.id().map_err(lib)?,
+            pid: window.pid().map_err(lib)?,
+            title: window.title().unwrap_or_default(),
+        })
+    }
+
+    fn matching(&self, selector: &serde_json::Value) -> Result<Vec<Window>, String> {
+        let windows = super::matching_windows(selector)?;
+        windows
+            .iter()
+            .map(|window| {
+                let lib = |e: xcap::XCapError| e.to_string();
+                Ok(Window {
+                    id: window.id().map_err(lib)?,
+                    pid: window.pid().map_err(lib)?,
+                    title: window.title().unwrap_or_default(),
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(windows)]
+    fn classes(&self, id: u32) -> Result<Vec<String>, String> {
+        win::classes(id)
+    }
+
+    #[cfg(windows)]
+    fn inner(&self, id: u32, (x, y): (i32, i32)) -> Result<Option<Names>, String> {
+        match win::inner(id, x, y)? {
+            Some(names) => identified(names, "inside that window").map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn place(&self, id: u32) -> Result<super::Placement, String> {
+        super::placement(super::Target::Window(u64::from(id)))
+    }
+
+    #[cfg(windows)]
+    fn visible_at(&self, id: u32, (x, y): (i32, i32)) -> bool {
+        win::root_at(x, y) == Some(id)
+    }
+
+    #[cfg(windows)]
+    fn is_password(&self, id: u32, wanted: &Wanted) -> Result<bool, String> {
+        let mut answers = super::uia::passwords(id, std::slice::from_ref(wanted));
+        answers.pop().unwrap_or_else(|| Err("no answer".to_string()))
+    }
+
+    #[cfg(windows)]
+    fn passwords(&self, id: u32, wanted: &[Wanted]) -> Vec<Result<bool, String>> {
+        super::uia::passwords(id, wanted)
+    }
+
+    #[cfg(windows)]
+    fn shows_password(&self, id: u32) -> Result<bool, String> {
+        super::uia::shows_password(id)
+    }
+
+    #[cfg(windows)]
+    fn front(&self) -> Option<(u32, u32)> {
+        win::front()
+    }
+
+    fn bring(&self, id: u32, may_tap: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+        super::focus(&super::find_window(&serde_json::json!(id))?, may_tap)
+    }
+
+    fn owner(&self, id: u32) -> Option<u32> {
+        // Asked as `elements` asked when it read the window.
+        let windows = xcap::Window::all().ok()?;
+        let window = windows.iter().find(|w| w.id().is_ok_and(|own| own == id))?;
+        window.pid().ok()
+    }
+
     #[cfg(windows)]
     fn at(&self, point: Option<(i32, i32)>) -> Option<Result<[Names; 2], String>> {
         let point = point.map_or_else(super::pointer, Ok);
@@ -104,16 +265,18 @@ impl Apps for Desktop {
 
 #[cfg(windows)]
 mod win {
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, POINT};
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, EnumChildWindows,
         FindWindowExW, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
         WindowFromPoint,
     };
 
-    fn process_of(hwnd: HWND) -> Option<u32> {
+    pub fn process_of(hwnd: HWND) -> Option<u32> {
         let mut pid = 0u32;
         // SAFETY: a plain query; a null or stale handle leaves `pid` 0.
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
@@ -146,6 +309,72 @@ mod win {
         }
     }
 
+    fn class(hwnd: HWND) -> String {
+        let mut class = [0u16; 256];
+        // SAFETY: the buffer and its length are passed together.
+        let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        String::from_utf16_lossy(&class[..len.max(0) as usize])
+    }
+
+    pub fn classes(id: u32) -> Result<Vec<String>, String> {
+        /// SAFETY: `into` is the `Vec` handed to `EnumChildWindows`, alive for the call.
+        unsafe extern "system" fn add(child: HWND, into: LPARAM) -> i32 {
+            // SAFETY: as above.
+            unsafe { (*(into as *mut Vec<String>)).push(class(child)) };
+            1
+        }
+        let top = id as i32 as isize as HWND;
+        let name = class(top);
+        if name.is_empty() {
+            return Err(format!("window {id} is gone"));
+        }
+        let mut found = vec![name];
+        // SAFETY: the callback gets the pointer to `found`, which outlives the enumeration.
+        unsafe { EnumChildWindows(top, Some(add), &raw mut found as LPARAM) };
+        Ok(found)
+    }
+
+    /// The application of the deepest child of `id` at the point, as Cua Driver finds the
+    /// window it posts to; `None` for `id` itself.
+    pub fn inner(id: u32, x: i32, y: i32) -> Result<Option<super::Names>, String> {
+        let top = id as i32 as isize as HWND;
+        let mut at = top;
+        for _ in 0..16 {
+            let mut point = POINT { x, y };
+            // SAFETY: plain queries; a stale handle makes them fail.
+            let child = unsafe {
+                ScreenToClient(at, &mut point);
+                ChildWindowFromPointEx(
+                    at,
+                    point,
+                    CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
+                )
+            };
+            if child.is_null() || child == at {
+                break;
+            }
+            at = child;
+        }
+        if at == top {
+            return Ok(None);
+        }
+        let pid = process_of(at).ok_or_else(|| format!("window {id} changed"))?;
+        Ok(Some(of_process(pid)))
+    }
+
+    pub fn front() -> Option<(u32, u32)> {
+        // SAFETY: a plain query.
+        let hwnd = unsafe { GetForegroundWindow() };
+        Some((hwnd as usize as u32, process_of(hwnd)?))
+    }
+
+    /// The top-level window seen at the point.
+    pub fn root_at(x: i32, y: i32) -> Option<u32> {
+        // SAFETY: plain queries; a null handle gives null.
+        let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+        (!root.is_null()).then_some(root as usize as u32)
+    }
+
     pub fn foreground() -> Result<super::Names, String> {
         // SAFETY: a plain query.
         let hwnd = unsafe { GetForegroundWindow() };
@@ -174,7 +403,7 @@ mod win {
         Ok([names, top])
     }
 
-    fn file_name(pid: u32) -> Option<String> {
+    pub fn file_name(pid: u32) -> Option<String> {
         // SAFETY: the buffer and its length are passed together; the handle is closed.
         let path = unsafe {
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);

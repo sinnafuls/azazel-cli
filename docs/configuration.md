@@ -334,7 +334,9 @@ Hook events: `pre_tool_use`, `post_tool_use`, `post_tool_use_failure`, `user_pro
 | | `redact_email` | `true` | Show e-mail addresses as `j***@example.com` in `/usage`, `azazel usage` (`--json` included) and `/account` |
 | | `ledger` | `true` | Append every answered model request (time, provider, model, project, session, agent or purpose, tokens, estimated cost) to `~/.azazel/usage/YYYY-MM.jsonl`, the history `azazel stats` and `/stats` read. Session and agent retention never delete it |
 | `[accounts]` | `order` | `{}` | Provider id to account labels in the order work moves through them when the account in use runs out, such as `{ anthropic = ["work", "default"] }`. Accounts that are not listed follow: the default one, then the rest by label; see [several accounts](models-and-logins.md#several-accounts) |
-| `[screen]` | `allow_apps` | `[]` | Applications the `screen` tool may send mouse and keyboard input to, by program file or app name, case ignored (`["notepad.exe", "MyGame"]`); input is refused while another application would receive it. Empty permits any application. Trust-gated; see [safety](screen-and-playtesting.md#safety) |
+| `[screen]` | `driver` | `"on"` | `on` or `off`: use [Cua Driver](screen-and-playtesting.md#cua-driver) to read windows and act on them in the background, downloading it when first needed (Windows). Trust-gated |
+| | `foreground` | `"ask"` | `ask`, `allow` or `never`: whether input may take [your real mouse and keyboard](screen-and-playtesting.md#real-mouse-and-keyboard). `ask` asks for one action or the session while Cua Driver is there, and nothing in bypass mode; `never` holds with or without it. Trust-gated |
+| | `allow_apps` | `[]` | Applications the `screen` tool may send mouse and keyboard input to, by program file or app name, case ignored (`["notepad.exe", "MyGame"]`); input is refused while another application would receive it. Empty permits any application. Trust-gated; see [safety](screen-and-playtesting.md#safety) |
 | | `overlay` | `true` | While an agent uses the mouse or keyboard, show a glow round the monitor, how to stop it and the agent's cursor, which travels to where the pointer will act (Windows); see [what you see](screen-and-playtesting.md#what-you-see) |
 | `[browser]` | `path` | `""` | Browser binary; empty means look for Chrome, Chromium, Edge or Brave |
 | | `headless` | `true` | Run the browser without a window |
@@ -469,7 +471,7 @@ Gated settings: `hooks`, `roles`, `profiles`, `presets`, `providers`, `permissio
 is `bypass`, `lsp`, `debug.adapters`, `verify.commands`,
 `tools.shell`, `tools.format`, `tools.format_on_write`, `tools.check`, `tools.scan`, `tools.eval`, `browser.path`, `editor.command`,
 `connect.folders`, `connect.allow`, `voice.record_command`, `voice.stt_command`, `voice.stt`, `voice.play_command`, `advisor`, `telemetry`, `statusline.command`,
-`triggers.mode`, `triggers.github_authors`, `triggers.slack_users`, `triggers.slack_url`, `remote`, `skills.agent_write`, `review.enabled`, `review.skills`, `serve`, `screen.allow_apps`, `screen.overlay`, `permissions.additional_dirs`, `session.retention_days`, `team.agent_retention_days`.
+`triggers.mode`, `triggers.github_authors`, `triggers.slack_users`, `triggers.slack_url`, `remote`, `skills.agent_write`, `review.enabled`, `review.skills`, `serve`, `screen.allow_apps`, `screen.overlay`, `screen.driver`, `screen.foreground`, `permissions.additional_dirs`, `session.retention_days`, `team.agent_retention_days`.
 
 Any value counts, `false` and an empty string or list included, since it would replace yours. Only what adds
 nothing is not mentioned: an empty table, or an empty list that is appended (`permissions.allow`, `hooks`).
@@ -630,6 +632,7 @@ A bad flag value exits with status 2: an unknown tool, a model name that matches
 | `azazel pkg` | `add`, `list`, `update`, `remove` | Install and manage packages; see [packages](packages.md) |
 | `azazel skills` | `add`, `list`, `remove`, `pin`, `unpin`, `archive`, `restore`, `curate` | Install, list and lock skills, move them to and from the archive, and archive unused agent-made ones (`curate [--dry-run]`); see [packages](packages.md#azazel-skills) and [skills agents write](skills-and-commands.md#skills-agents-write) |
 | `azazel browser` | `open` | Show the agents' browser profile in a window to sign in to sites: `azazel browser open [URL]`; see [signing in](web-and-browser.md#signing-in) |
+| `azazel screen` | `status`, `install`, `remove` | Say whether [Cua Driver](screen-and-playtesting.md#cua-driver) is installed and unchanged, install the pinned release, or delete it; builds with the `screen` tool only |
 | `azazel lsp` | `list`, `install` | List the language servers and install the ones azazel can; see [installing servers](lsp.md#installing-servers) |
 | `azazel rules` | `list`, `test` | Show the rule files of the project and test one; see [rules](rules.md) |
 | `azazel scripts` | `list`, `show`, `delete` | List, print and delete the saved Luau scripts that `eval` scripts run with `tools.run`; see [saved scripts](skills-and-commands.md#saved-scripts) |

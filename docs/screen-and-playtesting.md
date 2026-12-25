@@ -20,6 +20,7 @@ One tool with an `action`.
 | Action | Parameters | Result |
 |---|---|---|
 | `windows` | | One line per titled window: id, title, app, position, size, and `minimised` when it is |
+| `elements` | `window`, `query?`, `image?` | The elements of the window, one per line: role, name, value and a ref such as `[ref=e12]`; needs [Cua Driver](#cua-driver). `query` (at most 200 characters, `a\|b` for either) keeps the shown rows with that text and what they are in, `image` adds a picture |
 | `capture` | `window?`, `display?`, `region?` | An image of the window, else of the display (the primary one by default). The text names the capture id |
 | `zoom` | `region`, `window?`, `display?`, `capture_id?` | The `region` (`[x, y, width, height]` in pixels of the capture) of that capture's target as it is now, at the screen's own resolution, for reading small text. It does not change what `x` and `y` mean |
 | `cursor` | `window?`, `display?`, `capture_id?` | Where the pointer is, in pixels of the capture, or that it is off the capture, or its screen position when there is no capture |
@@ -31,8 +32,13 @@ One tool with an `action`.
 | `scroll` | `dy?`, `dx?`, `x?`, `y?` | `dy` wheel notches (positive scrolls down) and `dx` notches (positive scrolls right) at that point, or at the pointer when `x` and `y` are omitted |
 | `key` | `keys`, `repeat?` (1 to 100), `hold_ms?` (at most 10000) | One key with optional modifiers, `repeat` times 8 ms apart; `hold_ms` keeps each press down (movement in games). `hold_ms` times `repeat` must stay under 30 s |
 | `type` | `text` | Types the text into the focused window. Text longer than 200 characters, or with a non-ASCII character, is pasted through the clipboard, which is put back afterwards |
+| `set` | `ref`, `text` | Replaces the value of an element, or picks a choice; needs [Cua Driver](#cua-driver) |
 | `wait` | `ms` (at most 10000) | Pauses |
 | `record` | `seconds`, `fps?`, `window?`, `display?`, `region?` | Saves a sequence of frames and returns a contact sheet |
+
+With [Cua Driver](#cua-driver), `click`, `type`, `key`, `scroll` and `drag` also take `ref` (from `elements`) and
+work [in the background](#acting-in-the-background); `foreground: true` asks for your real mouse and keyboard
+instead.
 
 `window` is a window id from `windows`, or part of a title (case is ignored; a visible window is preferred to a
 minimised one). `display` is an index starting at 0. `region` is `[x, y, width, height]` inside the window or
@@ -207,6 +213,51 @@ macOS and Linux have no overlay yet.
   or input, or the compositor is not supported.
 - A build made without the `screen` feature has no `screen` tool; `browser` still works.
 - The Linux release archives (x86_64 and ARM64) are built without `screen`, so that they start on a server without `libgbm`, `libwayland-client` and `libxcb`; they have the `browser` tool but no `screen` tool. To get it on Linux, build from source with the default features.
+
+## Cua Driver
+
+Cua Driver is a program by Cua AI that azazel uses to work with windows without your mouse and keyboard: it reads them (`elements`, and `capture` and `zoom` of a window) and [acts on them in the background](#acting-in-the-background). Windows only.
+
+It is downloaded the first time it is needed, without a question: by `elements`, or by the first click, drag, scroll or key press. A line says what is downloaded. If the download fails, clicks and typing use the real mouse and keyboard and say so, `elements`, `set` and `ref` fail, and no further download is tried in that session. `[screen] driver = "off"` stops azazel from downloading or using it. A download can be stopped with Esc, and the input that asked for it is then not sent.
+
+With it installed, `capture` and `zoom` of a window go through it. A change to the installed file is an error until `azazel screen install` replaces it; only `capture` of a window goes on without the driver when it cannot be started, and says so.
+
+### Acting in the background
+
+With the driver there, `click`, `type`, `set`, `key`, `scroll` and `drag` go to one window without moving your pointer, taking the keyboard or raising the window. Name the target by a `ref`, or by pixels of a window capture; `type` and `key` also take just `window`. The `[screen] allow_apps` list, the one-session lock and Esc hold as for real input, and are checked again right before each call to the driver.
+
+The result says whether the driver confirmed the action. If it did not, the agent is told to look before doing it again. azazel never sends an action twice and never goes from background to foreground by itself. 
+For some windows Cua Driver can only reach by injecting touch or pen input, which lands on whatever window is on top at those points and moves your real pointer, and it has no switch against that. azazel does not send these: a `drag` in a Chromium or Electron window, in a window that holds one, or in a WPF window; and in Chromium, WPF, Tk and GTK windows the clicks the driver would inject (in Chromium every click but a single left one). Such a call says that nothing was sent; the same action with `foreground: true` goes through `[screen] foreground`. azazel reads the window's classes right before the call, but the driver reads them again itself: a browser view that appears in or disappears from a window between the two can still make it inject.
+
+A title that more than one window has is refused: name the window by its id. A window read only through the older accessibility interface (MSAA) gets no refs. With `[screen] allow_apps`, a window of another program inside the target has to be listed too at the points acted on.
+
+While the overlay is on, azazel's cursor is drawn only where the target window is what you see at that point. The driver's own cursor is off.
+
+### Real mouse and keyboard
+
+`move`, `focus`, a held key, pixels of a display capture, a click with modifiers and input with no window can only be done with your real mouse and keyboard. They, and anything else the agent sends with `foreground: true`, are governed by `[screen] foreground`:
+
+- `ask` (the default): with the driver there, you are asked, for one action or for the session, and the action is refused when nobody can answer. Bypass mode asks nothing. Without the driver nothing is asked.
+- `allow`: nothing is asked.
+- `never`: refused in every mode, also when the driver is missing, off, not there for this platform or could not be downloaded.
+
+With the driver installed, a run with nobody to ask (`azazel -p`, a background session with no client) refuses `move`, `focus`, held keys and display pixels unless `[screen] foreground = "allow"` is set or the mode is bypass. Playtests of games need that.
+
+Answering the question takes the keyboard to where you answer it. The question names the window and the kind of action, never the text. Before the input is sent, azazel brings back the window the call names, else the one of its capture, else the one that was in front before the question. If that window is not in front, nothing is sent.
+
+### Passwords
+
+Password fields get no ref and show no value in `elements`, and a value is shown only of a field known to be no password field. Where neither the driver nor UI Automation says, the field has a ref, and nothing of what is in it is shown. A picture of a window is not masked. In the background, text goes into a field only when it is known to be no password field: the driver says so, or else azazel asks UI Automation about that element. `type` and `key` with only a `window` are refused while the window shows a password field, or when that cannot be told. A program that does not answer such a question is refused further ones until it does; closing it or restarting azazel clears that. Real keyboard input (`foreground: true`, or without the driver) goes where the keyboard is, a password field included.
+
+`elements` lists at most 400 lines and 24,000 characters. A ref lasts until the window is read again, or until the driver has been idle for four minutes. `[screen] allow_apps` limits input only, not reading.
+
+```sh
+azazel screen status    # installed, not installed, or changed
+azazel screen install   # download, check and install
+azazel screen remove    # delete ~/.azazel/cua-driver
+```
+
+azazel takes one release, 0.85.0, on Windows (x64 and ARM64). `install` downloads it from Cua's GitHub releases, checks the archive and the program inside against SHA-256 digests built into azazel, checks that Windows finds a valid signature of `Cua AI, Inc.`, and puts `cua-driver.exe` in `~/.azazel/cua-driver/0.85.0/`, with Cua's `LICENSE.md` and `THIRD_PARTY_NOTICES.md` beside it (the release archive has neither; azazel carries the text of that release). If a check fails, nothing is installed. `status` hashes the installed file again and refuses a directory that holds any other file; `install` replaces both.
 
 ## The `playtester` agent
 

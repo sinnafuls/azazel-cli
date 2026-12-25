@@ -7,6 +7,9 @@ GitHub are its section here.
 
 ### Added
 
+- `azazel screen status`, `install` and `remove` (Windows): install Cua Driver 0.85.0, checked against digests built into azazel and its publisher's signature, into `~/.azazel/cua-driver` with Cua's licence and notices beside it. The `screen` tool fetches it by itself when first needed; `[screen] driver = "off"` turns that off.
+- With Cua Driver (Windows), `screen` clicks, types, sets values, presses keys, scrolls and drags in a window in the background, by `ref` or by pixels of a window capture, without moving your pointer or taking the keyboard. It asks before it uses your real mouse and keyboard (`[screen] foreground`: `ask`, `allow`, `never`; bypass mode asks nothing, `never` always holds).
+- The `screen` tool has an `elements` action (Windows): the elements of a window by role, name and ref, read through Cua Driver. With the driver installed, `capture` and `zoom` of a window go through it too.
 - On Windows, you now see when an agent drives the desktop with the `screen` tool: a glow round the monitor it works on, a note at the top that `Esc` stops it, and its own cursor with its name, which travels to the target (150 to 250 ms) before the pointer jumps there and shows clicks, drags and typing. The overlay takes no input and does not appear in the agent's captures. `[screen] overlay = false` turns it off.
 - An agent can ask you for credentials with the new `request_secret` tool instead of having you paste them into the chat: you type them into a masked form (terminal or web page) and they are written to a dotenv file. The model learns only which names were added or updated, and a later tool result that repeats a value has it hidden.
 
@@ -17,6 +20,7 @@ GitHub are its section here.
 
 ### Fixed
 
+- On Windows, `azazel update` runs the `tar.exe` of the Windows system directory, not one found through the `SystemRoot` variable, and refuses a release archive with a link or an entry outside its own directory.
 - `[screen] allow_apps` held only for the application in front when a `screen` call began: a call that named another window focused it and typed or clicked there. The named window is now checked before it is focused, the application in front again before the input is sent, and on Windows also the window under the pointer and the top-level window it is in. A Windows Store app is matched by its own program, not by the frame around it. `focus` refuses a window of an unlisted application.
 - An untrusted project's config could replace your `[screen] allow_apps`, or empty it, which permits every application. The setting now needs the project to be trusted.
 - An untrusted project's config could replace a trust-gated setting with an empty value or `false`: empty `triggers.github_authors` (then everyone with write access to the repository can start runs), or `tools.shell` (then the shell is picked automatically instead of the one you named). Every value of a gated setting is now ignored until the project is trusted.

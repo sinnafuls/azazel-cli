@@ -963,22 +963,29 @@ dependencies = [
  "azazel-agent",
  "azazel-ai",
  "azazel-core",
+ "azazel-tui",
  "base64 0.23.1",
  "enigo",
  "futures",
  "image",
  "jiff",
  "process-wrap",
+ "rmcp",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
  "which",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
+ "winsafe",
+ "wiremock",
  "xcap",
+ "zip",
 ]
 
 [[package]]
@@ -1104,6 +1111,7 @@ dependencies = [
  "windows 0.62.2",
  "winsafe",
  "wiremock",
+ "zip",
 ]
 
 [[package]]
@@ -2805,6 +2813,13 @@ version = "0.50.0"
 [[package]]
 name = "fake-cloudflared"
 version = "0.50.0"
+
+[[package]]
+name = "fake-cua-driver"
+version = "0.50.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "fake-dap"

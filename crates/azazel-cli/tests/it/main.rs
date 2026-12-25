@@ -48,6 +48,8 @@ mod rpc_session;
 mod rules_and_safety;
 mod run_resources;
 mod schedule;
+#[cfg(feature = "screen")]
+mod screen_cli;
 mod scripted;
 mod secrets;
 mod serve;

@@ -63,6 +63,8 @@ pub mod rules;
 pub mod running;
 #[cfg(feature = "detach")]
 pub mod schedule;
+#[cfg(feature = "screen")]
+mod screen_cli;
 pub mod scripts_cli;
 pub mod secrets;
 #[cfg(feature = "serve")]
@@ -177,6 +179,8 @@ fn init_logging(paths: &Paths, debug: bool) -> Option<tracing_appender::non_bloc
         .append(true)
         .open(&log)
         .ok()?;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
     let (writer, guard) = tracing_appender::non_blocking(file);
     let level = if debug {
         tracing::Level::DEBUG
@@ -187,9 +191,19 @@ fn init_logging(paths: &Paths, debug: bool) -> Option<tracing_appender::non_bloc
         .with_writer(writer)
         .with_ansi(false)
         .with_max_level(level)
+        .finish()
+        .with(log_targets(level))
         .try_init()
         .ok()?;
     Some(guard)
+}
+
+/// What is logged: everything at `level`, but no more than INFO of `rmcp`, which at DEBUG logs
+/// whole lines it cannot read from other programs, unredacted.
+fn log_targets(level: tracing::Level) -> tracing_subscriber::filter::Targets {
+    tracing_subscriber::filter::Targets::new()
+        .with_default(level)
+        .with_target("rmcp", level.min(tracing::Level::INFO))
 }
 
 /// Whether this run may execute what the project's configuration asks for. A project that has
@@ -399,6 +413,8 @@ async fn run(cli: Cli, extensions: Vec<Box<dyn Extension>>) -> u8 {
         Some(Sub::Scripts { action }) => return scripts_cli::run(action, &paths, trusted),
         #[cfg(feature = "lsp")]
         Some(Sub::Lsp { action }) => return lsp_cli::run(action, &paths, trusted).await,
+        #[cfg(feature = "screen")]
+        Some(Sub::Screen { action }) => return screen_cli::run(action, &paths).await,
         #[cfg(feature = "browser")]
         Some(Sub::Browser { action }) => {
             let Some(config) = load_config(&cli, &paths, trusted) else {
@@ -940,5 +956,19 @@ async fn goal_mode(
             print::EXIT_GOAL_UNMET
         }
         None => print::EXIT_GOAL_UNMET,
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use tracing::Level;
+
+    #[test]
+    fn rmcp_is_never_logged_at_debug() {
+        let targets = super::log_targets(Level::DEBUG);
+        assert!(targets.would_enable("azazel_browser::screen", &Level::DEBUG));
+        assert!(!targets.would_enable("rmcp::transport::async_rw", &Level::DEBUG));
+        assert!(targets.would_enable("rmcp::service", &Level::INFO));
+        assert!(!super::log_targets(Level::WARN).would_enable("rmcp", &Level::INFO));
     }
 }

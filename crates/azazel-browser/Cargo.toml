@@ -14,13 +14,28 @@ expect_used = "deny"
 [features]
 # Lets the tests of other crates put a picture into the live view without a browser.
 test-support = []
-screen = ["dep:arboard", "dep:enigo", "dep:image", "dep:jiff", "dep:xcap", "dep:windows-sys"]
+screen = [
+    "dep:arboard",
+    "dep:azazel-tui",
+    "dep:enigo",
+    "dep:image",
+    "dep:jiff",
+    "dep:rmcp",
+    "dep:sha2",
+    "dep:tempfile",
+    "dep:winsafe",
+    "dep:windows",
+    "dep:xcap",
+    "dep:windows-sys",
+    "dep:zip",
+]
 
 [dependencies]
 arboard = { workspace = true, optional = true }
 async-trait.workspace = true
 azazel-agent.workspace = true
 azazel-ai.workspace = true
+azazel-tui = { workspace = true, optional = true }
 azazel-core.workspace = true
 base64.workspace = true
 futures.workspace = true
@@ -28,18 +43,32 @@ enigo = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
 process-wrap.workspace = true
+rmcp = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 which.workspace = true
 xcap = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
+# UI Automation is COM, which `windows-sys` has no interfaces for.
+windows = { version = "0.62", default-features = false, features = [
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+], optional = true }
 windows-sys = { workspace = true, optional = true }
+winsafe = { workspace = true, optional = true }
 
 [dev-dependencies]
 image.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+wiremock.workspace = true

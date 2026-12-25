@@ -81,7 +81,10 @@ fn watch_keyboard(on_escape: OnEscape) -> Result<Box<dyn Send>, String> {
 /// The actions that move the mouse or press keys. `focus` is not one: it changes which window
 /// has the keyboard, and the next input action is checked against that window.
 pub fn is_input(action: &str) -> bool {
-    matches!(action, "move" | "click" | "drag" | "scroll" | "key" | "type")
+    matches!(
+        action,
+        "move" | "click" | "drag" | "scroll" | "key" | "type" | "set"
+    )
 }
 
 pub struct Safety {
@@ -233,6 +236,12 @@ impl Safety {
             holders: Mutex::default(),
             running: Mutex::default(),
         }
+    }
+
+    /// The user's Esc, for a test of what it stops.
+    #[cfg(test)]
+    pub(super) fn escape_for_test(&self) -> bool {
+        self.abort.escape_pressed(Instant::now())
     }
 
     /// Shows the user what input does, through `overlay`.
@@ -527,6 +536,10 @@ pub struct Run {
     agent: String,
     /// Held from the first passed check on, so that the call counts as in flight.
     in_flight: Mutex<Option<Arc<()>>>,
+    /// The window the call named, checked again before its input is sent.
+    target: Mutex<Option<u32>>,
+    /// The window, with its process, that has to be in front when real input is sent.
+    front: Mutex<Option<(u32, u32)>>,
     /// The extension script that makes this call, when one does.
     pub(super) script: Option<String>,
 }
@@ -568,6 +581,8 @@ impl Run {
             session: session.to_string(),
             agent: agent.to_string(),
             in_flight: Mutex::default(),
+            target: Mutex::default(),
+            front: Mutex::default(),
             script: None,
         }
     }
@@ -609,6 +624,72 @@ impl Run {
         let call = self
             .safety
             .check(&self.session, &self.agent, &self.cancel, window)?;
+        *locked(&self.target) = window;
+        self.taken(call)?;
+        focus().inspect_err(|_| self.give_back())
+    }
+
+    /// From here on real input goes only while `window` of the process `pid` is in front.
+    pub fn require_front(&self, window: u32, pid: u32) {
+        *locked(&self.front) = Some((window, pid));
+    }
+
+    fn still_in_front(&self) -> Result<(), String> {
+        match *locked(&self.front) {
+            Some(wanted) if self.safety.apps.front() != Some(wanted) => Err(format!(
+                "nothing was sent: window {} is not in front, and input would go to another one; \
+                 `focus` it and try again",
+                wanted.0
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// The last check before input the driver sends in the background: cancel, Esc, the window
+    /// still of the process `pid` and of a listed application, and the desktop still this
+    /// agent's. The application in front does not matter.
+    pub fn allow_background(&self, pid: u32, points: &[Point]) -> Result<(), String> {
+        let safety = &self.safety;
+        safety
+            .stopped(&self.cancel)
+            .and_then(|()| match *locked(&self.target) {
+                Some(window) if safety.apps.owner(window) != Some(pid) => {
+                    Err("nothing was sent: that window is gone".to_string())
+                }
+                _ => Ok(()),
+            })
+            .and_then(|()| self.target_listed())
+            .and_then(|()| self.inner_listed(points))
+            .and_then(|()| {
+                let mut holders = locked(&safety.holders);
+                let call = safety.hold(&mut holders, &self.session, &self.agent, &self.cancel)?;
+                if let Some(holder) = holders.get_mut(&self.agent) {
+                    holder.delivered = true;
+                }
+                *locked(&self.in_flight) = Some(call);
+                Ok(())
+            })
+            .inspect_err(|_| self.give_back())
+    }
+
+    /// Takes the lock and watches for Esc ahead of the checks for input, before a wait that
+    /// precedes them: an Esc during it then stops what follows.
+    pub fn watch_ahead(&self) -> Result<(), String> {
+        if self.stopped() {
+            return Err(self.why_stopped());
+        }
+        let safety = &self.safety;
+        let call = safety.hold(
+            &mut locked(&safety.holders),
+            &self.session,
+            &self.agent,
+            &self.cancel,
+        )?;
+        self.taken(call)
+    }
+
+    /// Counts `call` as this run's, and makes a script's known to an Esc.
+    fn taken(&self, call: Arc<()>) -> Result<(), String> {
         let first = locked(&self.in_flight).replace(call).is_none();
         if let Some(script) = self.script.as_ref().filter(|_| first) {
             self.safety.abort.watch_script(script);
@@ -619,7 +700,29 @@ impl Run {
                 return Err(ABORTED_BY_ESC.to_string());
             }
         }
-        focus().inspect_err(|_| self.give_back())
+        Ok(())
+    }
+
+    /// As for the real pointer, another program's window inside the named one has to be of a
+    /// listed application too.
+    fn inner_listed(&self, points: &[Point]) -> Result<(), String> {
+        let safety = &self.safety;
+        let Some(window) = (*locked(&self.target)).filter(|_| safety.restricted()) else {
+            return Ok(());
+        };
+        for &point in points {
+            if let Some(names) = safety.apps.inner(window, point)? {
+                let which = format!("inside that window at screen {},{}", point.0, point.1);
+                safety.listed(&names, &which, "use a window of a listed one")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The window the call named is of a listed application still.
+    fn target_listed(&self) -> Result<(), String> {
+        let target = *locked(&self.target);
+        target.map_or(Ok(()), |id| self.safety.window_listed(id))
     }
 
     /// Whether `[screen] allow_apps` limits where input may go.
@@ -642,6 +745,8 @@ impl Run {
     pub fn may_deliver(&self, points: &[Option<Point>]) -> Result<(), String> {
         self.safety
             .stopped(&self.cancel)
+            .and_then(|()| self.target_listed())
+            .and_then(|()| self.still_in_front())
             .and_then(|()| self.safety.receivers(points))
             .inspect_err(|_| self.give_back())
     }
@@ -649,8 +754,12 @@ impl Run {
     /// Call right before sending input; `points` are where the pointer acts (see
     /// `Safety::deliver`).
     pub fn allow_delivery(&self, points: &[Option<Point>]) -> Result<(), String> {
-        self.safety
-            .deliver(&self.session, &self.agent, &self.cancel, points)
+        self.target_listed()
+            .and_then(|()| self.still_in_front())
+            .and_then(|()| {
+                self.safety
+                    .deliver(&self.session, &self.agent, &self.cancel, points)
+            })
             .map(|call| *locked(&self.in_flight) = Some(call))
             .inspect_err(|_| self.give_back())
     }
@@ -690,6 +799,11 @@ impl Run {
 
     /// Input is about to happen: shows the frame on the monitor of `target` (without one, of the
     /// window in front) and the agent's cursor at the pointer.
+    /// As [`Run::showing`], for input that leaves the real pointer alone: nothing starts there.
+    pub fn showing_background(&self, target: Option<Point>) -> Showing<'_> {
+        self.show_from(None, target)
+    }
+
     pub fn showing(&self, target: Option<Point>) -> Showing<'_> {
         // Read only when something is drawn there.
         let from = if self.safety.cues.overlay.draws() {
@@ -697,6 +811,10 @@ impl Run {
         } else {
             None
         };
+        self.show_from(from, target)
+    }
+
+    fn show_from(&self, from: Option<Point>, target: Option<Point>) -> Showing<'_> {
         *locked(&self.safety.cues.gate)
             .acting
             .entry(self.agent.clone())
@@ -859,6 +977,9 @@ mod tests {
         }
         fn window(&self, id: u32) -> Result<scope::Names, String> {
             Ok(vec![if id == 1 { "game.exe" } else { "mail.exe" }.to_string()])
+        }
+        fn owner(&self, id: u32) -> Option<u32> {
+            Some(id)
         }
         fn at(&self, point: Option<(i32, i32)>) -> Option<Result<[scope::Names; 2], String>> {
             // The pointer rests on the mail. At -1 a window of the mail lies inside one of the
@@ -1290,6 +1411,39 @@ mod tests {
         run.allow_input(None, || Ok(())).unwrap();
         for x in [-1, -2] {
             let error = run.allow_delivery(&[Some((x, 0))]).unwrap_err();
+            assert!(error.contains("is `mail.exe`"), "{error}");
+        }
+    }
+
+    /// Window 1 is the game until another program takes its handle.
+    struct Changing(Arc<Mutex<&'static str>>);
+
+    impl Apps for Changing {
+        fn foreground(&self) -> Result<scope::Names, String> {
+            Ok(vec!["game.exe".to_string()])
+        }
+        fn window(&self, _: u32) -> Result<scope::Names, String> {
+            Ok(vec![locked(&self.0).to_string()])
+        }
+        fn owner(&self, id: u32) -> Option<u32> {
+            Some(id)
+        }
+        fn at(&self, _: Option<(i32, i32)>) -> Option<Result<[scope::Names; 2], String>> {
+            None
+        }
+    }
+
+    #[test]
+    fn the_named_window_is_checked_again_before_its_input_is_sent() {
+        let home = tempfile::tempdir().unwrap();
+        let owner = Arc::new(Mutex::new("game.exe"));
+        let mut safety = Safety::new(home.path(), vec!["game".to_string()]);
+        safety.apps = Box::new(Changing(owner.clone()));
+        let run = Run::of(Arc::new(safety), CancellationToken::new(), "s1", "lead");
+        run.allow_input(Some(1), || Ok(())).unwrap();
+        *locked(&owner) = "mail.exe";
+        for error in [run.may_deliver(&[]), run.allow_delivery(&[])] {
+            let error = error.unwrap_err();
             assert!(error.contains("is `mail.exe`"), "{error}");
         }
     }
