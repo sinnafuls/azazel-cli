@@ -2,8 +2,7 @@
 //! ast-grep prints with `--json=stream`. ast-grep itself is not needed.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -16,33 +15,11 @@ use azazel_tools::{AstGrepTool, CoreToolsExt};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-/// The fixture programs `fake-sg` and `fake-check`, built on first use into the directory this
-/// test runs from.
+/// The fixture programs `fake-sg` and `fake-check`. Built by the shared helper: a build of its own
+/// would replace `fake-check` while a test of another module starts it.
 static FIXTURES: LazyLock<(PathBuf, PathBuf)> = LazyLock::new(|| {
-    // <target>/<profile>/deps/<this test>
-    let test = std::env::current_exe().unwrap();
-    let profile_dir = test.parent().unwrap().parent().unwrap();
-    let mut build = Command::new(env!("CARGO"));
-    build.args([
-        "build",
-        "--quiet",
-        "--package",
-        "fake-sg",
-        "--package",
-        "fake-check",
-    ]);
-    build.arg("--target-dir").arg(profile_dir.parent().unwrap());
-    if profile_dir.file_name().unwrap() == "release" {
-        build.arg("--release");
-    }
-    build.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
-    assert!(build.status().unwrap().success(), "could not build the fixtures");
-    let binary = |name: &str| {
-        let binary = profile_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-        assert!(binary.is_file(), "{} is missing", binary.display());
-        binary
-    };
-    (binary("fake-sg"), binary("fake-check"))
+    let program = crate::common::fixture_program;
+    (program("fake-sg"), program("fake-check"))
 });
 
 struct Bench {

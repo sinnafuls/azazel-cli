@@ -28,6 +28,11 @@ struct Desk {
     inner: Option<&'static str>,
     /// Whether two windows answer to a title.
     twins: bool,
+    /// Whether a control of the window has its keyboard focus.
+    focused: bool,
+    /// What UI Automation says of an element, besides the password.
+    takes_text: bool,
+    scrolls: (bool, bool),
 }
 
 impl Default for Desk {
@@ -43,6 +48,9 @@ impl Default for Desk {
             classes: &["Notepad"],
             inner: None,
             twins: false,
+            focused: false,
+            takes_text: true,
+            scrolls: (true, true),
         }
     }
 }
@@ -84,10 +92,18 @@ impl scope::Apps for Faked {
     fn place(&self, _: u32) -> Result<Placement, String> {
         Ok(PLACE)
     }
-    fn is_password(&self, _: u32, _: &scope::Wanted) -> Result<bool, String> {
+    fn field(&self, _: u32, _: &scope::Wanted) -> Result<scope::Field, String> {
         let mut desk = locked(&self.0);
         (desk.meanwhile)(&mut desk);
-        desk.password.clone()
+        let password = desk.password.clone()?;
+        Ok(scope::Field {
+            password,
+            takes_text: desk.takes_text,
+            scrolls: desk.scrolls,
+        })
+    }
+    fn holds_focus(&self, _: u32) -> bool {
+        locked(&self.0).focused
     }
     fn shows_password(&self, _: u32) -> Result<bool, String> {
         locked(&self.0).shows_password.clone()
@@ -362,6 +378,49 @@ async fn an_unconfirmed_or_refused_action_is_told_and_never_sent_again() {
     );
     let names: Vec<String> = rig.actions().into_iter().map(|a| a.0).collect();
     assert_eq!(names, ["click", "type_text"], "each once, none in the foreground");
+    rig.done().await;
+}
+
+/// The driver posts these to a window that drops them, and answers that they were sent.
+#[tokio::test]
+async fn what_no_control_would_get_is_not_sent() {
+    let rig = rig(json!({})).await;
+    {
+        let mut desk = locked(&rig.desk);
+        desk.classes = &["Form", "Edit"];
+        desk.takes_text = false;
+        desk.scrolls = (false, true);
+    }
+    let key = json!({ "action": "key", "window": 1, "keys": "Enter" });
+    for input in [
+        key.clone(),
+        json!({ "action": "scroll", "window": 1, "dy": 3 }),
+        json!({ "action": "type", "ref": "e1", "text": "a" }),
+        json!({ "action": "scroll", "ref": "e1", "dx": 3 }),
+    ] {
+        let text = rig.refused(input.clone()).await;
+        assert!(
+            text.contains("nothing was sent") && text.contains("foreground: true"),
+            "{input}: {text}"
+        );
+    }
+    assert_eq!(rig.actions(), []);
+
+    // An element has its own window for a key, and this one scrolls up and down.
+    rig.sent(json!({ "action": "key", "ref": "e1", "keys": "End" }))
+        .await;
+    rig.sent(json!({ "action": "scroll", "ref": "e1", "dy": 3 }))
+        .await;
+    locked(&rig.desk).focused = true;
+    rig.sent(key.clone()).await;
+    // A window with no window inside it gets what is posted to it.
+    {
+        let mut desk = locked(&rig.desk);
+        desk.focused = false;
+        desk.classes = &["Qt5QWindow"];
+    }
+    rig.sent(key).await;
+    assert_eq!(rig.actions().len(), 4);
     rig.done().await;
 }
 
@@ -993,10 +1052,13 @@ $t.Start()
                 assert!(seen, "another window covers {point:?}");
             }
         }
+        let services = Services::default();
+        // Where `capture` saves its picture.
+        services.insert(Arc::new(ArtifactStore::new(home.path().join("artifacts"))));
         Live {
             id: found[0].id,
             tool,
-            ctx: ctx(Services::default()),
+            ctx: ctx(services),
             _window: window,
             home,
         }
@@ -1015,14 +1077,19 @@ $t.Start()
     }
 
     impl Live {
-        async fn call(&self, mut input: Value) -> String {
+        async fn call(&self, input: Value) -> String {
+            let (failed, said) = self.tried(input.clone()).await;
+            assert!(!failed, "{input}: {said}");
+            said
+        }
+
+        /// Whether the call failed, and what it said.
+        async fn tried(&self, mut input: Value) -> (bool, String) {
             if input.get("ref").is_none() {
                 input["window"] = self.id.into();
             }
-            let output = self.tool.call(input.clone(), &self.ctx).await;
-            let said = format!("{:?}", output.content);
-            assert!(!output.is_error, "{input}: {said}");
-            said
+            let output = self.tool.call(input, &self.ctx).await;
+            (output.is_error, format!("{:?}", output.content))
         }
 
         /// The ref on the line of `elements` that names the control.
@@ -1086,22 +1153,34 @@ $t.Start()
         };
         with_window(shape, async |live| {
             live.refs(&["press"]).await;
+            // What the drag test starts with, tried here where nothing is sent.
+            live.call(json!({ "action": "capture" })).await;
+            assert!(live.tool.state.captures().find(None, None).is_ok());
             assert_eq!(front(), before, "the window took the foreground");
             let apps = &live.tool.safety.apps;
-            let mut answers = Vec::new();
+            let (mut answers, mut fields) = (Vec::new(), Vec::new());
             for element in live.elements().await.elements {
                 let wanted = scope::Wanted {
                     control: element.role.clone(),
                     frame: element.frame,
                     automation_id: element.automation_id.clone(),
                 };
-                let answer = apps.is_password(live.id, &wanted);
+                let field = apps.field(live.id, &wanted);
+                let answer = field.clone().map(|field| field.password);
                 println!(
-                    "{} {:?} id={:?} driver={:?} ours={answer:?}",
+                    "{} {:?} id={:?} driver={:?} ours={field:?}",
                     element.role, element.label, element.automation_id, element.password
                 );
-                answers.push((element.automation_id, answer));
+                answers.push((element.automation_id.clone(), answer));
+                if let Ok(field) = field {
+                    fields.push((element.automation_id, field));
+                }
             }
+            let field = |id: &str| fields.iter().find(|f| f.0 == id).map(|f| f.1);
+            assert!(field("name").is_some_and(|f| f.takes_text));
+            assert!(field("doc").is_some_and(|f| !f.takes_text));
+            assert!(field("list").is_some_and(|f| f.scrolls.1));
+            println!("a control has the focus: {}", apps.holds_focus(live.id));
             let of = |id: &str| answers.iter().find(|a| a.0 == id).map(|a| a.1.clone());
             assert_eq!(of("name"), Some(Ok(false)));
             assert_eq!(of("rich"), Some(Ok(false)));
@@ -1148,17 +1227,33 @@ $t.Start()
             live.shows("name=xyz;").await;
             watch.check(live, "set");
 
-            let key = json!({ "action": "key", "ref": name, "keys": "End" });
-            println!("{}", live.call(key).await);
-            watch.check(live, "key by ref");
-            println!("{}", live.call(json!({ "action": "key", "keys": "1" })).await);
-            live.shows("name=xyz1;").await;
+            // Each character shows where the key before it put the caret.
+            for (keys, then) in [("End", None), ("1", Some("name=xyz1;"))]
+                .into_iter()
+                .chain([("Home", None), ("2", Some("name=2xyz1;"))])
+            {
+                let key = json!({ "action": "key", "ref": name, "keys": keys });
+                println!("{}", live.call(key).await);
+                if let Some(then) = then {
+                    live.shows(then).await;
+                }
+                watch.check(live, "key by ref");
+            }
+
+            // Without `ref` a key goes to what has the focus, and is refused when nothing has.
+            let focused = live.tool.safety.apps.holds_focus(live.id);
+            let (failed, said) = live.tried(json!({ "action": "key", "keys": "3" })).await;
+            println!("a control has the focus: {focused}; {said}");
+            assert_eq!(failed, !focused, "{said}");
+            assert!(focused || said.contains("nothing was sent"), "{said}");
             watch.check(live, "key to the window");
 
-            // The driver does not say whether a document is a password field; we ask.
+            // A WPF document has neither a value to set nor a window of its own.
             let typed = json!({ "action": "type", "ref": doc, "text": "rich" });
-            println!("{}", live.call(typed).await);
-            live.shows("doc=rich;").await;
+            let (failed, said) = live.tried(typed).await;
+            println!("{said}");
+            assert!(failed && said.contains("nothing was sent"), "{said}");
+            assert!(live.written().contains("doc=;"), "{}", live.written());
             watch.check(live, "type into a document");
 
             let scroll = json!({ "action": "scroll", "ref": list, "dy": 3 });

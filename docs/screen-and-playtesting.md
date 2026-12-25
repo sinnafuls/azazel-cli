@@ -227,6 +227,16 @@ With it installed, `capture` and `zoom` of a window go through it. A change to t
 With the driver there, `click`, `type`, `set`, `key`, `scroll` and `drag` go to one window without moving your pointer, taking the keyboard or raising the window. Name the target by a `ref`, or by pixels of a window capture; `type` and `key` also take just `window`. The `[screen] allow_apps` list, the one-session lock and Esc hold as for real input, and are checked again right before each call to the driver.
 
 The result says whether the driver confirmed the action. If it did not, the agent is told to look before doing it again. azazel never sends an action twice and never goes from background to foreground by itself. 
+A window that is not in front has as a rule no control with the keyboard focus, and a key or scroll posted to the window itself reaches none of its controls. So in the background:
+
+- `key` without a `ref` is sent only when a control of the window has the focus, or the window has no window inside it. Otherwise it says that nothing was sent.
+- `key` with a `ref` goes to that control's own window; a control that has none, as in WPF, is refused, and so are keys to a Chromium or Electron window.
+- A chord such as Ctrl+S works only as a command of the window's classic menu, without a `ref`, where Cua Driver finds it there. Otherwise it says that nothing was sent.
+- `type` with a `ref` needs an element with a value to set or a window of its own.
+- `scroll` needs the `ref` of an element that scrolls, unless the window has no window inside it.
+
+For what is refused here, use `foreground: true`.
+
 For some windows Cua Driver can only reach by injecting touch or pen input, which lands on whatever window is on top at those points and moves your real pointer, and it has no switch against that. azazel does not send these: a `drag` in a Chromium or Electron window, in a window that holds one, or in a WPF window; and in Chromium, WPF, Tk and GTK windows the clicks the driver would inject (in Chromium every click but a single left one). Such a call says that nothing was sent; the same action with `foreground: true` goes through `[screen] foreground`. azazel reads the window's classes right before the call, but the driver reads them again itself: a browser view that appears in or disappears from a window between the two can still make it inject.
 
 A title that more than one window has is refused: name the window by its id. A window read only through the older accessibility interface (MSAA) gets no refs. With `[screen] allow_apps`, a window of another program inside the target has to be listed too at the points acted on.

@@ -12,12 +12,16 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation2, IUIAutomationElement, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsPasswordPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+    UIA_IsPasswordPropertyId, UIA_IsValuePatternAvailablePropertyId, UIA_NativeWindowHandlePropertyId,
+    UIA_ScrollHorizontallyScrollablePropertyId, UIA_ScrollVerticallyScrollablePropertyId,
+    UIA_ValueIsReadOnlyPropertyId,
 };
 use windows::core::BSTR;
 
+use super::acting::chromium;
 use super::driven::locked;
-use super::scope::{self, Wanted};
+use super::scope::{self, Field, Wanted};
 
 /// A program that does not answer is not waited for longer.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -75,12 +79,14 @@ struct Seen {
     id: String,
     control: i32,
     password: bool,
+    takes_text: bool,
+    scrolls: (bool, bool),
 }
 
-/// Whether the element of `window` that each of `wanted` describes is a password field. It is
-/// found by frame and automation id; the control type decides only between several, and for an
-/// element with no id: clients of UI Automation do not all name a control's type alike.
-pub fn passwords(window: u32, wanted: &[Wanted]) -> Vec<Result<bool, String>> {
+/// What the element of `window` that each of `wanted` describes is. It is found by frame and
+/// automation id; the control type decides only between several, and for an element with no id:
+/// clients of UI Automation do not all name a control's type alike.
+pub fn fields(window: u32, wanted: &[Wanted]) -> Vec<Result<Field, String>> {
     let looked = wanted.to_vec();
     match asked(window, move |uia, root| walk(uia, root, &looked)) {
         Ok(seen) => wanted.iter().map(|one| matched(&seen, one)).collect(),
@@ -93,7 +99,7 @@ fn control_type(name: &str) -> Option<i32> {
     Some(50_000 + at as i32)
 }
 
-fn matched(seen: &[Seen], wanted: &Wanted) -> Result<bool, String> {
+fn matched(seen: &[Seen], wanted: &Wanted) -> Result<Field, String> {
     let kind = control_type(&wanted.control);
     // Elements that draw nothing share their frames with others that draw nothing.
     let frame = wanted
@@ -101,9 +107,7 @@ fn matched(seen: &[Seen], wanted: &Wanted) -> Result<bool, String> {
         .filter(|f| f.2 > 0 && f.3 > 0)
         .ok_or("the driver gave no frame for it, or an empty one")?;
     // A wrapper has the place of the password field it holds, and passes text on to it.
-    if seen.iter().any(|one| one.password && within(one.frame, frame)) {
-        return Ok(true);
-    }
+    let holds = seen.iter().any(|one| one.password && within(one.frame, frame));
     let mut there: Vec<&Seen> = seen
         .iter()
         .filter(|one| one.frame == frame && one.id == wanted.automation_id)
@@ -112,7 +116,16 @@ fn matched(seen: &[Seen], wanted: &Wanted) -> Result<bool, String> {
         there.retain(|one| Some(one.control) == kind);
     }
     match there.as_slice() {
-        [one] => Ok(one.password),
+        [one] => Ok(Field {
+            password: holds || one.password,
+            takes_text: one.takes_text,
+            scrolls: one.scrolls,
+        }),
+        _ if holds => Ok(Field {
+            password: true,
+            takes_text: false,
+            scrolls: (false, false),
+        }),
         [] => Err("UI Automation shows no element where the driver saw it".to_string()),
         _ => Err("UI Automation shows several elements that could be it".to_string()),
     }
@@ -140,6 +153,12 @@ fn walk(uia: &IUIAutomation2, root: &IUIAutomationElement, wanted: &[Wanted]) ->
             UIA_AutomationIdPropertyId,
             UIA_ControlTypePropertyId,
             UIA_IsPasswordPropertyId,
+            UIA_NativeWindowHandlePropertyId,
+            UIA_IsValuePatternAvailablePropertyId,
+            UIA_ValueIsReadOnlyPropertyId,
+            UIA_ScrollHorizontallyScrollablePropertyId,
+            UIA_ScrollVerticallyScrollablePropertyId,
+            UIA_ClassNamePropertyId,
         ] {
             cache.AddProperty(property).map_err(said)?;
         }
@@ -174,6 +193,7 @@ fn walk(uia: &IUIAutomation2, root: &IUIAutomationElement, wanted: &[Wanted]) ->
             [Some(one)] => one.clone(),
             several => uia.CreateOrConditionFromNativeArray(several).map_err(said)?,
         };
+        let window = root.CurrentNativeWindowHandle().map_err(said)?;
         let found = root
             .FindAllBuildCache(TreeScope_Subtree, &any, &cache)
             .map_err(said)?;
@@ -181,6 +201,17 @@ fn walk(uia: &IUIAutomation2, root: &IUIAutomationElement, wanted: &[Wanted]) ->
             .map(|index| {
                 let element = found.GetElement(index).map_err(said)?;
                 let rect = element.CachedBoundingRectangle().map_err(said)?;
+                let flag = |property| -> Result<bool, String> {
+                    let value = element.GetCachedPropertyValue(property).map_err(said)?;
+                    Ok(bool::try_from(&value).unwrap_or(false))
+                };
+                let own = element.CachedNativeWindowHandle().map_err(said)?;
+                // Where Cua Driver 0.85.0 sends text for an element (`tools/type_text.rs`): into
+                // its value, else to its own window unless that is a browser view, else to
+                // whatever has the focus.
+                let class = element.CachedClassName().map_err(said)?.to_string();
+                let takes_text = !own.is_invalid() && own != window && !chromium(&class)
+                    || flag(UIA_IsValuePatternAvailablePropertyId)? && !flag(UIA_ValueIsReadOnlyPropertyId)?;
                 Ok(Seen {
                     frame: (
                         rect.left,
@@ -191,6 +222,11 @@ fn walk(uia: &IUIAutomation2, root: &IUIAutomationElement, wanted: &[Wanted]) ->
                     id: element.CachedAutomationId().map_err(said)?.to_string(),
                     control: element.CachedControlType().map_err(said)?.0,
                     password: element.CachedIsPassword().map_err(said)?.as_bool(),
+                    takes_text,
+                    scrolls: (
+                        flag(UIA_ScrollHorizontallyScrollablePropertyId)?,
+                        flag(UIA_ScrollVerticallyScrollablePropertyId)?,
+                    ),
                 })
             })
             .collect()
@@ -313,6 +349,8 @@ mod tests {
             id: String::new(),
             control: 50_000 + at as i32,
             password,
+            takes_text: false,
+            scrolls: (false, false),
         }
     }
 
@@ -324,17 +362,21 @@ mod tests {
         }
     }
 
+    fn password(seen: &[Seen], wanted: &Wanted) -> Result<bool, String> {
+        matched(seen, wanted).map(|field| field.password)
+    }
+
     #[test]
     fn a_wrapper_of_a_password_field_counts_as_one() {
         let frame = (10, 10, 100, 20);
         let group = seen(frame, "Group", false);
-        assert_eq!(matched(&[group], &wanted(frame)), Ok(false));
+        assert_eq!(password(&[group], &wanted(frame)), Ok(false));
         for inner in [frame, (12, 12, 90, 16)] {
             let seen = [seen(frame, "Group", false), seen(inner, "Edit", true)];
-            assert_eq!(matched(&seen, &wanted(frame)), Ok(true));
+            assert_eq!(password(&seen, &wanted(frame)), Ok(true));
         }
         let beside = [seen(frame, "Group", false), seen((10, 40, 100, 20), "Edit", true)];
-        assert_eq!(matched(&beside, &wanted(frame)), Ok(false));
+        assert_eq!(password(&beside, &wanted(frame)), Ok(false));
     }
 
     #[test]

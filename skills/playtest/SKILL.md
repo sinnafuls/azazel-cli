@@ -16,7 +16,7 @@ You are the first user of this build. Your job is to operate it, notice what is 
 
 `screen` actions: `windows` (list), `focus`, `capture`, `click`, `move`, `drag`, `scroll`, `key`, `type`, `wait`, `record`. Coordinates for `click`, `move`, `drag` and `scroll` are pixels of the image the most recent `capture` returned, so always capture before pointing.
 
-With Cua Driver (Windows), input goes to a window in the background, which games usually ignore: pass `foreground: true` on `focus`, `click`, `move`, `drag`, `scroll`, `key` and `type`. The user is asked for their mouse and keyboard; a run with nobody to ask needs `[screen] foreground = "allow"` in the settings, or bypass mode.
+With Cua Driver (Windows), input goes to a window in the background, which games usually ignore: pass `foreground: true` on `focus`, `click`, `move`, `drag`, `scroll`, `key` and `type`. For an ordinary application that is worked in the background, give `key`, `scroll` and `type` the `ref` of a control: a window that is not in front has none focused. The user is asked for their mouse and keyboard; a run with nobody to ask needs `[screen] foreground = "allow"` in the settings, or bypass mode.
 
 The slash command `/playtest <launch command> [-- <what to test>]` starts a `playtester` agent with this method.
 

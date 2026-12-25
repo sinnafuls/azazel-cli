@@ -6,6 +6,7 @@ use super::cua::{Check, Effect, Failure, Reply, Tool, WindowRead};
 use super::driven::{blocking, locked, writes};
 use super::elements::Named;
 use super::safety::Showing;
+use super::scope::Field;
 use super::*;
 
 /// The most wheel ticks the driver takes in one call.
@@ -31,7 +32,7 @@ struct Aim {
 
 /// `hybrid_chromium.rs:65` `is_chromium_window_class`, asked of the window (`input/mouse.rs:505`)
 /// and of every window inside it (`has_chromium_descendant`, `:534`).
-fn chromium(class: &str) -> bool {
+pub(super) fn chromium(class: &str) -> bool {
     class.starts_with("Chrome_WidgetWin_")
         || class.starts_with("CefBrowser")
         || class == "Chrome_RenderWidgetHostHWND"
@@ -203,7 +204,8 @@ impl ScreenTool {
         // The lock, Esc and `allow_apps`. The application in front does not matter: the input
         // does not go to it.
         run.allow_input(Some(aim.window), || Ok(()))?;
-        self.no_password(input, &aim).await?;
+        let field = self.no_password(input, &aim).await?;
+        self.element_takes(input, &aim, field).await?;
         let (steps, points) = self.steps(input, &aim, ctx).await?;
         let point = points.first().copied();
         let target = match (&aim.element, point) {
@@ -237,7 +239,8 @@ impl ScreenTool {
                 // itself; it has no switch against that.
                 let mut check = || {
                     run.allow_background(aim.pid, &points)?;
-                    self.no_injection(input, step, &aim)
+                    self.no_injection(input, step, &aim)?;
+                    self.not_lost(step, &aim)
                 };
                 let reply = self.send(step, &aim, ctx, &mut check).await;
                 let reply = reply.map_err(|why| {
@@ -296,6 +299,83 @@ impl ScreenTool {
              the window and use `x` and `y` with `foreground: true`",
             input.action
         ))
+    }
+
+    /// Refuses what Cua Driver 0.85.0 would post to the window itself and report as sent,
+    /// though nothing in it gets it.
+    fn not_lost(&self, step: &Step, aim: &Aim) -> Result<(), String> {
+        let apps = &self.safety.apps;
+        // A window with none inside it is the only place there is.
+        let alone = || apps.classes(aim.window).map(|classes| classes.len() == 1);
+        match step.tool {
+            // `input/keyboard.rs` `post_key`: the window with the focus, else the frame. One
+            // that is not in front has as a rule none. An element's key goes to its own window
+            // or is refused (`tools/press_key.rs`), and a chord is refused but for a menu's.
+            Tool::PressKey if aim.element.is_none() => {
+                if apps.holds_focus(aim.window) || alone()? {
+                    return Ok(());
+                }
+                Err(
+                    "nothing was sent: no control of that window has the keyboard focus, so a \
+                     key without `ref` would reach none. Name the control with `ref`, or use \
+                     `foreground: true` with `window`"
+                        .to_string(),
+                )
+            }
+            // `tools/scroll.rs`: without an element's own scrolling, a message to the frame.
+            Tool::Scroll if aim.element.is_none() => {
+                if alone()? {
+                    return Ok(());
+                }
+                Err(
+                    "nothing was sent: a scroll of the window would not reach what is inside \
+                     it. Name the element that scrolls with `ref`, or use `foreground: true` \
+                     with `x` and `y`"
+                        .to_string(),
+                )
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The same for the element of a `ref`: asked of UI Automation before the driver.
+    async fn element_takes(&self, input: &Input, aim: &Aim, field: Option<Field>) -> Result<(), String> {
+        let Some(element) = &aim.element else {
+            return Ok(());
+        };
+        match input.action.as_str() {
+            // `tools/type_text.rs`: else to whatever has the focus, which may be anything.
+            "type" if !field.is_some_and(|field| field.takes_text) => Err(
+                "nothing was sent: that element has no value to set and no window of its own, \
+                 so the text would go to whatever has the focus. `capture` the window, then \
+                 `click` into it and `type` with `foreground: true`"
+                    .to_string(),
+            ),
+            "scroll" => {
+                let safety = self.safety.clone();
+                let (window, wanted) = (aim.window, element.wanted());
+                let asked = |by: Option<i32>| by.is_some_and(|by| by != 0);
+                let (sideways, down) = (asked(input.dx), asked(input.dy));
+                blocking(move || {
+                    if safety.apps.classes(window)?.len() == 1 {
+                        return Ok(());
+                    }
+                    let (x, y) = safety.apps.field(window, &wanted)?.scrolls;
+                    if (x || !sideways) && (y || !down) {
+                        return Ok(());
+                    }
+                    Err("that element cannot be told to scroll that way".to_string())
+                })
+                .await
+                .map_err(|why| {
+                    format!(
+                        "nothing was sent: {why}, and a scroll of the window would not reach it. \
+                         Name the element that scrolls, or use `foreground: true` with `x` and `y`"
+                    )
+                })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The one window `selector` names: what is sent in the background nobody sees arrive.
@@ -380,18 +460,19 @@ impl ScreenTool {
     }
 
     /// Text never goes into a field that is, or may be, a password field.
-    async fn no_password(&self, input: &Input, aim: &Aim) -> Result<(), String> {
+    /// What UI Automation said of the element, where it was asked.
+    async fn no_password(&self, input: &Input, aim: &Aim) -> Result<Option<Field>, String> {
         const ASK_THEM: &str = "ask the user to type it (for a web login, `browser` has \
                                 `fill_login`)";
         let safety = self.safety.clone();
         let window = aim.window;
         let Some(element) = &aim.element else {
             if !matches!(input.action.as_str(), "type" | "key") {
-                return Ok(());
+                return Ok(None);
             }
             let shows = blocking(move || safety.apps.shows_password(window)).await;
             return match shows {
-                Ok(false) => Ok(()),
+                Ok(false) => Ok(None),
                 Ok(true) => Err(format!(
                     "nothing was sent: the window shows a password field and the focus may be in \
                      it; name a field with `ref`, or {ASK_THEM}"
@@ -403,19 +484,21 @@ impl ScreenTool {
             };
         };
         if !writes(input)? {
-            return Ok(());
+            return Ok(None);
         }
         // Asked again right before writing: a field can have changed since it was listed.
-        let password = match element.password {
-            Some(true) => Ok(true),
+        let field = match element.password {
+            Some(true) => Ok(None),
             _ => {
                 let wanted = element.wanted();
-                blocking(move || safety.apps.is_password(window, &wanted)).await
+                blocking(move || safety.apps.field(window, &wanted))
+                    .await
+                    .map(Some)
             }
         };
-        match password {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(format!(
+        match field {
+            Ok(Some(field)) if !field.password => Ok(Some(field)),
+            Ok(_) => Err(format!(
                 "nothing was sent: that is a password field, or holds one; {ASK_THEM}"
             )),
             Err(why) => Err(format!(
