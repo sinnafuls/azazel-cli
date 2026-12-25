@@ -1052,10 +1052,13 @@ $t.Start()
                 assert!(seen, "another window covers {point:?}");
             }
         }
+        let services = Services::default();
+        // Where `capture` saves its picture.
+        services.insert(Arc::new(ArtifactStore::new(home.path().join("artifacts"))));
         Live {
             id: found[0].id,
             tool,
-            ctx: ctx(Services::default()),
+            ctx: ctx(services),
             _window: window,
             home,
         }
@@ -1150,6 +1153,9 @@ $t.Start()
         };
         with_window(shape, async |live| {
             live.refs(&["press"]).await;
+            // What the drag test starts with, tried here where nothing is sent.
+            live.call(json!({ "action": "capture" })).await;
+            assert!(live.tool.state.captures().find(None, None).is_ok());
             assert_eq!(front(), before, "the window took the foreground");
             let apps = &live.tool.safety.apps;
             let (mut answers, mut fields) = (Vec::new(), Vec::new());
