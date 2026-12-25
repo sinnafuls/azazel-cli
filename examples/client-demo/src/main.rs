@@ -81,7 +81,7 @@ fn on_frame(frame: &Frame, allow: bool) -> Option<Command> {
         // Nobody is here to answer a question; dismissing it lets the agent go on.
         Frame::UiRequest { request_id, .. } => Some(Command::UiResponse {
             request_id: request_id.clone(),
-            value: serde_json::Value::Null,
+            value: serde_json::Value::Null.into(),
         }),
         _ => None,
     }
