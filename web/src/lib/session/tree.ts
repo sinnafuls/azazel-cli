@@ -92,3 +92,7 @@ export function rewindable(tree: TreeEntry[]): TreeEntry[] {
 	}
 	return out;
 }
+
+/** Whether a checkpoint of the current branch has no snapshot: it is still being taken, or it failed. */
+export const unresolved = (tree: TreeEntry[]): boolean =>
+	tree.some((e) => e.kind === 'checkpoint' && e.current !== false && !e.resolved);

@@ -2,7 +2,7 @@
 	// Going back to an earlier prompt: pick the prompt (unless a message's button already did), then
 	// what to restore: the conversation, the files, or both.
 	import type { Session } from '$lib/session/session.svelte';
-	import { rewindable, type TreeEntry } from '$lib/session/tree';
+	import { rewindable, unresolved, type TreeEntry } from '$lib/session/tree';
 	import { ui } from '$lib/ui.svelte';
 	import { toasts } from '$lib/toasts.svelte';
 	import { ago } from '$lib/format';
@@ -27,6 +27,11 @@
 	] as const;
 	type What = (typeof WHAT)[number][0];
 
+	// A prompt can be gone back to once its snapshot is done, which nothing announces: the list is read
+	// again while one is missing. Not for ever, since a snapshot that failed never comes.
+	const REREAD_MS = 1000;
+	const REREADS = 30;
+
 	let prompts = $state.raw<TreeEntry[] | null>(null);
 	let error = $state<string | null>(null);
 	let what = $state<What>('both');
@@ -38,12 +43,24 @@
 		if (!open || chosen) return;
 		prompts = null;
 		error = null;
-		session
-			.tree()
-			.then((t) => {
+		let closed = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const read = async (left: number) => {
+			try {
+				const t = await session.tree();
+				if (closed) return;
 				prompts = rewindable(t).reverse();
-			})
-			.catch((e) => (error = e instanceof Error ? e.message : String(e)));
+				if (left > 0 && unresolved(t)) timer = setTimeout(() => read(left - 1), REREAD_MS);
+			} catch (e) {
+				// A list that is already shown stays.
+				if (!closed && !prompts) error = e instanceof Error ? e.message : String(e);
+			}
+		};
+		void read(REREADS);
+		return () => {
+			closed = true;
+			clearTimeout(timer);
+		};
 	});
 
 	async function go() {

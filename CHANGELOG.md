@@ -18,6 +18,7 @@ GitHub are its section here.
 - An untrusted project could empty `tools.disabled` or `permissions.secret_paths`, turn `tools.redact_output` off, or raise or lift `limits.max_cost_usd` and `limits.max_turns`. It can now only make these stricter.
 - An untrusted project could add folders to `permissions.additional_dirs`, even `/`, so that reading outside the project stopped asking, and could set `session.retention_days` or `team.agent_retention_days` to delete your old sessions and sub-agent transcripts. All three now need the project to be trusted.
 - `azazel init` in a project with no detected check commands now writes a comment instead of an empty `verify.commands`. The empty line that earlier versions wrote makes no project ask for trust and is not reported; until the project is trusted it is ignored, so your own `verify.commands` stays.
+- The remote page's Rewind list left out a prompt whose snapshot was still being saved until you opened the list again. It now appears as soon as the snapshot is done.
 
 ## [0.50.0] - 2026-12-24
 
