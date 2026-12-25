@@ -72,7 +72,7 @@ Other tasks:
 |---|---|
 | `cargo xtask check [--base <ref>] [--all]` | Fast pre-handover check: fmt, clippy and tests of the packages changed since the merge-base with `--base` (default `main`; `--all` for the workspace), the no-default-features build and docs-check. Runs every step, prints PASS/FAIL with durations and the last 60 lines of failed steps; exit 1 on any failure |
 | `cargo xtask docs-check` | Compares the docs with the code; see [Docs](#docs) |
-| `cargo xtask bench-startup` | Builds the `dist` profile binary (the one that ships) and fails when it is larger than 64 MB, or `azazel --version` takes more than 30 ms, or a scripted `azazel -p hi` more than 150 ms. Prints the size and what it gained since the last run |
+| `cargo xtask bench-startup` | Builds the `dist` profile binary (the one that ships) and fails when it is larger than 72 MB, or `azazel --version` takes more than 30 ms, or a scripted `azazel -p hi` more than 150 ms. Prints the size and what it gained since the last run |
 | `cargo xtask rpc-schema` | Writes `docs/rpc.schema.json` from `azazel-protocol`; run it after changing the protocol |
 | `cargo xtask catalog` | Regenerates from models.dev (needs the network) the model catalogue `crates/azazel-ai/catalog/models.json`, the generated provider rows `crates/azazel-ai/src/providers/generated.rs` and their table in `docs/models-and-logins.md` |
 | `cargo xtask dist [--target <triple>]` | Builds the release archive and its checksum into `dist/`; the release workflow runs it. Fails when the `remote` feature is in the build and `web/build/index.html` is missing |

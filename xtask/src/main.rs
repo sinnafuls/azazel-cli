@@ -25,8 +25,9 @@ const CLOUD_SOURCES: [(&str, &str); 3] = [
 /// The limits `bench-startup` enforces.
 const MAX_VERSION: Duration = Duration::from_millis(30);
 const MAX_PROMPT: Duration = Duration::from_millis(150);
-// The `dist` profile (thin LTO) measured 56.2 MiB; fat LTO, which `release` keeps, 53.9 MiB.
-const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024;
+// The `dist` profile (thin LTO) measured 65.2 MiB on Windows after 0.50.0, with `/swarm` and the Cua
+// Driver client in it.
+const MAX_BINARY_BYTES: u64 = 72 * 1024 * 1024;
 /// Runs that are timed, and runs before them that are thrown away. A busy machine slows single
 /// runs, never speeds them up, so the verdict is the median of the fastest third.
 const BENCH_RUNS: usize = 30;
