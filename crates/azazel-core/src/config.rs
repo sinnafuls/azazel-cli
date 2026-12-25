@@ -262,11 +262,12 @@ config_table!(GoalConfig {
     max_nudges: u32 = 3
 });
 config_table!(SwarmConfig {
-    /// Workers of a swarm that run at once; the other parts wait.
+    /// Workers of a swarm that run at once, never more than `team.max_parallel`; the other parts wait.
     max_parallel: usize = 4,
     /// Minutes the workers of one part may run in all; waiting does not count.
     max_part_minutes: u64 = 60,
-    /// The swarm pauses when its agents have cost this much; 0 is no cap.
+    /// The swarm pauses when its workers and verifier have cost this much (not the lead's own
+    /// turns); 0 is no cap.
     max_cost_usd: f64 = 0.0,
     /// Times a part that did not get through is tried again.
     retries: u32 = 2,

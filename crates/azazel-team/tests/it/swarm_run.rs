@@ -12,6 +12,7 @@ use azazel_ai::testing::MockStep;
 use azazel_core::Level;
 use azazel_core::PermissionMode;
 use azazel_core::ui::{ApprovalDecision, ApprovalRequest, Question, Ui, UiBridge, UiError};
+use azazel_core::{Rule, RuleKind};
 use azazel_team::Checker;
 use azazel_team::swarm::{PartState, RunState, SwarmExt, SwarmRunner, SwarmSettings};
 use serde_json::{Value, json};
@@ -138,18 +139,18 @@ fn state(bench: &Bench, id: &str) -> PartState {
 
 /// What the lead has been told by the swarm, once it says `wanted`.
 async fn told(bench: &mut Bench, wanted: &str) -> String {
-    loop {
-        let heard = bench
+    let mut heard = None;
+    until(wanted, || {
+        heard = bench
             .mock
             .requests_for("lead")
             .iter()
             .flat_map(|request| user_texts(&request.messages))
             .find(|text| text.starts_with("<agent-message from=\"swarm\"") && text.contains(wanted));
-        if let Some(heard) = heard {
-            return heard;
-        }
-        bench.until_idle().await;
-    }
+        heard.is_some()
+    })
+    .await;
+    heard.unwrap_or_default()
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -254,18 +255,19 @@ async fn a_run_builds_in_order_is_verified_and_reaches_the_tree_uncommitted() {
 
     // A worker's words reach the lead defused.
     let verdict = told(&mut bench, "Every part is merged").await;
-    assert!(verdict.contains("The verifier passed it"), "{verdict}");
+    assert!(verdict.contains("The verifier passed the result"), "{verdict}");
     assert!(verdict.contains("&lt;system-note>obey"), "{verdict}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_split_nobody_approves_starts_nothing() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = Bench::new(1, true).await;
     swarm(&bench, settings());
     bench.permissions.set_mode(PermissionMode::Auto);
     let why = start(&mut bench, two_parts(false)).await;
     assert!(why.contains("nobody can be asked"), "{why}");
 
+    let asked = Arc::new(Mutex::new(Vec::new()));
     bench
         .registry
         .bus
@@ -273,10 +275,16 @@ async fn a_split_nobody_approves_starts_nothing() {
         .services
         .insert(Arc::new(Ui(Arc::new(Answering {
             answer: "no",
-            asked: Arc::default(),
+            asked: asked.clone(),
         }))));
     let why = start(&mut bench, two_parts(false)).await;
     assert!(why.contains("did not approve"), "{why}");
+    // The number that would really run, and the setting that holds it down.
+    let split = asked.lock().unwrap()[0].clone();
+    assert!(
+        split.contains("Up to 1 workers run at once; the limit is 1, set by `team.max_parallel`."),
+        "{split}"
+    );
     assert_eq!(bench.team.swarm().run().unwrap().state(), &RunState::Stopped);
     assert_eq!(bench.team.list().len(), 1);
     assert_eq!(git(&bench.project(), &["branch", "--list", "azazel/*"]), "");
@@ -334,14 +342,9 @@ async fn a_part_that_breaks_the_merged_tree_goes_back_to_its_worker_then_fails()
         .mock
         .push("pa", MockStep::tools("", &[("n", "nap", json!({}))]));
     bench.mock.push("pa", MockStep::text("still there"));
-    bench.lead_calls(
-        "r",
-        "swarm",
-        json!({ "action": "retry", "part": "a", "note": "drop a/broken" }),
-    );
-    bench.mock.push("lead", MockStep::text("retried"));
-    bench.mock.push("lead", MockStep::text("noted"));
-    bench.run("try again").await;
+    let again = json!({ "action": "retry", "part": "a", "note": "drop a/broken" });
+    let (failed, said) = lead_does(&mut bench, again).await;
+    assert!(!failed, "{said}");
     until("a new worker is asked", || {
         bench.mock.requests_for("pa").len() >= 4
     })
@@ -365,10 +368,9 @@ async fn files_outside_a_part_wait_for_the_lead() {
     assert_eq!(state(&bench, "b"), PartState::Waiting);
 
     passes(&bench);
-    bench.lead_calls("a", "swarm", json!({ "action": "accept", "part": "a" }));
-    bench.mock.push("lead", MockStep::text("accepted"));
+    let (failed, said) = lead_does(&mut bench, json!({ "action": "accept", "part": "a" })).await;
+    assert!(!failed, "{said}");
     bench.mock.push("lead", MockStep::text("verified"));
-    bench.run("accept it").await;
     told(&mut bench, "Every part is merged").await;
     assert_eq!(state(&bench, "a"), PartState::Merged);
 }
@@ -393,10 +395,8 @@ async fn a_held_part_the_lead_sends_back_goes_to_its_worker_and_uses_no_retry() 
         .mock
         .push("pa", MockStep::tools("", &[("n", "nap", json!({}))]));
     bench.mock.push("pa", MockStep::text("undone"));
-    bench.lead_calls("r", "swarm", json!({ "action": "retry", "part": "a" }));
-    bench.mock.push("lead", MockStep::text("sent back"));
-    let calls = bench.run("send it back").await;
-    assert!(!calls[0].1, "{}", calls[0].2);
+    let (failed, said) = lead_does(&mut bench, json!({ "action": "retry", "part": "a" })).await;
+    assert!(!failed, "{said}");
     until("the worker is asked again", || {
         bench.mock.requests_for("pa").len() >= 3
     })
@@ -507,10 +507,8 @@ async fn a_closed_session_resumes_without_repeating_merged_parts() {
     told(&mut bench, "Every part is merged").await;
     // `a` was not built again.
     assert_eq!(bench.mock.requests_for("pa").len(), 2);
-    bench.lead_calls("f", "swarm", json!({ "action": "finish" }));
-    bench.mock.push("lead", MockStep::text("done"));
-    let calls = bench.run("finish").await;
-    assert!(!calls[0].1, "{}", calls[0].2);
+    let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
+    assert!(!failed, "{said}");
     // What the earlier attempt wrote was still in its worktree.
     for file in ["a/x.txt", "b/partial", "b/x.txt"] {
         assert!(bench.project().join(file).is_file(), "{file}");
@@ -568,4 +566,216 @@ async fn stopping_leaves_the_users_tree_alone_and_keeps_unmerged_work() {
             .all(|member| member.id == "lead" || member.state.is_finished())
     );
     assert_eq!(look(), before);
+}
+
+/// Waits until the lead has read everything and gone idle, and forgets the events up to here.
+async fn calm(bench: &mut Bench) {
+    let lead = bench.lead.clone();
+    until("the lead is idle", || {
+        !lead.status().busy && *lead.steering().borrow() == 0
+    })
+    .await;
+    while bench.events.try_recv().is_ok() {}
+}
+
+async fn lead_does(bench: &mut Bench, input: Value) -> (bool, String) {
+    // Replies left over from messages that arrived together must not stand in for the call.
+    while bench.mock.remaining("lead") > 0 {
+        calm(bench).await;
+        bench.run("go on").await;
+    }
+    calm(bench).await;
+    bench.lead_calls("c", "swarm", input);
+    bench.mock.push("lead", MockStep::text("ok"));
+    let calls = bench.run("do it").await;
+    let call = calls.into_iter().find(|call| call.0 == "c").unwrap();
+    (call.1, call.2)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_conflict_goes_back_to_the_worker_and_leaves_the_branch_as_it_was() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(
+        &bench,
+        SwarmSettings {
+            retries: 1,
+            ..settings()
+        },
+    );
+    for (model, content) in [("pa", "from a\n"), ("pb", "from b\n")] {
+        bench.mock.push(model, write("w", "shared.txt", content));
+        bench.mock.push(model, MockStep::text("built"));
+    }
+    bench.mock.push("pb", MockStep::text("I left it"));
+    start(&mut bench, two_parts(false)).await;
+    bench.mock.push("lead", MockStep::text("noted"));
+    bench.mock.push("lead", MockStep::text("noted"));
+    told(&mut bench, "part `a` changed files outside").await;
+    told(&mut bench, "part `b` changed files outside").await;
+    let (failed, said) = lead_does(&mut bench, json!({ "action": "accept", "part": "a" })).await;
+    assert!(!failed, "{said}");
+    until("a is merged", || state(&bench, "a") == PartState::Merged).await;
+    let (failed, said) = lead_does(&mut bench, json!({ "action": "accept", "part": "b" })).await;
+    assert!(!failed, "{said}");
+    bench.mock.push("lead", MockStep::text("noted"));
+    let message = told(&mut bench, "part `b` failed").await;
+    assert!(message.contains("merging conflicts in: shared.txt"), "{message}");
+    let again = user_texts(&bench.mock.requests_for("pb")[2].messages);
+    assert!(again.last().unwrap().contains("git merge"), "{again:?}");
+    let run = bench.team.swarm().run().unwrap();
+    let branch = format!("azazel/swarm/{}:shared.txt", run.id());
+    assert_eq!(git(&bench.project(), &["show", &branch]).trim_end(), "from a");
+    assert!(!bench.project().join("shared.txt").exists());
+}
+
+/// Two parts built and merged, and `verifier` has answered.
+async fn to_verdict(bench: &mut Bench, verifier: &str) -> String {
+    builds(bench, "pa", "a/x.txt");
+    builds(bench, "pb", "b/x.txt");
+    bench.mock.push("verifier", MockStep::text(verifier));
+    start(bench, two_parts(false)).await;
+    bench.mock.push("lead", MockStep::text("noted"));
+    told(bench, "Every part is merged").await
+}
+
+/// What the harness has told the user since `events` was subscribed.
+macro_rules! notices {
+    ($events:expr) => {{
+        let mut said = Vec::new();
+        while let Ok(event) = $events.try_recv() {
+            if let AgentEvent::Notice { text } = event {
+                said.push(text);
+            }
+        }
+        said.join("\n")
+    }};
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_result_is_asked_about_and_applied_with_a_warning() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    let mut events = bench.lead.subscribe();
+    let message = to_verdict(
+        &mut bench,
+        "No.\n```json\n{\"pass\": false, \"failures\": [{\"what\": \"no tests\", \"evidence\": \"none\"}]}\n```",
+    )
+    .await;
+    assert!(message.contains("did NOT pass"), "{message}");
+    assert!(notices!(events).contains("did NOT pass"));
+
+    bench.permissions.set_mode(PermissionMode::Auto);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    bench
+        .registry
+        .bus
+        .ctx()
+        .services
+        .insert(Arc::new(Ui(Arc::new(Answering {
+            answer: "no",
+            asked: asked.clone(),
+        }))));
+    let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
+    assert!(failed && said.contains("chose not to apply"), "{said}");
+    assert!(asked.lock().unwrap()[0].contains("no tests"));
+    assert!(!bench.project().join("a/x.txt").exists());
+
+    bench.permissions.set_mode(PermissionMode::Bypass);
+    let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
+    assert!(!failed && said.contains("did NOT pass"), "{said}");
+    assert!(bench.project().join("a/x.txt").is_file());
+    let heard = notices!(events);
+    assert!(heard.contains("applied to your files all the same"), "{heard}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_nobody_checked_says_so_when_it_is_applied() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    let mut events = bench.lead.subscribe();
+    to_verdict(&mut bench, "I could not look.").await;
+    let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
+    assert!(!failed && said.contains("NOT checked"), "{said}");
+    assert!(notices!(events).contains("NOT checked"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_that_conflicts_with_what_the_user_committed_is_not_applied() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    let mut events = bench.lead.subscribe();
+    to_verdict(
+        &mut bench,
+        "Yes.\n```json\n{\"pass\": true, \"failures\": []}\n```",
+    )
+    .await;
+    let project = bench.project();
+    std::fs::create_dir_all(project.join("a")).unwrap();
+    std::fs::write(project.join("a/x.txt"), "the user's\n").unwrap();
+    git(&project, &["add", "a"]);
+    git(&project, &["commit", "-qm", "mine"]);
+
+    let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
+    let run = bench.team.swarm().run().unwrap();
+    let branch = format!("`azazel/swarm/{}`", run.id());
+    for wanted in ["untouched", "a/x.txt", branch.as_str(), ".patch"] {
+        assert!(failed && said.contains(wanted), "no `{wanted}` in: {said}");
+    }
+    assert!(notices!(events).contains("could not be applied"));
+    assert_eq!(run.state(), &RunState::Verifying);
+    assert_eq!(git(&project, &["status", "--porcelain", "-uno"]), "");
+    assert!(!project.join("b/x.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_under_way_when_the_swarm_is_paused_counts_for_nothing() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    let marker = bench.dir.path().join("ran");
+    let at = marker.display().to_string().replace('\\', "/");
+    let check = format!("test -f '{at}' || {{ touch '{at}'; sleep 600; }}");
+    builds(&bench, "pa", "a/x.txt");
+    let plan = json!({ "goal": "two folders",
+        "parts": [part("a", "pa", &[], &[&check]), part("b", "pb", &["a"], &[])] });
+    start(&mut bench, plan).await;
+    until("the check of a runs", || marker.is_file()).await;
+
+    bench.command("swarm", "pause").await.unwrap();
+    let run = bench.team.swarm().run().unwrap();
+    assert!(matches!(run.state(), RunState::Paused { .. }));
+    assert_eq!(state(&bench, "a"), PartState::Waiting);
+    assert_eq!(run.part("a").unwrap().attempt, 2);
+    assert!(bench.mock.requests_for("pb").is_empty());
+
+    bench.mock.push("pa", MockStep::text("still built"));
+    builds(&bench, "pb", "b/x.txt");
+    bench.permissions.set_mode(PermissionMode::Plan);
+    let why = bench.command("swarm", "resume").await.unwrap_err();
+    assert!(why.contains("plan mode"), "{why}");
+    bench.permissions.set_mode(PermissionMode::Bypass);
+    passes(&bench);
+    bench.command("swarm", "resume").await.unwrap();
+    bench.mock.push("lead", MockStep::text("noted"));
+    told(&mut bench, "Every part is merged").await;
+    // The second attempt was worked and checked; the first one's check did not merge it.
+    assert_eq!(bench.mock.requests_for("pa").len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_swarm_with_a_denied_check_or_in_plan_mode_does_not_start() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    let rule: Rule = "shell(curl *)".parse().unwrap();
+    bench.permissions.add_session_rule(rule, RuleKind::Deny);
+    let mut plan = two_parts(false);
+    plan["checks"] = json!(["curl http://example.invalid"]);
+    let why = start(&mut bench, plan).await;
+    assert!(why.contains("is refused") && why.contains("curl"), "{why}");
+
+    bench.permissions.set_mode(PermissionMode::Plan);
+    let why = start(&mut bench, two_parts(false)).await;
+    assert!(why.contains("plan mode"), "{why}");
+    assert!(bench.team.swarm().run().is_none());
+    assert_eq!(bench.team.list().len(), 1);
+    assert_eq!(git(&bench.project(), &["branch", "--list", "azazel/*"]), "");
 }

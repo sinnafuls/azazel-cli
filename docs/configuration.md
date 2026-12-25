@@ -204,9 +204,9 @@ thinking = "low"
 | | `agent` | `true` | Run the verifier agent after the commands pass |
 | | `timeout_secs` | `900` | Time limit per command |
 | | `on_stop` | `false` | Also run the commands when an ordinary prompt changed something |
-| `[swarm]` | `max_parallel` | `4` | Workers of a [swarm](team.md#swarms) at once; the other parts wait |
+| `[swarm]` | `max_parallel` | `4` | Workers of a [swarm](team.md#swarms) at once, never more than `team.max_parallel`; the other parts wait |
 | | `max_part_minutes` | `60` | Minutes the workers of one part may run; waiting does not count |
-| | `max_cost_usd` | `0` | Spend, in US dollars, of a swarm's agents at which it pauses; `0` is no cap |
+| | `max_cost_usd` | `0` | Spend, in US dollars, of a swarm's workers and verifier (not the lead's own turns) at which it pauses; `0` is no cap |
 | | `retries` | `2` | Times a part that did not get through is tried again |
 | `[goal]` | `max_iterations` | `8` | Failed verifications after which a goal fails |
 | | `max_nudges` | `3` | Idle reminders before a goal is paused |

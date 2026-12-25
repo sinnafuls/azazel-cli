@@ -1399,9 +1399,8 @@ impl Integration {
             .services
             .get::<ArtifactStore>()
             .ok_or_else(|| fail("no artifact store".to_string()))?;
-        let name = format!("{}-swarm-{}.patch", self.setup.lead.session_id, self.setup.run);
         let saved = store
-            .save(&name, &patch)
+            .save(&self.patch_name(), &patch)
             .map_err(|e| fail(format!("the patch could not be saved: {e}")))?;
         if !patch.is_empty() {
             self.would_conflict(&saved).await?;
@@ -1432,6 +1431,16 @@ impl Integration {
             })??;
         }
         Ok(Applied { patch: saved, files })
+    }
+
+    /// The patch [`Integration::apply`] saved, once it got that far.
+    pub fn patch_file(&self) -> Option<PathBuf> {
+        let store = self.setup.checker.services.get::<ArtifactStore>()?;
+        Some(store.dir().join(self.patch_name())).filter(|patch| patch.is_file())
+    }
+
+    fn patch_name(&self) -> String {
+        format!("{}-swarm-{}.patch", self.setup.lead.session_id, self.setup.run)
     }
 
     /// Applies `patch` to a copy of the user's index first: [`worktree::apply`] leaves conflict

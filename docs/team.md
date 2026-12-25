@@ -264,8 +264,9 @@ and secret files are not added.
 
 The run then goes on without the lead:
 
-- Parts whose dependencies are merged start, up to `[swarm] max_parallel`, each in a git worktree of its own
-  from the branch `azazel/swarm/<run>`. Workers use the models and thinking levels of your configuration.
+- Parts whose dependencies are merged start, each in a git worktree of its own from the branch
+  `azazel/swarm/<run>`. As many run at once as the smaller of `[swarm] max_parallel` and
+  `[team] max_parallel` allows; the approval and `/swarm` show that number and which of the two sets it. Workers use the models and thinking levels of your configuration.
   A worker starts from commits: it does not see your uncommitted changes.
 - A finished part is checked in its worktree, then merged, one at a time, and the merged tree is checked. A
   failed check or a conflict goes back to the same worker with the last 60 lines of output, up to
@@ -274,12 +275,17 @@ The run then goes on without the lead:
 - A part's workers may run for `[swarm] max_part_minutes` in all; waiting for a slot, an approval or a check
   does not count. A worker that has no model output and no running tool for 5 minutes is nudged, and after
   5 more stopped and replaced.
-- When the agents of the run have cost `[swarm] max_cost_usd`, the swarm pauses. The cap counts the workers
-  and the verifier, not the lead's own turns.
+- When the workers (with any agents they start) and the verifier have cost `[swarm] max_cost_usd`, the swarm
+  pauses. The lead's own turns are not counted.
 
 When every part is merged, a `verifier` agent with a fresh context checks the whole, and the lead applies the
 result to your files as uncommitted changes. Azazel commits nothing to your branch. Worktrees and branches
 are then removed; those that hold work which is not merged are kept and named.
+
+A result the verifier did not pass, or did not check, can still be applied, and azazel says so itself when it
+reports the verdict and again when it applies. Outside `bypass` mode, where there is someone to ask, a
+rejected result is applied only when you say so. When applying fails, the message says whether your files
+are untouched or may be partly changed, and names the branch and the patch that hold the work.
 
 | Command | Does |
 |---|---|
@@ -289,14 +295,16 @@ are then removed; those that hold work which is not merged are kept and named.
 | `/swarm resume` | Goes on: merged parts stay merged, unfinished ones start again in their kept worktrees |
 | `/swarm stop` | Ends the run and stops its workers |
 
+In plan mode a swarm is not started, resumed, retried or finished.
+
 `Esc` aborts only the lead's turn: the workers go on. A session closed during a run shows it as paused when it
 is opened again. A session has one swarm at a time.
 
 ```toml
 [swarm]
-max_parallel = 4        # workers at once; the other parts wait. A warning shows above 8
+max_parallel = 4        # workers at once, at most team.max_parallel. A warning shows above 8
 max_part_minutes = 60   # time the workers of one part may run
-max_cost_usd = 0        # pause when the swarm has cost this much; 0 is no cap
+max_cost_usd = 0        # pause when workers and verifier have cost this much; 0 is no cap
 retries = 2             # times a part that did not get through is tried again
 ```
 

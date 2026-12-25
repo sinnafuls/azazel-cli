@@ -2588,6 +2588,13 @@ impl Team {
         }
     }
 
+    /// Tells the user something in the harness's own words, whatever the lead goes on to say.
+    pub(crate) fn notify_user(&self, text: String) {
+        if let Some((lead, _)) = self.inner.lead() {
+            lead.notice(text);
+        }
+    }
+
     /// The identity of member `id` and, for an isolated agent, the directory it works in.
     pub fn member(&self, id: &str) -> Option<(AgentInfo, Option<PathBuf>)> {
         let members = self.inner.members();

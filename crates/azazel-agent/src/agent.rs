@@ -413,6 +413,11 @@ impl AgentHandle {
         self.send(AgentCmd::Shutdown)
     }
 
+    /// Tells whoever watches the agent something the user should know. The model does not see it.
+    pub fn notice(&self, text: impl Into<String>) {
+        self.hub.emit(AgentEvent::Notice { text: text.into() });
+    }
+
     /// Events from now on. Subscribe before sending the prompt whose events you want.
     pub fn subscribe(&self) -> mpsc::UnboundedReceiver<AgentEvent> {
         self.hub.subscribe().0

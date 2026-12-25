@@ -97,13 +97,66 @@ struct Live {
     /// Parts that wait for their checks and merge, in the order they were finished.
     queue: VecDeque<String>,
     verifier: Option<String>,
-    verified: bool,
+    /// Set once the verifier is done with.
+    verdict: Option<Verdict>,
     /// What earlier processes spent.
     spent_before: f64,
     /// Every agent this process started for the run.
     agents: Vec<String>,
     stop: CancellationToken,
     driver: Option<JoinHandle<()>>,
+}
+
+/// What the verifier made of the merged result.
+#[derive(Debug, Clone, PartialEq)]
+enum Verdict {
+    Passed,
+    /// It judged the result not good; its report.
+    Rejected(String),
+    /// It did not run, or gave no verdict; why.
+    Unchecked(String),
+}
+
+impl Verdict {
+    /// What the user is told, in the harness's own words.
+    fn headline(&self) -> String {
+        match self {
+            Verdict::Passed => "The verifier passed the result.".to_string(),
+            Verdict::Rejected(_) => "The verifier did NOT pass the swarm's result.".to_string(),
+            Verdict::Unchecked(why) => format!("The swarm's result was NOT checked: {why}."),
+        }
+    }
+}
+
+/// Why applying the result failed, what that did to the user's files, and where the work is.
+fn apply_failure(failed: &ApplyFailed, branch: &str, patch: Option<&Path>) -> String {
+    let (what, patch) = match failed {
+        ApplyFailed::Conflicts(list) => (
+            format!(
+                "Nothing was applied: your files are untouched. What was committed or staged since the swarm \
+                 started conflicts in {}.",
+                files(list)
+            ),
+            patch,
+        ),
+        ApplyFailed::Unchanged(why) => (
+            format!("Nothing was applied: your files are untouched. {}", defuse(why)),
+            patch,
+        ),
+        ApplyFailed::MayHaveChanged { why, patch, .. } => (
+            format!(
+                "Your files may be partly changed: {}. Look at them before anything else, and do not discard \
+                 the run.",
+                defuse(why)
+            ),
+            Some(patch.as_path()),
+        ),
+    };
+    let patch = match patch {
+        Some(patch) => format!("the patch is at {}", patch.display()),
+        None => "no patch was written".to_string(),
+    };
+    format!("{what}\nThe work is on branch `{branch}`; {patch}.")
 }
 
 /// What became of the checks and the merge of one part.
@@ -208,7 +261,7 @@ impl SwarmRunner {
                             && live.parts.get(&part.id).is_none_or(|work| work.held.is_empty())
                     })
             }
-            RunState::Verifying => !live.verified,
+            RunState::Verifying => live.verdict.is_none(),
             _ => false,
         }
     }
@@ -398,8 +451,18 @@ impl SwarmRunner {
         ));
     }
 
+    /// How many workers run at once, and the setting that holds it there.
+    fn at_once(&self, team: &Team) -> (usize, &'static str) {
+        let (swarm, team) = (self.settings.max_parallel.max(1), team.max_parallel());
+        match swarm.cmp(&team) {
+            std::cmp::Ordering::Less => (swarm, "`swarm.max_parallel`"),
+            std::cmp::Ordering::Greater => (team, "`team.max_parallel`"),
+            std::cmp::Ordering::Equal => (swarm, "`swarm.max_parallel` and `team.max_parallel`"),
+        }
+    }
+
     /// The split as the user approves it.
-    fn split(&self, plan: &Plan, ready: &Readiness) -> String {
+    fn split(&self, team: &Team, plan: &Plan, ready: &Readiness) -> String {
         let mut out = format!("Goal: {}\n\nParts:\n", plan.goal);
         for part in &plan.parts {
             out.push_str(&format!(
@@ -438,8 +501,11 @@ impl SwarmRunner {
                 plan.final_check
             ));
         }
-        let at_once = self.settings.max_parallel.min(plan.parts.len());
-        out.push_str(&format!("\nUp to {at_once} workers run at once."));
+        let (limit, setting) = self.at_once(team);
+        let at_once = limit.min(plan.parts.len());
+        out.push_str(&format!(
+            "\nUp to {at_once} workers run at once; the limit is {limit}, set by {setting}."
+        ));
         if at_once > WARN_PARALLEL {
             out.push_str(&format!(
                 " Warning: more than {WARN_PARALLEL} workers at once use much quota and memory."
@@ -447,7 +513,8 @@ impl SwarmRunner {
         }
         if self.settings.max_cost_usd > 0.0 {
             out.push_str(&format!(
-                " The swarm pauses at {}.",
+                " The swarm pauses when its workers and the verifier have cost {}; the lead's own turns are \
+                 not counted.",
                 usd(self.settings.max_cost_usd)
             ));
         }
@@ -551,7 +618,7 @@ impl SwarmRunner {
         let scratch = self.paths.cache_dir();
         std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
         let ready = readiness(root, &self.permissions, &scratch).await?;
-        let split = self.split(plan, &ready);
+        let split = self.split(team, plan, &ready);
         self.approve(&split, cancel).await?;
         let _turn = self.turn.lock().await;
         // `/swarm stop` may have come while the user was asked.
@@ -1168,7 +1235,7 @@ impl SwarmRunner {
                     })
                     .count()
             };
-            if working >= self.settings.max_parallel.max(1) {
+            if working >= self.at_once(team).0 {
                 return;
             }
             let Some(part) = run.ready().first().map(|part| (*part).clone()) else {
@@ -1291,16 +1358,12 @@ impl SwarmRunner {
                 let mut live = self.live();
                 live.agents.push(agent.clone());
                 live.verifier = Some(agent);
-                live.verified = false;
+                live.verdict = None;
             }
             Err(why) => {
                 let _telling = self.telling();
-                self.live().verified = true;
-                self.verdict(
-                    team,
-                    run.id(),
-                    &format!("The verifier could not be started: {why}"),
-                );
+                let why = format!("the verifier could not be started ({})", defuse(&why));
+                self.judged(team, run.id(), Verdict::Unchecked(why), "");
             }
         }
     }
@@ -1308,7 +1371,7 @@ impl SwarmRunner {
     fn watch_verifier(&self, team: &Team, id: &str) {
         let agent = {
             let live = self.live();
-            live.verifier.clone().filter(|_| !live.verified)
+            live.verifier.clone().filter(|_| live.verdict.is_none())
         };
         let Some(agent) = agent else {
             return;
@@ -1320,24 +1383,24 @@ impl SwarmRunner {
             return;
         }
         let _telling = self.telling();
-        self.live().verified = true;
         let report = team.result(&agent).map(|done| done.report).unwrap_or_default();
-        let verdict = match parse_verdict(&report) {
-            Some(failures) if failures.is_empty() && view.state == MemberState::Done => {
-                "The verifier passed it."
-            }
-            Some(_) => "The verifier did not pass it.",
-            None => "The verifier gave no verdict.",
+        let report = short(&report, 4 * REPORT_CHARS);
+        let verdict = match (parse_verdict(&report), &view.state) {
+            (Some(failures), MemberState::Done) if failures.is_empty() => Verdict::Passed,
+            (Some(failures), _) if !failures.is_empty() => Verdict::Rejected(report.clone()),
+            (_, MemberState::Done) => Verdict::Unchecked("the verifier gave no verdict".to_string()),
+            _ => Verdict::Unchecked("the verifier did not finish".to_string()),
         };
-        self.verdict(
-            team,
-            id,
-            &format!("{verdict}\n{}", short(&report, 4 * REPORT_CHARS)),
-        );
+        self.judged(team, id, verdict, &report);
     }
 
-    fn verdict(&self, team: &Team, id: &str, verdict: &str) {
-        let mut text = format!("Every part is merged. {verdict}\n\nThe workers' reports:\n");
+    fn judged(&self, team: &Team, id: &str, verdict: Verdict, report: &str) {
+        let headline = verdict.headline();
+        if verdict != Verdict::Passed {
+            team.notify_user(headline.clone());
+        }
+        self.live().verdict = Some(verdict);
+        let mut text = format!("Every part is merged. {headline}\n{report}\n\nThe workers' reports:\n");
         if let Some(run) = team.swarm().run() {
             let live = self.live();
             for part in &run.plan().parts {
@@ -1389,6 +1452,14 @@ impl SwarmRunner {
         Ok(())
     }
 
+    /// What starts or merges work waits until the session has left plan mode.
+    fn not_planning(&self) -> Result<(), String> {
+        if self.permissions.mode() == PermissionMode::Plan {
+            return Err("the session is in plan mode: leave it first".to_string());
+        }
+        Ok(())
+    }
+
     async fn pause(&self) -> Result<String, String> {
         let team = self.team()?;
         let _turn = self.turn.lock().await;
@@ -1403,6 +1474,7 @@ impl SwarmRunner {
     }
 
     async fn resume(self: &Arc<Self>) -> Result<String, String> {
+        self.not_planning()?;
         let team = self.team()?;
         // Its check may still be merging: what the branch holds is read after it has ended. Waited
         // for before the lock, which it may be waiting for itself.
@@ -1472,7 +1544,7 @@ impl SwarmRunner {
         {
             let mut live = self.live();
             live.integration = Some(integration);
-            live.verified = false;
+            live.verdict = None;
         }
         self.drive(team.clone(), run.id().to_string());
         Ok("The swarm goes on.".to_string())
@@ -1597,6 +1669,7 @@ impl SwarmRunner {
     }
 
     async fn retry(&self, part: &str, note: Option<String>) -> Result<String, String> {
+        self.not_planning()?;
         let team = self.team()?;
         let _turn = self.turn.lock().await;
         let run = live_run(&team)?;
@@ -1643,6 +1716,7 @@ impl SwarmRunner {
     }
 
     async fn accept(&self, part: &str) -> Result<String, String> {
+        self.not_planning()?;
         let team = self.team()?;
         let _turn = self.turn.lock().await;
         live_run(&team)?;
@@ -1664,37 +1738,64 @@ impl SwarmRunner {
         Ok(format!("accepted for part `{part}`: {}", files(&held)))
     }
 
-    async fn finish(&self) -> Result<String, String> {
+    /// Asks the user, when there is one to ask outside `bypass` mode, before a result the verifier
+    /// rejected is applied. Returns the verdict that was seen.
+    async fn confirm(&self, cancel: &CancellationToken) -> Result<Option<Verdict>, String> {
+        let verdict = self.live().verdict.clone();
+        let Some(Verdict::Rejected(report)) = &verdict else {
+            return Ok(verdict);
+        };
+        let ui = self.services.get::<Ui>().filter(|ui| ui.0.present());
+        let Some(ui) = ui.filter(|_| self.permissions.mode() != PermissionMode::Bypass) else {
+            return Ok(verdict);
+        };
+        let question = Question {
+            context: Some(report.clone()),
+            kind: AskKind::Confirm,
+            recommended: Some("no".to_string()),
+            ..Question::text("The verifier did not pass the swarm's result. Apply it to your files anyway?")
+        };
+        let answer = tokio::select! {
+            answer = ui.0.ask(&question) => answer,
+            _ = cancel.cancelled() => return Err("the question was aborted; nothing was applied".to_string()),
+        };
+        match answer {
+            Ok(answer) if answer.first().is_some_and(|a| a == "yes") => Ok(verdict),
+            _ => Err(
+                "the user chose not to apply a result the verifier did not pass: nothing was applied, and \
+                 their files are untouched. The work stays on the swarm's branch."
+                    .to_string(),
+            ),
+        }
+    }
+
+    async fn finish(&self, cancel: &CancellationToken) -> Result<String, String> {
+        self.not_planning()?;
         let team = self.team()?;
+        // Before the lock, so that `/swarm stop` works while the user thinks.
+        let seen = self.confirm(cancel).await?;
         let _turn = self.turn.lock().await;
         let run = live_run(&team)?;
-        let integration = {
+        let (integration, verdict) = {
             let live = self.live();
-            live.integration.clone().filter(|_| live.verified)
+            (live.integration.clone(), live.verdict.clone())
         };
-        let (RunState::Verifying, Some(integration)) = (run.state(), integration) else {
+        let (RunState::Verifying, Some(integration), Some(verdict)) = (run.state(), integration, verdict)
+        else {
             return Err(
                 "`finish` comes after every part is merged and the verifier has reported".to_string(),
             );
         };
+        if seen.as_ref() != Some(&verdict) {
+            return Err("the verifier reported again meanwhile; call `finish` again".to_string());
+        }
         let applied = match integration.apply().await {
             Ok(applied) => applied,
-            Err(ApplyFailed::Conflicts(list)) => {
-                return Err(format!(
-                    "nothing was applied, your files are untouched: what was committed or staged since the swarm \
-                     started conflicts in {}. The work is on branch `{}`.",
-                    files(&list),
-                    integration.branch()
-                ));
-            }
-            Err(ApplyFailed::Unchanged(why)) => {
-                return Err(format!(
-                    "nothing was applied, your files are untouched: {why}. The work is on branch `{}`.",
-                    integration.branch()
-                ));
-            }
-            Err(failed @ ApplyFailed::MayHaveChanged { .. }) => {
-                return Err(defuse(&failed.to_string()));
+            Err(failed) => {
+                let patch = integration.patch_file();
+                let why = apply_failure(&failed, integration.branch(), patch.as_deref());
+                team.notify_user(format!("The swarm's result could not be applied. {why}"));
+                return Err(why);
             }
         };
         team.swarm().apply(RunEvent::Finish)?;
@@ -1709,6 +1810,14 @@ impl SwarmRunner {
             files(&applied.files),
             applied.patch.display()
         );
+        if verdict != Verdict::Passed {
+            let warning = format!(
+                "{} It was applied to your files all the same, as uncommitted changes.",
+                verdict.headline()
+            );
+            out = format!("{warning}\n{out}");
+            team.notify_user(warning);
+        }
         out.push_str(&self.clean(&run, &integration).await);
         Ok(out)
     }
@@ -1726,6 +1835,11 @@ impl SwarmRunner {
             out.push_str(&format!(" ({why})"));
         }
         out.push_str(&format!("\ngoal: {}\n", run.plan().goal));
+        let (limit, setting) = self.at_once(&team);
+        out.push_str(&format!("workers at once: up to {limit} ({setting})\n"));
+        if let Some(verdict) = &self.live().verdict {
+            out.push_str(&format!("{}\n", verdict.headline()));
+        }
         let spent = self.spent(&team);
         let live = self.live();
         for part in run.parts() {
@@ -1748,7 +1862,7 @@ impl SwarmRunner {
             out.push('\n');
         }
         if live.run == run.id() {
-            out.push_str(&format!("spent by its agents: {}", usd(spent)));
+            out.push_str(&format!("spent by its workers and verifier: {}", usd(spent)));
         }
         out.trim_end().to_string()
     }
@@ -1879,7 +1993,7 @@ impl Tool for SwarmTool {
             ("status", ..) => Ok(runner.status()),
             ("retry", _, Some(part)) => runner.retry(&part, input.note).await,
             ("accept", _, Some(part)) => runner.accept(&part).await,
-            ("finish", ..) => runner.finish().await,
+            ("finish", ..) => runner.finish(&ctx.cancel).await,
             ("start", None, _) => Err("`start` needs `plan`".to_string()),
             ("retry" | "accept", ..) => Err(format!("`{}` needs `part`", input.action)),
             (other, ..) => Err(format!("unknown action `{other}`")),
@@ -1946,5 +2060,33 @@ impl Extension for SwarmExt {
             handler: Arc::new(SwarmCommand(self.runner.clone())),
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_apply_says_what_happened_to_the_tree_and_where_the_work_is() {
+        let patch = PathBuf::from("saved.patch");
+        let cases = [
+            (ApplyFailed::Conflicts(vec!["a.txt".into()]), "untouched"),
+            (ApplyFailed::Unchanged("git said no".into()), "untouched"),
+            (
+                ApplyFailed::MayHaveChanged {
+                    why: "git stopped".into(),
+                    branch: "b".into(),
+                    patch: patch.clone(),
+                },
+                "may be partly changed",
+            ),
+        ];
+        for (failed, tree) in cases {
+            let said = apply_failure(&failed, "azazel/swarm/1", Some(&patch));
+            for wanted in [tree, "`azazel/swarm/1`", "saved.patch"] {
+                assert!(said.contains(wanted), "no `{wanted}` in: {said}");
+            }
+        }
     }
 }
