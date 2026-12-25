@@ -1877,6 +1877,10 @@ impl Integration {
     /// hold what they hold, or when `discard_work` says it is not wanted.
     pub async fn remove(&self, discard_work: bool) -> Result<Removal, String> {
         let _turn = self.turn().await?;
+        if !discard_work {
+            // Looking at the user's files below runs their clean filters.
+            self.unchanged().await?;
+        }
         self.guard().await?;
         if !discard_work {
             let tip = self.head();
@@ -2686,6 +2690,24 @@ mod tests {
 
         assert!(why.contains("git settings changed"), "{why}");
         assert!(why.contains(&format!("refs/azazel/kept/r1/{foreign}")), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_changed_filter_is_not_run_on_the_users_files_by_a_removal() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "w.txt", "w\n");
+        try_merge(&integration, &worker, &[]).await.unwrap();
+        integration.apply().await.unwrap();
+        let ran = fixture.root.join(".git").join("ran");
+        let clean = format!("touch '{}'; cat", ran.display().to_string().replace('\\', "/"));
+        git_ok(&fixture.root, &["config", "filter.x.clean", &clean]);
+        write(&fixture.root, ".git/info/attributes", "w.txt filter=x\n");
+
+        assert!(integration.remove(false).await.is_err());
+
+        assert!(!ran.exists());
     }
 
     #[tokio::test]

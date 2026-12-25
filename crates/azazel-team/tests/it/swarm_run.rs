@@ -1554,3 +1554,21 @@ async fn a_verifier_that_has_judged_is_not_started_again() {
     assert!(!bench.team.post(&verifier.id, "look again".to_string()));
     assert_eq!(bench.mock.requests_for("verifier").len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_ends_the_run_and_keeps_the_branch_when_git_settings_changed() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    builds(&bench, "pa", "a/x.txt");
+    bench.mock.push("pb", hangs());
+    start(&mut bench, two_parts(true)).await;
+    until("b is at work", || bench.mock.requests_for("pb").len() == 1).await;
+    git(&bench.project(), &["config", "core.autocrlf", "input"]);
+
+    let said = bench.command("swarm", "stop").await.unwrap();
+
+    assert!(said.contains("Kept branch"), "{said}");
+    assert_eq!(bench.team.swarm().run().unwrap().state(), &RunState::Stopped);
+    let branches = git(&bench.project(), &["branch", "--list", "azazel/swarm/*"]);
+    assert!(!branches.is_empty());
+}
