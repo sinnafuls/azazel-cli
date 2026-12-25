@@ -500,6 +500,10 @@ settings! {
         "verify.on_stop": Switch, "Verify ordinary prompts", "Also run the commands when an ordinary prompt changed something.";
         "goal.max_iterations": Number, "Goal attempts", "Failed verifications after which a goal fails.";
         "goal.max_nudges": Number, "Goal reminders", "Idle reminders before a goal is paused.";
+        "swarm.max_parallel": Number, "Swarm workers at once", "Workers of a swarm that run at the same time, never more than team.max_parallel; the other parts wait.";
+        "swarm.max_part_minutes": Number, "Time per swarm part (min)", "Minutes the workers of one part may run; waiting does not count.";
+        "swarm.max_cost_usd": Number, "Swarm cost cap", "Spend in USD of a swarm's workers and verifier, not of the lead's own turns, at which it pauses; 0 is no cap.";
+        "swarm.retries": Number, "Swarm part retries", "Times a part that did not get through is tried again.";
     }
     Sessions / "Sessions" {
         "session.auto_name": Switch, "Name sessions automatically", "Have a small model name a session after its first reply.";

@@ -18,8 +18,9 @@ use crate::team::ORCHESTRATION_TOOLS;
 /// What a coordinating lead keeps besides the team tools: reading and searching, its to-do list,
 /// questions to the user, its own earlier conversation, skills, memory, and the tools that end a
 /// goal, a plan or a typed run.
-pub const COORDINATOR_TOOLS: [&str; 17] = [
+pub const COORDINATOR_TOOLS: [&str; 18] = [
     "read",
+    "swarm",
     "glob",
     "grep",
     "todo",

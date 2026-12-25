@@ -153,19 +153,31 @@ impl Checker {
     /// Runs the commands in order, with the environment every agent process gets, and stops at
     /// the first one that fails.
     pub async fn run_commands(&self, cancel: &CancellationToken) -> Vec<CommandResult> {
+        self.run_each(self.commands(), cancel, |options| options.keep = (0, TAIL_LINES))
+            .await
+    }
+
+    /// [`run_commands`](Self::run_commands) for `commands` as given, with `keep` saying how much of
+    /// their output is kept.
+    pub(crate) async fn run_each(
+        &self,
+        commands: Vec<String>,
+        cancel: &CancellationToken,
+        keep: impl Fn(&mut RunOptions),
+    ) -> Vec<CommandResult> {
         let agent_env = self.services.get::<AgentEnv>();
         let env = agent_env
             .as_ref()
             .map(|env| env.vars_in(Some(&self.project_root)))
             .unwrap_or_default();
         let mut results = Vec::new();
-        for command in self.commands() {
+        for command in commands {
             let mut options = RunOptions::new(self.project_root.clone());
             options.env = env.clone();
             options.priority = agent_env.as_ref().map(|env| env.priority()).unwrap_or_default();
             options.timeout = Some(self.timeout);
             options.cancel = cancel.clone();
-            options.keep = (0, TAIL_LINES);
+            keep(&mut options);
             let result = match run(&self.shell, &command, options).await {
                 Ok(output) => CommandResult {
                     command,

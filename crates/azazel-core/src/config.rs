@@ -261,6 +261,17 @@ config_table!(GoalConfig {
     max_iterations: u32 = 8,
     max_nudges: u32 = 3
 });
+config_table!(SwarmConfig {
+    /// Workers of a swarm that run at once, never more than `team.max_parallel`; the other parts wait.
+    max_parallel: usize = 4,
+    /// Minutes the workers of one part may run in all; waiting does not count.
+    max_part_minutes: u64 = 60,
+    /// The swarm pauses when its workers and verifier have cost this much (not the lead's own
+    /// turns); 0 is no cap.
+    max_cost_usd: f64 = 0.0,
+    /// Times a part that did not get through is tried again.
+    retries: u32 = 2,
+});
 config_table!(CompactionConfig {
     enabled: bool = true,
     reserve_tokens: u64 = 16_384,
@@ -1044,6 +1055,7 @@ pub struct Config {
     pub team: TeamConfig,
     pub verify: VerifyConfig,
     pub goal: GoalConfig,
+    pub swarm: SwarmConfig,
     pub compaction: CompactionConfig,
     pub tools: ToolsConfig,
     pub memory: MemoryConfig,
@@ -1134,6 +1146,7 @@ impl Default for Config {
             team: TeamConfig::default(),
             verify: VerifyConfig::default(),
             goal: GoalConfig::default(),
+            swarm: SwarmConfig::default(),
             compaction: CompactionConfig::default(),
             tools: ToolsConfig::default(),
             memory: MemoryConfig::default(),
@@ -1178,7 +1191,7 @@ impl Default for Config {
 }
 
 /// Top-level tables; an `AZAZEL_<TABLE>__<KEY>` environment variable overrides a key in one of them.
-pub const TABLES: [&str; 48] = [
+pub const TABLES: [&str; 49] = [
     "review",
     "roles",
     "providers",
@@ -1190,6 +1203,7 @@ pub const TABLES: [&str; 48] = [
     "team",
     "verify",
     "goal",
+    "swarm",
     "compaction",
     "tools",
     "memory",
@@ -1764,7 +1778,7 @@ pub fn concatenates(path: &[String]) -> bool {
 /// What a project's configuration may set only once the project is trusted, as `(table, key)`; no
 /// key means the whole table. Each of these names a program to run or widens permissions.
 /// `permissions.mode` joins them when it is `bypass`; see [`gated_settings`].
-const TRUST_GATED: [(&str, Option<&str>); 43] = [
+const TRUST_GATED: [(&str, Option<&str>); 46] = [
     ("hooks", None),
     // They choose which models, and so which providers and accounts, the work is sent to.
     ("roles", None),
@@ -1827,6 +1841,10 @@ const TRUST_GATED: [(&str, Option<&str>); 43] = [
     // They delete the user's old sessions and sub-agent transcripts.
     ("session", Some("retention_days")),
     ("team", Some("agent_retention_days")),
+    // They decide how many agents work at once and for how long, and so what a swarm spends.
+    ("swarm", Some("max_parallel")),
+    ("swarm", Some("max_part_minutes")),
+    ("swarm", Some("retries")),
 ];
 
 /// Every trust-gated setting as the docs name it (`hooks`, `permissions.allow`), `permissions.mode`
@@ -1920,11 +1938,12 @@ enum Tighten {
     Cap,
 }
 
-const TIGHTEN_ONLY: [(&str, &str, Tighten); 5] = [
+const TIGHTEN_ONLY: [(&str, &str, Tighten); 6] = [
     ("tools", "disabled", Tighten::Join),
     ("permissions", "secret_paths", Tighten::Join),
     ("tools", "redact_output", Tighten::On),
     ("limits", "max_cost_usd", Tighten::Cap),
+    ("swarm", "max_cost_usd", Tighten::Cap),
     ("limits", "max_turns", Tighten::Cap),
 ];
 

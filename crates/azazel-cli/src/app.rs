@@ -40,6 +40,7 @@ use azazel_core::{
     Extension, FileTracker, Headless, Level, LoadOptions, Outcome, OutputRedactor, Paths, PermissionGate,
     PermissionMode, PermissionState, Registrar, Registry, SessionStore, StartSource, ToolCaller, Ui,
 };
+use azazel_team::swarm::{SwarmExt, SwarmRunner, SwarmSettings};
 use azazel_team::{
     Advisor, Checker, Coordinator, GoalExt, GoalSettings, Goals, LeadTools, Team, TeamDeps, TeamExt, Typed,
 };
@@ -463,6 +464,7 @@ fn code_first_core(name: &str) -> bool {
         || name == azazel_team::REPORT_TOOL
         || azazel_team::ORCHESTRATION_TOOLS.contains(&name)
         || azazel_team::goal::GOAL_TOOLS.contains(&name)
+        || name == azazel_team::swarm::SWARM_TOOL
 }
 
 /// The tools `[tools] code_first` hides: for the lead and for sub-agents whose definition has no
@@ -1137,6 +1139,22 @@ impl App {
             stop: config.guards.stop_unattended && cli.unattended,
             runaway: config.guards.runaway,
             verify: config.verify.commands.clone(),
+        })?;
+        let swarm = SwarmSettings {
+            max_parallel: config.swarm.max_parallel,
+            max_part: Duration::from_secs(config.swarm.max_part_minutes.saturating_mul(60)),
+            max_cost_usd: config.swarm.max_cost_usd,
+            retries: config.swarm.retries,
+            stall: Duration::from_secs(300),
+            tick: Duration::from_secs(1),
+        };
+        registry.load(&SwarmExt {
+            runner: Arc::new(SwarmRunner::new(
+                swarm,
+                &checker,
+                permissions.clone(),
+                paths.clone(),
+            )),
         })?;
         registry.load(&GoalExt {
             goals: Arc::new(Goals::new(checker, goal_settings)),

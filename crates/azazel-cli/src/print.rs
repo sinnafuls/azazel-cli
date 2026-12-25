@@ -8,6 +8,7 @@ use azazel_agent::AgentEvent;
 use azazel_ai::{Block, StopReason};
 use azazel_core::media::{MAX_IMAGE_SIDE, image_block, image_mime};
 use azazel_core::{FileTracker, StartSource};
+use azazel_team::swarm::SwarmRunner;
 use azazel_team::{Team, TeamEvent};
 use serde_json::Value;
 
@@ -276,7 +277,13 @@ pub async fn run(app: &App, active: &Active, what: What<'_>, format: OutputForma
                 };
                 // A wake the lead has not read yet (a script that ended while it finished its turn).
                 let unread = *active.lead.steering().borrow() > 0;
-                if !pending && !scripts && !unread {
+                // A swarm checks and merges between its workers, and then messages the lead.
+                let swarm = app
+                    .registry
+                    .services
+                    .get::<SwarmRunner>()
+                    .is_some_and(|swarm| swarm.is_busy());
+                if !pending && !scripts && !unread && !swarm {
                     #[cfg(feature = "test-support")]
                     if let Some((text, images, _)) = queued.next(app.config.tui.queue_mode) {
                         match app.submit(active, text, images).await {

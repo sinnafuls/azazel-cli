@@ -9,7 +9,11 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
+use std::time::Duration;
 
+use azazel_core::process::helper_command;
+use process_wrap::tokio::{ChildWrapper, CommandWrap};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 pub const NOT_A_REPOSITORY: &str = "isolation: worktree requires a git repository";
@@ -23,8 +27,54 @@ const STAGED_PATHS: [&str; 5] = ["diff", "--cached", "--name-only", "--no-rename
 /// Paths with unresolved merge conflicts, NUL-terminated.
 const UNMERGED_PATHS: [&str; 4] = ["diff", "--name-only", "--diff-filter=U", "-z"];
 
+/// Git options of the calls made inside [`hookless`]: no hook and no file-system monitor of the
+/// repository runs, and long paths work on Windows.
+const QUIET_GIT: [&str; 14] = [
+    "-c",
+    if cfg!(windows) {
+        "core.hooksPath=NUL"
+    } else {
+        "core.hooksPath=/dev/null"
+    },
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.longpaths=true",
+    "-c",
+    "rerere.enabled=false",
+    "-c",
+    "submodule.recurse=false",
+    // Nothing is left running after a call: the job of a killable one takes it along.
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "gc.auto=0",
+];
+
+/// Longest a swarm's git call may take, so that a filter or merge driver that hangs cannot hold the
+/// run for good.
+const GIT_TIMEOUT: Duration = Duration::from_secs(600);
+
+tokio::task_local! {
+    /// Set inside [`hookless`] and [`hookless_to_end`]; the time each git call may take.
+    static HOOKLESS: Option<Duration>;
+}
+
+/// Runs `work` with every git call this module makes for it given [`QUIET_GIT`]: for what the
+/// harness does on its own behalf, such as a swarm's integration. A call is stopped, with every
+/// process it started, when its future is dropped or it takes longer than [`GIT_TIMEOUT`].
+pub(crate) async fn hookless<F: Future>(work: F) -> F::Output {
+    HOOKLESS.scope(Some(GIT_TIMEOUT), work).await
+}
+
+/// [`hookless`] for calls that must not be stopped half way: they write the user's files, or refs and
+/// worktree records whose lock files nothing would clear.
+pub(crate) async fn hookless_to_end<F: Future>(work: F) -> F::Output {
+    HOOKLESS.scope(None, work).await
+}
+
 /// Most path bytes handed to one `git reset`, far below the Windows command-line limit of 32767 characters.
-const RESET_BATCH_BYTES: usize = 16_000;
+pub(crate) const RESET_BATCH_BYTES: usize = 16_000;
 /// What one path costs on a command line besides its own bytes: the separator and a pair of quotes.
 const ARGUMENT_OVERHEAD: usize = 3;
 
@@ -57,35 +107,100 @@ pub enum ApplyError {
 }
 
 /// Whether two paths name the same place, tolerating the `/` git prints on Windows.
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     canonical(a) == canonical(b)
 }
 
 /// Runs git in `dir` with the user's configuration and returns whatever it exited with. Variables that
 /// would point git at another repository or index are dropped, so `dir` alone decides what is touched.
-async fn run<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Output, String> {
-    Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_PREFIX")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("could not run git: {e}"))
+pub(crate) async fn run<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Output, String> {
+    run_env(dir, args, &[]).await
+}
+
+/// [`run`] with `env` set for the call, after the variables that are dropped.
+pub(crate) async fn run_env<S: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[S],
+    env: &[(&str, &OsStr)],
+) -> Result<Output, String> {
+    let swarm = HOOKLESS.try_with(|limit| *limit).ok();
+    let quiet: &[&str] = if swarm.is_some() { &QUIET_GIT } else { &[] };
+    let configure = |command: &mut Command| {
+        command
+            .arg("-C")
+            .arg(dir)
+            .args(quiet)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_PREFIX")
+            .env_remove(azazel_core::process::MACHINE_SECRET_ENV)
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    };
+    let output = match swarm.flatten() {
+        None => {
+            let mut command = Command::new("git");
+            configure(&mut command);
+            command.output().await
+        }
+        Some(limit) => tokio::time::timeout(limit, tree_output(helper_command("git", configure)))
+            .await
+            .map_err(|_| format!("git took longer than {} s and was stopped", limit.as_secs()))?,
+    };
+    output.map_err(|e| format!("could not run git: {e}"))
+}
+
+/// Runs a [`helper_command`] to its end. Dropped before that, it takes the whole process tree with
+/// it: `helper_output` kills only the direct child on Unix, and `git` leaves filters and merge
+/// drivers holding its locks.
+async fn tree_output(mut command: CommandWrap) -> std::io::Result<Output> {
+    struct Tree {
+        child: Box<dyn ChildWrapper>,
+        ended: bool,
+    }
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            if !self.ended {
+                let _ = self.child.start_kill();
+            }
+        }
+    }
+    async fn read_all(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+        let mut read = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut read).await?;
+        }
+        Ok(read)
+    }
+    let mut tree = Tree {
+        child: command.spawn()?,
+        ended: false,
+    };
+    let stdout = tree.child.stdout().take();
+    let stderr = tree.child.stderr().take();
+    let (status, stdout, stderr) = tokio::try_join!(
+        async { tree.child.wait().await },
+        read_all(stdout),
+        read_all(stderr)
+    )?;
+    tree.ended = true;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Runs git in `dir` and returns its stdout; a non-zero exit is an error carrying git's stderr.
-async fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>, String> {
+pub(crate) async fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>, String> {
     let output = run(dir, args).await?;
     if output.status.success() {
         Ok(output.stdout)
@@ -95,7 +210,7 @@ async fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>, String>
 }
 
 /// Git's own explanation of a failed command, or the command and its exit status when git gave none.
-fn failure<S: AsRef<OsStr>>(args: &[S], output: &Output) -> String {
+pub(crate) fn failure<S: AsRef<OsStr>>(args: &[S], output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stderr = stderr.trim();
     if !stderr.is_empty() {
@@ -107,19 +222,19 @@ fn failure<S: AsRef<OsStr>>(args: &[S], output: &Output) -> String {
 
 /// A path as git printed it, in the form a process argument takes.
 #[cfg(unix)]
-fn os_string(bytes: &[u8]) -> OsString {
+pub(crate) fn os_string(bytes: &[u8]) -> OsString {
     use std::os::unix::ffi::OsStrExt;
     OsStr::from_bytes(bytes).to_os_string()
 }
 
 /// A path as git printed it, in the form a process argument takes.
 #[cfg(not(unix))]
-fn os_string(bytes: &[u8]) -> OsString {
+pub(crate) fn os_string(bytes: &[u8]) -> OsString {
     OsString::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// The entries of NUL-terminated (`-z`) git output, sorted.
-fn nul_terminated(output: &[u8]) -> BTreeSet<&[u8]> {
+pub(crate) fn nul_terminated(output: &[u8]) -> BTreeSet<&[u8]> {
     output
         .split(|&byte| byte == 0)
         .filter(|entry| !entry.is_empty())
@@ -127,7 +242,7 @@ fn nul_terminated(output: &[u8]) -> BTreeSet<&[u8]> {
 }
 
 /// Accepts only names that are safe both as one component of a branch name and as a directory name.
-fn checked_name<'a>(what: &str, name: &'a str) -> Result<&'a str, String> {
+pub(crate) fn checked_name<'a>(what: &str, name: &'a str) -> Result<&'a str, String> {
     let safe = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-';
     if !name.is_empty() && name.bytes().all(safe) {
         Ok(name)
@@ -140,7 +255,7 @@ fn checked_name<'a>(what: &str, name: &'a str) -> Result<&'a str, String> {
 
 /// The top level of the work tree containing `dir`, and where `dir` lies inside it in git's notation:
 /// empty at the top level, otherwise `/`-separated with a trailing `/`.
-async fn top_level(dir: &Path) -> Result<(PathBuf, String), String> {
+pub(crate) async fn top_level(dir: &Path) -> Result<(PathBuf, String), String> {
     let output = git(dir, &["rev-parse", "--show-toplevel", "--show-prefix"]).await?;
     let mut lines = output.split(|&byte| byte == b'\n');
     let top = lines.next().unwrap_or_default();
@@ -156,7 +271,7 @@ async fn top_level(dir: &Path) -> Result<(PathBuf, String), String> {
 
 /// Rewrites `path`, relative to the top level of a work tree, as relative to the directory `prefix` inside
 /// that tree (`prefix` in the notation of [`top_level`]).
-fn relative_to_prefix(prefix: &str, path: &str) -> String {
+pub(crate) fn relative_to_prefix(prefix: &str, path: &str) -> String {
     let base: Vec<&str> = prefix.split('/').filter(|part| !part.is_empty()).collect();
     let parts: Vec<&str> = path.split('/').collect();
     let shared = base.iter().zip(&parts).take_while(|(a, b)| a == b).count();
@@ -186,7 +301,7 @@ fn diff_against<'a>(format: &'a str, base: &'a str) -> [&'a str; 12] {
 
 /// Splits `paths` into runs that each cost at most `limit` bytes on a command line; a path costing more
 /// than that gets a run of its own.
-fn batches<'a>(paths: &BTreeSet<&'a [u8]>, limit: usize) -> Vec<Vec<&'a [u8]>> {
+pub(crate) fn batches<'a>(paths: &BTreeSet<&'a [u8]>, limit: usize) -> Vec<Vec<&'a [u8]>> {
     let mut all: Vec<Vec<&'a [u8]>> = Vec::new();
     let mut used = 0;
     for &path in paths {
@@ -206,7 +321,7 @@ fn batches<'a>(paths: &BTreeSet<&'a [u8]>, limit: usize) -> Vec<Vec<&'a [u8]>> {
 }
 
 /// Puts the index entries of `paths` back to what HEAD holds, leaving the files themselves alone.
-async fn unstage(top: &Path, paths: &BTreeSet<&[u8]>) -> Result<(), String> {
+pub(crate) async fn unstage(top: &Path, paths: &BTreeSet<&[u8]>) -> Result<(), String> {
     for batch in batches(paths, RESET_BATCH_BYTES) {
         let mut args = Vec::from(["--literal-pathspecs", "reset", "-q", "--"].map(OsString::from));
         args.extend(batch.into_iter().map(os_string));
@@ -223,6 +338,32 @@ pub async fn create(
     worktrees_dir: &Path,
     session_short: &str,
     id: &str,
+) -> Result<Worktree, String> {
+    create_at(project_root, worktrees_dir, session_short, id, None).await
+}
+
+/// [`create`] starting at the commit `base` names instead of `HEAD`.
+pub async fn create_at(
+    project_root: &Path,
+    worktrees_dir: &Path,
+    session_short: &str,
+    id: &str,
+    base: Option<&str>,
+) -> Result<Worktree, String> {
+    create_with(project_root, worktrees_dir, session_short, id, base, true).await
+}
+
+/// [`create_at`], or without `checkout` the worktree with an empty directory, for the caller to fill
+/// with `reset --hard`. That split keeps the bookkeeping, which must run to its end, apart from the
+/// checkout, which runs filters and has to be stoppable. It is made inside [`hookless`], and a failed
+/// one leaves neither directory nor branch.
+pub(crate) async fn create_with(
+    project_root: &Path,
+    worktrees_dir: &Path,
+    session_short: &str,
+    id: &str,
+    base: Option<&str>,
+    checkout: bool,
 ) -> Result<Worktree, String> {
     let session_short = checked_name("session id", session_short)?;
     let id = checked_name("agent id", id)?;
@@ -268,23 +409,46 @@ pub async fn create(
     ];
     let started_dirty = !git(project_root, &status).await?.is_empty();
 
-    let add = [
+    let start = match base {
+        None => String::from_utf8_lossy(&head.stdout).trim().to_string(),
+        Some(base) => {
+            let commit = format!("{base}^{{commit}}");
+            let found = git(
+                project_root,
+                &["rev-parse", "--verify", "--end-of-options", &commit],
+            )
+            .await?;
+            String::from_utf8_lossy(&found).trim().to_string()
+        }
+    };
+    let mut add = vec![
         OsStr::new("worktree"),
         OsStr::new("add"),
         path.as_os_str(),
         OsStr::new("-b"),
         OsStr::new(&branch),
-        OsStr::new("HEAD"),
+        OsStr::new(if base.is_some() { start.as_str() } else { "HEAD" }),
     ];
-    git(project_root, &add)
-        .await
-        .map_err(|e| format!("could not create worktree: {e}"))?;
-    Ok(Worktree {
-        path,
+    let added = if checkout {
+        git(project_root, &add).await
+    } else {
+        add.insert(2, OsStr::new("--no-checkout"));
+        hookless_to_end(git(project_root, &add)).await
+    };
+    let worktree = Worktree {
+        path: path.clone(),
         branch,
-        base: String::from_utf8_lossy(&head.stdout).trim().to_string(),
+        base: start,
         started_dirty,
-    })
+    };
+    if let Err(why) = added {
+        // Neither was there before, so what is there now is the failed call's.
+        if !checkout && let Err(e) = hookless_to_end(remove(project_root, &worktree, true)).await {
+            tracing::warn!("could not clean up after a failed worktree: {e}");
+        }
+        return Err(format!("could not create worktree: {why}"));
+    }
+    Ok(worktree)
 }
 
 /// Stages everything in the worktree (`git -C <wt> add -A`) and returns what changed since the commit
@@ -500,6 +664,16 @@ pub async fn at_risk(project_root: &Path, worktree: &Worktree) -> Option<String>
 /// leaves behind, is deleted directly; one git still lists (a locked worktree, say) never is, and
 /// neither is a directory holding a repository of its own.
 pub async fn remove(project_root: &Path, worktree: &Worktree, force: bool) -> Result<Option<usize>, String> {
+    remove_checked(project_root, worktree, force, &|| Ok(())).await
+}
+
+/// [`remove`] that asks `still_ours` directly before it deletes a directory itself.
+pub(crate) async fn remove_checked(
+    project_root: &Path,
+    worktree: &Worktree,
+    force: bool,
+    still_ours: &(dyn Fn() -> Result<(), String> + Sync),
+) -> Result<Option<usize>, String> {
     let path = worktree.path.as_path();
     if !force && tokio::fs::try_exists(path).await.unwrap_or(false) {
         let seen = progress(worktree).await?;
@@ -517,26 +691,31 @@ pub async fn remove(project_root: &Path, worktree: &Worktree, force: bool) -> Re
         OsStr::new("--force"),
         path.as_os_str(),
     ];
-    if let Err(message) = git(project_root, &command).await {
-        let exists = tokio::fs::try_exists(path)
+    let removed = git(project_root, &command).await;
+    // Whatever git said: git for Windows exits 0 and leaves a junction and the directories above it.
+    let left = match tokio::fs::symlink_metadata(path).await {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if left {
+        let own_repository = tokio::fs::metadata(path.join(".git"))
             .await
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        if exists {
-            let own_repository = tokio::fs::metadata(path.join(".git"))
-                .await
-                .is_ok_and(|meta| meta.is_dir());
-            let listed = git(project_root, &["worktree", "list", "--porcelain"]).await?;
-            let listed = String::from_utf8_lossy(&listed).lines().any(|line| {
-                line.strip_prefix("worktree ")
-                    .is_some_and(|listed| same_path(Path::new(listed), path))
-            });
-            if own_repository || listed {
-                return Err(message);
-            }
-            tokio::fs::remove_dir_all(path)
-                .await
-                .map_err(|e| format!("could not remove {}: {e}", path.display()))?;
+            .is_ok_and(|meta| meta.is_dir());
+        let listed = git(project_root, &["worktree", "list", "--porcelain"]).await?;
+        let listed = String::from_utf8_lossy(&listed).lines().any(|line| {
+            line.strip_prefix("worktree ")
+                .is_some_and(|listed| same_path(Path::new(listed), path))
+        });
+        if own_repository || listed {
+            return Err(removed
+                .err()
+                .unwrap_or_else(|| format!("{} is still there after git removed it", path.display())));
         }
+        still_ours()?;
+        tokio::fs::remove_dir_all(path)
+            .await
+            .map_err(|e| format!("could not remove {}: {e}", path.display()))?;
     }
 
     let ahead = commits_ahead(project_root, worktree).await?;
@@ -767,6 +946,72 @@ mod tests {
         }
         assert!(!repo.worktrees().exists());
         assert_eq!(repo.branches(), "");
+    }
+
+    /// A link to the directory `target`; on Windows a junction, which needs no privilege.
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([link, target])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+        assert!(std::fs::symlink_metadata(link).unwrap().is_symlink());
+    }
+
+    /// Both ways a worktree is deleted: by git, and by `remove_dir_all` once git no longer lists it.
+    /// git for Windows leaves a junction behind, so there the first way ends in the second.
+    #[tokio::test]
+    async fn removing_a_worktree_does_not_follow_a_link_inside_it() {
+        for listed in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("repo");
+            std::fs::create_dir_all(&root).unwrap();
+            git(&root, &["init", "--quiet"]).await.unwrap();
+            let identity = ["-c", "user.name=T", "-c", "user.email=t@localhost"];
+            let commit = ["commit", "--quiet", "--allow-empty", "-m", "first"];
+            git(&root, &[&identity[..], &commit[..]].concat()).await.unwrap();
+            let outside = tmp.path().join("outside");
+            std::fs::create_dir_all(outside.join("deep")).unwrap();
+            std::fs::write(outside.join("deep/precious.txt"), "keep\n").unwrap();
+            let worktree = create(&root, &tmp.path().join("trees"), "s1", "w").await.unwrap();
+            std::fs::create_dir(worktree.path.join("sub")).unwrap();
+            link_dir(&outside, &worktree.path.join("sub").join("link"));
+            if !listed {
+                std::fs::remove_dir_all(root.join(".git/worktrees/w")).unwrap();
+            }
+
+            let kept = || std::fs::read_to_string(outside.join("deep/precious.txt")).unwrap();
+
+            remove(&root, &worktree, true).await.unwrap();
+
+            assert!(!worktree.path.exists(), "listed: {listed}");
+            assert_eq!(kept(), "keep\n", "listed: {listed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_swarms_git_call_that_hangs_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let beat = dir.path().join("beat");
+        // A process git starts, which goes on writing for as long as it lives.
+        let hang = [
+            "-c",
+            "alias.hang=!for i in $(seq 100); do echo >beat; sleep 0.1; done",
+            "hang",
+        ];
+        let limit = Some(Duration::from_secs(3));
+        let error = HOOKLESS.scope(limit, run(dir.path(), &hang)).await.unwrap_err();
+        assert!(error.contains("was stopped"), "{error}");
+        assert!(beat.exists(), "it never started");
+        std::fs::remove_file(&beat).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!beat.exists(), "it is still running");
     }
 
     #[tokio::test]

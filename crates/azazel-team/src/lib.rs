@@ -11,6 +11,7 @@ pub mod goal;
 pub mod report;
 pub mod routing;
 pub mod status;
+pub mod swarm;
 mod team;
 pub mod tools;
 pub mod worktree;

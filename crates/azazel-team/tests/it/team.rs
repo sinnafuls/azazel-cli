@@ -153,14 +153,15 @@ You delegate.
 const FRAGILE: &str = "---\nname: fragile\ndescription: Has a fallback model.\nmodel: [\"mock/a\", \"mock/b\"]\n\
                        tools: nap\n---\nYou answer.\n";
 
-struct Bench {
-    dir: tempfile::TempDir,
-    team: Arc<Team>,
-    registry: Arc<Registry>,
-    mock: Arc<MockProvider>,
-    lead: AgentHandle,
-    session: Arc<SessionStore>,
-    events: UnboundedReceiver<AgentEvent>,
+pub(crate) struct Bench {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) team: Arc<Team>,
+    pub(crate) registry: Arc<Registry>,
+    pub(crate) permissions: Arc<PermissionState>,
+    pub(crate) mock: Arc<MockProvider>,
+    pub(crate) lead: AgentHandle,
+    pub(crate) session: Arc<SessionStore>,
+    pub(crate) events: UnboundedReceiver<AgentEvent>,
     nap_cancelled: Arc<AtomicBool>,
 }
 
@@ -174,7 +175,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 impl Bench {
-    async fn new(max_parallel: usize, repository: bool) -> Bench {
+    pub(crate) async fn new(max_parallel: usize, repository: bool) -> Bench {
         Bench::build(max_parallel, repository, None, Duration::ZERO).await
     }
 
@@ -208,6 +209,24 @@ impl Bench {
         ] {
             std::fs::write(agents.join(format!("{name}.md")), text).unwrap();
         }
+        // The workers of swarm tests, each with a script of its own.
+        for name in ["pa", "pb"] {
+            let text = format!(
+                "---\nname: {name}\ndescription: Builds a part.\nmodel: mock/{name}\ntools: read, write, nap\n\
+                 ---\nYou build.\n"
+            );
+            std::fs::write(agents.join(format!("{name}.md")), text).unwrap();
+        }
+        // One that may start a writing agent, and that agent.
+        for (name, more) in [
+            ("pm", "tools: read, nap\nspawns: [pw]"),
+            ("pw", "tools: write\nisolation: worktree"),
+        ] {
+            let text = format!(
+                "---\nname: {name}\ndescription: Builds.\nmodel: mock/{name}\n{more}\n---\nYou build.\n"
+            );
+            std::fs::write(agents.join(format!("{name}.md")), text).unwrap();
+        }
         std::fs::write(project.join("f.txt"), "one\n").unwrap();
         if repository {
             std::fs::write(project.join(".gitignore"), ".azazel/\n").unwrap();
@@ -235,6 +254,7 @@ impl Bench {
         )
         .unwrap();
         let permissions = Arc::new(PermissionState::new(&paths, &loaded).unwrap());
+        let shared_permissions = permissions.clone();
 
         let services = Arc::new(Services::new());
         services.insert(Arc::new(Ui(Arc::new(Headless))));
@@ -280,7 +300,7 @@ impl Bench {
             ..RetryPolicy::default()
         };
         // The built-in agents the commands start run on roles of their own.
-        let mut roles = ["reviewer", "scout"]
+        let mut roles = ["reviewer", "scout", "verifier"]
             .into_iter()
             .map(|role| (role.to_string(), vec![format!("mock/{role}").parse().unwrap()]))
             .collect::<BTreeMap<_, _>>();
@@ -370,6 +390,7 @@ impl Bench {
             dir,
             team,
             registry,
+            permissions: shared_permissions,
             mock,
             lead,
             session,
@@ -378,22 +399,22 @@ impl Bench {
         }
     }
 
-    fn project(&self) -> std::path::PathBuf {
+    pub(crate) fn project(&self) -> std::path::PathBuf {
         self.dir.path().join("project")
     }
 
     /// Queues one tool call of the lead.
-    fn lead_calls(&self, id: &str, tool: &str, input: Value) {
+    pub(crate) fn lead_calls(&self, id: &str, tool: &str, input: Value) {
         self.mock.push("lead", MockStep::tools("", &[(id, tool, input)]));
     }
 
     /// Runs the lead until it goes idle; returns `(call id, error?, text, duration)` of its tool calls.
-    async fn run(&mut self, prompt: &str) -> Vec<(String, bool, String, Duration)> {
+    pub(crate) async fn run(&mut self, prompt: &str) -> Vec<(String, bool, String, Duration)> {
         assert!(self.lead.prompt(UserInput::text(prompt)));
         self.until_idle().await
     }
 
-    async fn until_idle(&mut self) -> Vec<(String, bool, String, Duration)> {
+    pub(crate) async fn until_idle(&mut self) -> Vec<(String, bool, String, Duration)> {
         let mut calls = Vec::new();
         loop {
             let event = tokio::time::timeout(Duration::from_secs(30), self.events.recv())
@@ -419,7 +440,7 @@ impl Bench {
     }
 
     /// Runs a slash command the way the UI does and returns what it says.
-    async fn command(&self, name: &str, args: &str) -> Result<String, String> {
+    pub(crate) async fn command(&self, name: &str, args: &str) -> Result<String, String> {
         let command = self.registry.command(name).unwrap();
         match command.handler.run(args, &self.registry.bus.ctx()).await {
             CommandOutcome::Show(text) => Ok(text),
@@ -438,7 +459,7 @@ impl Bench {
     }
 }
 
-fn user_texts(messages: &[Message]) -> Vec<String> {
+pub(crate) fn user_texts(messages: &[Message]) -> Vec<String> {
     messages
         .iter()
         .filter(|m| m.role == azazel_ai::Role::User)
@@ -977,7 +998,7 @@ async fn a_mention_starts_an_agent_from_a_definition_or_reaches_the_agent_of_tha
     );
 }
 
-fn tool_names(request: &azazel_ai::Request) -> Vec<String> {
+pub(crate) fn tool_names(request: &azazel_ai::Request) -> Vec<String> {
     let mut names: Vec<String> = request.tools.iter().map(|tool| tool.name.clone()).collect();
     names.sort();
     names
@@ -1162,7 +1183,7 @@ async fn a_schema_that_cannot_be_used_starts_no_agent() {
 }
 
 /// Starts `def` for the lead on `mock/<model>`, its result left for a wait to collect.
-async fn spawn_for_lead(bench: &Bench, def: &str, prompt: &str, model: &str) -> String {
+pub(crate) async fn spawn_for_lead(bench: &Bench, def: &str, prompt: &str, model: &str) -> String {
     let request = azazel_team::SpawnRequest {
         def: def.to_string(),
         prompt: prompt.to_string(),
@@ -1176,7 +1197,7 @@ async fn spawn_for_lead(bench: &Bench, def: &str, prompt: &str, model: &str) -> 
 }
 
 /// Waits until agent `id` exists and `check` holds for its state.
-async fn until_state(bench: &Bench, id: &str, check: impl Fn(&MemberState) -> bool) {
+pub(crate) async fn until_state(bench: &Bench, id: &str, check: impl Fn(&MemberState) -> bool) {
     let started = Instant::now();
     let state = || {
         bench

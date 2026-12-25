@@ -5,6 +5,7 @@ use anyhow::Result;
 use azazel_agent::AgentEvent;
 use azazel_ai::{Block, StopReason};
 use azazel_core::Extension;
+use azazel_team::swarm::SwarmRunner;
 use azazel_team::{Team, TeamEvent};
 use clap::Parser;
 use tokio_util::sync::CancellationToken;
@@ -129,12 +130,17 @@ pub async fn run_work(
             AgentEvent::MessageEnd { message, .. } => answer = message.text(),
             AgentEvent::Idle { stop } => {
                 // Agents still at work will report to the lead, which then goes on.
+                // So will a swarm, which is also busy between its workers.
+                let swarm = app.registry.services.get::<SwarmRunner>().is_some_and(|swarm| {
+                    swarm.is_busy() || swarm.is_started() && *active.lead.steering().borrow() > 0
+                });
                 let pending = stop != StopReason::Aborted
-                    && team.as_ref().is_some_and(|team| {
-                        team.list()
-                            .iter()
-                            .any(|member| member.id != lead && member.state.is_active())
-                    });
+                    && (swarm
+                        || team.as_ref().is_some_and(|team| {
+                            team.list()
+                                .iter()
+                                .any(|member| member.id != lead && member.state.is_active())
+                        }));
                 if !pending {
                     return Ok(Ended::Idle { stop, answer });
                 }

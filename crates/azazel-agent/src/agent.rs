@@ -407,6 +407,17 @@ impl AgentHandle {
         self.send(AgentCmd::Abort)
     }
 
+    /// Ends the agent for good without waiting for it: what runs is aborted, and nothing sent to
+    /// it and not yet read starts another run.
+    pub fn close(&self) -> bool {
+        self.send(AgentCmd::Shutdown)
+    }
+
+    /// Tells whoever watches the agent something the user should know. The model does not see it.
+    pub fn notice(&self, text: impl Into<String>) {
+        self.hub.emit(AgentEvent::Notice { text: text.into() });
+    }
+
     /// Events from now on. Subscribe before sending the prompt whose events you want.
     pub fn subscribe(&self) -> mpsc::UnboundedReceiver<AgentEvent> {
         self.hub.subscribe().0
@@ -2292,15 +2303,7 @@ impl Core {
             if entry.summary || entry.message.role != Role::User || self.notes.contains(&entry.id) {
                 return None;
             }
-            let text: Vec<&str> = entry
-                .message
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    Block::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
+            let text: Vec<&str> = compaction::users_blocks(&entry.message).collect();
             // A resumed session has forgotten which entries were notes: their text still tells.
             Some(text.join("\n")).filter(|text| !text.is_empty() && !compaction::is_harness_text(text))
         })
