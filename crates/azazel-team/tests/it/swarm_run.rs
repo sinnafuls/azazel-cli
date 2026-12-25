@@ -184,19 +184,31 @@ fn heard(bench: &Bench, wanted: &str) -> usize {
 
 const FROM_SWARM: &str = "<agent-message from=\"swarm\"";
 
-/// Whether what came since the lead's last reply holds a message of the swarm.
-fn started_by_swarm(request: &Request) -> bool {
-    request
+/// Where the messages that came since the lead's last reply begin.
+fn new_from(request: &Request) -> usize {
+    let replied = request
         .messages
         .iter()
-        .rev()
-        .take_while(|message| message.role != Role::Assistant)
-        .any(|message| message.role == Role::User && message.text().starts_with(FROM_SWARM))
+        .rposition(|message| message.role == Role::Assistant);
+    replied.map_or(0, |at| at + 1)
+}
+
+/// What the tests themselves ask of the lead.
+const PROMPTS: [&str; 4] = ["go", "do it", "tell a", "wait for b"];
+
+/// Whether what came since the lead's last reply may be answered by the fallback: a message of
+/// the swarm, a tool's result, or one of the test's own prompts, whose queued reply a message of
+/// the swarm took.
+fn expected_turn(request: &Request) -> bool {
+    request.messages[new_from(request)..].iter().any(|message| {
+        let text = message.text();
+        message.role != Role::User || text.starts_with(FROM_SWARM) || PROMPTS.contains(&text.as_str())
+    })
 }
 
 /// What holds in every swarm run test, as the lead has a fallback reply that would otherwise hide
-/// it: no message of the swarm reaches the lead twice, and no turn takes the fallback unless the
-/// swarm caused it.
+/// it: no message of the swarm reaches the lead twice, every turn of the lead has something new
+/// to answer that started no other turn, and none takes the fallback for something unexpected.
 struct LeadCheck {
     mock: Arc<MockProvider>,
     /// Kinds of message a test brings about more than once, and how often.
@@ -226,16 +238,22 @@ impl Drop for LeadCheck {
                 .map_or(1, |(_, times)| *times);
             assert!(times <= allowed, "told {times} times:\n{kind}");
         }
-        // A message can take a reply that was queued for the test's own prompt, which then takes
-        // the fallback instead: one for one.
-        let count = |requests: &[Request]| requests.iter().filter(|r| started_by_swarm(r)).count();
-        let fallen = self.mock.fallbacks_for("lead");
-        let unasked = fallen.len() - count(&fallen);
-        let taken = count(&requests) - count(&fallen);
-        assert!(
-            unasked <= taken,
-            "{unasked} turns of the lead that the swarm did not cause had no reply queued"
-        );
+        let mut answered = 0;
+        for (turn, request) in requests.iter().enumerate() {
+            let from = new_from(request);
+            assert!(
+                from < request.messages.len() && from >= answered,
+                "turn {turn} of the lead has nothing new to answer"
+            );
+            answered = request.messages.len();
+        }
+        for request in self.mock.fallbacks_for("lead") {
+            let last = request.messages.last().map(|message| message.text());
+            assert!(
+                expected_turn(&request),
+                "nothing should have started a turn for: {last:?}"
+            );
+        }
     }
 }
 
