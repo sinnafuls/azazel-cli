@@ -1103,6 +1103,7 @@ Team and goals ([team](team.md), [goals](goals.md), [screen and playtesting](scr
 | `/agents` | The agents of this session and the definitions they can be started from |
 | `/msg <agent id\|all> <message>` | Send a message to an agent |
 | `/stop <agent id\|all>` | Stop an agent and the agents it started |
+| `/swarm <goal>` | Have the lead split a goal into parts that workers build at the same time ([swarms](team.md#swarms)); also `/swarm status\|pause\|resume\|stop`, and `/swarm` alone shows the run |
 | `/goal <objective>` | Set an objective the agent works on until it is verified; also `/goal status\|pause\|resume\|drop` |
 | `/verify [what should be true]` | Run the project's checks and a verifier agent on the work so far |
 | `/playtest <launch command> [-- <what to test>]` | Have a playtester run a build, play it and report defects |

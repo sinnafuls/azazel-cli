@@ -167,12 +167,13 @@ fn a_script_does_several_steps_in_one_call_and_its_calls_pass_the_permission_rul
 
 /// What code-first mode keeps in the tool list besides the core: tools an agent must have to end,
 /// and `screen`, whose pictures a script cannot return.
-const NEVER_HIDDEN: [&str; 6] = [
+const NEVER_HIDDEN: [&str; 7] = [
     "patch",
     "plan_submit",
     "report",
     "goal_done",
     "goal_blocked",
+    "swarm",
     "screen",
 ];
 

@@ -244,6 +244,62 @@ A Luau `eval` script starts agents too: `agents.run(agent, prompt, { model?, iso
 at once. The script keeps what the agents return in variables, so only what it prints or returns reaches the
 conversation. See [code execution](tools.md#code-execution).
 
+## Swarms
+
+A swarm builds one goal in parts, with a worker for each part working at the same time. Start one with
+`/swarm <goal>`, or ask the lead for a swarm. The lead plans the split and hands it to the
+[`swarm`](tools.md#the-swarm) tool; it advises against a swarm when there are fewer than three separable
+parts, or the parts would share files.
+
+A plan holds the goal; contracts (files every part builds against, committed before any worker starts);
+parts, each with a brief, the path globs it `owns`, the parts it depends on, the commands that test it and
+its agent definition (`coder` by default); commands for the merged tree; and what a verifier checks at the
+end. A plan with fewer than two parts, a cycle, or two unordered parts that own the same files is refused.
+
+Before any worker starts you are shown the parts, their owners and dependencies, the contracts and every
+check command, and asked to approve. In `bypass` mode the split is shown and the run starts. Where nobody can
+be asked (`-p` outside `bypass`), a swarm does not start. In a folder that is not a git repository, or has no
+commit, the approval says that azazel will run `git init` and make a first commit; `.gitignore` is respected
+and secret files are not added.
+
+The run then goes on without the lead:
+
+- Parts whose dependencies are merged start, up to `[swarm] max_parallel`, each in a git worktree of its own
+  from the branch `azazel/swarm/<run>`. Workers use the models and thinking levels of your configuration.
+  A worker starts from commits: it does not see your uncommitted changes.
+- A finished part is checked in its worktree, then merged, one at a time, and the merged tree is checked. A
+  failed check or a conflict goes back to the same worker with the last 60 lines of output, up to
+  `[swarm] retries` times; then the part is failed and the lead is told. The lead can `retry` it.
+- A part that changed files outside what it owns is not merged until the lead `accept`s them or sends it back.
+- A part's workers may run for `[swarm] max_part_minutes` in all; waiting for a slot, an approval or a check
+  does not count. A worker that has no model output and no running tool for 5 minutes is nudged, and after
+  5 more stopped and replaced.
+- When the agents of the run have cost `[swarm] max_cost_usd`, the swarm pauses. The cap counts the workers
+  and the verifier, not the lead's own turns.
+
+When every part is merged, a `verifier` agent with a fresh context checks the whole, and the lead applies the
+result to your files as uncommitted changes. Azazel commits nothing to your branch. Worktrees and branches
+are then removed; those that hold work which is not merged are kept and named.
+
+| Command | Does |
+|---|---|
+| `/swarm <goal>` | Asks the lead to plan a swarm for the goal |
+| `/swarm`, `/swarm status` | Shows the run and every part |
+| `/swarm pause` | Stops the workers and keeps their work |
+| `/swarm resume` | Goes on: merged parts stay merged, unfinished ones start again in their kept worktrees |
+| `/swarm stop` | Ends the run and stops its workers |
+
+`Esc` aborts only the lead's turn: the workers go on. A session closed during a run shows it as paused when it
+is opened again. A session has one swarm at a time.
+
+```toml
+[swarm]
+max_parallel = 4        # workers at once; the other parts wait. A warning shows above 8
+max_part_minutes = 60   # time the workers of one part may run
+max_cost_usd = 0        # pause when the swarm has cost this much; 0 is no cap
+retries = 2             # times a part that did not get through is tried again
+```
+
 ## Typed results
 
 An agent normally reports in prose. When the caller needs data, it gives the agent a JSON Schema and gets back
@@ -289,7 +345,7 @@ nothing on standard output and exits `1`. A schema that cannot be read or is not
 ## Coordinator mode
 
 In coordinator mode the lead plans and delegates and does none of the work itself. It is offered the
-orchestration tools, `read`, `glob`, `grep`, `todo`, `ask_user`, `session_recall`, `skill`, the memory tools,
+orchestration tools, `swarm`, `read`, `glob`, `grep`, `todo`, `ask_user`, `session_recall`, `skill`, the memory tools,
 `semantic_search`, `web_search`, `web_fetch` and `web_grep`, and nothing that edits files or runs commands: no
 `write`, `edit`, `shell`, `job`, `pty`, `eval`, no MCP tools. Scripts run for the lead are held to the same list.
 

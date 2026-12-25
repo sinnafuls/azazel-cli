@@ -2529,12 +2529,12 @@ mod tests {
         }
         // A list longer than its rows scrolls with the selection and says where it is.
         let mut tools = screen(&f);
-        tools.go_to("goal.max_nudges");
+        tools.go_to("swarm.retries");
         let view = tools.view(100, 16, "> ", &Theme::dark());
         let (first, scroll) = view.scroll.unwrap();
         assert_eq!(first, 3);
         assert_eq!(scroll.offset + scroll.visible, scroll.total);
         let shown = rows(&tools, 100, 16);
-        assert!(row_of(&shown, "Goal reminders").starts_with('▌'));
+        assert!(row_of(&shown, "Swarm part retries").starts_with('▌'));
     }
 }

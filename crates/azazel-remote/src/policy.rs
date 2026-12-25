@@ -200,6 +200,7 @@ const COMMANDS: &[&str] = &[
     "security-review",
     "playtest",
     "goal",
+    "swarm",
     "verify",
     "coordinator",
     "advise",

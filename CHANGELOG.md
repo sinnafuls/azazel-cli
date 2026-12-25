@@ -7,6 +7,7 @@ GitHub are its section here.
 
 ### Added
 
+- Swarms: `/swarm <goal>` has the lead split a goal into parts that own separate files, and after you approve the split, workers build them at the same time, each in its own git worktree. Each part is tested, merged and tested again; a verifier checks the whole, and the result reaches your files as uncommitted changes. `/swarm`, `/swarm pause`, `/swarm resume` and `/swarm stop` control the run, and `[swarm]` limits how many workers run, for how long, at what cost and how often a part is retried.
 - On Windows, you now see when an agent drives the desktop with the `screen` tool: a glow round the monitor it works on, a note at the top that `Esc` stops it, and its own cursor with its name, which travels to the target (150 to 250 ms) before the pointer jumps there and shows clicks, drags and typing. The overlay takes no input and does not appear in the agent's captures. `[screen] overlay = false` turns it off.
 
 ### Fixed

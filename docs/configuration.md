@@ -204,6 +204,10 @@ thinking = "low"
 | | `agent` | `true` | Run the verifier agent after the commands pass |
 | | `timeout_secs` | `900` | Time limit per command |
 | | `on_stop` | `false` | Also run the commands when an ordinary prompt changed something |
+| `[swarm]` | `max_parallel` | `4` | Workers of a [swarm](team.md#swarms) at once; the other parts wait |
+| | `max_part_minutes` | `60` | Minutes the workers of one part may run; waiting does not count |
+| | `max_cost_usd` | `0` | Spend, in US dollars, of a swarm's agents at which it pauses; `0` is no cap |
+| | `retries` | `2` | Times a part that did not get through is tried again |
 | `[goal]` | `max_iterations` | `8` | Failed verifications after which a goal fails |
 | | `max_nudges` | `3` | Idle reminders before a goal is paused |
 | `[limits]` | `max_cost_usd` | `0` | Spend, in US dollars, at which every agent of the run stops making requests; `0` is no cap. `--max-cost` sets it for one run |
@@ -212,7 +216,7 @@ thinking = "low"
 | | `stop_hook_retries` | `3` | Times a `stop` or `subagent_stop` hook or an extension's `stop` handler may send an agent back for another turn in a row, per prompt, before it is let stop; `0` is no cap |
 | `[tools]` | `disabled` | `[]` | Tool names withheld from every agent; see [tools](tools.md) |
 | | `defer` | `["mcp__*", "browser", "screen", "debug", "sprite_sheet", "generate_*", "schedule", "pty", "http", "list_mcp_resources", "worktree_apply", "worktree_discard", "memory_forget", "skill_write"]` | Tools kept out of the prompt until the model searches for them, on Claude 4.5 and later through Anthropic's API; a trailing `*` covers every name it starts; see [deferred tools](tools.md#deferred-tools) |
-| | `code_first` | `false` | Give the model full schemas only for `read`, `edit`, `write`, `shell`, `eval`, `ask_user`, `todo` and `task` (and `patch`, `plan_submit`, `screen` and the goal and report tools where they apply); it calls every other tool from a Luau `eval` script. Needs `tools.eval.luau`; see [code-first mode](tools.md#code-first-mode) |
+| | `code_first` | `false` | Give the model full schemas only for `read`, `edit`, `write`, `shell`, `eval`, `ask_user`, `todo` and `task` (and `patch`, `plan_submit`, `screen`, `swarm` and the goal and report tools where they apply); it calls every other tool from a Luau `eval` script. Needs `tools.eval.luau`; see [code-first mode](tools.md#code-first-mode) |
 | | `code_first_listing` | `"names"` | How `eval`'s description lists the tools `code_first` hides: `names` (by name, MCP tools counted per server; the model uses `tools.search` and `tools.describe` for arguments) or `signatures` (one-line signatures); see [code-first mode](tools.md#code-first-mode) |
 | | `max_result_bytes` | `50000` | Tool output beyond this is cut and saved as an artifact |
 | | `shell_timeout_secs` | `120` | Default time limit of a `shell` call |
@@ -469,7 +473,7 @@ Gated settings: `hooks`, `roles`, `profiles`, `presets`, `providers`, `permissio
 is `bypass`, `lsp`, `debug.adapters`, `verify.commands`,
 `tools.shell`, `tools.format`, `tools.format_on_write`, `tools.check`, `tools.scan`, `tools.eval`, `browser.path`, `editor.command`,
 `connect.folders`, `connect.allow`, `voice.record_command`, `voice.stt_command`, `voice.stt`, `voice.play_command`, `advisor`, `telemetry`, `statusline.command`,
-`triggers.mode`, `triggers.github_authors`, `triggers.slack_users`, `triggers.slack_url`, `remote`, `skills.agent_write`, `review.enabled`, `review.skills`, `serve`, `screen.allow_apps`, `screen.overlay`, `permissions.additional_dirs`, `session.retention_days`, `team.agent_retention_days`.
+`triggers.mode`, `triggers.github_authors`, `triggers.slack_users`, `triggers.slack_url`, `remote`, `skills.agent_write`, `review.enabled`, `review.skills`, `serve`, `screen.allow_apps`, `screen.overlay`, `permissions.additional_dirs`, `session.retention_days`, `team.agent_retention_days`, `swarm.max_parallel`, `swarm.max_part_minutes`, `swarm.retries`.
 
 Any value counts, `false` and an empty string or list included, since it would replace yours. Only what adds
 nothing is not mentioned: an empty table, or an empty list that is appended (`permissions.allow`, `hooks`).
@@ -478,7 +482,7 @@ detected no command. It asks for no trust and is not reported, and it does not r
 
 Some settings are not gated, but an untrusted project can only make them stricter. Its `tools.disabled` and
 `permissions.secret_paths` entries are added to yours, it can turn `tools.redact_output` on but not off, and its
-`limits.max_cost_usd` and `limits.max_turns` apply only when they are lower than yours (0 is no limit). What has
+`limits.max_cost_usd`, `limits.max_turns` and `swarm.max_cost_usd` apply only when they are lower than yours (0 is no limit). What has
 no effect for this reason is reported like the other ignored settings. A trusted project, the environment and
 `--set` replace these values as usual.
 

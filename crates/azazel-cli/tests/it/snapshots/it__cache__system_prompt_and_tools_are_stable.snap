@@ -41,6 +41,7 @@ agent_list
 agent_status
 worktree_apply
 worktree_discard
+swarm
 browser
 screen
 sprite_sheet

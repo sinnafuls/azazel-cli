@@ -374,6 +374,42 @@ async fn files_outside_a_part_wait_for_the_lead() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_held_part_the_lead_sends_back_goes_to_its_worker_and_uses_no_retry() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(
+        &bench,
+        SwarmSettings {
+            retries: 0,
+            ..settings()
+        },
+    );
+    builds(&bench, "pa", "other.txt");
+    builds(&bench, "pb", "b/x.txt");
+    start(&mut bench, two_parts(true)).await;
+    bench.mock.push("lead", MockStep::text("I will look"));
+    told(&mut bench, "outside what it owns").await;
+
+    bench
+        .mock
+        .push("pa", MockStep::tools("", &[("n", "nap", json!({}))]));
+    bench.mock.push("pa", MockStep::text("undone"));
+    bench.lead_calls("r", "swarm", json!({ "action": "retry", "part": "a" }));
+    bench.mock.push("lead", MockStep::text("sent back"));
+    let calls = bench.run("send it back").await;
+    assert!(!calls[0].1, "{}", calls[0].2);
+    until("the worker is asked again", || {
+        bench.mock.requests_for("pa").len() >= 3
+    })
+    .await;
+    let asked = user_texts(&bench.mock.requests_for("pa")[2].messages);
+    assert!(asked.last().unwrap().contains("other.txt"), "{asked:?}");
+    let run = bench.team.swarm().run().unwrap();
+    let a = run.part("a").unwrap();
+    assert_eq!((a.attempt, a.agent.as_deref()), (2, Some("a")));
+    assert!(!matches!(a.state, PartState::Failed { .. }), "{:?}", a.state);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_worker_that_stops_responding_is_replaced_and_one_over_its_time_fails() {
     let mut bench = Bench::new(4, true).await;
     swarm(

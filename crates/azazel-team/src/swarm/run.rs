@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use azazel_agent::{Access, AgentInfo, OutputRedactor, Services, Tool, ToolCtx, ToolOutput};
+use azazel_agent::{Access, AgentInfo, ArtifactSink, OutputRedactor, Services, Tool, ToolCtx, ToolOutput};
+use azazel_core::artifacts::ArtifactStore;
 use azazel_core::permissions::Call;
 use azazel_core::permissions::shell::analyze;
 use azazel_core::process::Shell;
@@ -43,6 +44,8 @@ pub const SWARM_TOOL: &str = "swarm";
 const RECORD: &str = "swarm_run";
 /// Above this many workers at once the approval warns.
 const WARN_PARALLEL: usize = 8;
+/// Lines kept of each end of the output of a part's check, for its log.
+const CHECK_KEEP_LINES: usize = 20_000;
 /// Characters of a worker's report that are passed on.
 const REPORT_CHARS: usize = 1500;
 /// How long stopped workers are waited for before their worktrees are looked at.
@@ -830,6 +833,12 @@ impl SwarmRunner {
         if failures > self.settings.retries {
             return self.fail(team, part, why);
         }
+        self.again(team, part, why, same);
+    }
+
+    /// The next attempt at a part, by the same worker when `same` says so and it is still there.
+    fn again(&self, team: &Team, part: &str, why: &str, same: bool) {
+        self.live().parts.entry(part.to_string()).or_default().note = why.to_string();
         let swarm = team.swarm();
         let agent = swarm.run().and_then(|run| run.part(part)?.agent.clone());
         if swarm
@@ -928,21 +937,36 @@ impl SwarmRunner {
         let results = self
             .checker(dir)
             .run_each(commands.clone(), &cancel, |options| {
-                options.keep = (0, CHECK_TAIL_LINES)
+                options.keep = (CHECK_KEEP_LINES, CHECK_KEEP_LINES)
             })
             .await;
         if cancel.is_cancelled() {
             return Checked::Cancelled;
         }
         if let Some(failed) = results.into_iter().find(|result| !result.passed()) {
-            let tail = match self.services.get::<OutputRedactor>() {
+            let text = match self.services.get::<OutputRedactor>() {
                 Some(redactor) => (redactor.0)(&failed.tail).into_owned(),
                 None => failed.tail,
             };
+            let lines: Vec<&str> = text.lines().collect();
+            let tail = lines[lines.len().saturating_sub(CHECK_TAIL_LINES)..].join("\n");
+            let log = self.services.get::<ArtifactStore>().and_then(|store| {
+                let id = format!(
+                    "{}-swarm-{}-{}",
+                    lead.info().session_id,
+                    team.swarm()
+                        .run()
+                        .map(|run| run.id().to_string())
+                        .unwrap_or_default(),
+                    part.id
+                );
+                store.spill(&id, &text)
+            });
             return Checked::Back(format!(
-                "the check `{}` failed in your worktree:\n{}",
+                "the check `{}` failed in your worktree:\n{}{}",
                 failed.command,
-                defuse(&tail)
+                defuse(&tail),
+                log.map(|log| format!("\nFull output: {log}")).unwrap_or_default()
             ));
         }
         // An accepted part comes through here again, and is `Merging` already.
@@ -1380,6 +1404,19 @@ impl SwarmRunner {
 
     async fn resume(self: &Arc<Self>) -> Result<String, String> {
         let team = self.team()?;
+        // Its check may still be merging: what the branch holds is read after it has ended. Waited
+        // for before the lock, which it may be waiting for itself.
+        let ended = {
+            let mut live = self.live();
+            if live.stop.is_cancelled() {
+                live.driver.take()
+            } else {
+                None
+            }
+        };
+        if let Some(driver) = ended {
+            let _ = driver.await;
+        }
         let _turn = self.turn.lock().await;
         let run = live_run(&team)?;
         match run.state() {
@@ -1598,7 +1635,8 @@ impl SwarmRunner {
             self.live().parts.entry(part.to_string()).or_default().note = why;
             self.record(&team, part);
         } else {
-            self.redo(&team, part, &why, true);
+            // The lead's call, not a failure of the worker's: it counts against no retry.
+            self.again(&team, part, &why, true);
         }
         self.wake.notify_one();
         Ok(format!("part `{part}` is tried again"))
@@ -1656,7 +1694,7 @@ impl SwarmRunner {
                 ));
             }
             Err(failed @ ApplyFailed::MayHaveChanged { .. }) => {
-                return Err(defuse(&failed.to_string()).into());
+                return Err(defuse(&failed.to_string()));
             }
         };
         team.swarm().apply(RunEvent::Finish)?;

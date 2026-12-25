@@ -1102,6 +1102,14 @@ Starting a program and evaluating an expression (which may call functions of the
 asked about in `manual` mode like `shell` and refused in plan mode. The other actions only read. Without the
 `debug` Cargo feature the tool is not registered.
 
+## The swarm
+
+Offered to the lead only; the workers of a swarm cannot start one. See [swarms](team.md#swarms).
+
+| Tool | Parameters | What it does |
+|---|---|---|
+| `swarm` | `action` (`start`, `status`, `retry`, `accept`, `finish`), `plan?` (`goal`, `contracts`, `parts`, `checks`, `final_check`), `part?`, `note?` | `start` checks the plan, asks you to approve the split and starts the run; `status` shows it; `retry` tries a failed or held part again, with `note` for its worker; `accept` merges a held part with the files it changed outside what it owns; `finish` applies the verified result to your files as uncommitted changes |
+
 ## The swarm's board
 
 Offered to the lead and to the workers of a [swarm](team.md#messages-in-a-swarm), and only while there is one.
@@ -1214,7 +1222,7 @@ With `[tools] code_first = true` the model gets full schemas for a small core on
   `worktree_discard`), which are not hidden because scripts cannot call them; `worktree_apply` and
   `worktree_discard` are in the default `[tools] defer` list, so on Claude 4.5 and later they are deferred, not
   hidden;
-- `patch` where it replaces `edit`, and `plan_submit`;
+- `patch` where it replaces `edit`, `plan_submit`, and the lead's `swarm`;
 - the goal and report tools of runs that must end themselves;
 - `screen`, whose captures are pictures a script cannot hand back to the model.
 
