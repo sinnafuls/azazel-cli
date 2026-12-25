@@ -610,20 +610,36 @@ async fn git_settings(top: &Path, admin: &Path) -> Result<Vec<String>, String> {
         })
         .collect();
     let common = common_dir(top).await?;
-    for file in [
+    // The attributes git reads when `core.attributesFile` names no other.
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            Some(home.or_else(std::env::home_dir)?.join(".config"))
+        });
+    let global = config_home.map(|dir| dir.join("git").join("attributes"));
+    for file in global.into_iter().chain([
         common.join("info/attributes"),
         common.join("info/exclude"),
         admin.join("info/sparse-checkout"),
         common.join("shallow"),
         admin.join("config.worktree"),
-    ] {
-        match std::fs::read(&file) {
-            Ok(content) => found.push(format!("{}\0{}", file.display(), lossy(&content))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", file.display())),
+    ]) {
+        if let Some(content) = read_setting(&file)? {
+            found.push(format!("{}\0{content}", file.display()));
         }
     }
     Ok(found)
+}
+
+/// The content of a file of settings, if there is one.
+fn read_setting(file: &Path) -> Result<Option<String>, String> {
+    match std::fs::read(file) {
+        Ok(content) => Ok(Some(lossy(&content))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
 }
 
 /// Characters of one value of a setting that the message shows.
@@ -1221,6 +1237,34 @@ impl Integration {
         Ok(admin)
     }
 
+    /// Fails when a worker's own `config.worktree`, which git reads for what runs in it, is not
+    /// what the run's own worktree has.
+    fn unchanged_worker(&self, admin: &Path) -> Result<(), String> {
+        let on = self.settings.iter().any(|setting| {
+            setting
+                .strip_prefix("extensions.worktreeconfig=")
+                .is_some_and(|value| {
+                    ["true", "yes", "on", "1"].contains(&value.to_ascii_lowercase().as_str())
+                })
+        });
+        if !on {
+            return Ok(());
+        }
+        let file = admin.join("config.worktree");
+        let entry = |content: Option<String>| -> Vec<String> {
+            content
+                .map(|content| format!("{}\0{content}", file.display()))
+                .into_iter()
+                .collect()
+        };
+        same_settings(
+            &entry(read_setting(&self.admin.join("config.worktree"))?),
+            &entry(read_setting(&file)?),
+            &self.worktree.branch,
+            &self.setup.checker.services,
+        )
+    }
+
     /// The integration branch of an earlier process, with its worktree cleaned or made again. `None`
     /// when the run has none.
     pub async fn open(setup: Setup) -> Result<Option<Self>, String> {
@@ -1615,6 +1659,7 @@ impl Integration {
             ));
         }
         let admin = self.check_worker(worker).await?;
+        self.unchanged_worker(&admin)?;
         let tree = staged_tree(&admin, worker).await?;
         let base = format!("{}^{{tree}}", worker.base);
         if tree == line(&self.top, &["rev-parse", "--verify", &base]).await? {
@@ -1916,7 +1961,10 @@ impl Integration {
                 )));
             }
             let tree = match &admin {
-                Some(admin) => staged_tree(admin, worker).await?,
+                Some(admin) => {
+                    self.unchanged_worker(admin)?;
+                    staged_tree(admin, worker).await?
+                }
                 None if present => {
                     return Err(format!("{} is no longer a git worktree", worker.path.display()));
                 }
@@ -2813,6 +2861,30 @@ mod tests {
 
         assert!(why.contains("[hidden]") && !why.contains("hunter2"), "{why}");
         assert!(why.contains("y…`") && why.len() < 700, "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_workers_own_worktree_config_is_held() {
+        let fixture = Fixture::repository();
+        git_ok(&fixture.root, &["config", "extensions.worktreeConfig", "true"]);
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "w.txt", "w\n");
+        git_ok(&worker.path, &["config", "--worktree", "filter.x.clean", "cat"]);
+
+        let why = try_merge(&integration, &worker, &[]).await.unwrap_err();
+
+        assert!(why.contains("config.worktree") && why.contains("filter"), "{why}");
+        assert!(integration.remove_worker(&worker, false).await.is_err());
+        std::fs::remove_file(
+            integration
+                .check_worker(&worker)
+                .await
+                .unwrap()
+                .join("config.worktree"),
+        )
+        .unwrap();
+        try_merge(&integration, &worker, &[]).await.unwrap();
     }
 
     #[tokio::test]
