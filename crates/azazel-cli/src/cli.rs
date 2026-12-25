@@ -1278,6 +1278,7 @@ const SESSION_COMMANDS: &[&str] = &["sessions", "context", "export"];
 /// Subcommands that use the working directory, `--set`, `--trust` and `--profile` and nothing else.
 const LIGHT_COMMANDS: &[&str] = &[
     "help",
+    "screen",
     "init",
     "doctor",
     "bug",

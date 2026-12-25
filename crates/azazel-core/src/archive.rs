@@ -142,7 +142,12 @@ mod tests {
             let into = dir.path().join("into");
             std::fs::create_dir(&into).unwrap();
             let refused = unpack(&archive(dir.path(), &[("good", b'0', ""), bad]), &into).unwrap_err();
-            assert!(refused.starts_with("the archive has"), "{bad:?}: {refused}");
+            // GNU tar cannot even list a hard link with data, so there the listing is what fails.
+            let unlisted = bad.1 == b'H' && refused.starts_with("could not unpack the archive");
+            assert!(
+                refused.starts_with("the archive has") || unlisted,
+                "{bad:?}: {refused}"
+            );
             assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0, "{bad:?}");
             assert!(!dir.path().join("evil").exists() && !outside.path().join("evil").exists());
         }
