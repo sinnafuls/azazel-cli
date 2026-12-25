@@ -237,9 +237,9 @@ impl ScreenTool {
             .collect();
         let safety = self.safety.clone();
         let window = u32::try_from(window).map_err(|e| e.to_string())?;
-        let answers = blocking(move || Ok(safety.apps.passwords(window, &wanted))).await?;
+        let answers = blocking(move || Ok(safety.apps.fields(window, &wanted))).await?;
         for (at, answer) in unknown.into_iter().zip(answers) {
-            state.elements[at].asked = answer.ok();
+            state.elements[at].asked = answer.ok().map(|field| field.password);
         }
         Ok(())
     }

@@ -60,6 +60,10 @@ pub trait Apps: Send + Sync {
     fn classes(&self, _id: u32) -> Result<Vec<String>, String> {
         Err("the windows of this desktop cannot be asked about".to_string())
     }
+    /// Whether the window `id`, or a window inside it, has its program's keyboard focus.
+    fn holds_focus(&self, _id: u32) -> bool {
+        false
+    }
     /// The application of the window inside `id` at this point of the screen; `None` where it
     /// is `id` itself.
     fn inner(&self, _id: u32, _point: (i32, i32)) -> Result<Option<Names>, String> {
@@ -73,13 +77,13 @@ pub trait Apps: Send + Sync {
     fn visible_at(&self, _id: u32, _point: (i32, i32)) -> bool {
         false
     }
-    /// Whether the element of the window `id` that `wanted` describes is a password field.
-    fn is_password(&self, _id: u32, _wanted: &Wanted) -> Result<bool, String> {
+    /// What the element of the window `id` that `wanted` describes is.
+    fn field(&self, _id: u32, _wanted: &Wanted) -> Result<Field, String> {
         Err("this platform has no way to ask".to_string())
     }
-    /// [`Apps::is_password`] of each, asked at once.
-    fn passwords(&self, id: u32, wanted: &[Wanted]) -> Vec<Result<bool, String>> {
-        wanted.iter().map(|one| self.is_password(id, one)).collect()
+    /// [`Apps::field`] of each, asked at once.
+    fn fields(&self, id: u32, wanted: &[Wanted]) -> Vec<Result<Field, String>> {
+        wanted.iter().map(|one| self.field(id, one)).collect()
     }
     /// Whether the window `id` shows a password field.
     fn shows_password(&self, _id: u32) -> Result<bool, String> {
@@ -101,6 +105,17 @@ pub struct Window {
     pub id: u32,
     pub pid: u32,
     pub title: String,
+}
+
+/// What UI Automation says of an element that is to be acted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Field {
+    /// A password field, or what holds one.
+    pub password: bool,
+    /// Text for it reaches it: it has a value to set, or a window of its own.
+    pub takes_text: bool,
+    /// It can be told to scroll sideways, and up and down.
+    pub scrolls: (bool, bool),
 }
 
 /// An element as the driver saw it, to be found again without it.
@@ -196,6 +211,11 @@ impl Apps for Desktop {
     }
 
     #[cfg(windows)]
+    fn holds_focus(&self, id: u32) -> bool {
+        win::holds_focus(id)
+    }
+
+    #[cfg(windows)]
     fn inner(&self, id: u32, (x, y): (i32, i32)) -> Result<Option<Names>, String> {
         match win::inner(id, x, y)? {
             Some(names) => identified(names, "inside that window").map(Some),
@@ -213,14 +233,14 @@ impl Apps for Desktop {
     }
 
     #[cfg(windows)]
-    fn is_password(&self, id: u32, wanted: &Wanted) -> Result<bool, String> {
-        let mut answers = super::uia::passwords(id, std::slice::from_ref(wanted));
+    fn field(&self, id: u32, wanted: &Wanted) -> Result<Field, String> {
+        let mut answers = super::uia::fields(id, std::slice::from_ref(wanted));
         answers.pop().unwrap_or_else(|| Err("no answer".to_string()))
     }
 
     #[cfg(windows)]
-    fn passwords(&self, id: u32, wanted: &[Wanted]) -> Vec<Result<bool, String>> {
-        super::uia::passwords(id, wanted)
+    fn fields(&self, id: u32, wanted: &[Wanted]) -> Vec<Result<Field, String>> {
+        super::uia::fields(id, wanted)
     }
 
     #[cfg(windows)]
@@ -272,8 +292,8 @@ mod win {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, EnumChildWindows,
-        FindWindowExW, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
-        WindowFromPoint,
+        FindWindowExW, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW, GetForegroundWindow,
+        GetGUIThreadInfo, GetWindowThreadProcessId, IsChild, WindowFromPoint,
     };
 
     pub fn process_of(hwnd: HWND) -> Option<u32> {
@@ -360,6 +380,33 @@ mod win {
         }
         let pid = process_of(at).ok_or_else(|| format!("window {id} changed"))?;
         Ok(Some(of_process(pid)))
+    }
+
+    pub fn holds_focus(id: u32) -> bool {
+        /// SAFETY: `into` is the `Vec` handed to `EnumChildWindows`, alive for the call.
+        unsafe extern "system" fn add(child: HWND, into: LPARAM) -> i32 {
+            // SAFETY: as above.
+            unsafe { (*(into as *mut Vec<HWND>)).push(child) };
+            1
+        }
+        let top = id as i32 as isize as HWND;
+        let mut windows = vec![top];
+        // SAFETY: `windows` outlives the synchronous enumeration.
+        unsafe { EnumChildWindows(top, Some(add), &raw mut windows as LPARAM) };
+        windows.into_iter().any(|window| {
+            let mut info = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: plain queries into a struct of the size it says.
+            unsafe {
+                let thread = GetWindowThreadProcessId(window, std::ptr::null_mut());
+                thread != 0
+                    && GetGUIThreadInfo(thread, &mut info) != 0
+                    && !info.hwndFocus.is_null()
+                    && (info.hwndFocus == top || IsChild(top, info.hwndFocus) != 0)
+            }
+        })
     }
 
     pub fn front() -> Option<(u32, u32)> {

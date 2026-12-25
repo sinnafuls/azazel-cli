@@ -1080,7 +1080,9 @@ deleting, paying, installing). `x`, `y`, `from`, `to` and `region` are pixels of
 that `window` or `display` (or of `capture_id`); if the window moved or resized, capture again. Use \
 `zoom` to read small text. With Cua Driver (Windows), `click`, `type`, `set`, `key`, `scroll` and `drag` \
 act on a window in the background, by a `ref` from `elements` or by pixels of a window capture; `type` and \
-`key` need `ref` or `window`. `set` replaces the value of a `ref`. `foreground: true` asks for the user's \
+`key` need `ref` or `window`. A window that is not in front has no focused control: give `key`, `scroll` and \
+`type` the `ref` of the control, and expect chords like Ctrl+S to be refused unless the window has a menu \
+command for them. `set` replaces the value of a `ref`. `foreground: true` asks for the user's \
 real mouse and keyboard, which `move`, `focus`, a held key and display pixels always need.";
 
 /// What the blocking part of an action hands back.
