@@ -45,7 +45,7 @@ fn client(root: &Path) -> Cua {
         binary_sha256: digest.leak(),
     };
     let mut cua = Cua::new(root.to_path_buf(), false);
-    cua.install = Install::of(root.to_path_buf(), pin, "http://127.0.0.1:1/".to_string());
+    cua.install = Install::of(root.to_path_buf(), pin, "http://127.0.0.1:0/".to_string());
     // Long, so that a loaded machine does not give up on an answer that is coming. A test that
     // waits for one that is not coming shortens it.
     cua.limits.grace = Duration::from_secs(20);

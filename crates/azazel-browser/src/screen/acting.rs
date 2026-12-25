@@ -25,6 +25,38 @@ struct Aim {
     element: Option<Named>,
 }
 
+/// Whether the driver may carry out `tool` on a window of these classes by injecting pen or
+/// touch input, which lands on whatever is on top at those points and moves the real pointer.
+/// This is how Cua Driver 0.85.0 decides it (`would_be_silently_dropped` and the injecting
+/// routes of its clicks and `drag`); it takes no argument that forbids it.
+fn may_inject(tool: Tool, args: &Value, classes: &[String]) -> bool {
+    let chromium = |class: &String| {
+        class.starts_with("Chrome_WidgetWin_")
+            || class.starts_with("CefBrowser")
+            || class == "Chrome_RenderWidgetHostHWND"
+    };
+    let Some((top, inside)) = classes.split_first() else {
+        return true;
+    };
+    let embeds = inside.iter().any(chromium);
+    let wpf = top.starts_with("HwndWrapper");
+    match tool {
+        Tool::Drag => chromium(top) || embeds || wpf,
+        // A single left click, by element or by pixel, is posted to a Chromium window.
+        Tool::Click if chromium(top) => !(args["button"] == "left" && args["count"] == 1),
+        Tool::Click | Tool::DoubleClick | Tool::RightClick => {
+            chromium(top)
+                || !embeds
+                    && (wpf
+                        || top.starts_with("gdkWindow")
+                        || top.starts_with("gdkSurface")
+                        || top == "TkTopLevel"
+                        || top.starts_with("TkTopLevel."))
+        }
+        _ => false,
+    }
+}
+
 /// Why an action needs the user's own mouse or keyboard.
 pub(super) fn needs_foreground(what: &str) -> String {
     format!(
@@ -145,7 +177,8 @@ impl ScreenTool {
         // does not go to it.
         run.allow_input(Some(aim.window), || Ok(()))?;
         self.no_password(input, &aim).await?;
-        let (steps, point) = self.steps(input, &aim, ctx).await?;
+        let (steps, points) = self.steps(input, &aim, ctx).await?;
+        let point = points.first().copied();
         let target = match (&aim.element, point) {
             (Some(element), _) => {
                 format!(
@@ -160,7 +193,6 @@ impl ScreenTool {
         };
         let showing = self.show(run, &aim, point, action);
         let mut effect = Effect::Confirmed;
-        let mut injected = false;
         let mut sent = 0;
         let again = if action == "key" {
             key_repeats(input.repeat, Duration::ZERO)?
@@ -169,11 +201,15 @@ impl ScreenTool {
         };
         for round in 0..again {
             if round > 0 && run.pause(KEY_GAP) {
-                return Err(run.why_stopped());
+                return Err(format!("{}. Earlier presses were sent", run.why_stopped()));
             }
             for step in &steps {
-                // Right before the call: a cancel, an Esc, or a window that changed hands.
-                let reply = match run.allow_background(aim.pid) {
+                // Right before the call: a cancel, an Esc, a window that changed hands, and
+                // one the driver could only reach by injecting.
+                let allowed = run
+                    .allow_background(aim.pid, &points)
+                    .and_then(|()| self.no_injection(input, step, &aim));
+                let reply = match allowed {
                     Ok(()) => self.send(step, &aim, ctx).await,
                     Err(why) => Err(why),
                 };
@@ -190,31 +226,60 @@ impl ScreenTool {
                 if reply.effect != Effect::Confirmed {
                     effect = Effect::Unconfirmed;
                 }
-                injected |= step.tool == Tool::Drag && reply.text.contains("injection");
             }
         }
         if point.is_some() && self.visible(&aim, point) {
             run.cue(Cue::Click);
         }
         showing.done();
-        let mut text = told(action, &target, effect);
-        if injected {
-            text.push_str(
-                ". The driver dragged with injected touch or pen input, which can flick your real \
-                 pointer and put it back",
-            );
-        }
-        say(text)
+        say(told(action, &target, effect))
     }
 
     async fn send(&self, step: &Step, aim: &Aim, ctx: &ToolCtx) -> Result<Reply, String> {
         let sent = self.cua.call(step.tool, step.args.clone(), &ctx.cancel).await;
+        #[cfg(test)]
+        if let Ok(reply) = &sent {
+            locked(&self.state.replies).push(reply.text.clone());
+        }
         sent.map_err(|failure| {
             if failure == Failure::Stale {
                 locked(&self.state.refs).retire(u64::from(aim.window));
             }
             refused(failure)
         })
+    }
+
+    fn no_injection(&self, input: &Input, step: &Step, aim: &Aim) -> Result<(), String> {
+        if !matches!(
+            step.tool,
+            Tool::Click | Tool::DoubleClick | Tool::RightClick | Tool::Drag
+        ) {
+            return Ok(());
+        }
+        let classes = self.safety.apps.classes(aim.window)?;
+        if !may_inject(step.tool, &step.args, &classes) {
+            return Ok(());
+        }
+        Err(format!(
+            "nothing was sent: Cua Driver could do this `{}` on this kind of window only by \
+             injecting input, which lands on whatever is on top and moves your pointer. `capture` \
+             the window and use `x` and `y` with `foreground: true`",
+            input.action
+        ))
+    }
+
+    /// The one window `selector` names: what is sent in the background nobody sees arrive.
+    fn one_window(&self, selector: &Value) -> Result<scope::Window, String> {
+        let mut found = self.safety.apps.matching(selector)?;
+        match found.len() {
+            1 => Ok(found.remove(0)),
+            0 => Err(format!(
+                "no window matches {selector}; list them with the `windows` action"
+            )),
+            many => Err(format!(
+                "{many} windows match {selector}; name one by its id, from the `windows` action"
+            )),
+        }
     }
 
     /// The window a `ref`, a capture or `window` names.
@@ -227,7 +292,7 @@ impl ScreenTool {
                 return Err("the window of that element is gone; run `elements` again".to_string());
             }
             if let Some(selector) = &input.window
-                && self.safety.apps.find(selector)?.id != window
+                && self.one_window(selector)?.id != window
             {
                 return Err("that element is not in the window `window` names".to_string());
             }
@@ -255,7 +320,7 @@ impl ScreenTool {
             let Some(selector) = &input.window else {
                 return Err(needs_foreground("input to whatever has the focus"));
             };
-            self.safety.apps.find(selector)?
+            self.one_window(selector)?
         };
         Ok(Aim {
             window: found.id,
@@ -269,17 +334,19 @@ impl ScreenTool {
     fn captured(&self, input: &Input) -> Result<Capture, String> {
         let apps = &self.safety.apps;
         let target = match (&input.window, input.display) {
-            (Some(selector), _) => Some(Target::Window(u64::from(apps.find(selector)?.id))),
+            (Some(selector), _) => Some(Target::Window(u64::from(self.one_window(selector)?.id))),
             (None, display) => display.map(Target::Display),
         };
         let pick = Pick {
             id: input.capture_id,
             target,
         };
-        self.state.current(pick, |target| match target {
+        let capture = self.state.current(pick, |target| match target {
             Target::Window(window) => apps.place(u32::try_from(window).map_err(|e| e.to_string())?),
             display => placement(display),
-        })
+        })?;
+        self.same_owner(&capture)?;
+        Ok(capture)
     }
 
     /// Text never goes into a field that is, or may be, a password field.
@@ -308,16 +375,19 @@ impl ScreenTool {
         if !writes(input)? {
             return Ok(());
         }
+        // Asked again right before writing: a field can have changed since it was listed.
         let password = match element.password {
-            Some(password) => Ok(password),
-            None => {
+            Some(true) => Ok(true),
+            _ => {
                 let wanted = element.wanted();
                 blocking(move || safety.apps.is_password(window, &wanted)).await
             }
         };
         match password {
             Ok(false) => Ok(()),
-            Ok(true) => Err(format!("nothing was sent: that is a password field; {ASK_THEM}")),
+            Ok(true) => Err(format!(
+                "nothing was sent: that is a password field, or holds one; {ASK_THEM}"
+            )),
             Err(why) => Err(format!(
                 "nothing was sent: whether that is a password field is not known ({why}); \
                  {ASK_THEM}"
@@ -331,7 +401,7 @@ impl ScreenTool {
         input: &Input,
         aim: &Aim,
         ctx: &ToolCtx,
-    ) -> Result<(Vec<Step>, Option<Point>), String> {
+    ) -> Result<(Vec<Step>, Vec<Point>), String> {
         let token = aim.element.as_ref().map(|element| element.token.as_str());
         let centre = aim.element.as_ref().and_then(Named::centre);
         let step = |tool: Tool, extra: Value| {
@@ -347,11 +417,12 @@ impl ScreenTool {
             }
             Step { tool, args }
         };
+        let points = |at: Option<Point>| at.into_iter().collect::<Vec<_>>();
         Ok(match input.action.as_str() {
             "click" => {
                 let (tool, mut extra) = click_step(input)?;
                 if token.is_some() {
-                    (vec![step(tool, extra)], centre)
+                    (vec![step(tool, extra)], points(centre))
                 } else {
                     let (Some(x), Some(y)) = (input.x, input.y) else {
                         return Err("`click` needs `x` and `y`, or `ref`".to_string());
@@ -359,18 +430,21 @@ impl ScreenTool {
                     let ([(at, pixel)], _) = self.pixels(input, aim, [[x, y]], ctx).await?;
                     extra["x"] = pixel.0.into();
                     extra["y"] = pixel.1.into();
-                    (vec![step(tool, extra)], Some(at))
+                    (vec![step(tool, extra)], vec![at])
                 }
             }
             "type" => {
                 let text = input.text.as_deref().ok_or("`type` needs `text`")?;
                 // `literal`: the driver otherwise drops what looks like a closing tag at the end.
                 let extra = json!({ "text": text, "literal": true });
-                (vec![step(Tool::TypeText, extra)], centre)
+                (vec![step(Tool::TypeText, extra)], points(centre))
             }
             "set" => {
                 let text = input.text.as_deref().ok_or("`set` needs `text`")?;
-                (vec![step(Tool::SetValue, json!({ "value": text }))], centre)
+                (
+                    vec![step(Tool::SetValue, json!({ "value": text }))],
+                    points(centre),
+                )
             }
             "key" => {
                 let keys = input.keys.as_deref().ok_or("`key` needs `keys`")?;
@@ -385,7 +459,7 @@ impl ScreenTool {
                     all.push(key);
                     step(Tool::Hotkey, json!({ "keys": all }))
                 };
-                (vec![sent], centre)
+                (vec![sent], points(centre))
             }
             "scroll" => {
                 let mut at = centre;
@@ -409,19 +483,19 @@ impl ScreenTool {
                         step(Tool::Scroll, extra)
                     })
                     .collect();
-                (steps, at)
+                (steps, points(at))
             }
             _ => {
                 let to = input.to.ok_or("`drag` needs `to`, `[x, y]`")?;
-                let (start, from, end) = if token.is_some() {
+                let (start, stop, from, end) = if token.is_some() {
                     let start = centre.ok_or("that element has no place to drag from")?;
                     // One reading maps both ends.
-                    let ([(_, to)], covers) = self.pixels(input, aim, [to], ctx).await?;
-                    (start, within(start, covers)?, to)
+                    let ([(stop, to)], covers) = self.pixels(input, aim, [to], ctx).await?;
+                    (start, stop, within(start, covers)?, to)
                 } else {
                     let from = input.from.ok_or("`drag` needs `from` and `to`")?;
-                    let ([(start, from), (_, to)], _) = self.pixels(input, aim, [from, to], ctx).await?;
-                    (start, from, to)
+                    let ([(start, from), (stop, to)], _) = self.pixels(input, aim, [from, to], ctx).await?;
+                    (start, stop, from, to)
                 };
                 let mut extra = json!({
                     "from_x": from.0, "from_y": from.1, "to_x": end.0, "to_y": end.1,
@@ -429,7 +503,7 @@ impl ScreenTool {
                 if let Some(ms) = input.duration_ms {
                     extra["duration_ms"] = (ms.min(MAX_DRAG.as_millis() as u64)).into();
                 }
-                (vec![step(Tool::Drag, extra)], Some(start))
+                (vec![step(Tool::Drag, extra)], vec![start, stop])
             }
         })
     }

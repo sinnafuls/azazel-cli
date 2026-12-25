@@ -39,6 +39,19 @@ pub trait Apps: Send + Sync {
     fn find(&self, _selector: &serde_json::Value) -> Result<Window, String> {
         Err("the windows of this desktop cannot be asked about".to_string())
     }
+    /// Every window the selector names.
+    fn matching(&self, selector: &serde_json::Value) -> Result<Vec<Window>, String> {
+        self.find(selector).map(|window| vec![window])
+    }
+    /// The window class of `id`, then those of the windows inside it.
+    fn classes(&self, _id: u32) -> Result<Vec<String>, String> {
+        Err("the windows of this desktop cannot be asked about".to_string())
+    }
+    /// The application of the window inside `id` at this point of the screen; `None` where it
+    /// is `id` itself.
+    fn inner(&self, _id: u32, _point: (i32, i32)) -> Result<Option<Names>, String> {
+        Err("the windows of this desktop cannot be asked about".to_string())
+    }
     /// Where the window `id` is now.
     fn place(&self, _id: u32) -> Result<super::Placement, String> {
         Err("the windows of this desktop cannot be asked about".to_string())
@@ -149,6 +162,34 @@ impl Apps for Desktop {
         })
     }
 
+    fn matching(&self, selector: &serde_json::Value) -> Result<Vec<Window>, String> {
+        let windows = super::matching_windows(selector)?;
+        windows
+            .iter()
+            .map(|window| {
+                let lib = |e: xcap::XCapError| e.to_string();
+                Ok(Window {
+                    id: window.id().map_err(lib)?,
+                    pid: window.pid().map_err(lib)?,
+                    title: window.title().unwrap_or_default(),
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(windows)]
+    fn classes(&self, id: u32) -> Result<Vec<String>, String> {
+        win::classes(id)
+    }
+
+    #[cfg(windows)]
+    fn inner(&self, id: u32, (x, y): (i32, i32)) -> Result<Option<Names>, String> {
+        match win::inner(id, x, y)? {
+            Some(names) => identified(names, "inside that window").map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn place(&self, id: u32) -> Result<super::Placement, String> {
         super::placement(super::Target::Window(u64::from(id)))
     }
@@ -211,11 +252,13 @@ impl Apps for Desktop {
 
 #[cfg(windows)]
 mod win {
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, POINT};
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, EnumChildWindows,
         FindWindowExW, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
         WindowFromPoint,
     };
@@ -251,6 +294,59 @@ mod win {
             (Some(hit), Some(top)) => super::receiving(hit, top, hosted(root, top)).map(Some),
             _ => Ok(None),
         }
+    }
+
+    fn class(hwnd: HWND) -> String {
+        let mut class = [0u16; 256];
+        // SAFETY: the buffer and its length are passed together.
+        let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        String::from_utf16_lossy(&class[..len.max(0) as usize])
+    }
+
+    pub fn classes(id: u32) -> Result<Vec<String>, String> {
+        /// SAFETY: `into` is the `Vec` handed to `EnumChildWindows`, alive for the call.
+        unsafe extern "system" fn add(child: HWND, into: LPARAM) -> i32 {
+            // SAFETY: as above.
+            unsafe { (*(into as *mut Vec<String>)).push(class(child)) };
+            1
+        }
+        let top = id as i32 as isize as HWND;
+        let name = class(top);
+        if name.is_empty() {
+            return Err(format!("window {id} is gone"));
+        }
+        let mut found = vec![name];
+        // SAFETY: the callback gets the pointer to `found`, which outlives the enumeration.
+        unsafe { EnumChildWindows(top, Some(add), &raw mut found as LPARAM) };
+        Ok(found)
+    }
+
+    /// The application of the deepest child of `id` at the point, as Cua Driver finds the
+    /// window it posts to; `None` for `id` itself.
+    pub fn inner(id: u32, x: i32, y: i32) -> Result<Option<super::Names>, String> {
+        let top = id as i32 as isize as HWND;
+        let mut at = top;
+        for _ in 0..16 {
+            let mut point = POINT { x, y };
+            // SAFETY: plain queries; a stale handle makes them fail.
+            let child = unsafe {
+                ScreenToClient(at, &mut point);
+                ChildWindowFromPointEx(
+                    at,
+                    point,
+                    CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
+                )
+            };
+            if child.is_null() || child == at {
+                break;
+            }
+            at = child;
+        }
+        if at == top {
+            return Ok(None);
+        }
+        let pid = process_of(at).ok_or_else(|| format!("window {id} changed"))?;
+        Ok(Some(of_process(pid)))
     }
 
     pub fn front() -> Option<(u32, u32)> {

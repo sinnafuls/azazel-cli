@@ -648,7 +648,7 @@ impl Run {
     /// The last check before input the driver sends in the background: cancel, Esc, the window
     /// still of the process `pid` and of a listed application, and the desktop still this
     /// agent's. The application in front does not matter.
-    pub fn allow_background(&self, pid: u32) -> Result<(), String> {
+    pub fn allow_background(&self, pid: u32, points: &[Point]) -> Result<(), String> {
         let safety = &self.safety;
         safety
             .stopped(&self.cancel)
@@ -659,6 +659,7 @@ impl Run {
                 _ => Ok(()),
             })
             .and_then(|()| self.target_listed())
+            .and_then(|()| self.inner_listed(points))
             .and_then(|()| {
                 let mut holders = locked(&safety.holders);
                 let call = safety.hold(&mut holders, &self.session, &self.agent, &self.cancel)?;
@@ -697,6 +698,22 @@ impl Run {
                 self.safety.abort.shut_out(script);
                 self.give_back();
                 return Err(ABORTED_BY_ESC.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// As for the real pointer, another program's window inside the named one has to be of a
+    /// listed application too.
+    fn inner_listed(&self, points: &[Point]) -> Result<(), String> {
+        let safety = &self.safety;
+        let Some(window) = (*locked(&self.target)).filter(|_| safety.restricted()) else {
+            return Ok(());
+        };
+        for &point in points {
+            if let Some(names) = safety.apps.inner(window, point)? {
+                let which = format!("inside that window at screen {},{}", point.0, point.1);
+                safety.listed(&names, &which, "use a window of a listed one")?;
             }
         }
         Ok(())

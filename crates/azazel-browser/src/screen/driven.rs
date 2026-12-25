@@ -252,6 +252,9 @@ impl ScreenTool {
         if !(safety::is_input(action) || action == "focus") {
             return Ok(Route::Real(None));
         }
+        if let Some(capture) = self.pixel_capture(input) {
+            self.same_owner(&capture)?;
+        }
         if run.stopped() {
             return Err(run.why_stopped());
         }
@@ -279,7 +282,11 @@ impl ScreenTool {
         if !there {
             if needs_driver {
                 return Err(why.unwrap_or_else(|| {
-                    "`ref` and `set` need Cua Driver; `azazel screen install` installs it".to_string()
+                    match self.cua.supported() {
+                        true => "`ref` and `set` need Cua Driver; `azazel screen install` installs it",
+                        false => "`ref` and `set` need Cua Driver, which is for Windows only",
+                    }
+                    .to_string()
                 }));
             }
             self.foreground.forbid(&what)?;
@@ -334,15 +341,40 @@ impl ScreenTool {
         }
     }
 
-    /// The window whose capture the pixels of the call are of.
+    /// The capture the pixels of the call are of: the one named, else the latest.
+    fn pixel_capture(&self, input: &Input) -> Option<Capture> {
+        let pixels = input.x.is_some() || input.from.is_some() || input.to.is_some();
+        if !(pixels || input.capture_id.is_some()) {
+            return None;
+        }
+        let target = input.window.as_ref().filter(|_| input.capture_id.is_none());
+        let target = match target {
+            Some(selector) => Some(Target::Window(u64::from(
+                self.safety.apps.find(selector).ok()?.id,
+            ))),
+            None => None,
+        };
+        self.state.captures().find(input.capture_id, target).ok()
+    }
+
+    /// Refuses the pixels of a window whose id another process has now.
+    pub(super) fn same_owner(&self, capture: &Capture) -> Result<(), String> {
+        let (Target::Window(id), Some(pid)) = (capture.target, capture.pid) else {
+            return Ok(());
+        };
+        let owner = u32::try_from(id).ok().and_then(|id| self.safety.apps.owner(id));
+        if owner == Some(pid) {
+            return Ok(());
+        }
+        Err(
+            "nothing was sent: the window of that capture is gone, and its id may be another \
+             program's now; capture again"
+                .to_string(),
+        )
+    }
+
     fn captured_window(&self, input: &Input) -> Option<u64> {
-        // Pixels are of the capture named, else of the latest.
-        let pixels =
-            input.capture_id.is_some() || input.x.is_some() || input.from.is_some() || input.to.is_some();
-        let capture = pixels
-            .then(|| self.state.captures().find(input.capture_id, None).ok())
-            .flatten()?;
-        match capture.target {
+        match self.pixel_capture(input)?.target {
             Target::Window(id) => Some(id),
             Target::Display(_) => None,
         }
@@ -358,6 +390,9 @@ impl ScreenTool {
             let found = apps.find(selector)?;
             (found.id, found.pid)
         } else if let Some(id) = self.captured_window(input) {
+            if let Some(capture) = self.pixel_capture(input) {
+                self.same_owner(&capture)?;
+            }
             let id = u32::try_from(id).map_err(|e| e.to_string())?;
             let pid = apps.owner(id).ok_or(format!("{UNSENT} window {id} is gone"))?;
             (id, pid)
@@ -482,6 +517,7 @@ impl ScreenTool {
             .state
             .captures()
             .add_driven(Target::Window(found.id), found.at, mapping);
+        self.state.captures().owned_by(id, Some(found.pid));
         let name = format!("screen-{id}.jpg");
         let path = store
             .save(&name, &bytes)
@@ -664,7 +700,7 @@ mod tests {
     async fn a_refusal_without_a_driver_keeps_neither_the_lock_nor_the_watch() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("cua-driver");
-        let failing = Cua::missing_for_test(&root, "http://127.0.0.1:1");
+        let failing = Cua::missing_for_test(&root, "http://127.0.0.1:0");
         // Whether the desktop is taken before the refusal: only where there is a download to
         // wait for.
         for (cua, watched) in [(failing, true), (Cua::unsupported_for_test(&root), false)] {

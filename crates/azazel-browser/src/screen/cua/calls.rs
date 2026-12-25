@@ -319,6 +319,8 @@ pub struct WindowState {
     pub notes: Vec<Note>,
     /// The driver stopped before the end of the window.
     pub truncated: bool,
+    /// Read through MSAA, where the driver clicks an element by moving the real pointer.
+    pub msaa: bool,
     /// The picture, a PNG.
     pub picture: Option<Vec<u8>>,
     /// Where on screen the picture is from: `x`, `y`, width, height.
@@ -382,6 +384,9 @@ impl WindowState {
             elements,
             notes,
             truncated: data["truncated"] == true,
+            msaa: data["degraded_reason"]
+                .as_str()
+                .is_some_and(|why| why.starts_with("msaa")),
             bounds,
             no_picture: data["screenshot_error"].as_str().map(words),
             epoch: reply.epoch,

@@ -179,6 +179,8 @@ struct Capture {
     mapping: Mapping,
     /// Taken through Cua Driver, and so zoomed into through it.
     driver: bool,
+    /// The process of the window captured.
+    pid: Option<u32>,
 }
 
 /// The captures whose coordinates can still be used, oldest first.
@@ -200,6 +202,7 @@ impl Captures {
             base,
             mapping,
             driver: false,
+            pid: None,
         });
         self.last_id
     }
@@ -210,6 +213,12 @@ impl Captures {
             capture.driver = true;
         }
         id
+    }
+
+    fn owned_by(&mut self, id: u32, pid: Option<u32>) {
+        if let Some(capture) = self.items.iter_mut().find(|c| c.id == id) {
+            capture.pid = pid;
+        }
     }
 
     /// The capture `id` names; else the latest of `target`; else the latest of all.
@@ -437,6 +446,14 @@ fn mouse_button(name: Option<&str>) -> Result<Button, String> {
 /// The window `selector` names: its id, or part of its title (case ignored). A visible window is
 /// preferred over a minimised one.
 fn find_window(selector: &Value) -> Result<xcap::Window, String> {
+    matching_windows(selector)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("no window matches {selector}; list them with the `windows` action"))
+}
+
+/// Every window `selector`, an id or part of a title, names; those that are minimized last.
+fn matching_windows(selector: &Value) -> Result<Vec<xcap::Window>, String> {
     let id = selector
         .as_u64()
         .or_else(|| selector.as_str().and_then(|text| text.trim().parse().ok()));
@@ -455,10 +472,7 @@ fn find_window(selector: &Value) -> Result<xcap::Window, String> {
         })
         .collect();
     matches.sort_by_key(|window| window.is_minimized().unwrap_or(false));
-    matches
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("no window matches {selector}; list them with the `windows` action"))
+    Ok(matches)
 }
 
 /// Where `target` is on screen now.
@@ -489,6 +503,8 @@ fn placement(target: Target) -> Result<Placement, String> {
 /// One captured target.
 struct Grab {
     image: RgbaImage,
+    /// The process of the window, when a window was grabbed.
+    pid: Option<u32>,
     target: Target,
     /// The whole target, also when only a region of it was grabbed.
     base: Placement,
@@ -506,6 +522,7 @@ fn grab(window: Option<&Value>, display: Option<usize>, region: Option<[u32; 4]>
             let extent = (window.width().map_err(lib)?, window.height().map_err(lib)?);
             Grab {
                 image: window.capture_image().map_err(lib)?,
+                pid: window.pid().ok(),
                 target: Target::Window(u64::from(window.id().map_err(lib)?)),
                 base: Placement { origin, extent },
                 origin,
@@ -535,6 +552,7 @@ fn grab(window: Option<&Value>, display: Option<usize>, region: Option<[u32; 4]>
             let origin = (monitor.x().map_err(lib)?, monitor.y().map_err(lib)?);
             let extent = (monitor.width().map_err(lib)?, monitor.height().map_err(lib)?);
             Grab {
+                pid: None,
                 image: monitor.capture_image().map_err(lib)?,
                 target: Target::Display(index),
                 base: Placement { origin, extent },
@@ -757,6 +775,9 @@ struct State {
     zooms: AtomicU32,
     /// The names given to the elements of windows.
     refs: Mutex<elements::Refs>,
+    /// What the driver answered to input, for the live tests.
+    #[cfg(test)]
+    replies: Mutex<Vec<String>>,
 }
 
 impl State {
@@ -1223,6 +1244,7 @@ impl ScreenTool {
             shown,
         };
         let id = state.captures().add(grab.target, grab.base, mapping);
+        state.captures().owned_by(id, grab.pid);
         let name = format!("screen-{id}.jpg");
         let path = store
             .save(&name, &bytes)
@@ -1469,8 +1491,8 @@ impl ScreenTool {
                 say(format!("typed {count} characters{how}"))
             }
             other => Err(format!(
-                "unknown action `{other}`; actions: windows, capture, zoom, cursor, focus, open, click, move, \
-                 drag, scroll, key, type, wait, record"
+                "unknown action `{other}`; actions: windows, elements, capture, zoom, cursor, focus, open, click, \
+                 move, drag, scroll, key, type, set, wait, record"
             )),
         }
     }

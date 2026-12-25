@@ -1,6 +1,7 @@
 //! azazel's own questions to UI Automation about password fields, for where the driver does not
 //! say. No answer and no certain match are errors, never "no".
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -89,7 +90,15 @@ fn matched(seen: &[Seen], wanted: &Wanted) -> Result<bool, String> {
         .iter()
         .position(|name| *name == wanted.control)
         .map(|index| 50_000 + index as i32);
-    let frame = wanted.frame.ok_or("the driver gave no frame for it")?;
+    // Elements that draw nothing share their frames with others that draw nothing.
+    let frame = wanted
+        .frame
+        .filter(|f| f.2 > 0 && f.3 > 0)
+        .ok_or("the driver gave no frame for it, or an empty one")?;
+    // A wrapper has the place of the password field it holds, and passes text on to it.
+    if seen.iter().any(|one| one.password && within(one.frame, frame)) {
+        return Ok(true);
+    }
     let mut there: Vec<&Seen> = seen
         .iter()
         .filter(|one| one.frame == frame && one.id == wanted.automation_id)
@@ -102,6 +111,16 @@ fn matched(seen: &[Seen], wanted: &Wanted) -> Result<bool, String> {
         [] => Err("UI Automation shows no element where the driver saw it".to_string()),
         _ => Err("UI Automation shows several elements that could be it".to_string()),
     }
+}
+
+fn within(inner: (i32, i32, u32, u32), outer: (i32, i32, u32, u32)) -> bool {
+    let along = |a: i32, long: u32, b: i32, span: u32| {
+        a >= b && i64::from(a) + i64::from(long) <= i64::from(b) + i64::from(span)
+    };
+    inner.2 > 0
+        && inner.3 > 0
+        && along(inner.0, inner.2, outer.0, outer.2)
+        && along(inner.1, inner.3, outer.1, outer.3)
 }
 
 /// Every element of the window, with what is matched on, in one call across processes.
@@ -131,8 +150,8 @@ fn walk(uia: &IUIAutomation2, root: &IUIAutomationElement) -> Result<Vec<Seen>, 
                     frame: (
                         rect.left,
                         rect.top,
-                        (rect.right - rect.left).max(0) as u32,
-                        (rect.bottom - rect.top).max(0) as u32,
+                        rect.right.saturating_sub(rect.left).max(0) as u32,
+                        rect.bottom.saturating_sub(rect.top).max(0) as u32,
                     ),
                     id: element.CachedAutomationId().map_err(said)?.to_string(),
                     control: element.CachedControlType().map_err(said)?.0,
@@ -167,35 +186,120 @@ fn said(error: windows::core::Error) -> String {
     format!("UI Automation failed: {}", error.message())
 }
 
-/// Runs `work` on the UI Automation element of `window`, on a thread of its own that is given up
-/// on after [`PATIENCE`].
+/// Set while a walk runs, also one nobody waits for any more.
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Runs `work` on a thread of its own that is given up on after `patience`, one at a time: while
+/// one that was given up on still runs, the next is refused at once.
+fn one_at_a_time<T: Send + 'static>(
+    busy: &'static AtomicBool,
+    patience: Duration,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    struct Free(&'static AtomicBool);
+    impl Drop for Free {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    if busy.swap(true, Ordering::AcqRel) {
+        return Err("UI Automation is still busy with an earlier question".to_string());
+    }
+    let free = Free(busy);
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let found = work();
+        // Before the answer, so that the next question finds it free.
+        drop(free);
+        let _ = send.send(found);
+    });
+    receive
+        .recv_timeout(patience)
+        .map_err(|_| "UI Automation did not answer in time".to_string())?
+}
+
+/// Runs `work` on the UI Automation element of `window`.
 fn asked<T: Send + 'static>(
     window: u32,
     work: impl FnOnce(&IUIAutomation2, &IUIAutomationElement) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let (send, receive) = mpsc::channel();
-    std::thread::spawn(move || {
+    one_at_a_time(&BUSY, PATIENCE, move || {
         // SAFETY: a fresh thread, initialised here and uninitialised after every COM object made
         // on it has been dropped. A stale window handle makes the calls fail.
         unsafe {
-            if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
-                return;
-            }
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(said)?;
             let found = (|| {
                 let uia: IUIAutomation2 =
                     CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).map_err(said)?;
                 uia.SetConnectionTimeout(CALL_MS).map_err(said)?;
                 uia.SetTransactionTimeout(CALL_MS).map_err(said)?;
                 let root = uia
-                    .ElementFromHandle(HWND(window as usize as *mut _))
+                    .ElementFromHandle(HWND(window as i32 as isize as *mut _))
                     .map_err(said)?;
                 work(&uia, &root)
             })();
-            let _ = send.send(found);
             CoUninitialize();
+            found
         }
-    });
-    receive
-        .recv_timeout(PATIENCE)
-        .map_err(|_| "UI Automation did not answer in time".to_string())?
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(frame: (i32, i32, u32, u32), control: &str, password: bool) -> Seen {
+        let at = CONTROLS.iter().position(|name| *name == control).unwrap();
+        Seen {
+            frame,
+            id: String::new(),
+            control: 50_000 + at as i32,
+            password,
+        }
+    }
+
+    fn wanted(frame: (i32, i32, u32, u32)) -> Wanted {
+        Wanted {
+            control: "Group".to_string(),
+            frame: Some(frame),
+            automation_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_wrapper_of_a_password_field_counts_as_one() {
+        let frame = (10, 10, 100, 20);
+        let group = seen(frame, "Group", false);
+        assert_eq!(matched(&[group], &wanted(frame)), Ok(false));
+        for inner in [frame, (12, 12, 90, 16)] {
+            let seen = [seen(frame, "Group", false), seen(inner, "Edit", true)];
+            assert_eq!(matched(&seen, &wanted(frame)), Ok(true));
+        }
+        let beside = [seen(frame, "Group", false), seen((10, 40, 100, 20), "Edit", true)];
+        assert_eq!(matched(&beside, &wanted(frame)), Ok(false));
+    }
+
+    #[test]
+    fn an_empty_frame_identifies_nothing() {
+        let empty = (0, 0, 0, 0);
+        assert!(matched(&[seen(empty, "Group", false)], &wanted(empty)).is_err());
+    }
+
+    #[test]
+    fn a_question_that_hangs_refuses_the_next_at_once() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let (release, held) = mpsc::channel::<()>();
+        let hung = one_at_a_time(&BUSY, Duration::from_millis(1), move || {
+            let _ = held.recv();
+            Ok(())
+        });
+        assert!(hung.unwrap_err().contains("did not answer"));
+        let next = one_at_a_time(&BUSY, Duration::from_secs(60), || Ok(()));
+        assert!(next.unwrap_err().contains("still busy"));
+        release.send(()).unwrap();
+        while BUSY.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert_eq!(one_at_a_time(&BUSY, Duration::from_secs(60), || Ok(1)), Ok(1));
+    }
 }

@@ -161,7 +161,9 @@ impl Refs {
         let mut out = Listing::default();
         let mut named = HashMap::new();
         for row in matching(rows(state), state, query) {
-            let number = row.element.filter(|e| !secret(e) && !e.token.is_empty());
+            let number = row
+                .element
+                .filter(|e| !state.msaa && !secret(e) && !e.token.is_empty());
             let number = number.map(|element| (self.last + 1, element));
             let mut line = format!("{}{}", "  ".repeat(row.depth), row.text);
             if let Some((number, _)) = number {
@@ -205,6 +207,12 @@ impl Refs {
                 "… {} more lines left out; narrow the list with `query`\n",
                 out.omitted
             ));
+        }
+        if state.msaa {
+            text.push_str(
+                "no refs: only an older accessibility interface answered, on which a click by \
+                 ref would move your pointer; use pixels of a `capture`\n",
+            );
         }
         if state.truncated {
             text.push_str("the window was too large to read to the end\n");
@@ -603,6 +611,15 @@ mod tests {
         let text = refs.list(7, 4, "App", 1, &state, Some("PASSW|nothing"));
         assert!(text.contains("Login") && text.contains("Password"), "{text}");
         assert!(!text.contains("Cancel"), "{text}");
+    }
+
+    #[test]
+    fn a_reading_through_msaa_gives_no_ref() {
+        let mut state = state(vec![element(0, "Button", "A")]);
+        state.msaa = true;
+        let text = Refs::default().list(7, 4, "App", 1, &state, None);
+        assert!(!text.contains("[ref="), "{text}");
+        assert!(text.contains("no refs"), "{text}");
     }
 
     #[test]

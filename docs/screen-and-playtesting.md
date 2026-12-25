@@ -226,7 +226,10 @@ With it installed, `capture` and `zoom` of a window go through it. A change to t
 
 With the driver there, `click`, `type`, `set`, `key`, `scroll` and `drag` go to one window without moving your pointer, taking the keyboard or raising the window. Name the target by a `ref`, or by pixels of a window capture; `type` and `key` also take just `window`. The `[screen] allow_apps` list, the one-session lock and Esc hold as for real input, and are checked again right before each call to the driver.
 
-The result says whether the driver confirmed the action. If it did not, the agent is told to look before doing it again. azazel never sends an action twice and never goes from background to foreground by itself. A background left `drag` can be done by the driver with injected touch or pen input, which can flick your real pointer and put it back; the result says so when the driver reports it.
+The result says whether the driver confirmed the action. If it did not, the agent is told to look before doing it again. azazel never sends an action twice and never goes from background to foreground by itself. 
+For some windows Cua Driver can only reach by injecting touch or pen input, which lands on whatever window is on top at those points and moves your real pointer, and it has no switch against that. azazel does not send these: a `drag` in a Chromium or Electron window, in a window that holds one, or in a WPF window; and in Chromium, WPF, Tk and GTK windows the clicks the driver would inject (in Chromium every click but a single left one). Such a call says that nothing was sent; the same action with `foreground: true` goes through `[screen] foreground`.
+
+A title that more than one window has is refused: name the window by its id. A window read only through the older accessibility interface (MSAA) gets no refs. With `[screen] allow_apps`, a window of another program inside the target has to be listed too at the points acted on.
 
 While the overlay is on, azazel's cursor is drawn only where the target window is what you see at that point. The driver's own cursor is off.
 
@@ -237,6 +240,8 @@ While the overlay is on, azazel's cursor is drawn only where the target window i
 - `ask` (the default): with the driver there, you are asked, for one action or for the session, and the action is refused when nobody can answer. Bypass mode asks nothing. Without the driver nothing is asked.
 - `allow`: nothing is asked.
 - `never`: refused in every mode, also when the driver is missing, off, not there for this platform or could not be downloaded.
+
+With the driver installed, a run with nobody to ask (`azazel -p`, a background session with no client) refuses `move`, `focus`, held keys and display pixels unless `[screen] foreground = "allow"` is set or the mode is bypass. Playtests of games need that.
 
 Answering the question takes the keyboard to where you answer it. The question names the window and the kind of action, never the text. Before the input is sent, azazel brings back the window the call names, else the one of its capture, else the one that was in front before the question. If that window is not in front, nothing is sent.
 

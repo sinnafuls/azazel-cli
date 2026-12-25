@@ -22,6 +22,12 @@ struct Desk {
     shows_password: Result<bool, String>,
     /// What happens to the window while UI Automation is asked about a field.
     meanwhile: fn(&mut Desk),
+    /// The window's class, then those inside it.
+    classes: &'static [&'static str],
+    /// The application of the window inside it, under any point.
+    inner: Option<&'static str>,
+    /// Whether two windows answer to a title.
+    twins: bool,
 }
 
 impl Default for Desk {
@@ -34,6 +40,9 @@ impl Default for Desk {
             password: Ok(false),
             shows_password: Ok(false),
             meanwhile: |_| {},
+            classes: &["Notepad"],
+            inner: None,
+            twins: false,
         }
     }
 }
@@ -58,9 +67,19 @@ impl scope::Apps for Faked {
     fn find(&self, _: &Value) -> Result<scope::Window, String> {
         Ok(scope::Window {
             id: 1,
-            pid: 10,
+            pid: owner(&locked(&self.0), 1).unwrap_or_default(),
             title: "Game".to_string(),
         })
+    }
+    fn matching(&self, selector: &Value) -> Result<Vec<scope::Window>, String> {
+        let count = if locked(&self.0).twins { 2 } else { 1 };
+        (0..count).map(|_| self.find(selector)).collect()
+    }
+    fn classes(&self, _: u32) -> Result<Vec<String>, String> {
+        Ok(locked(&self.0).classes.iter().map(|c| c.to_string()).collect())
+    }
+    fn inner(&self, _: u32, _: (i32, i32)) -> Result<Option<scope::Names>, String> {
+        Ok(locked(&self.0).inner.map(|app| vec![app.to_string()]))
     }
     fn place(&self, _: u32) -> Result<Placement, String> {
         Ok(PLACE)
@@ -180,9 +199,11 @@ async fn rig(calls: Value) -> Rig {
         extent: PLACE.extent,
         shown,
     };
-    tool.state
+    let id = tool
+        .state
         .captures()
         .add_driven(Target::Window(1), PLACE, mapping);
+    tool.state.captures().owned_by(id, Some(10));
     Rig {
         home,
         bench,
@@ -326,7 +347,6 @@ async fn an_unconfirmed_or_refused_action_is_told_and_never_sent_again() {
     let rig = rig(json!({
         "click": "unsure",
         "type_text": "refuse:background_unavailable",
-        "drag": "injected",
     }))
     .await;
     let text = rig.sent(json!({ "action": "click", "ref": "e1" })).await;
@@ -340,16 +360,8 @@ async fn an_unconfirmed_or_refused_action_is_told_and_never_sent_again() {
         text.contains("nothing was sent") && text.contains("foreground: true"),
         "{text}"
     );
-    let text = rig
-        .sent(json!({ "action": "drag", "from": [0, 0], "to": [10, 20] }))
-        .await;
-    assert!(text.contains("flick your real pointer"), "{text}");
     let names: Vec<String> = rig.actions().into_iter().map(|a| a.0).collect();
-    assert_eq!(
-        names,
-        ["click", "type_text", "drag"],
-        "each once, none in the foreground"
-    );
+    assert_eq!(names, ["click", "type_text"], "each once, none in the foreground");
     rig.done().await;
 }
 
@@ -441,6 +453,98 @@ async fn a_listing_shows_of_an_unknown_field_only_what_ui_automation_lets_it() {
     rig.done().await;
 }
 
+/// The driver injects on these; nothing forbids it, so nothing is asked of it.
+#[tokio::test]
+async fn an_action_the_driver_could_only_inject_is_not_sent_under_never_either() {
+    let mut rig = rig(json!({})).await;
+    rig.tool.foreground = foreground::Gate::new(ScreenForeground::Never);
+    // Nothing says the window is seen anywhere: it is covered.
+    let drag = json!({ "action": "drag", "from": [0, 0], "to": [10, 20] });
+    let right = json!({ "action": "click", "ref": "e1", "button": "right" });
+    let left = json!({ "action": "click", "ref": "e1" });
+    let refused: [(&[&str], &Value); 5] = [
+        (&["Chrome_WidgetWin_1"], &drag),
+        (&["Chrome_WidgetWin_1"], &right),
+        (&["Notepad", "Chrome_RenderWidgetHostHWND"], &drag),
+        (&["HwndWrapper[app]"], &drag),
+        (&["HwndWrapper[app]"], &left),
+    ];
+    for (classes, input) in refused {
+        locked(&rig.desk).classes = classes;
+        let text = rig.refused(input.clone()).await;
+        assert!(text.contains("nothing was sent"), "{classes:?}: {text}");
+        assert!(text.contains("injecting input"), "{classes:?}: {text}");
+    }
+    assert_eq!(rig.actions(), []);
+
+    // What it posts, it may: a single left click into Chromium, a drag in a plain window.
+    locked(&rig.desk).classes = &["Chrome_WidgetWin_1"];
+    rig.sent(left).await;
+    locked(&rig.desk).classes = &["Notepad"];
+    rig.sent(drag).await;
+    assert_eq!(rig.actions().len(), 2);
+    rig.done().await;
+}
+
+#[tokio::test]
+async fn another_programs_window_under_the_point_has_to_be_listed_too() {
+    let rig = rig(json!({})).await;
+    locked(&rig.desk).inner = Some("mail.exe");
+    for input in [
+        json!({ "action": "click", "ref": "e1" }),
+        json!({ "action": "click", "x": 10, "y": 20 }),
+        json!({ "action": "drag", "from": [0, 0], "to": [10, 20] }),
+    ] {
+        let text = rig.refused(input).await;
+        assert!(text.contains("inside that window"), "{text}");
+    }
+    assert_eq!(rig.actions(), []);
+    rig.done().await;
+}
+
+#[tokio::test]
+async fn pixels_of_a_capture_go_only_to_the_process_it_was_taken_of() {
+    let rig = rig(json!({})).await;
+    // The window's id is another process's now, at the same place.
+    locked(&rig.desk).owner = Some(11);
+    let click = json!({ "action": "click", "x": 10, "y": 20 });
+    let text = rig.refused(click).await;
+    assert!(text.contains("window of that capture is gone"), "{text}");
+    assert_eq!(rig.actions(), []);
+    rig.done().await;
+}
+
+#[tokio::test]
+async fn a_title_that_two_windows_have_names_neither() {
+    let rig = rig(json!({})).await;
+    locked(&rig.desk).twins = true;
+    for input in [
+        json!({ "action": "type", "window": "Game", "text": "a" }),
+        json!({ "action": "key", "window": "Game", "keys": "Enter" }),
+    ] {
+        let text = rig.refused(input).await;
+        assert!(text.contains("2 windows match"), "{text}");
+        assert!(text.contains("by its id"), "{text}");
+    }
+    assert_eq!(rig.actions(), []);
+    rig.done().await;
+}
+
+/// The listing is old by the time of a write: a field may show its password as text since.
+#[tokio::test]
+async fn a_field_is_asked_about_again_before_a_write() {
+    let rig = rig(json!({})).await;
+    locked(&rig.desk).password = Ok(true);
+    for action in ["type", "set"] {
+        let text = rig
+            .refused(json!({ "action": action, "ref": "e1", "text": "a" }))
+            .await;
+        assert!(text.contains("password field"), "{text}");
+    }
+    assert_eq!(rig.actions(), []);
+    rig.done().await;
+}
+
 /// What changes while the password question is out is seen by the check before sending.
 #[tokio::test]
 async fn the_window_and_its_application_are_checked_again_right_before_sending() {
@@ -493,7 +597,7 @@ async fn never_forbids_the_real_pointer_with_or_without_a_driver() {
     rig.tool.driver = true;
     rig.tool.cua = Arc::new(Cua::missing_for_test(
         &rig.home.path().join("none"),
-        "http://127.0.0.1:1",
+        "http://127.0.0.1:0",
     ));
     let text = rig.refused(click).await;
     assert!(text.contains("foreground = \\\"never\\\""), "no driver: {text}");
@@ -575,23 +679,39 @@ async fn after_the_question_input_goes_only_to_the_window_it_was_meant_for() {
 #[cfg(windows)]
 mod live {
     use std::os::windows::process::CommandExt;
+    use std::panic::{AssertUnwindSafe, resume_unwind};
     use std::process::{Child, Command};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Instant;
 
+    use futures::FutureExt as _;
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
 
     use super::super::super::cua::WindowRead;
     use super::*;
 
-    /// A WinForms window that is shown without being activated, and writes what happens to it.
-    /// Single quotes only: it is one argument of PowerShell.
+    /// How long an effect may take to show in the window.
+    const EFFECT: Duration = Duration::from_secs(8);
+
+    /// A WinForms window that is shown without being activated, writes what happens to it, and
+    /// closes when the test is gone or after two minutes. Single quotes only: it is one argument
+    /// of PowerShell.
     const WINDOW: &str = r"
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition '
 public class Quiet : System.Windows.Forms.Form {
     protected override bool ShowWithoutActivation { get { return true; } }
+    public static bool Pinned;
+    protected override System.Windows.Forms.CreateParams CreateParams {
+        get {
+            var p = base.CreateParams;
+            if (Pinned) p.ExStyle |= 8;
+            return p;
+        }
+    }
 }'
+[Quiet]::Pinned = $env:LIVE_TOPMOST -eq '1'
 $f = New-Object Quiet
 $f.Text = $env:LIVE_TITLE
 $f.StartPosition = 'Manual'
@@ -606,7 +726,7 @@ function add($type, $name, $x, $y, $w, $h) {
 }
 $button = add Button press 10 10 120 30
 $button.Text = 'press'
-$script:clicks = 0; $script:drag = ''
+$script:clicks = 0; $script:pads = 0; $script:drag = ''
 $button.Add_Click({ $script:clicks++ })
 $name = add TextBox name 10 50 300 24
 $rich = add RichTextBox rich 10 90 300 80
@@ -614,6 +734,7 @@ $list = add ListBox list 10 180 200 100
 1..100 | ForEach-Object { [void]$list.Items.Add('item ' + $_) }
 $pad = add Panel pad 10 300 300 120
 $pad.BackColor = 'Silver'
+$pad.Add_Click({ $script:pads++ })
 $pad.Add_MouseDown({ $script:drag = 'down' })
 $pad.Add_MouseUp({ if ($script:drag -eq 'down') { $script:drag = 'dragged' } })
 Add-Type -AssemblyName PresentationFramework, WindowsFormsIntegration
@@ -626,10 +747,13 @@ $f.Controls.Add($hosted)
 if ($env:LIVE_SECRET) { (add TextBox secret 320 50 180 24).UseSystemPasswordChar = $true }
 $t = New-Object System.Windows.Forms.Timer
 $t.Interval = 100
+$script:deadline = (Get-Date).AddSeconds(120)
 $t.Add_Tick({
+    $orphan = -not (Get-Process -Id $env:LIVE_PARENT -ErrorAction SilentlyContinue)
+    if ($orphan -or (Get-Date) -gt $script:deadline) { $f.Close() }
     $line = 'clicks=' + $script:clicks + ';name=' + $name.Text + ';rich=' + $rich.Text +
         ';doc=' + (New-Object System.Windows.Documents.TextRange($doc.Document.ContentStart, $doc.Document.ContentEnd)).Text.Trim() +
-        ';top=' + $list.TopIndex + ';drag=' + $script:drag + ';'
+        ';top=' + $list.TopIndex + ';pads=' + $script:pads + ';drag=' + $script:drag + ';'
     [System.IO.File]::WriteAllText($env:LIVE_STATE, $line)
 })
 $t.Start()
@@ -646,16 +770,18 @@ $t.Start()
         }
     }
 
+    /// Dropped in this order: the window's process ends before its directory goes.
     struct Live {
-        home: tempfile::TempDir,
         tool: ScreenTool,
         ctx: ToolCtx,
-        title: String,
+        /// The window, whose process is the one started here.
+        id: u32,
         _window: Window,
+        home: tempfile::TempDir,
     }
 
     async fn until<T>(what: &str, mut met: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + EFFECT;
         loop {
             if let Some(found) = met() {
                 return found;
@@ -677,15 +803,69 @@ $t.Start()
         (unsafe { GetForegroundWindow() }) as usize
     }
 
-    async fn live_window(secret: bool) -> Live {
+    /// Samples the pointer and the foreground window all the time, so that a change that is put
+    /// back is seen too.
+    struct Watch {
+        stop: Arc<AtomicBool>,
+        moved: Arc<Mutex<Option<String>>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Watch {
+        fn start() -> Watch {
+            let start = (pointer(), front());
+            let stop = Arc::new(AtomicBool::new(false));
+            let moved: Arc<Mutex<Option<String>>> = Arc::default();
+            let (stopped, seen) = (stop.clone(), moved.clone());
+            let thread = std::thread::spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    let now = (pointer(), front());
+                    if now != start {
+                        locked(&seen).get_or_insert_with(|| format!("{start:?} became {now:?}"));
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+            Watch {
+                stop,
+                moved,
+                thread: Some(thread),
+            }
+        }
+
+        /// Nothing moved, and the driver reported no injected input.
+        fn check(&self, live: &Live, step: &str) {
+            assert_eq!(*locked(&self.moved), None, "pointer or foreground, during {step}");
+            for reply in locked(&live.tool.state.replies).iter() {
+                let reply = reply.to_lowercase();
+                assert!(!reply.contains("inject"), "injected, during {step}: {reply}");
+            }
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    async fn live_window(secret: bool, topmost: bool) -> Live {
+        static NUMBER: AtomicU32 = AtomicU32::new(0);
         one_coordinate_space();
+        // Declared before the window, so that a panic here ends the window first.
         let home = tempfile::tempdir().unwrap();
-        let title = format!("azazel live test {}", std::process::id());
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        let title = format!("azazel live test {} {number}", std::process::id());
         let mut command = Command::new("powershell.exe");
         command
             .args(["-NoProfile", "-NonInteractive", "-Command", WINDOW])
             .env("LIVE_TITLE", &title)
             .env("LIVE_STATE", home.path().join("state.txt"))
+            .env("LIVE_PARENT", std::process::id().to_string())
+            .env("LIVE_TOPMOST", if topmost { "1" } else { "0" })
             // No console window of its own.
             .creation_flags(0x0800_0000);
         if secret {
@@ -694,27 +874,59 @@ $t.Start()
         let window = Window(command.spawn().unwrap());
         let tool = ScreenTool {
             state: Arc::default(),
-            safety: Arc::new(Safety::new(home.path(), Vec::new())),
+            safety: Arc::new(Safety::new(home.path(), vec!["powershell".to_string()])),
             // The real pin: the first `elements` downloads it into this scratch directory.
             cua: Arc::new(Cua::new(home.path().join("cua-driver"), false)),
             driver: true,
-            foreground: foreground::Gate::new(ScreenForeground::Ask),
+            foreground: foreground::Gate::new(ScreenForeground::Never),
         };
         let state = home.path().join("state.txt");
-        until("the window is up", || state.exists().then_some(())).await;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let found = loop {
+            let found = tool.safety.apps.matching(&json!(title)).unwrap();
+            if state.exists() && !found.is_empty() {
+                break found;
+            }
+            assert!(Instant::now() < deadline, "the window never came up");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(found.len(), 1, "more than one window has the title");
+        assert_eq!(found[0].pid, window.0.id(), "the window is another process's");
+        if topmost {
+            // Seen where it is, so that nothing of it is under another window.
+            let at = tool.safety.apps.place(found[0].id).unwrap();
+            let (width, height) = (at.extent.0 as i32, at.extent.1 as i32);
+            for (x, y) in [(width / 2, height / 2), (30, 50), (width - 30, height - 30)] {
+                let point = (at.origin.0 + x, at.origin.1 + y);
+                let seen = tool.safety.apps.visible_at(found[0].id, point);
+                assert!(seen, "another window covers {point:?}");
+            }
+        }
         Live {
-            home,
+            id: found[0].id,
             tool,
             ctx: ctx(Services::default()),
-            title,
             _window: window,
+            home,
+        }
+    }
+
+    /// Runs `body` on a window of its own, then ends the driver, the window and its directory in
+    /// this order, also when `body` panics.
+    async fn with_window(secret: bool, topmost: bool, body: impl AsyncFnOnce(&Live)) {
+        let live = live_window(secret, topmost).await;
+        let done = AssertUnwindSafe(body(&live)).catch_unwind().await;
+        live.tool.cua.shutdown().await;
+        drop(live);
+        if let Err(panic) = done {
+            resume_unwind(panic);
         }
     }
 
     impl Live {
         async fn call(&self, mut input: Value) -> String {
-            if input.get("window").is_none() && input.get("ref").is_none() {
-                input["window"] = self.title.clone().into();
+            if input.get("ref").is_none() {
+                input["window"] = self.id.into();
             }
             let output = self.tool.call(input.clone(), &self.ctx).await;
             let said = format!("{:?}", output.content);
@@ -726,7 +938,7 @@ $t.Start()
         async fn refs(&self, names: &[&str]) -> Vec<String> {
             let output = self
                 .tool
-                .call(json!({ "action": "elements", "window": self.title }), &self.ctx)
+                .call(json!({ "action": "elements", "window": self.id }), &self.ctx)
                 .await;
             assert!(!output.is_error, "{:?}", output.content);
             let text: String = output
@@ -751,14 +963,23 @@ $t.Start()
                 .collect()
         }
 
+        fn written(&self) -> String {
+            std::fs::read_to_string(self.home.path().join("state.txt")).unwrap_or_default()
+        }
+
         async fn shows(&self, part: &str) {
-            let state = self.home.path().join("state.txt");
-            until(part, || {
-                std::fs::read_to_string(&state)
-                    .is_ok_and(|text| text.contains(part))
-                    .then_some(())
-            })
-            .await;
+            until(part, || self.written().contains(part).then_some(())).await;
+        }
+
+        async fn elements(&self) -> WindowState {
+            let found = self.tool.safety.apps.find(&json!(self.id)).unwrap();
+            let read = WindowRead {
+                pid: found.pid,
+                window: u64::from(found.id),
+                elements: true,
+                picture: None,
+            };
+            self.tool.cua.window_state(&read, &self.ctx.cancel).await.unwrap()
         }
     }
 
@@ -767,137 +988,127 @@ $t.Start()
     #[ignore = "opens a window and downloads the real driver"]
     async fn live_password_query_finds_the_drivers_elements() {
         let before = front();
-        let live = live_window(true).await;
-        live.refs(&["press"]).await;
-        assert_eq!(front(), before, "the window took the foreground");
-        let apps = &live.tool.safety.apps;
-        let found = apps.find(&json!(live.title)).unwrap();
-        let read = WindowRead {
-            pid: found.pid,
-            window: u64::from(found.id),
-            elements: true,
-            picture: None,
-        };
-        let state = live.tool.cua.window_state(&read, &live.ctx.cancel).await.unwrap();
-        let mut answers = Vec::new();
-        for element in state.elements {
-            let wanted = scope::Wanted {
-                control: element.role.clone(),
-                frame: element.frame,
-                automation_id: element.automation_id.clone(),
-            };
-            let answer = apps.is_password(found.id, &wanted);
-            println!(
-                "{} {:?} id={:?} driver={:?} ours={answer:?}",
-                element.role, element.label, element.automation_id, element.password
-            );
-            answers.push((element.automation_id, answer));
-        }
-        let of = |id: &str| answers.iter().find(|a| a.0 == id).map(|a| a.1.clone());
-        assert_eq!(of("name"), Some(Ok(false)));
-        assert_eq!(of("rich"), Some(Ok(false)));
-        assert_eq!(of("doc"), Some(Ok(false)));
-        assert_eq!(of("secret"), Some(Ok(true)));
-        assert_eq!(apps.shows_password(found.id), Ok(true));
-        live.tool.cua.shutdown().await;
-        drop(live);
-
-        let plain = live_window(false).await;
-        let apps = &plain.tool.safety.apps;
-        let found = apps.find(&json!(plain.title)).unwrap();
-        assert_eq!(apps.shows_password(found.id), Ok(false));
+        with_window(true, false, async |live| {
+            live.refs(&["press"]).await;
+            assert_eq!(front(), before, "the window took the foreground");
+            let apps = &live.tool.safety.apps;
+            let mut answers = Vec::new();
+            for element in live.elements().await.elements {
+                let wanted = scope::Wanted {
+                    control: element.role.clone(),
+                    frame: element.frame,
+                    automation_id: element.automation_id.clone(),
+                };
+                let answer = apps.is_password(live.id, &wanted);
+                println!(
+                    "{} {:?} id={:?} driver={:?} ours={answer:?}",
+                    element.role, element.label, element.automation_id, element.password
+                );
+                answers.push((element.automation_id, answer));
+            }
+            let of = |id: &str| answers.iter().find(|a| a.0 == id).map(|a| a.1.clone());
+            assert_eq!(of("name"), Some(Ok(false)));
+            assert_eq!(of("rich"), Some(Ok(false)));
+            assert_eq!(of("doc"), Some(Ok(false)));
+            assert_eq!(of("secret"), Some(Ok(true)));
+            assert_eq!(apps.shows_password(live.id), Ok(true));
+        })
+        .await;
+        with_window(false, false, async |live| {
+            assert_eq!(live.tool.safety.apps.shows_password(live.id), Ok(false));
+        })
+        .await;
     }
 
-    /// Sends background input to its own window. The mouse must be left alone while it runs.
+    /// Sends background input to its own window: nothing the driver could inject.
     #[tokio::test]
     #[ignore = "sends input to its own window: ask the user first"]
     async fn live_background_actions_leave_the_pointer_and_the_foreground() {
-        let live = live_window(false).await;
-        let names = ["press", "name", "doc", "rich", "list"];
-        let [press, name, doc, _, list] = <[String; 5]>::try_from(live.refs(&names).await).unwrap();
-        let untouched = (pointer(), front());
-        let check = |after: &str| {
-            assert_eq!((pointer(), front()), untouched, "after {after}");
-        };
+        with_window(false, true, async |live| {
+            let names = ["press", "name", "doc", "list"];
+            let [press, name, doc, list] = <[String; 4]>::try_from(live.refs(&names).await).unwrap();
+            let watch = Watch::start();
 
-        println!("{}", live.call(json!({ "action": "click", "ref": press })).await);
-        live.shows("clicks=1;").await;
-        check("click by ref");
+            println!("{}", live.call(json!({ "action": "click", "ref": press })).await);
+            live.shows("clicks=1;").await;
+            watch.check(live, "click by ref");
 
-        let typed = json!({ "action": "type", "ref": name, "text": "abc" });
-        println!("{}", live.call(typed).await);
-        live.shows("name=abc;").await;
-        check("type");
+            let typed = json!({ "action": "type", "ref": name, "text": "abc" });
+            println!("{}", live.call(typed).await);
+            live.shows("name=abc;").await;
+            watch.check(live, "type");
 
-        let set = json!({ "action": "set", "ref": name, "text": "xyz" });
-        println!("{}", live.call(set).await);
-        live.shows("name=xyz;").await;
-        check("set");
+            let set = json!({ "action": "set", "ref": name, "text": "xyz" });
+            println!("{}", live.call(set).await);
+            live.shows("name=xyz;").await;
+            watch.check(live, "set");
 
-        let key = json!({ "action": "key", "ref": name, "keys": "End" });
-        println!("{}", live.call(key).await);
-        let more = json!({ "action": "key", "window": live.title, "keys": "1" });
-        println!("{}", live.call(more).await);
-        live.shows("name=xyz1;").await;
-        check("key");
+            let key = json!({ "action": "key", "ref": name, "keys": "End" });
+            println!("{}", live.call(key).await);
+            watch.check(live, "key by ref");
+            println!("{}", live.call(json!({ "action": "key", "keys": "1" })).await);
+            live.shows("name=xyz1;").await;
+            watch.check(live, "key to the window");
 
-        // The driver does not say whether a document is a password field; we ask.
-        let typed = json!({ "action": "type", "ref": doc, "text": "rich" });
-        println!("{}", live.call(typed).await);
-        live.shows("doc=rich;").await;
-        check("type into a document");
+            // The driver does not say whether a document is a password field; we ask.
+            let typed = json!({ "action": "type", "ref": doc, "text": "rich" });
+            println!("{}", live.call(typed).await);
+            live.shows("doc=rich;").await;
+            watch.check(live, "type into a document");
 
-        println!(
-            "{}",
-            live.call(json!({ "action": "scroll", "ref": list, "dy": 3 }))
-                .await
-        );
-        until("the list scrolled", || {
-            let state = std::fs::read_to_string(live.home.path().join("state.txt")).ok()?;
-            (!state.contains("top=0;")).then_some(())
+            let scroll = json!({ "action": "scroll", "ref": list, "dy": 3 });
+            println!("{}", live.call(scroll).await);
+            until("the list scrolled", || {
+                (!live.written().contains("top=0;")).then_some(())
+            })
+            .await;
+            watch.check(live, "scroll");
         })
         .await;
-        check("scroll");
+    }
 
-        live.call(json!({ "action": "capture" })).await;
-        let map = live.tool.state.captures().find(None, None).unwrap().mapping;
-        // A point of the window's client area as a pixel of the capture.
-        let found = live.tool.safety.apps.find(&json!(live.title)).unwrap();
-        let read = WindowRead {
-            pid: found.pid,
-            window: u64::from(found.id),
-            elements: true,
-            picture: None,
-        };
-        let state = live.tool.cua.window_state(&read, &live.ctx.cancel).await.unwrap();
-        // Read again, so the capture still stands: a tree read keeps the picture's scale.
-        let rich_frame = state
-            .elements
-            .iter()
-            .find(|e| e.automation_id == "rich")
-            .and_then(|e| e.frame)
-            .unwrap();
-        // The panel starts 210 logical pixels below the top of the rich text box, which is 80 high.
-        let unit = f64::from(rich_frame.3) / 80.0;
-        let pixel = |dx: f64, dy: f64| {
-            let x = f64::from(rich_frame.0) + dx * unit;
-            let y = f64::from(rich_frame.1) + dy * unit;
-            [
-                (x - f64::from(map.origin.0)) * f64::from(map.shown.0) / f64::from(map.extent.0),
-                (y - f64::from(map.origin.1)) * f64::from(map.shown.1) / f64::from(map.extent.1),
-            ]
-        };
-        let drag = json!({ "action": "drag", "from": pixel(20.0, 240.0), "to": pixel(200.0, 280.0) });
-        println!("{}", live.call(drag).await);
-        live.shows("drag=dragged;").await;
-        check("drag");
+    /// Pixels of a capture, in a test of its own: run it only after the one above passed.
+    #[tokio::test]
+    #[ignore = "drags in its own window: ask the user first"]
+    async fn live_background_drag_and_pixel_click() {
+        with_window(false, true, async |live| {
+            live.call(json!({ "action": "capture" })).await;
+            let map = live.tool.state.captures().find(None, None).unwrap().mapping;
+            // A read of the elements keeps the picture's scale.
+            let state = live.elements().await;
+            let rich = state.elements.iter().find(|e| e.automation_id == "rich");
+            let frame = rich.and_then(|e| e.frame).unwrap();
+            // The panel starts 210 logical pixels below the top of the rich text box, which is
+            // 80 high. A point of it as a pixel of the capture, once the window is what is seen
+            // there.
+            let unit = f64::from(frame.3) / 80.0;
+            let pixel = |dx: f64, dy: f64| {
+                let x = f64::from(frame.0) + dx * unit;
+                let y = f64::from(frame.1) + dy * unit;
+                let apps = &live.tool.safety.apps;
+                assert!(
+                    apps.visible_at(live.id, (x as i32, y as i32)),
+                    "another window covers {x},{y}"
+                );
+                [
+                    (x - f64::from(map.origin.0)) * f64::from(map.shown.0) / f64::from(map.extent.0),
+                    (y - f64::from(map.origin.1)) * f64::from(map.shown.1) / f64::from(map.extent.1),
+                ]
+            };
+            let watch = Watch::start();
 
-        let [px, py] = pixel(20.0, 240.0);
-        println!(
-            "{}",
-            live.call(json!({ "action": "click", "x": px, "y": py })).await
-        );
-        check("click by pixel");
-        live.tool.cua.shutdown().await;
+            let [x, y] = pixel(20.0, 240.0);
+            let click = json!({ "action": "click", "x": x, "y": y });
+            println!("{}", live.call(click).await);
+            live.shows("pads=1;").await;
+            watch.check(live, "click by pixel");
+
+            let (from, to) = (pixel(20.0, 240.0), pixel(200.0, 280.0));
+            let drag = json!({ "action": "drag", "from": from, "to": to });
+            println!("{}", live.call(drag).await);
+            live.shows("drag=dragged;").await;
+            watch.check(live, "drag");
+        })
+        .await;
     }
 }

@@ -2,8 +2,7 @@
 //!
 //! It reads `fake.json` in its home, `CUA_DRIVER_RS_HOME`: `version`, `start` (`"hang"`), `linger` (stay
 //! after stdin closes) and `calls`, which gives a tool one of `die`, `die_once`, `hang`,
-//! `ignore`, `cancellable`, `garbage`, `big`, `huge`, `unsure` (an unconfirmed effect), `once` (the first call works, later ones find the user busy), `injected` (a drag
-//! with pen input) or `refuse:<code>`. `state` is what `get_window_state` answers. What it was started with goes to
+//! `ignore`, `cancellable`, `garbage`, `big`, `huge`, `unsure` (an unconfirmed effect), `once` (the first call works, later ones find the user busy) or `refuse:<code>`. `state` is what `get_window_state` answers. What it was started with goes to
 //! `start.json` and every message it gets to `messages.jsonl`.
 
 use std::io::{BufRead, Write};
@@ -137,7 +136,7 @@ fn call(script: &Value, id: &Value, params: &Value) -> bool {
             if name == "get_window_state" && script["state"].is_object() {
                 structured = script["state"].clone();
             }
-            let mut text = "done";
+            let text = "done";
             let mut busy = false;
             if what == "once" {
                 busy = std::path::Path::new("once").exists();
@@ -148,9 +147,6 @@ fn call(script: &Value, id: &Value, params: &Value) -> bool {
             }
             if what == "unsure" {
                 structured = json!({ "effect": "unverifiable" });
-            }
-            if what == "injected" {
-                text = "Sent drag via synthetic-pen injection";
             }
             if let Some(code) = what.strip_prefix("refuse:") {
                 structured = json!({ "code": code });
