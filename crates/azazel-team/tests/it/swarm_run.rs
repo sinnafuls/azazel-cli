@@ -56,6 +56,18 @@ impl UiBridge for Answering {
     }
 }
 
+/// How many tests of this module run at once. Each starts some 240 git processes, and with one test
+/// per core a slow machine (Windows above all) takes longer over them than `until` waits.
+static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// A bench that is made once this test has its turn, and gives the turn back when it is dropped.
+async fn swarm_bench(max_parallel: usize, repository: bool) -> Bench {
+    let turn = TURNS.acquire().await.unwrap();
+    let bench = Bench::new(max_parallel, repository).await;
+    bench.at_end.lock().unwrap().push(Box::new(turn));
+    bench
+}
+
 fn settings() -> SwarmSettings {
     SwarmSettings {
         max_parallel: 4,
@@ -279,7 +291,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_builds_in_order_is_verified_and_reaches_the_tree_uncommitted() {
     // Not a git repository: the approval says what it takes.
-    let mut bench = Bench::new(4, false).await;
+    let mut bench = swarm_bench(4, false).await;
     let runner = swarm(&bench, settings());
     bench.permissions.set_mode(PermissionMode::Auto);
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -377,7 +389,7 @@ async fn a_run_builds_in_order_is_verified_and_reaches_the_tree_uncommitted() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_split_nobody_approves_starts_nothing() {
-    let mut bench = Bench::new(1, true).await;
+    let mut bench = swarm_bench(1, true).await;
     swarm(&bench, settings());
     bench.permissions.set_mode(PermissionMode::Auto);
     let why = start(&mut bench, two_parts(false)).await;
@@ -408,7 +420,7 @@ async fn a_split_nobody_approves_starts_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_part_that_breaks_the_merged_tree_goes_back_to_its_worker_then_fails() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(
         &bench,
         SwarmSettings {
@@ -471,7 +483,7 @@ async fn a_part_that_breaks_the_merged_tree_goes_back_to_its_worker_then_fails()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn files_outside_a_part_wait_for_the_lead() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     builds(&bench, "pa", "other.txt");
     builds(&bench, "pb", "b/x.txt");
@@ -491,7 +503,7 @@ async fn files_outside_a_part_wait_for_the_lead() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_part_the_lead_sends_back_goes_to_its_worker_and_uses_no_retry() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(
         &bench,
         SwarmSettings {
@@ -551,7 +563,7 @@ const MINUTE: Duration = Duration::from_secs(60);
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_that_stops_responding_is_replaced() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     let hand = Hand::new();
     let settings = SwarmSettings {
         max_part: Duration::from_secs(1_000_000),
@@ -579,7 +591,7 @@ async fn a_worker_that_stops_responding_is_replaced() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_part_over_its_time_fails_and_the_lead_cannot_give_it_more() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     let hand = Hand::new();
     let _runner = swarm_with(&bench, settings(), Some(&hand));
     bench.mock.push("pa", hangs());
@@ -596,7 +608,7 @@ async fn a_part_over_its_time_fails_and_the_lead_cannot_give_it_more() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verifier_that_hangs_gives_no_verdict() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     let hand = Hand::new();
     let runner = swarm_with(&bench, settings(), Some(&hand));
     builds(&bench, "pa", "a/x.txt");
@@ -615,7 +627,7 @@ async fn a_verifier_that_hangs_gives_no_verdict() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_lead_cannot_send_a_part_back_for_ever() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(
         &bench,
         SwarmSettings {
@@ -672,7 +684,7 @@ async fn the_lead_cannot_send_a_part_back_for_ever() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_starts_a_worker_again_while_its_part_is_checked() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     let ran = bench
         .dir
@@ -709,7 +721,7 @@ async fn nothing_starts_a_worker_again_while_its_part_is_checked() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_worker_starts_works_in_its_worktree() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     let task = json!({ "agents": [{ "agent": "pw", "prompt": "write it" }] });
     bench.mock.push("pm", MockStep::tools("", &[("t", "task", task)]));
@@ -729,7 +741,7 @@ async fn what_a_worker_starts_works_in_its_worktree() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_approval_shows_every_command_first_and_hides_nothing() {
-    let mut bench = Bench::new(4, false).await;
+    let mut bench = swarm_bench(4, false).await;
     swarm(&bench, settings());
     bench.permissions.set_mode(PermissionMode::Auto);
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -766,7 +778,7 @@ async fn the_approval_shows_every_command_first_and_hides_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workers_words_cannot_pass_for_the_harness() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     bench.mock.push("pa", write("w", "other.txt", "made\n"));
     bench.mock.push(
@@ -783,7 +795,7 @@ async fn a_workers_words_cannot_pass_for_the_harness() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn after_a_failed_verdict_a_part_is_built_on_and_the_whole_verified_again() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     let message = to_verdict(
         &mut bench,
@@ -811,7 +823,7 @@ async fn after_a_failed_verdict_a_part_is_built_on_and_the_whole_verified_again(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cost_cap_does_not_hold_back_a_result_that_was_verified() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(
         &bench,
         SwarmSettings {
@@ -836,7 +848,7 @@ async fn the_cost_cap_does_not_hold_back_a_result_that_was_verified() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cost_cap_pauses_the_run() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(
         &bench,
         SwarmSettings {
@@ -867,7 +879,7 @@ async fn the_cost_cap_pauses_the_run() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_session_resumes_without_repeating_merged_parts() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     let runner = swarm(&bench, settings());
     builds(&bench, "pa", "a/x.txt");
     bench.mock.push("pb", write("w", "b/partial", "half\n"));
@@ -903,7 +915,7 @@ async fn a_closed_session_resumes_without_repeating_merged_parts() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_leaves_the_users_tree_alone_and_keeps_unmerged_work() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     let project = bench.project();
     std::fs::write(project.join("f.txt"), "mine, not committed\n").unwrap();
@@ -984,7 +996,7 @@ async fn lead_does(bench: &mut Bench, input: Value) -> (bool, String) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_merge_conflict_goes_back_to_the_worker_and_leaves_the_branch_as_it_was() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(
         &bench,
         SwarmSettings {
@@ -1052,7 +1064,7 @@ macro_rules! notices {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rejected_result_is_asked_about_and_applied_with_a_warning() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     let mut events = bench.lead.subscribe();
     let message = to_verdict(
@@ -1089,7 +1101,7 @@ async fn a_rejected_result_is_asked_about_and_applied_with_a_warning() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_result_nobody_checked_says_so_when_it_is_applied() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     let mut events = bench.lead.subscribe();
     to_verdict(&mut bench, "I could not look.").await;
@@ -1100,7 +1112,7 @@ async fn a_result_nobody_checked_says_so_when_it_is_applied() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_result_that_conflicts_with_what_the_user_committed_is_not_applied() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     let mut events = bench.lead.subscribe();
     to_verdict(
@@ -1128,7 +1140,7 @@ async fn a_result_that_conflicts_with_what_the_user_committed_is_not_applied() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_under_way_when_the_swarm_is_paused_counts_for_nothing() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     let marker = bench.dir.path().join("ran");
     let at = marker.display().to_string().replace('\\', "/");
@@ -1162,7 +1174,7 @@ async fn a_check_under_way_when_the_swarm_is_paused_counts_for_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_swarm_with_a_denied_check_or_in_plan_mode_does_not_start() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     let rule: Rule = "shell(curl *)".parse().unwrap();
     bench.permissions.add_session_rule(rule, RuleKind::Deny);
@@ -1181,7 +1193,7 @@ async fn a_swarm_with_a_denied_check_or_in_plan_mode_does_not_start() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_result_the_verifier_committed_to_is_not_applied() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     builds(&bench, "pa", "a/x.txt");
     builds(&bench, "pb", "b/x.txt");
@@ -1207,7 +1219,7 @@ async fn a_result_the_verifier_committed_to_is_not_applied() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repair_that_is_resumed_is_not_taken_for_merged() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     to_verdict(
         &mut bench,
@@ -1236,7 +1248,7 @@ async fn a_repair_that_is_resumed_is_not_taken_for_merged() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_an_agent_in_a_worktree_starts_leaves_the_users_tree_alone() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     let task = json!({ "agents": [{ "agent": "pm", "prompt": "build", "isolation": "worktree" }] });
     bench.lead_calls("t", "task", task);
     let child = json!({ "agents": [{ "agent": "pw", "prompt": "write it", "isolation": "none" }] });
@@ -1254,7 +1266,7 @@ async fn what_an_agent_in_a_worktree_starts_leaves_the_users_tree_alone() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verifiers_commit_does_not_survive_a_pause() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     builds(&bench, "pa", "a/x.txt");
     builds(&bench, "pb", "b/x.txt");
@@ -1294,7 +1306,7 @@ async fn a_verifiers_commit_does_not_survive_a_pause() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forged_merge_does_not_mark_a_part_as_merged() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     builds(&bench, "pa", "a/x.txt");
     bench.mock.push("pb", hangs());
@@ -1328,7 +1340,7 @@ async fn a_forged_merge_does_not_mark_a_part_as_merged() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_result_that_was_not_checked_is_asked_about() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     to_verdict(&mut bench, "I could not tell.").await;
     bench.permissions.set_mode(PermissionMode::Auto);
@@ -1356,7 +1368,7 @@ async fn a_result_that_was_not_checked_is_asked_about() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_that_ends_before_what_it_started_is_named() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     let task = json!({ "agents": [{ "agent": "pw", "prompt": "write it" }], "wait": false });
     bench.mock.push("pm", MockStep::tools("", &[("t", "task", task)]));
@@ -1371,7 +1383,7 @@ async fn a_worker_that_ends_before_what_it_started_is_named() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worktree_an_agents_child_works_in_is_kept() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     let task = json!({ "agents": [{ "agent": "pm", "prompt": "build", "isolation": "worktree" }] });
     bench.lead_calls("t", "task", task);
     let child = json!({ "agents": [{ "agent": "pw", "prompt": "write it", "isolation": "none" }],
@@ -1418,7 +1430,7 @@ impl SystemPartProvider for Gate {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_stopped_while_it_is_being_built_never_starts() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     let (reached, open) = (
         Arc::new(tokio::sync::Notify::new()),
@@ -1471,7 +1483,7 @@ impl EventHandler for Lingers {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cap_does_not_pause_a_run_whose_verifier_has_answered() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     let hand = Hand::new();
     let settings = SwarmSettings {
         max_cost_usd: 1.0,
@@ -1516,7 +1528,7 @@ async fn the_cap_does_not_pause_a_run_whose_verifier_has_answered() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cap_pauses_a_verifier_that_goes_on() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(
         &bench,
         SwarmSettings {
@@ -1541,7 +1553,7 @@ async fn the_cap_pauses_a_verifier_that_goes_on() {
 // On one thread, so that the agent cannot act on its shutdown before the message is sent.
 #[tokio::test]
 async fn a_message_does_not_revive_a_worker_that_was_told_to_shut_down() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     let task = json!({ "agents": [{ "agent": "pw", "prompt": "write it" }] });
     bench.mock.push("pm", MockStep::tools("", &[("t", "task", task)]));
@@ -1566,7 +1578,7 @@ async fn a_message_does_not_revive_a_worker_that_was_told_to_shut_down() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verifier_that_has_judged_is_not_started_again() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     to_verdict(
         &mut bench,
@@ -1582,7 +1594,7 @@ async fn a_verifier_that_has_judged_is_not_started_again() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_ends_the_run_and_keeps_the_branch_when_git_settings_changed() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     builds(&bench, "pa", "a/x.txt");
     bench.mock.push("pb", hangs());
@@ -1600,7 +1612,7 @@ async fn stopping_ends_the_run_and_keeps_the_branch_when_git_settings_changed() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn looking_at_a_swarm_worker_runs_no_hook_of_the_repository() {
-    let mut bench = Bench::new(4, true).await;
+    let mut bench = swarm_bench(4, true).await;
     swarm(&bench, settings());
     builds(&bench, "pa", "a/x.txt");
     bench.mock.push("pb", hangs());
