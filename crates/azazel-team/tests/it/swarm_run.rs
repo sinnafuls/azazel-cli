@@ -1590,3 +1590,22 @@ async fn stopping_ends_the_run_and_keeps_the_branch_when_git_settings_changed() 
     let branches = git(&bench.project(), &["branch", "--list", "azazel/swarm/*"]);
     assert!(!branches.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn looking_at_a_swarm_worker_runs_no_hook_of_the_repository() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    builds(&bench, "pa", "a/x.txt");
+    bench.mock.push("pb", hangs());
+    start(&mut bench, two_parts(true)).await;
+    until("b is at work", || bench.mock.requests_for("pb").len() == 1).await;
+    let ran = bench.project().join(".git").join("ran");
+    let monitor = format!("touch '{}'", ran.display().to_string().replace('\\', "/"));
+    git(&bench.project(), &["config", "core.fsmonitor", &monitor]);
+
+    let team = bench.team.list();
+    let worker = team.iter().find(|member| member.def == "pb").unwrap();
+    bench.team.status(&worker.id).await.unwrap();
+
+    assert!(!ran.exists());
+}
