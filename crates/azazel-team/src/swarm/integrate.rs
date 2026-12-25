@@ -2993,6 +2993,18 @@ mod tests {
         assert!(reopened.take_notices().is_empty());
         drop(reopened);
 
+        // It is the record that lets it stand: without what was about to be written, the same
+        // branch is put back.
+        let mut setup = fixture.setup();
+        setup.recorded = Some(Recorded {
+            next: None,
+            ..intent.clone()
+        });
+        let reopened = Integration::open(setup).await.unwrap().unwrap();
+        assert_eq!(reopened.tip().await.unwrap(), intent.tip);
+        assert!(!reopened.take_notices().is_empty());
+        drop(reopened);
+
         // A branch that is gone is made again.
         git_ok(&fixture.root, &["update-ref", "-d", "refs/heads/azazel/swarm/r1"]);
         let mut setup = fixture.setup();

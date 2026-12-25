@@ -1196,6 +1196,13 @@ async fn a_result_the_verifier_committed_to_is_not_applied() {
     let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
     assert!(failed && said.contains("was changed"), "{said}");
     assert_eq!(git(&bench.project(), &["status", "--porcelain", "-uall"]), "");
+
+    let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
+    assert!(
+        !failed && said.contains("WITHOUT a passing verification"),
+        "{said}"
+    );
+    assert!(bench.project().join("a/x.txt").is_file());
 }
 
 #[tokio::test(flavor = "multi_thread")]
