@@ -2416,3 +2416,45 @@ fn only_files_a_plain_read_would_allow_unasked_are_put_back_after_a_compaction()
     assert!(!may("private/b.txt"), "deny rule");
     assert!(!may(".env"), "secret");
 }
+
+#[test]
+fn a_tilde_with_a_backslash_is_judged_as_the_file_it_opens() {
+    let f = fixture("[permissions]\ndeny = [\"write(~/azazel-notes.txt)\", \"read(~/azazel-notes.txt)\"]\n");
+    for spelled in ["~/azazel-notes.txt", "~\\azazel-notes.txt"] {
+        assert!(denied(&verdict(&f, "write", Access::Write, spelled)), "{spelled}");
+        assert!(denied(&verdict(&f, "read", Access::Read, spelled)), "{spelled}");
+    }
+}
+
+#[test]
+fn the_file_a_form_would_write_is_held_to_rules_and_protected_paths_in_bypass_too() {
+    let f = fixture("[permissions]\ndeny = [\"write(kept.env)\", \"read(private.env)\"]\n");
+    f.state.set_mode(PermissionMode::Bypass);
+    let root = &f.paths.project_root;
+    let judge = |written: PathBuf, real: PathBuf| f.state.secret_target_refusal(&agent(), &written, &real);
+    let fine = root.join("vars.env");
+    judge(fine.clone(), fine.clone()).unwrap();
+    for bad in [
+        root.join("kept.env"),
+        root.join("private.env"),
+        f.paths.home.join("vars.env"),
+        root.join(".git/vars.env"),
+    ] {
+        // Refused whether it is the path that is opened or where that leads.
+        assert!(judge(bad.clone(), fine.clone()).is_err(), "{}", bad.display());
+        assert!(judge(fine.clone(), bad.clone()).is_err(), "{}", bad.display());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_device_path_outside_the_project_counts_as_a_share() {
+    let f = fixture("");
+    for path in [
+        r"\\host\share\x.env",
+        r"\\?\GLOBALROOT\Device\Mup\host\share\x.env",
+    ] {
+        assert!(f.state.is_outside_share(Path::new(path)), "{path}");
+    }
+    assert!(!f.state.is_outside_share(&f.paths.project_root.join("x.env")));
+}

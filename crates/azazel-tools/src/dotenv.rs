@@ -269,9 +269,10 @@ pub fn set(text: &str, values: &[(&str, &str)]) -> Result<(String, Changes), Str
     let found = assignments(&lines);
     let mut out: Vec<String> = lines.iter().map(ToString::to_string).collect();
     let exported = !found.is_empty()
-        && found
-            .iter()
-            .all(|(_, a)| a.before.trim_start().starts_with("export"));
+        && found.iter().all(|(_, a)| {
+            let rest = a.before.trim_start().strip_prefix("export");
+            rest.is_some_and(|rest| rest.starts_with([' ', '\t']))
+        });
     let export = if exported { "export " } else { "" };
     let mut changes = Changes::default();
     let mut appended = String::new();
@@ -395,6 +396,8 @@ mod tests {
             run("export A=1\nC=3\n", &[("B", "2")]).0,
             "export A=1\nC=3\nB=2\n"
         );
+        // A name that only starts like the keyword is not it.
+        assert_eq!(run("export_dir=1\n", &[("B", "2")]).0, "export_dir=1\nB=2\n");
     }
 
     #[test]

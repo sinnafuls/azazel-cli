@@ -455,15 +455,20 @@ impl OutputRedactor {
             return whole;
         }
         let mut cut = false;
+        // Lines are kept whole, so only the two ends of the view can stop inside a value.
+        let last = whole.trim_end_matches('\n').split('\n').count() - 1;
         let lines: Vec<String> = whole
             .split('\n')
-            .map(|line| {
+            .enumerate()
+            .map(|(number, line)| {
                 let mut line = line.to_string();
                 for value in known.iter() {
                     let edges: Vec<usize> = value.char_indices().map(|(at, _)| at).collect();
                     // The longest start of the value the line ends with.
-                    let starts = edges.iter().skip(PIECE).rev();
-                    if let Some(&at) = starts.into_iter().find(|&&at| line.ends_with(&value[..at])) {
+                    let mut starts = edges.iter().skip(PIECE).rev();
+                    if number == last
+                        && let Some(&at) = starts.find(|&&at| line.ends_with(&value[..at]))
+                    {
                         line.truncate(line.len() - at);
                         line.push_str("[redacted:secret]");
                         cut = true;
@@ -474,7 +479,7 @@ impl OutputRedactor {
                         .copied()
                         .take(edges.len().saturating_sub(PIECE - 1))
                         .skip(1)
-                        .find(|&at| line.starts_with(&value[at..]));
+                        .find(|&at| number == 0 && line.starts_with(&value[at..]));
                     if let Some(at) = ends {
                         line.replace_range(..value.len() - at, "[redacted:secret]");
                         cut = true;
@@ -589,5 +594,8 @@ mod redactor_tests {
             "[redacted:secret] tail\nA=[redacted:secret]"
         );
         assert_eq!(hidden.redact_view("nothing of it"), "nothing of it");
+        // A line in between is whole, so what looks like a piece there is ordinary text.
+        let between = "first\nA=fake-val\nlue-123456 tail\nlast";
+        assert_eq!(hidden.redact_view(between), between);
     }
 }

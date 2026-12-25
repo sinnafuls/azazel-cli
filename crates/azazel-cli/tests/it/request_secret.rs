@@ -124,8 +124,11 @@ struct Client {
 
 impl Client {
     fn start(sandbox: &Sandbox, args: &[&str]) -> Client {
-        let mut child = sandbox
-            .azazel(args)
+        Client::run(sandbox.azazel(args))
+    }
+
+    fn run(mut command: Command) -> Client {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -462,6 +465,45 @@ fn a_network_share_is_refused_without_being_looked_at() {
     assert!(refused.to_string().contains("network share"), "{refused}");
     client.idle();
     assert!(!client.finish().contains(r#""kind":"secrets""#));
+}
+
+#[test]
+fn another_spelling_of_a_path_does_not_get_around_a_rule() {
+    let spellings = [
+        "~\\ruled.env",
+        "~/ruled.env",
+        "pc:../ruled.env",
+        "pc:/../ruled.env",
+        "ruled.env.",
+        "sub/../ruled.env",
+    ];
+    let mut steps: Vec<Value> = spellings
+        .iter()
+        .enumerate()
+        .map(|(at, path)| call(&format!("c{at}"), "request_secret", form(path)))
+        .collect();
+    steps.push(text("Done."));
+    let sandbox = Sandbox::new(steps);
+    let user = sandbox.dir.path().join("user");
+    std::fs::create_dir(&user).unwrap();
+    let mut command = sandbox.azazel(&[
+        "--set",
+        "permissions.deny=[\"write(~/ruled.env)\", \"write(ruled.env)\"]",
+        "--mode",
+        "bypass",
+        "rpc",
+    ]);
+    command.env("HOME", &user).env("USERPROFILE", &user);
+    let mut client = Client::run(command);
+    client.send(json!({ "type": "prompt", "text": "go" }));
+    for (at, path) in spellings.iter().enumerate() {
+        let refused = client.result_of(&format!("c{at}"));
+        assert_eq!(refused["is_error"], true, "{path}: {refused}");
+    }
+    client.idle();
+    assert!(!client.finish().contains(r#""kind":"secrets""#));
+    assert!(!user.join("ruled.env").exists());
+    assert!(!sandbox.file("ruled.env").exists());
 }
 
 #[test]

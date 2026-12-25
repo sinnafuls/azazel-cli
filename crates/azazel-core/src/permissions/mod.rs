@@ -210,15 +210,7 @@ pub fn pc_protected(subject: &str) -> bool {
         .map(|part| {
             let part = part.split(':').next().unwrap_or_default();
             // Invisible characters do not change the name Windows opens.
-            let part: String = part
-                .chars()
-                .filter(|c| {
-                    !matches!(c,
-                        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}'
-                        | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-                        | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}')
-                })
-                .collect();
+            let part: String = part.chars().filter(|&c| !crate::ui::is_hidden_char(c)).collect();
             part.trim_end_matches(['.', ' ']).to_ascii_lowercase()
         })
         .collect();
@@ -246,10 +238,8 @@ impl MatchCtx<'_> {
     pub fn absolute(&self, subject: &str) -> PathBuf {
         let subject = subject.trim();
         let subject = subject.strip_prefix(PC_PATH).unwrap_or(subject);
-        if let Some(rest) = subject.strip_prefix("~/")
-            && let Some(home) = self.home
-        {
-            return home.join(rest);
+        if let Some(path) = crate::paths::expand_home(subject, self.home) {
+            return path;
         }
         let path = Path::new(subject);
         if path.is_absolute() {
@@ -943,7 +933,7 @@ impl PermissionState {
             path.components().next(),
             Some(Component::Prefix(prefix)) if matches!(
                 prefix.kind(),
-                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::Verbatim(..) | Prefix::DeviceNS(..)
             )
         );
         share && !self.inside_roots(path)
@@ -1027,6 +1017,53 @@ impl PermissionState {
             .cloned()
     }
 
+    fn denied_by_rule(&self, call: &Call<'_>, ctx: &MatchCtx<'_>) -> Result<(), String> {
+        let denied = |call: &Call<'_>| match self.first_match(RuleKind::Deny, call, ctx) {
+            Some(hit) => Err(format!("denied by rule `{}` ({})", hit.rule, hit.source)),
+            None => Ok(()),
+        };
+        denied(call)?;
+        // The form's file is also held to the deny rules for reading it.
+        if call.tool == SECRET_FORM_TOOL {
+            denied(&Call {
+                tool: "read",
+                ..*call
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Holds the file the credentials form is about to write to the deny rules, the agent's
+    /// grants and the protected paths, in every mode. It judges the path that is opened and where
+    /// that leads, not the text of the call, which may be read another way.
+    pub fn secret_target_refusal(
+        &self,
+        agent: &AgentInfo,
+        written: &Path,
+        real: &Path,
+    ) -> Result<(), String> {
+        let subjects = [written, real].map(|path| path.to_string_lossy().into_owned());
+        let call = Call {
+            agent,
+            tool: SECRET_FORM_TOOL,
+            access: Access::Write,
+            subjects: &subjects,
+            shell: None,
+            command: None,
+        };
+        let cwd = self.cwd_of(agent);
+        let ctx = self.ctx(&cwd);
+        self.denied_by_rule(&call, &ctx)?;
+        self.within_grants(&call, &ctx)?;
+        if [written, real]
+            .iter()
+            .any(|path| self.is_protected(SECRET_FORM_TOOL, path))
+        {
+            return Err("credentials are not written to a protected path".to_string());
+        }
+        Ok(())
+    }
+
     /// Steps that no mode, hook or rule can override: deny rules, what the agent's definition
     /// grants, the push guard (sub-agents, and the lead of a run a trigger started), the guard against killing azazel by name (every agent), and `destructive = "deny"`. Also reports whether the call writes
     /// to a protected path, which forces a prompt in every mode but `bypass`.
@@ -1034,23 +1071,15 @@ impl PermissionState {
         let cwd = self.cwd_of(call.agent);
         let ctx = self.ctx(&cwd);
         // Refused before anything resolves it: merely looking at a share talks to its server.
-        if call.tool == SECRET_FORM_TOOL && call.subjects.iter().any(|s| self.is_outside_share(&cwd.join(s)))
+        if call.tool == SECRET_FORM_TOOL
+            && call
+                .subjects
+                .iter()
+                .any(|s| self.is_outside_share(&ctx.absolute(s)))
         {
             return Err("credentials are not written to a network share outside the project".to_string());
         }
-        if let Some(hit) = self.first_match(RuleKind::Deny, call, &ctx) {
-            return Err(format!("denied by rule `{}` ({})", hit.rule, hit.source));
-        }
-        // The form's file is also held to the deny rules for reading it.
-        if call.tool == SECRET_FORM_TOOL {
-            let reading = Call {
-                tool: "read",
-                ..*call
-            };
-            if let Some(hit) = self.first_match(RuleKind::Deny, &reading, &ctx) {
-                return Err(format!("denied by rule `{}` ({})", hit.rule, hit.source));
-            }
-        }
+        self.denied_by_rule(call, &ctx)?;
         self.within_grants(call, &ctx)?;
         if subject_kind(call.tool) == SubjectKind::Path
             && let Some(Err(escape)) = call.subjects.iter().find_map(|s| local_name(s))

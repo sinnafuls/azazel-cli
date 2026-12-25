@@ -633,7 +633,7 @@ pub(crate) async fn commit(
             );
         }
     }
-    let done = git::commit_with(&top, message, false, amend).await;
+    let done = git::commit_with(&top, message, amend).await;
     if done.status != "exit code: 0" {
         return Err(format!("{}\n{}", done.status, done.output).trim().to_string());
     }

@@ -831,8 +831,8 @@ pub struct Committed {
     pub status: String,
 }
 
-/// Commits with `message` as the user would: their identity, their hooks, their signing. With
-/// `stage_all` everything is staged first. Never amends and never pushes.
+/// Commits with `message` as the user would: their identity, their hooks, their signing. Never
+/// amends and never pushes.
 /// Commits what is staged, staging every change first with `stage_all`, but never a file
 /// `is_secret` names: those are committed only when the user staged them.
 pub async fn commit(
@@ -862,8 +862,8 @@ pub async fn commit(
 }
 
 /// [`commit`], optionally replacing the last commit; only the web page's Git panel amends.
-pub(crate) async fn commit_with(top: &Path, message: &str, stage_all: bool, amend: bool) -> Committed {
-    commit_from(top, message, stage_all, amend, &[]).await
+pub(crate) async fn commit_with(top: &Path, message: &str, amend: bool) -> Committed {
+    commit_from(top, message, false, amend, &[]).await
 }
 
 async fn commit_from(top: &Path, message: &str, stage_all: bool, amend: bool, skip: &[String]) -> Committed {

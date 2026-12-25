@@ -56,12 +56,8 @@ pub fn install_program(program: &[u8], dir: &Path, name: &str) -> Result<PathBuf
 /// and `.`/`..` components are folded without touching the filesystem.
 pub fn resolve_path(cwd: &Path, path: &str) -> PathBuf {
     let path = path.trim();
-    let expanded = match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
-        Some(rest) => std::env::home_dir()
-            .map(|home| home.join(rest))
-            .unwrap_or_else(|| PathBuf::from(path)),
-        None => PathBuf::from(path),
-    };
+    let expanded = azazel_core::paths::expand_home(path, std::env::home_dir().as_deref())
+        .unwrap_or_else(|| PathBuf::from(path));
     let joined = if expanded.is_absolute() {
         expanded
     } else {

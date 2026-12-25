@@ -1966,7 +1966,10 @@ impl App {
         services.insert(checkpoints.clone());
         // What earlier forms wrote stays secret in this session.
         if let Some(redactor) = services.get::<OutputRedactor>() {
-            azazel_tools::secret::remember(&checkpoints.credential_files(), &self.permissions, &redactor);
+            match checkpoints.credential_files() {
+                Ok(files) => azazel_tools::secret::remember(&files, &self.permissions, &redactor),
+                Err(why) => tracing::warn!("earlier credentials are not hidden in this session: {why}"),
+            }
         }
         // The first prompt's snapshot runs while the rest of startup does. A UserPrompt handler
         // may change the tree first, so then it waits for the prompt as before.

@@ -21,6 +21,7 @@ use crate::util::{parse_input, resolve_path, shown_path, write_atomic_private};
 const MAX_SECRETS: usize = 10;
 const MAX_PURPOSE_CHARS: usize = 200;
 const MAX_DESCRIPTION_CHARS: usize = 500;
+const MAX_PATH_CHARS: usize = 1024;
 /// Variables that change what a program runs or loads. The value would be the user's, but the
 /// model writes the text that says what to type.
 const RUNS_CODE: [&str; 33] = [
@@ -101,6 +102,7 @@ fn check_input(input: &Input) -> Result<(), String> {
     if input.path.trim().is_empty() || input.path.contains("://") {
         return Err("`path` must be a file path".to_string());
     }
+    check_path(input.path.trim())?;
     if input.purpose.trim().is_empty() {
         return Err("`purpose` must say what the values are for".to_string());
     }
@@ -150,6 +152,32 @@ fn check_input(input: &Input) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses the spellings that name another file than they seem to.
+fn check_path(path: &str) -> Result<(), String> {
+    if path.chars().count() > MAX_PATH_CHARS {
+        return Err(format!("`path` takes at most {MAX_PATH_CHARS} characters"));
+    }
+    // It marks a file of a connected PC in permission rules.
+    if path
+        .get(..3)
+        .is_some_and(|start| start.eq_ignore_ascii_case("pc:"))
+    {
+        return Err("`path` cannot start with `pc:`".to_string());
+    }
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|part| !part.is_empty()).collect();
+    // Windows drops a trailing dot or space, and `name:x` is a stream of `name`.
+    if parts
+        .iter()
+        .any(|part| !matches!(*part, "." | "..") && part.ends_with(['.', ' ']))
+        || parts.last().is_some_and(|name| name.contains(':'))
+    {
+        return Err(
+            "no part of `path` may end in a dot or a space, and the file name takes no `:`".to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// The file at `path`, or nothing when there is none.
 fn read(path: &Path) -> Result<Option<String>, String> {
     // A link that leads nowhere would be replaced by the file, not followed.
@@ -188,10 +216,11 @@ fn write(path: &Path, text: &str) -> io::Result<()> {
 /// from the files and kept in memory only.
 pub fn remember(files: &[(PathBuf, Vec<String>)], permissions: &PermissionState, redactor: &OutputRedactor) {
     for (path, names) in files {
-        permissions.holds_credentials(path);
+        // Before anything resolves it: that alone talks to a share's server.
         if permissions.is_outside_share(path) {
             continue;
         }
+        permissions.holds_credentials(path);
         let Ok(Some(text)) = read(path) else {
             continue;
         };
@@ -354,6 +383,11 @@ async fn run(input: Input, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     }
     let shown = shown_path(ctx, &real);
     let failed = |why: String| format!("{shown}: {why}");
+    let refusal = || match &permissions {
+        Some(permissions) => permissions.secret_target_refusal(&ctx.agent, &written, &real),
+        None => Ok(()),
+    };
+    refusal().map_err(failed)?;
     let names: Vec<&str> = input.secrets.iter().map(|wanted| wanted.name.as_str()).collect();
     if permissions
         .as_ref()
@@ -425,6 +459,8 @@ async fn run(input: Input, ctx: &ToolCtx) -> Result<ToolOutput, String> {
         None => None,
     };
     still_leads(&written, &real).map_err(failed)?;
+    // Asked again: rules may have been added while the form was open.
+    refusal().map_err(failed)?;
     // Read again: the file may have changed while the form was open.
     let old = read(&real).map_err(failed)?.unwrap_or_default();
     let (new, changes) = dotenv::set(&old, &pairs).map_err(failed)?;
@@ -447,16 +483,16 @@ async fn run(input: Input, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     if let Some(permissions) = &permissions {
         permissions.holds_credentials(&real);
     }
-    // Also when nothing changes: the file holds what was typed either way.
-    if let Some(checkpoints) = ctx.services.get::<Checkpoints>() {
-        checkpoints
-            .withhold(&real, &hidden)
-            .await
-            .map_err(|why| failed(format!("cannot keep it out of checkpoints: {why}")))?;
+    let save = || match new != old {
+        true => write(&real, &new).map_err(|e| e.to_string()),
+        false => Ok(()),
+    };
+    match ctx.services.get::<Checkpoints>() {
+        // Also when nothing changes: the file holds what was typed either way.
+        Some(checkpoints) => checkpoints.withhold(&real, &hidden, save).await,
+        None => save(),
     }
-    if new != old {
-        write(&real, &new).map_err(|e| failed(e.to_string()))?;
-    }
+    .map_err(failed)?;
 
     let mut text = format!("Credentials are in {shown}.");
     for (label, names) in [
@@ -521,6 +557,7 @@ mod tests {
             "a\u{200b}b",
             "a\u{1b}[2J",
             "a\u{2028}b",
+            "a\u{34f}b",
         ] {
             assert!(input(bad, "p", "K", "d").is_err(), "{bad:?}");
             assert!(input(".env", bad, "K", "d").is_err(), "{bad:?}");
@@ -538,6 +575,26 @@ mod tests {
             assert!(input(".env", "p", name, "d").is_err(), "{name}");
         }
         input(".env", "p", "DATABASE_PATH", "d").unwrap();
+        for path in [
+            "pc:../vars.env",
+            "PC:vars.env",
+            ".azazel/config.local.toml.",
+            "vars.env.",
+            "folder./vars.env",
+            "folder /vars.env",
+            "vars.env:stream",
+        ] {
+            assert!(input(path, "p", "K", "d").is_err(), "{path}");
+        }
+        assert!(input(&"a/".repeat(600), "p", "K", "d").is_err());
+        for path in [
+            "./vars.env",
+            "../vars.env",
+            "sub dir/vars.env",
+            r"C:\work\vars.env",
+        ] {
+            input(path, "p", "K", "d").unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -556,5 +613,110 @@ mod tests {
         assert!(others_can_read(&file), "the mode is kept");
         write(&dir.path().join("new.env"), "A=1\n").unwrap();
         assert!(!others_can_read(&dir.path().join("new.env")));
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use azazel_agent::{AgentInfo, Services, UpdateSink};
+    use azazel_core::Paths;
+    use azazel_core::config::{Config, LoadOptions};
+    use azazel_core::ext::Level;
+    use azazel_core::permissions::RuleKind;
+    use azazel_core::ui::{ApprovalDecision, ApprovalRequest, Question, UiBridge};
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+
+    /// Answers every form, after adding `deny` to the session's rules when there is one.
+    struct Answers {
+        permissions: Arc<PermissionState>,
+        deny: Option<&'static str>,
+    }
+
+    #[async_trait]
+    impl UiBridge for Answers {
+        async fn ask(&self, _: &Question) -> Result<Vec<String>, UiError> {
+            Err(UiError::NoUser)
+        }
+        async fn confirm(&self, _: &str) -> Result<bool, UiError> {
+            Err(UiError::NoUser)
+        }
+        async fn select(&self, _: &str, _: &[String]) -> Result<usize, UiError> {
+            Err(UiError::NoUser)
+        }
+        async fn input(&self, _: &str) -> Result<String, UiError> {
+            Err(UiError::NoUser)
+        }
+        fn notify(&self, _: Level, _: &str) {}
+        async fn approval(&self, _: ApprovalRequest) -> Option<ApprovalDecision> {
+            None
+        }
+        async fn secret_form(&self, _: &SecretForm) -> Result<Vec<String>, UiError> {
+            if let Some(rule) = self.deny
+                && let Ok(rule) = rule.parse()
+            {
+                self.permissions.add_session_rule(rule, RuleKind::Deny);
+            }
+            Ok(vec!["fake-typed-value".to_string()])
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tool_itself_holds_its_target_to_the_rules_before_the_form_and_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join(".azazel")).unwrap();
+        let home = dir.path().join("home");
+        let paths = Paths::discover(&project, Some(&home.to_string_lossy()));
+        std::fs::write(
+            paths.project_config(),
+            "[permissions]\ndeny = [\"write(kept.env)\"]\n",
+        )
+        .unwrap();
+        let options = LoadOptions {
+            trusted: true,
+            ..LoadOptions::default()
+        };
+        let loaded = Config::load(&paths, &options).unwrap();
+        // No gate runs here: what refuses is the tool.
+        for (path, added, why) in [
+            ("kept.env", None, "denied by rule"),
+            ("late.env", Some("write(late.env)"), "denied by rule"),
+            (".git/vars.env", None, "protected path"),
+        ] {
+            let permissions = Arc::new(PermissionState::new(&paths, &loaded).unwrap());
+            let services = Arc::new(Services::new());
+            services.insert(permissions.clone());
+            services.insert(Arc::new(Ui(Arc::new(Answers {
+                permissions,
+                deny: added,
+            }))));
+            let agent = AgentInfo {
+                id: "lead".into(),
+                def: "lead".into(),
+                parent: None,
+                depth: 0,
+                session_id: "s".into(),
+            };
+            let ctx = ToolCtx {
+                agent_id: agent.id.clone(),
+                session_id: agent.session_id.clone(),
+                agent,
+                call_id: "c1".into(),
+                cwd: project.clone(),
+                cancel: CancellationToken::new(),
+                update: UpdateSink::new(|_| {}),
+                services,
+            };
+            let input = json!({"path": path, "purpose": "p", "secrets": [{"name": "K"}]});
+            let output = RequestSecretTool.call(input, &ctx).await;
+            let said = format!("{output:?}");
+            assert!(output.is_error && said.contains(why), "{path}: {said}");
+            assert!(!project.join(path).exists(), "{path}");
+        }
     }
 }

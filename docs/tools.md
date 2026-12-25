@@ -1020,8 +1020,9 @@ invisible characters. Names that change what programs run or load are refused, i
   16 KiB. A new file is readable by you alone on Unix; an existing one keeps its mode.
 - **Refused before the form opens:** a directory, a file that is not UTF-8 or larger than 1 MiB, a file with a
   line that is not blank, a comment or an assignment, a requested name that the file sets twice, with a value
-  over several lines or with text after the value that is no comment, a network share outside the project, and
-  whatever would stop a write there (see [permissions](permissions.md#secret-files)). A link is followed, and
+  over several lines or with text after the value that is no comment, a network share outside the project, a
+  `path` that starts with `pc:`, has a part ending in a dot or a space, a `:` in the file name or more than 1024
+  characters, and whatever would stop a write there (see [permissions](permissions.md#secret-files)). A link is followed, and
   the form shows the file it leads to.
 - **Warnings.** The form and the result say when the file is outside the working directories, when git tracks it
   or does not ignore it, and, on Unix, when other accounts can read it. `.gitignore` is left as it is.
@@ -1032,6 +1033,10 @@ invisible characters. Names that change what programs run or load are refused, i
   value. A new or resumed session reads the values back from those files into memory and hides them again, and
   treats the files as [secret files](permissions.md#secret-files) whatever their name, so `/diff`, the web
   page's diffs and `/commit` leave them out. A [code index](memory.md) never holds a secret file's name.
+- **The list.** Those files are listed, one per line with the names, in
+  `~/.azazel/projects/<project>/shadow.git/info/azazel-withheld`. To take a file off it, delete its line and
+  start a new session: it is then an ordinary file again, and later checkpoints hold what is in it. When the
+  list cannot be read, no checkpoint is taken, `/rewind` fails and the form writes nothing.
 - **Checkpoints.** A file of the project is left out of every later [checkpoint](sessions-and-checkpoints.md),
   and `/rewind` does not write or remove it. A checkpoint taken before the form still holds what the file held
   then.
