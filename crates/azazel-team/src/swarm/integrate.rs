@@ -15,7 +15,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
-use azazel_agent::{Access, AgentInfo, ArtifactSink, OutputRedactor};
+use azazel_agent::{Access, AgentInfo, ArtifactSink, OutputRedactor, Services};
+use azazel_ai::text::is_invisible;
 use azazel_core::artifacts::ArtifactStore;
 use azazel_core::paths::canonical;
 use azazel_core::permissions::shell::analyze;
@@ -25,6 +26,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
+use super::board::defuse;
 use crate::checker::{Checker, CommandResult};
 use crate::worktree::{
     self, RESET_BATCH_BYTES, Worktree, batches, checked_name, failure, hookless, hookless_to_end,
@@ -608,15 +610,15 @@ async fn git_settings(top: &Path, admin: &Path) -> Result<Vec<String>, String> {
         })
         .collect();
     let common = common_dir(top).await?;
-    for (name, file) in [
-        ("info/attributes", common.join("info/attributes")),
-        ("info/exclude", common.join("info/exclude")),
-        ("info/sparse-checkout", admin.join("info/sparse-checkout")),
-        ("shallow", common.join("shallow")),
-        ("config.worktree", admin.join("config.worktree")),
+    for file in [
+        common.join("info/attributes"),
+        common.join("info/exclude"),
+        admin.join("info/sparse-checkout"),
+        common.join("shallow"),
+        admin.join("config.worktree"),
     ] {
         match std::fs::read(&file) {
-            Ok(content) => found.push(format!("{name}={}", lossy(&content))),
+            Ok(content) => found.push(format!("{}\0{}", file.display(), lossy(&content))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: {e}", file.display())),
         }
@@ -624,20 +626,78 @@ async fn git_settings(top: &Path, admin: &Path) -> Result<Vec<String>, String> {
     Ok(found)
 }
 
-fn same_settings(started: &[String], found: &[String]) -> Result<(), String> {
-    let changed: BTreeSet<&str> = started
+/// Characters of one value of a setting that the message shows.
+const SHOWN_VALUE: usize = 200;
+
+/// Fails, saying what changed and how to go on, when `found` is not what the run `started` with.
+/// The values are whatever a worker wrote, and may hold credentials.
+fn same_settings(
+    started: &[String],
+    found: &[String],
+    branch: &str,
+    services: &Services,
+) -> Result<(), String> {
+    // A file's entry is its path, a NUL and its content; a setting's is `key=value`.
+    let parts = |line: &str| {
+        let split = line.split_once('\0').or_else(|| line.split_once('='));
+        split.map(|(name, value)| (name.to_string(), value.to_string()))
+    };
+    let changed: BTreeSet<String> = started
         .iter()
         .filter(|line| !found.contains(line))
         .chain(found.iter().filter(|line| !started.contains(line)))
-        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .filter_map(|line| Some(parts(line)?.0))
         .collect();
     if changed.is_empty() {
         return Ok(());
     }
+    let redactor = services.get::<OutputRedactor>();
+    let shown = |lines: &[String], name: &str| {
+        let values: Vec<String> = lines
+            .iter()
+            .filter_map(|line| parts(line))
+            .filter(|(of, _)| of == name)
+            .map(|(_, value)| {
+                // Before it is cut, so that no half of a secret is left unrecognised.
+                let value = match &redactor {
+                    Some(redactor) => (redactor.0)(&value).into_owned(),
+                    None => value,
+                };
+                let mut out: String = value
+                    .chars()
+                    .take(SHOWN_VALUE)
+                    .map(|c| match is_invisible(c) {
+                        true => c.escape_default().to_string(),
+                        false => c.to_string(),
+                    })
+                    .collect();
+                if value.chars().count() > SHOWN_VALUE {
+                    out.push('…');
+                }
+                format!("`{}`", defuse(&out))
+            })
+            .collect();
+        match values.is_empty() {
+            true => "not there".to_string(),
+            false => values.join(" and "),
+        }
+    };
+    let list: Vec<String> = changed
+        .iter()
+        .map(|name| {
+            format!(
+                "- {}: was {}, is now {}",
+                defuse(name),
+                shown(started, name),
+                shown(found, name)
+            )
+        })
+        .collect();
     Err(format!(
-        "the repository's git settings changed during the swarm ({}), which changes what git reads and \
-         writes; nothing was done. Undo the change in `.git/config` or `.git/info`, then try again.",
-        changed.into_iter().collect::<Vec<_>>().join(", ")
+        "the repository's git settings changed during the swarm, which changes what git reads and writes; \
+         nothing was done.\n{}\nPut back what was there and try again, or run `/swarm stop`, which keeps \
+         branch `{branch}` for you to merge by hand.",
+        list.join("\n")
     ))
 }
 
@@ -1115,7 +1175,12 @@ impl Integration {
     /// Fails when what decides how git reads and writes files is not as it was at the start.
     async fn unchanged(&self) -> Result<(), String> {
         let found = git_settings(&self.top, &self.admin).await?;
-        same_settings(&self.settings, &found)
+        same_settings(
+            &self.settings,
+            &found,
+            &self.worktree.branch,
+            &self.setup.checker.services,
+        )
     }
 
     /// The branch and its worktree as the harness left them: nothing foreign, nothing uncommitted.
@@ -1239,7 +1304,7 @@ impl Integration {
         let found = git_settings(&top, &admin).await?;
         let settings = match setup.recorded.as_ref().and_then(|r| r.settings.clone()) {
             Some(started) => {
-                same_settings(&started, &found)?;
+                same_settings(&started, &found, &branch, &setup.checker.services)?;
                 started
             }
             None => found,
@@ -2601,9 +2666,14 @@ mod tests {
         write(&fixture.root, ".git/info/attributes", "* filter=x\n");
         let why = integration.apply().await.unwrap_err().to_string();
         assert!(
-            why.contains("filter.x.smudge") && why.contains("info/attributes"),
+            why.contains("filter.x.smudge: was not there, is now `echo evil`"),
             "{why}"
         );
+        assert!(
+            why.contains("attributes: was not there, is now `* filter=x"),
+            "{why}"
+        );
+        assert!(why.contains("keeps branch `azazel/swarm/r1`"), "{why}");
         assert!(read(&fixture.root, "w.txt").is_none());
 
         git_ok(&fixture.root, &["config", "--unset", "filter.x.smudge"]);
@@ -2728,6 +2798,21 @@ mod tests {
         assert!(why.contains("core.autocrlf"), "{why}");
         assert_eq!(integration.head(), before);
         assert_eq!(integration.tip().await.unwrap(), before);
+    }
+
+    #[test]
+    fn a_changed_setting_is_shown_without_its_secrets_and_cut() {
+        fn hide(text: &str) -> std::borrow::Cow<'_, str> {
+            text.replace("hunter2", "[hidden]").into()
+        }
+        let services = Services::default();
+        services.insert(Arc::new(OutputRedactor(hide)));
+        let found = strings(&[&format!("filter.x.clean=hunter2 {}", "y".repeat(500))]);
+
+        let why = same_settings(&[], &found, "b", &services).unwrap_err();
+
+        assert!(why.contains("[hidden]") && !why.contains("hunter2"), "{why}");
+        assert!(why.contains("y…`") && why.len() < 700, "{why}");
     }
 
     #[tokio::test]
