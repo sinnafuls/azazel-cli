@@ -1159,6 +1159,19 @@ impl Integration {
     /// The integration branch of an earlier process, with its worktree cleaned or made again. `None`
     /// when the run has none.
     pub async fn open(setup: Setup) -> Result<Option<Self>, String> {
+        let mut notice = None;
+        match Self::reopen(setup, &mut notice).await {
+            // The branch was put back before what failed: where the other commit went is still
+            // to be said.
+            Err(why) => Err(match notice {
+                Some(notice) => format!("{why}\n{notice}"),
+                None => why,
+            }),
+            opened => opened,
+        }
+    }
+
+    async fn reopen(setup: Setup, notice: &mut Option<String>) -> Result<Option<Self>, String> {
         let run = checked_name("run id", &setup.run)?.to_string();
         let project = setup.checker.project_root.clone();
         let (top, prefix) = hookless(top_level(&project)).await?;
@@ -1170,7 +1183,6 @@ impl Integration {
             .map_err(|e| format!("{}: {e}", setup.worktrees_dir.display()))?;
         // Before anything is read from the branch: a forged commit could name another base or
         // claim parts as merged.
-        let mut notice = None;
         let mut ours_tip = None;
         if let Some(recorded) = &setup.recorded {
             let found = found_at(&top, &reference).await?;
@@ -1178,7 +1190,7 @@ impl Integration {
             ours_tip = Some(match ours {
                 Some(found) => found,
                 None => {
-                    notice = put_back(&top, &run, &branch, &path, &recorded.tip).await?;
+                    *notice = put_back(&top, &run, &branch, &path, &recorded.tip).await?;
                     recorded.tip.clone()
                 }
             });
@@ -1258,7 +1270,7 @@ impl Integration {
             lock_file,
             head: StdMutex::default(),
             settings,
-            notices: StdMutex::new(notice.into_iter().collect()),
+            notices: StdMutex::default(),
         };
         let head = match ours_tip {
             Some(head) => head,
@@ -1266,6 +1278,10 @@ impl Integration {
         };
         this.note(&head, None);
         this.restore(&head).await?;
+        this.notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(notice.take());
         drop(locked);
         Ok(Some(this))
     }
@@ -2645,6 +2661,31 @@ mod tests {
             git_ok(&fixture.root, &["status", "--porcelain", "--untracked-files=no"]),
             ""
         );
+    }
+
+    #[tokio::test]
+    async fn an_open_that_fails_after_the_branch_was_put_back_names_the_kept_commit() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let head = integration.head();
+        let branch = format!("refs/heads/{}", integration.branch());
+        drop(integration);
+        let tree = format!("{head}^{{tree}}");
+        let identity = ["-c", "user.name=T", "-c", "user.email=t@localhost"];
+        let commit = ["commit-tree", &tree, "-p", &head, "-m", "foreign"];
+        let foreign = git_ok(&fixture.root, &[&identity[..], &commit[..]].concat());
+        git_ok(&fixture.root, &["update-ref", &branch, &foreign]);
+
+        let mut setup = fixture.setup();
+        setup.recorded = Some(Recorded {
+            tip: head,
+            next: None,
+            settings: Some(vec!["core.eol=crlf".to_string()]),
+        });
+        let why = Integration::open(setup).await.err().unwrap();
+
+        assert!(why.contains("git settings changed"), "{why}");
+        assert!(why.contains(&format!("refs/azazel/kept/r1/{foreign}")), "{why}");
     }
 
     #[tokio::test]
