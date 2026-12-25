@@ -777,8 +777,11 @@ async function flaky(page: Page) {
 	/** When set, the `hello` frame of every new connection announces this version. */
 	let version: string | null = null;
 	let hellos = 0;
+	/** Connections refused since the cut, by address. */
+	const refused = new Map<string, number>();
 	await page.routeWebSocket(/\/api\/ws\//, (ws) => {
 		if (down) {
+			refused.set(ws.url(), (refused.get(ws.url()) ?? 0) + 1);
 			void ws.close({ code: 1006 });
 			return;
 		}
@@ -798,11 +801,15 @@ async function flaky(page: Page) {
 	return {
 		async cut() {
 			down = true;
+			refused.clear();
+			for (const ws of open) refused.set(ws.url(), 0);
 			await Promise.all([...open].map((ws) => ws.close({ code: 1006 })));
 		},
 		restore() {
 			down = false;
 		},
+		/** The fewest times any connection that was cut has been refused since. */
+		refusals: () => Math.min(...refused.values()),
 		/** From the next connection on, the host says it is this version (an upgrade and restart). */
 		/** How many connections have said hello so far. */
 		hellos: () => hellos,
@@ -856,8 +863,10 @@ test('the page says when it cannot reach the computer, and Reconnect brings it b
 	await expect(banner).toBeVisible({ timeout: 60_000 });
 	const reconnect = page.getByRole('button', { name: 'Reconnect' });
 	await expect(reconnect).toBeVisible();
-	// The network comes back only now, so the click is what reconnects: the page's own retry is
-	// 12-18 s apart, far beyond the 3 s allowed here.
+	// The cut and five refusals are six failures, from which on the page's own retries are 12-18 s
+	// apart. Earlier ones can be 250 ms apart, and one of those could reconnect before the click.
+	await expect.poll(net.refusals, { timeout: 40_000 }).toBeGreaterThanOrEqual(5);
+	// The network comes back only now, so the click is what reconnects within the 3 s allowed here.
 	net.restore();
 	await reconnect.click();
 	await expect(banner).toBeHidden({ timeout: 3_000 });
