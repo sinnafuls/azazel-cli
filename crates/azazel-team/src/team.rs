@@ -196,6 +196,9 @@ pub(crate) struct WorkerView {
     pub tool_running: bool,
     /// Changes whenever it does anything.
     pub beat: u64,
+    /// See [`Track::goes_on`] and [`Track::replied_usd`].
+    pub goes_on: bool,
+    pub replied_usd: f64,
 }
 
 /// What came of `@name text` typed by the user.
@@ -323,6 +326,11 @@ struct Track {
     said: String,
     /// How much it has done: the events seen from it.
     beats: u64,
+    /// Whether the last reply seen called a tool, so that another request follows.
+    goes_on: bool,
+    /// What the replies seen cost. Taken from the same events as `goes_on`: the handle's own
+    /// count is ahead of them.
+    replied_usd: f64,
     files: Vec<String>,
 }
 
@@ -336,6 +344,10 @@ impl Track {
                 let text = message.text();
                 if !text.trim().is_empty() {
                     self.said = text;
+                }
+                if let Some(meta) = &message.meta {
+                    self.goes_on = message.tool_calls().next().is_some();
+                    self.replied_usd += meta.usage.cost_usd.unwrap_or_default();
                 }
                 self.live.clear();
             }
@@ -475,6 +487,8 @@ struct Member {
     cwd: Option<PathBuf>,
     /// Its work is being checked or merged: nothing may start it again meanwhile.
     held: bool,
+    /// Told to shut down for good ([`Team::retire`]): its handle may still take a command.
+    retired: bool,
     stop: CancellationToken,
     track: Track,
     /// What the questions it asked on the side cost.
@@ -1188,7 +1202,14 @@ The agent left these terminals running (use or stop them with the pty tool):
         });
         // Messages sent while it was queued go with its prompt, so its first request has them.
         // The roster is held meanwhile: a later message finds the handle and comes after.
+        let mut stopped = false;
         self.update(&id, |member| {
+            // A stop that came while the agent was being built found no handle to abort: it must
+            // not be given its prompt. Read under the lock `stop` cancels under.
+            if member.stop.is_cancelled() {
+                stopped = true;
+                return;
+            }
             member.slot = Some(slot);
             let mut content = UserInput::text(prompt).content;
             for input in std::mem::take(&mut member.pending) {
@@ -1200,6 +1221,17 @@ The agent left these terminals running (use or stop them with the pty tool):
                 activity: "starting".to_string(),
             };
         });
+        if stopped {
+            handle.close();
+            return self
+                .finish(
+                    &id,
+                    MemberState::Stopped,
+                    "stopped before it started".to_string(),
+                    None,
+                )
+                .await;
+        }
 
         let mut said = String::new();
         while let Some(event) = events.recv().await {
@@ -1335,6 +1367,9 @@ The agent left these terminals running (use or stop them with the pty tool):
             .iter_mut()
             .find(|member| member.info.id == target)
             .ok_or_else(|| format!("no agent named `{target}`"))?;
+        if member.retired {
+            return Err(format!("agent `{target}` has shut down"));
+        }
         let delivery = match member.handle.clone() {
             // Read when the swarm next gives it work: a run now would change what is being merged.
             Some(handle) if member.held => {
@@ -1892,6 +1927,7 @@ impl Team {
             swarm,
             cwd,
             held: false,
+            retired: false,
             stop: CancellationToken::new(),
             track: Track::default(),
             asked: None,
@@ -2423,11 +2459,13 @@ impl Team {
     /// not read, such as the nudge of a stalled one, must not start it once more.
     pub(crate) fn retire(&self, id: &str) {
         let family = self.inner.family(id);
-        for member in self.inner.members().iter() {
-            if family.contains(&member.info.id)
-                && let Some(handle) = &member.handle
-            {
-                handle.close();
+        for member in self.inner.members().iter_mut() {
+            if family.contains(&member.info.id) {
+                // Under the lock `deliver` revives under.
+                member.retired = true;
+                if let Some(handle) = &member.handle {
+                    handle.close();
+                }
             }
         }
         let _ = self.stop(id);
@@ -2656,6 +2694,8 @@ impl Team {
             runs: member.runs,
             tool_running: !member.track.running.is_empty(),
             beat: member.track.beats,
+            goes_on: member.track.goes_on,
+            replied_usd: member.track.replied_usd,
         })
     }
 

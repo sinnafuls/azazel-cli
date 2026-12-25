@@ -163,6 +163,8 @@ pub(crate) struct Bench {
     pub(crate) session: Arc<SessionStore>,
     pub(crate) events: UnboundedReceiver<AgentEvent>,
     nap_cancelled: Arc<AtomicBool>,
+    /// Checks a test module runs when the test is over, by dropping them.
+    pub(crate) at_end: std::sync::Mutex<Vec<Box<dyn std::any::Any + Send>>>,
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -396,6 +398,7 @@ impl Bench {
             session,
             events,
             nap_cancelled,
+            at_end: Default::default(),
         }
     }
 

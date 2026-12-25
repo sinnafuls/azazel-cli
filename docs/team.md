@@ -281,7 +281,7 @@ The run then goes on without the lead:
   approval or a check does not count. A part that has used its time is not tried again. A worker that has no model output and no running tool for 5 minutes is nudged, and after
   5 more stopped and replaced.
 - When the workers (with any agents they start) and the verifier have cost `[swarm] max_cost_usd`, the swarm
-  pauses. The lead's own turns are not counted. A result the verifier has already judged can still be applied.
+  pauses. The lead's own turns are not counted. A result the verifier has already judged can still be applied. A verifier whose last reply reaches the cap is let finish.
 - What a worker starts works in the worker's folder, never in yours. While a part is checked and merged,
   nothing starts its worker again: a message to it is read only if the
   worker is given work again. A worker that ends while agents it started are still working has them stopped,
@@ -297,7 +297,9 @@ reports the verdict and again when it applies. Outside `bypass` mode, where ther
 result is applied only when you say so. Instead of applying it, the lead can `retry` merged parts:
 their workers build on the merged result, and the whole is verified again. Only commits the
 harness made on the swarm's branch are built on or applied: anything else found there is moved to
-`refs/azazel/kept/<run>/`, the branch is put back, and you are told. When applying fails, the message says whether your files
+`refs/azazel/kept/<run>/`, the branch is put back, and you are told. A change during the run
+to the repository's filters, merge drivers, line-ending settings or `.git/info` stops the run's git work
+until you undo it. When applying fails, the message says whether your files
 are untouched or may be partly changed, and names the branch and the patch that hold the work.
 
 | Command | Does |

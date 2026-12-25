@@ -29,7 +29,7 @@ const UNMERGED_PATHS: [&str; 4] = ["diff", "--name-only", "--diff-filter=U", "-z
 
 /// Git options of the calls made inside [`hookless`]: no hook and no file-system monitor of the
 /// repository runs, and long paths work on Windows.
-const QUIET_GIT: [&str; 14] = [
+const QUIET_GIT: [&str; 18] = [
     "-c",
     if cfg!(windows) {
         "core.hooksPath=NUL"
@@ -49,7 +49,16 @@ const QUIET_GIT: [&str; 14] = [
     "maintenance.auto=false",
     "-c",
     "gc.auto=0",
+    // The repository is shared with the workers: its cache of commits can name other trees and
+    // parents than the commits do.
+    "-c",
+    "core.commitGraph=false",
+    "-c",
+    "advice.graftFileDeprecated=false",
 ];
+
+/// A file that is not there, for git to read grafts from.
+const NO_GRAFTS: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
 /// Longest a swarm's git call may take, so that a filter or merge driver that hangs cannot hold the
 /// run for good.
@@ -140,7 +149,14 @@ pub(crate) async fn run_env<S: AsRef<OsStr>>(
             .env_remove("GIT_COMMON_DIR")
             .env_remove("GIT_PREFIX")
             .env_remove(azazel_core::process::MACHINE_SECRET_ENV)
-            .envs(env.iter().copied())
+            .envs(env.iter().copied());
+        if swarm.is_some() {
+            // Replace refs and grafts make git read something else under a commit's id.
+            command
+                .env("GIT_NO_REPLACE_OBJECTS", "1")
+                .env("GIT_GRAFT_FILE", NO_GRAFTS);
+        }
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

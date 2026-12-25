@@ -37,7 +37,7 @@ use super::plan::{Part, Plan};
 use super::state::{PartEvent, PartState, Run, RunEvent, RunState};
 use crate::checker::{Checker, parse_verdict};
 use crate::team::{LEAD, MemberState, Seat, SpawnRequest, Team, TeamEvent, Tree, WorkerView};
-use crate::worktree::{Worktree, git, top_level};
+use crate::worktree::{Worktree, git, hookless, top_level};
 
 /// The lead's tool.
 pub const SWARM_TOOL: &str = "swarm";
@@ -91,8 +91,6 @@ struct Work {
     repairs: u32,
     /// Agents the worker started that were stopped because it ended before they did.
     cut: Vec<String>,
-    /// How long the end of what the worker started has been waited for.
-    settling: Duration,
     /// Why the driver stopped the worker, and whether another takes over.
     stopping: Option<(String, bool)>,
     /// Runs the worker had ended when it was last given work.
@@ -109,6 +107,8 @@ struct Watch {
     beat: u64,
     quiet: Duration,
     nudged: bool,
+    /// How long the end of what the worker started has been waited for, once it has been.
+    settling: Option<Duration>,
 }
 
 enum Over {
@@ -139,6 +139,14 @@ impl Watch {
         } else {
             Some(Over::Nudge)
         }
+    }
+
+    /// One more look at a finished worker whose agents have not ended. Whether they have been
+    /// waited for long enough; the wait begins at the first such look, whatever passed before it.
+    fn settle(&mut self, passed: Duration) -> bool {
+        let waited = self.settling.map_or(Duration::ZERO, |waited| waited + passed);
+        self.settling = Some(waited);
+        waited >= SETTLE
     }
 
     /// Given work again: what it has run stays.
@@ -492,7 +500,11 @@ impl SwarmRunner {
         Some(Arc::new(move |head: Recorded| {
             session.append(EntryKind::Custom {
                 custom_type: RECORD.to_string(),
-                data: json!({ "run": run, "part": "", "head": { "tip": head.tip, "next": head.next } }),
+                data: json!({
+                    "run": run,
+                    "part": "",
+                    "head": { "tip": head.tip, "next": head.next, "settings": head.settings },
+                }),
             });
         }))
     }
@@ -510,6 +522,12 @@ impl SwarmRunner {
                     last = Some(Recorded {
                         tip: tip.to_string(),
                         next: data["head"]["next"].as_str().map(str::to_string),
+                        settings: data["head"]["settings"].as_array().map(|lines| {
+                            lines
+                                .iter()
+                                .filter_map(|line| line.as_str().map(str::to_string))
+                                .collect()
+                        }),
                     });
                 }
             }
@@ -537,7 +555,7 @@ impl SwarmRunner {
 
     /// The project's folder inside `worktree`.
     async fn inside(&self, worktree: &Path) -> Result<PathBuf, String> {
-        let (_, prefix) = top_level(&self.paths.project_root).await?;
+        let (_, prefix) = hookless(top_level(&self.paths.project_root)).await?;
         Ok(worktree.join(prefix))
     }
 
@@ -564,6 +582,27 @@ impl SwarmRunner {
             .filter_map(|member| member.cost_usd)
             .sum();
         live.spent_before + mine
+    }
+
+    /// Whether the cap stops the verification. A verifier whose own last reply took the run over
+    /// it has spent the money, and its verdict is on the way: only one that goes on is stopped.
+    fn verifier_over(&self, team: &Team, cap: f64) -> bool {
+        let spent = self.spent(team);
+        if spent < cap {
+            return false;
+        }
+        let verifier = self.live().verifier.clone();
+        let Some((agent, view)) = verifier.and_then(|id| Some((id.clone(), team.worker_view(&id)?))) else {
+            return true;
+        };
+        let own: f64 = team
+            .list()
+            .iter()
+            .filter(|member| member.id == agent)
+            .filter_map(|member| member.cost_usd)
+            .sum();
+        let others = spent - own;
+        others >= cap || (view.goes_on && others + view.replied_usd >= cap)
     }
 
     /// Writes down what a resumed run needs of `part`.
@@ -985,7 +1024,12 @@ impl SwarmRunner {
         // What is left after the verdict costs the run nothing.
         let judged = *run.state() == RunState::Verifying && self.live().verdict.is_some();
         let cap = self.settings.max_cost_usd;
-        if !judged && cap > 0.0 && self.spent(team) >= cap {
+        let over = cap > 0.0
+            && match *run.state() {
+                RunState::Verifying => self.verifier_over(team, cap),
+                _ => self.spent(team) >= cap,
+            };
+        if !judged && over {
             let why = format!("the cost cap of {} is reached", usd(cap));
             let _telling = self.telling();
             if self.halt(team, &why).is_ok() {
@@ -1053,15 +1097,17 @@ impl SwarmRunner {
             }
             team.retire_children(agent);
             if !team.quiet(agent) {
-                let settling = work.settling + passed;
-                change(&|work| work.settling = settling);
-                if settling >= SETTLE {
+                let mut watch = work.watch;
+                let long = watch.settle(passed);
+                change(&|work| work.watch = watch);
+                if long {
+                    change(&|work| work.watch.settling = None);
                     team.retire(agent);
                     self.fail(team, part, "its worker, or an agent it started, did not end");
                 }
                 return;
             }
-            change(&|work| work.settling = Duration::ZERO);
+            change(&|work| work.watch.settling = None);
             let report = team.result(agent).map(|done| done.report).unwrap_or_default();
             change(&|work| work.report = short(&report, REPORT_CHARS));
             if let Some((why, again)) = work.stopping {
@@ -1312,7 +1358,7 @@ impl SwarmRunner {
         // the user's repository, so that nothing the worker's directory says is trusted.
         let branch = format!("refs/heads/{}", worktree.branch);
         let onto = integration.head();
-        if let Ok(base) = git(&self.paths.project_root, &["merge-base", &branch, &onto]).await {
+        if let Ok(base) = hookless(git(&self.paths.project_root, &["merge-base", &branch, &onto])).await {
             worktree.base = String::from_utf8_lossy(&base).trim().to_string();
         }
         commands.extend(after);
@@ -1528,7 +1574,7 @@ impl SwarmRunner {
         };
         let integration = integration.ok_or("the integration branch is not open")?;
         let (lead, _) = team.session().ok_or("no session is open")?;
-        let (_, prefix) = top_level(&self.paths.project_root).await?;
+        let (_, prefix) = hookless(top_level(&self.paths.project_root)).await?;
         let kept = work
             .worktree
             .clone()
@@ -1539,7 +1585,7 @@ impl SwarmRunner {
         };
         let request = SpawnRequest {
             def: part.agent().to_string(),
-            prompt: self.prompt(team, run, part, &with_cut(&work.note, &work.cut)),
+            prompt: self.prompt(team, run, part, &work.note),
             name: Some(part.id.clone()),
             model: None,
             isolation: None,
@@ -1562,6 +1608,8 @@ impl SwarmRunner {
             work.watch.restart();
             work.stopping = None;
             work.held.clear();
+            // Whoever this is started none of them.
+            work.cut.clear();
         }
         self.record(team, &part.id);
         team.swarm().apply_part(&part.id, attempt, PartEvent::Start)?;
@@ -2584,6 +2632,8 @@ mod tests {
             runs: 0,
             tool_running: false,
             beat,
+            goes_on: false,
+            replied_usd: 0.0,
         };
         let ten = Duration::from_secs(10);
         let mut watch = Watch::default();
@@ -2601,6 +2651,17 @@ mod tests {
             watch.look(&view(0), Duration::from_secs(50), &settings),
             Some(Over::Time)
         ));
+    }
+
+    #[test]
+    fn the_wait_for_a_workers_agents_starts_when_it_is_first_seen() {
+        let long = SETTLE * 10;
+        let mut watch = Watch::default();
+        assert!(!watch.settle(long));
+        assert!(!watch.settle(SETTLE / 2));
+        assert!(watch.settle(SETTLE / 2));
+        watch.restart();
+        assert!(!watch.settle(long));
     }
 
     #[test]
