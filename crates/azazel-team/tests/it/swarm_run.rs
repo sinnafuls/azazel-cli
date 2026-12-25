@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use azazel_agent::{AgentEvent, UserInput};
 use azazel_ai::Usage;
 use azazel_ai::testing::MockStep;
 use azazel_core::Level;
@@ -502,9 +503,24 @@ async fn stopping_leaves_the_users_tree_alone_and_keeps_unmerged_work() {
     start(&mut bench, two_parts(true)).await;
     until("b is at work", || bench.mock.requests_for("pb").len() == 2).await;
 
-    // Aborting the lead stops no worker.
+    // Aborting the lead stops no worker, even one the lead is waiting for.
+    bench.lead_calls("w", "agent_wait", json!({ "ids": ["b"] }));
+    assert!(bench.lead.prompt(UserInput::text("wait for b")));
+    loop {
+        if let AgentEvent::ToolStart { .. } = bench.events.recv().await.unwrap() {
+            break;
+        }
+    }
     bench.lead.abort();
+    bench.until_idle().await;
     assert!(state(&bench, "b") == PartState::Working);
+    let b = bench
+        .team
+        .list()
+        .into_iter()
+        .find(|member| member.id == "b")
+        .unwrap();
+    assert!(!b.state.is_finished(), "{:?}", b.state);
     let said = bench.command("swarm", "stop").await.unwrap();
     assert!(said.contains("Kept the worktree of part `b`"), "{said}");
     assert!(!said.contains("part `a`"), "{said}");

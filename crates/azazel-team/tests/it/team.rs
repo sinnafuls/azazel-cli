@@ -161,7 +161,7 @@ pub(crate) struct Bench {
     pub(crate) mock: Arc<MockProvider>,
     pub(crate) lead: AgentHandle,
     pub(crate) session: Arc<SessionStore>,
-    events: UnboundedReceiver<AgentEvent>,
+    pub(crate) events: UnboundedReceiver<AgentEvent>,
     nap_cancelled: Arc<AtomicBool>,
 }
 
