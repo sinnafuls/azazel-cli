@@ -27,7 +27,8 @@ use tokio_util::sync::CancellationToken;
 use crate::report::{NO_REPORT, REPORT_TOOL, ReportTool, Typed};
 use crate::routing::{self, Routing, RoutingSettings};
 use crate::status::{MemberStatus, RunningTool, last_lines, written_paths};
-use crate::swarm::{self, BOARD_TOOL, Plan, Route, Swarm};
+use crate::swarm::integrate::Integration;
+use crate::swarm::{self, BOARD_TOOL, Plan, Route, SWARM_TOOL, Swarm, SwarmRunner};
 use crate::worktree::{self, ApplyError, Worktree};
 
 /// Tools that manage other agents. A sub-agent gets them only as far as its definition allows.
@@ -141,6 +142,37 @@ impl Drop for Reservation<'_> {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.id);
     }
+}
+
+/// Where an agent a swarm starts works.
+pub(crate) enum Tree<'a> {
+    /// A new worktree from the tip of the integration branch.
+    New(&'a Integration),
+    /// The worktree an earlier attempt left.
+    Kept(Worktree),
+    /// A folder that is no worktree of its own.
+    At(PathBuf),
+}
+
+/// What makes an agent one of a swarm: the part it builds and where it works. Its worktree is
+/// the swarm's to merge and remove, and aborting the lead does not stop it.
+#[derive(Default)]
+pub(crate) struct Seat<'a> {
+    /// `(part, attempt)`; the part must be queued.
+    pub part: Option<(&'a str, u32)>,
+    pub tree: Option<Tree<'a>>,
+    /// The project's folder inside the worktree.
+    pub prefix: PathBuf,
+}
+
+/// What the driver of a swarm looks at.
+pub(crate) struct WorkerView {
+    pub state: MemberState,
+    /// Pieces of work it has ended.
+    pub runs: u64,
+    pub tool_running: bool,
+    /// Since the last thing it did.
+    pub idle: Duration,
 }
 
 /// What came of `@name text` typed by the user.
@@ -261,11 +293,14 @@ struct Track {
     live: String,
     /// The last message that had text.
     said: String,
+    /// When it last did anything.
+    heard: Option<Instant>,
     files: Vec<String>,
 }
 
 impl Track {
     fn see(&mut self, event: &AgentEvent) {
+        self.heard = Some(Instant::now());
         match event {
             AgentEvent::MessageStart => self.live.clear(),
             AgentEvent::Stream(StreamEvent::TextDelta { delta, .. }) => self.live.push_str(delta),
@@ -406,6 +441,10 @@ struct Member {
     slot: Option<OwnedSemaphorePermit>,
     worktree: Option<Worktree>,
     patch: Option<PathBuf>,
+    /// Started by a swarm (see [`Seat`]).
+    swarm: bool,
+    /// Where it works, when that is not the session's folder.
+    cwd: Option<PathBuf>,
     stop: CancellationToken,
     track: Track,
     /// What the questions it asked on the side cost.
@@ -488,7 +527,7 @@ impl ToolSource for MemberTools {
         tools.retain(|tool| {
             let name = tool.name();
             // The agent's own `report` takes the place of any other tool of that name.
-            if name == REPORT_TOOL && self.typed.is_some() {
+            if (name == REPORT_TOOL && self.typed.is_some()) || name == SWARM_TOOL {
                 return false;
             }
             if ORCHESTRATION_TOOLS.contains(&name) {
@@ -619,7 +658,7 @@ impl Inner {
     /// Creates the agent behind member `id`.
     async fn build(&self, id: &str) -> Result<AgentHandle, String> {
         let deps = &self.deps;
-        let (info, def, model, grant, typed, worktree, transcript) = {
+        let (info, def, model, grant, typed, folder, transcript) = {
             let members = self.members();
             let member = members
                 .iter()
@@ -631,7 +670,7 @@ impl Inner {
                 member.model.clone(),
                 member.grant.clone(),
                 member.typed.clone(),
-                member.worktree.clone(),
+                member.cwd.clone(),
                 member.transcript.clone(),
             )
         };
@@ -646,10 +685,10 @@ impl Inner {
                 wanted.join(", ")
             ));
         }
-        let cwd = match &worktree {
-            Some(worktree) => {
-                deps.permissions.set_agent_cwd(id, worktree.path.clone());
-                worktree.path.clone()
+        let cwd = match folder {
+            Some(folder) => {
+                deps.permissions.set_agent_cwd(id, folder.clone());
+                folder
             }
             None => deps.paths.cwd.clone(),
         };
@@ -779,11 +818,13 @@ impl Inner {
     /// Records the end of a piece of work of member `id` and hands the result on. `json` is the
     /// value of a typed result; `report` then shows it.
     async fn finish(&self, id: &str, state: MemberState, report: String, json: Option<String>) {
-        let worktree = self
+        let (worktree, swarm) = self
             .members()
             .iter()
             .find(|m| m.info.id == id)
-            .and_then(|m| m.worktree.clone());
+            .map_or((None, false), |m| {
+                (m.worktree.clone().filter(|_| !m.swarm), m.swarm)
+            });
         let mut report = if report.trim().is_empty() {
             "(the agent gave no report)".to_string()
         } else {
@@ -810,6 +851,10 @@ The agent left these terminals running (use or stop them with the pty tool):
                     )
                 );
             }
+        }
+        // A worker writes its report; its reader must not take it for the harness's words.
+        if swarm {
+            report = swarm::defuse(&report);
         }
         let mut patch = None;
         let mut keep_worktree = true;
@@ -1084,6 +1129,7 @@ The agent left these terminals running (use or stop them with the pty tool):
                 content.extend(input.content);
             }
             handle.prompt(UserInput::blocks(content));
+            member.track.heard = Some(Instant::now());
             member.handle = Some(handle.clone());
             member.state = MemberState::Running {
                 activity: "starting".to_string(),
@@ -1242,7 +1288,7 @@ The agent left these terminals running (use or stop them with the pty tool):
             Some(handle) => {
                 // Revived: whoever spawned it hears about the outcome without having to ask.
                 member.stop = CancellationToken::new();
-                member.notify_parent = true;
+                member.notify_parent = !member.swarm;
                 if !handle.prompt(input) {
                     return Err(format!("agent `{target}` has shut down"));
                 }
@@ -1461,6 +1507,10 @@ impl Team {
     /// Returns one note for each worktree it kept because it held unsaved work.
     pub async fn detach(&self) -> Vec<String> {
         let mut kept_notes = Vec::new();
+        // First, so that it starts no worker while they are being ended.
+        if let Some(runner) = self.inner.deps.services.get::<SwarmRunner>() {
+            runner.close(self).await;
+        }
         let members: Vec<Member> = std::mem::take(&mut *self.inner.members());
         for member in &members {
             member.stop.cancel();
@@ -1474,7 +1524,7 @@ impl Team {
             if let Some(caller) = self.inner.deps.services.get::<ToolCaller>() {
                 caller.forget_agent(&member.info.id);
             }
-            if let Some(worktree) = &member.worktree {
+            if let Some(worktree) = member.worktree.as_ref().filter(|_| !member.swarm) {
                 if let Some(risk) = worktree::at_risk(&self.inner.deps.paths.project_root, worktree).await {
                     let note = format!(
                         "kept the worktree of agent `{}` at {} (branch `{}`): {risk}; to clean up, run \
@@ -1517,6 +1567,16 @@ impl Team {
         self.spawn_as(parent, request, notify_parent, None).await
     }
 
+    /// Starts an agent of a swarm. The driver collects its result.
+    pub(crate) async fn spawn_seat(
+        &self,
+        parent: &AgentInfo,
+        request: SpawnRequest,
+        seat: Seat<'_>,
+    ) -> Result<String, String> {
+        self.spawn_as(parent, request, false, Some(seat)).await
+    }
+
     /// Starts the worker of attempt `attempt` of swarm part `part`, which must be queued. It is
     /// the part's worker from before its first request, and the messages other workers sent the
     /// part go with its prompt.
@@ -1528,8 +1588,11 @@ impl Team {
         attempt: u32,
         notify_parent: bool,
     ) -> Result<String, String> {
-        self.spawn_as(parent, request, notify_parent, Some((part, attempt)))
-            .await
+        let seat = Seat {
+            part: Some((part, attempt)),
+            ..Seat::default()
+        };
+        self.spawn_as(parent, request, notify_parent, Some(seat)).await
     }
 
     async fn spawn_as(
@@ -1537,7 +1600,7 @@ impl Team {
         parent: &AgentInfo,
         request: SpawnRequest,
         notify_parent: bool,
-        worker: Option<(&str, u32)>,
+        seat: Option<Seat<'_>>,
     ) -> Result<String, String> {
         let inner = &self.inner;
         let deps = &inner.deps;
@@ -1609,14 +1672,18 @@ impl Team {
                 id == LEAD || reserved.contains(id) || members.iter().any(|member| member.info.id == id)
             };
             let free = |id: &str| !taken(id) && !on_disk(id);
+            // A later attempt at a part takes the next free name after the part's.
+            let renames = seat.is_some();
             let id = match &request.name {
                 Some(name) if !valid_id(name) => {
                     return Err(format!(
                         "`{name}` is not a usable agent name: use letters, digits, `-` and `_`"
                     ));
                 }
-                Some(name) if taken(name) => return Err(format!("an agent named `{name}` already exists")),
-                Some(name) if on_disk(name) => (2..)
+                Some(name) if taken(name) && !renames => {
+                    return Err(format!("an agent named `{name}` already exists"));
+                }
+                Some(name) if taken(name) || on_disk(name) => (2..)
                     .map(|n| format!("{name}-{n}"))
                     .find(|candidate| free(candidate))
                     .unwrap_or_default(),
@@ -1633,25 +1700,41 @@ impl Team {
             }
         };
         let id = reservation.id.clone();
-        let worktree = match request.isolation.unwrap_or(def.isolation) {
-            Isolation::None => None,
-            Isolation::Worktree => {
-                let short: String = session_id
-                    .chars()
-                    .filter(char::is_ascii_alphanumeric)
-                    .take(8)
-                    .collect();
-                let worktree =
-                    worktree::create(&deps.paths.project_root, &deps.paths.worktrees_dir(), &short, &id)
-                        .await?;
-                let mut created = Event::WorktreeCreate {
+        let swarm = seat.is_some();
+        let Seat { part, tree, prefix } = seat.unwrap_or_default();
+        let short: String = session_id
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(8)
+            .collect();
+        let mut cwd = None;
+        let (worktree, created) = match tree {
+            Some(Tree::Kept(worktree)) => (Some(worktree), false),
+            Some(Tree::New(integration)) => (Some(integration.worker_worktree(&short, &id).await?), true),
+            Some(Tree::At(folder)) => {
+                cwd = Some(folder);
+                (None, false)
+            }
+            None => match request.isolation.unwrap_or(def.isolation) {
+                Isolation::None => (None, false),
+                Isolation::Worktree => {
+                    let worktree =
+                        worktree::create(&deps.paths.project_root, &deps.paths.worktrees_dir(), &short, &id)
+                            .await?;
+                    (Some(worktree), true)
+                }
+            },
+        };
+        if let Some(worktree) = &worktree {
+            cwd = Some(worktree.path.join(&prefix));
+            if created {
+                let mut event = Event::WorktreeCreate {
                     agent_id: id.clone(),
                     path: worktree.path.clone(),
                 };
-                deps.bus.emit(&mut created).await;
-                Some(worktree)
+                deps.bus.emit(&mut event).await;
             }
-        };
+        }
         let info = AgentInfo {
             id: id.clone(),
             def: def.name.clone(),
@@ -1668,7 +1751,7 @@ impl Team {
         let slot = inner.semaphore.clone().try_acquire_owned().ok();
         // Bound while the roster is held: a message sent once the part has this agent finds it.
         let mut members = inner.members();
-        let held = match worker {
+        let held = match part {
             Some((part, attempt)) => inner.swarm.bind(part, attempt, &id),
             None => Ok(Vec::new()),
         };
@@ -1677,7 +1760,7 @@ impl Team {
             Err(why) => {
                 drop(members);
                 deps.permissions.forget_agent(&id);
-                if let Some(worktree) = &worktree
+                if let Some(worktree) = worktree.as_ref().filter(|_| created)
                     && let Err(e) = remove_worktree(deps, &id, worktree, false).await
                 {
                     tracing::warn!("could not remove the worktree of {id}: {e}");
@@ -1712,6 +1795,8 @@ impl Team {
             mail: false,
             worktree,
             patch: None,
+            swarm,
+            cwd,
             stop: CancellationToken::new(),
             track: Track::default(),
             asked: None,
@@ -1830,7 +1915,8 @@ impl Team {
             };
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    for id in ids {
+                    // A swarm's workers are its own to stop: `/swarm stop`, not an aborted turn.
+                    for id in ids.iter().filter(|id| !self.of_swarm(id)) {
                         let _ = self.stop(id);
                     }
                     return WaitAll::Cancelled;
@@ -2448,6 +2534,46 @@ impl Team {
             .map(|member| member.transcript.clone())
     }
 
+    fn of_swarm(&self, id: &str) -> bool {
+        let members = self.inner.members();
+        members.iter().any(|member| member.info.id == id && member.swarm)
+    }
+
+    pub(crate) fn worker_view(&self, id: &str) -> Option<WorkerView> {
+        let members = self.inner.members();
+        let member = members.iter().find(|member| member.info.id == id)?;
+        Some(WorkerView {
+            state: member.state.clone(),
+            runs: member.runs,
+            tool_running: !member.track.running.is_empty(),
+            idle: member.track.heard.map(|at| at.elapsed()).unwrap_or_default(),
+        })
+    }
+
+    pub(crate) fn worktree_of(&self, id: &str) -> Option<Worktree> {
+        let members = self.inner.members();
+        members
+            .iter()
+            .find(|member| member.info.id == id)?
+            .worktree
+            .clone()
+    }
+
+    pub(crate) fn session(&self) -> Option<(AgentHandle, Arc<SessionStore>)> {
+        self.inner.lead()
+    }
+
+    /// Hands the lead a message of the harness, which starts a turn when it is idle. It counts as
+    /// unread at once, so that a run nobody watches does not end before the lead has seen it.
+    pub(crate) fn tell_lead(&self, text: String) {
+        if let Some((lead, _)) = self.inner.lead() {
+            // A steer also starts a turn of an idle agent, and is counted until it is read.
+            lead.steer(UserInput::text(text));
+            self.inner.lead_mail.store(true, Ordering::SeqCst);
+            self.inner.announce();
+        }
+    }
+
     /// The identity of member `id` and, for an isolated agent, the directory it works in.
     pub fn member(&self, id: &str) -> Option<(AgentInfo, Option<PathBuf>)> {
         let members = self.inner.members();
@@ -2475,6 +2601,11 @@ impl Team {
             .iter()
             .find(|member| member.info.id == id)
             .ok_or_else(|| format!("no agent named `{id}`"))?;
+        if member.swarm {
+            return Err(format!(
+                "agent `{id}` belongs to the swarm, which merges and removes its worktree"
+            ));
+        }
         let worktree = member
             .worktree
             .clone()
