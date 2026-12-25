@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 pub use map::{CredentialMap, Expiry, Field, Tokens};
 
 use crate::credentials::{Credential, now_ms};
+use crate::text::is_invisible;
 
 /// How long the user has to finish signing in on the page.
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -97,16 +98,6 @@ pub struct Refusal {
     /// The `error_description` member; empty when the provider sent none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
-}
-
-/// Control characters, bidirectional overrides, zero-width characters and line separators: none
-/// of them belongs in a line shown to a person.
-pub fn is_invisible(c: char) -> bool {
-    c.is_control()
-        || matches!(c,
-            '\u{AD}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}')
 }
 
 impl Refusal {

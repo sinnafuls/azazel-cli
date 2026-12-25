@@ -18,6 +18,7 @@ pub mod stream;
 pub mod substitute;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
+pub mod text;
 pub mod tls;
 pub mod types;
 pub mod wire;

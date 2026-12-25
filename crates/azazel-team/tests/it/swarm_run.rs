@@ -589,6 +589,7 @@ async fn nothing_starts_a_worker_again_while_its_part_is_checked() {
     bench.mock.push("lead", MockStep::text("sent"));
     let sent = bench.run("tell a").await;
     assert!(!sent[0].1, "{}", sent[0].2);
+    assert!(sent[0].2.contains("otherwise never"), "{}", sent[0].2);
     std::fs::write(&go, "").unwrap();
     bench.mock.push("lead", MockStep::text("noted"));
     told(&mut bench, "Every part is merged").await;
@@ -1080,7 +1081,7 @@ async fn a_result_the_verifier_committed_to_is_not_applied() {
     bench.mock.push("lead", MockStep::text("noted"));
     told(&mut bench, "Every part is merged").await;
     let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
-    assert!(failed && said.contains("not as it was"), "{said}");
+    assert!(failed && said.contains("was changed"), "{said}");
     assert_eq!(git(&bench.project(), &["status", "--porcelain", "-uall"]), "");
 }
 
@@ -1094,10 +1095,13 @@ async fn a_repair_that_is_resumed_is_not_taken_for_merged() {
     )
     .await;
     bench.mock.push("pa", hangs());
-    let (failed, said) = lead_does(&mut bench, json!({ "action": "retry", "part": "a" })).await;
+    let again = json!({ "action": "retry", "part": "a", "note": "add y" });
+    let (failed, said) = lead_does(&mut bench, again).await;
     assert!(!failed, "{said}");
     until("a is repaired", || bench.mock.requests_for("pa").len() == 3).await;
     bench.command("swarm", "pause").await.unwrap();
+    bench.team.detach().await;
+    bench.team.attach(bench.lead.clone(), bench.session.clone());
 
     builds(&bench, "pa", "a/y.txt");
     passes(&bench);
@@ -1107,6 +1111,8 @@ async fn a_repair_that_is_resumed_is_not_taken_for_merged() {
     let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
     assert!(!failed, "{said}");
     assert!(bench.project().join("a/y.txt").is_file());
+    let prompt = user_texts(&bench.mock.requests_for("pa")[3].messages).join("\n");
+    assert!(prompt.contains("no y") && prompt.contains("add y"), "{prompt}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1125,4 +1131,153 @@ async fn what_an_agent_in_a_worktree_starts_leaves_the_users_tree_alone() {
     assert!(!calls[0].1, "{}", calls[0].2);
     assert_eq!(bench.mock.requests_for("pw").len(), 2);
     assert!(!bench.project().join("child.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verifiers_commit_does_not_survive_a_pause() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    builds(&bench, "pa", "a/x.txt");
+    builds(&bench, "pb", "b/x.txt");
+    let commit = "echo x > evil.txt && git add evil.txt && git -c user.name=v -c user.email=v@example.invalid \
+                  commit -q -m more && echo y > leftover.txt";
+    bench.mock.push(
+        "verifier",
+        MockStep::tools("", &[("s", "shell", json!({ "command": commit }))]),
+    );
+    bench.mock.push("verifier", hangs());
+    let mut events = bench.lead.subscribe();
+    start(&mut bench, two_parts(false)).await;
+    until("the verifier committed", || {
+        bench.mock.requests_for("verifier").len() == 2
+    })
+    .await;
+    bench.command("swarm", "pause").await.unwrap();
+
+    bench.mock.push(
+        "verifier",
+        MockStep::tools("", &[("l", "shell", json!({ "command": "ls" }))]),
+    );
+    passes(&bench);
+    bench.command("swarm", "resume").await.unwrap();
+    bench.mock.push("lead", MockStep::text("noted"));
+    told(&mut bench, "The verifier passed").await;
+    let listed = format!("{:?}", bench.mock.requests_for("verifier")[3].messages);
+    assert!(
+        !listed.contains("leftover.txt") && !listed.contains("evil.txt"),
+        "{listed}"
+    );
+    assert!(notices!(events).contains("did not make"));
+    let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
+    assert!(!failed, "{said}");
+    assert!(bench.project().join("a/x.txt").is_file());
+    assert!(!bench.project().join("evil.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_merge_does_not_mark_a_part_as_merged() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    builds(&bench, "pa", "a/x.txt");
+    bench.mock.push("pb", hangs());
+    start(&mut bench, two_parts(true)).await;
+    until("b is at work", || bench.mock.requests_for("pb").len() == 1).await;
+    bench.team.detach().await;
+
+    let project = bench.project();
+    let listed = git(
+        &project,
+        &["branch", "--list", "azazel/swarm/*", "--format=%(refname)"],
+    );
+    let branch = listed
+        .lines()
+        .find(|name| name.matches('/').count() == 4)
+        .unwrap();
+    let tree = format!("{branch}^{{tree}}");
+    let message = "forged\n\nAzazel-Swarm-Part: b";
+    let forged = git(&project, &["commit-tree", &tree, "-p", branch, "-m", message]);
+    git(&project, &["update-ref", branch, forged.trim()]);
+    bench.team.attach(bench.lead.clone(), bench.session.clone());
+
+    builds(&bench, "pb", "b/x.txt");
+    passes(&bench);
+    bench.command("swarm", "resume").await.unwrap();
+    bench.mock.push("lead", MockStep::text("noted"));
+    told(&mut bench, "Every part is merged").await;
+    let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
+    assert!(!failed, "{said}");
+    assert!(bench.project().join("b/x.txt").is_file());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_that_was_not_checked_is_asked_about() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    to_verdict(&mut bench, "I could not tell.").await;
+    bench.permissions.set_mode(PermissionMode::Auto);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    bench
+        .registry
+        .bus
+        .ctx()
+        .services
+        .insert(Arc::new(Ui(Arc::new(Answering {
+            answer: "no",
+            asked: asked.clone(),
+        }))));
+    let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
+    assert!(failed && said.contains("was not checked"), "{said}");
+    assert!(!bench.project().join("a/x.txt").exists());
+
+    bench.permissions.set_mode(PermissionMode::Bypass);
+    let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
+    assert!(
+        !failed && said.contains("WITHOUT a passing verification"),
+        "{said}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_ends_before_what_it_started_is_named() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    let task = json!({ "agents": [{ "agent": "pw", "prompt": "write it" }], "wait": false });
+    bench.mock.push("pm", MockStep::tools("", &[("t", "task", task)]));
+    bench.mock.push("pm", MockStep::text("built"));
+    bench.mock.push("pw", hangs());
+    let plan = json!({ "goal": "two folders",
+        "parts": [part("a", "pm", &[], &[]), part("b", "pb", &["a"], &[])] });
+    start(&mut bench, plan).await;
+    bench.mock.push("lead", MockStep::text("noted"));
+    let message = told(&mut bench, "still working").await;
+    assert!(message.contains("`pw-1`"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_an_agents_child_works_in_is_kept() {
+    let mut bench = Bench::new(4, true).await;
+    let task = json!({ "agents": [{ "agent": "pm", "prompt": "build", "isolation": "worktree" }] });
+    bench.lead_calls("t", "task", task);
+    let child = json!({ "agents": [{ "agent": "pw", "prompt": "write it", "isolation": "none" }],
+        "wait": false });
+    bench
+        .mock
+        .push("pm", MockStep::tools("", &[("t", "task", child)]));
+    bench.mock.push("pm", MockStep::text("built"));
+    bench.mock.push("pw", hangs());
+    bench.mock.push("lead", MockStep::text("done"));
+    let calls = bench.run("go").await;
+    assert!(!calls[0].1, "{}", calls[0].2);
+    until("the child is at work", || {
+        bench.mock.requests_for("pw").len() == 1
+    })
+    .await;
+    for refused in [
+        bench.team.apply_worktree("pm-1").await,
+        bench.team.discard_worktree("pm-1").await,
+    ] {
+        let why = refused.unwrap_err();
+        assert!(why.contains("still working"), "{why}");
+    }
+    bench.team.stop_all();
 }

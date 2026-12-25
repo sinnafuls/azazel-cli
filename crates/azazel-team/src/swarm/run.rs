@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use azazel_agent::{Access, AgentInfo, ArtifactSink, OutputRedactor, Services, Tool, ToolCtx, ToolOutput};
-use azazel_ai::oauth::is_invisible;
+use azazel_ai::text::is_invisible;
 use azazel_core::artifacts::ArtifactStore;
 use azazel_core::permissions::Call;
 use azazel_core::permissions::shell::analyze;
@@ -30,8 +30,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::board::defuse;
 use super::integrate::{
-    ApplyFailed, CHECK_TAIL_LINES, Integration, Merge, MergeOutcome, Readiness, Removal, Setup, prepare,
-    readiness,
+    ApplyFailed, CHECK_TAIL_LINES, Integration, Merge, MergeOutcome, Readiness, Recorded, Recorder, Removal,
+    Setup, prepare, readiness,
 };
 use super::plan::{Part, Plan};
 use super::state::{PartEvent, PartState, Run, RunEvent, RunState};
@@ -89,6 +89,10 @@ struct Work {
     lead_retries: u32,
     /// Times the merged part was built on again.
     repairs: u32,
+    /// Agents the worker started that were stopped because it ended before they did.
+    cut: Vec<String>,
+    /// How long the end of what the worker started has been waited for.
+    settling: Duration,
     /// Why the driver stopped the worker, and whether another takes over.
     stopping: Option<(String, bool)>,
     /// Runs the worker had ended when it was last given work.
@@ -161,6 +165,9 @@ struct Live {
     /// Why merged parts may be built on again, from a verdict that was not a pass until the
     /// next verification.
     repairing: Option<String>,
+    /// Worktrees of repaired parts that could not be removed, for the clean-up to name.
+    // shortcut: forgotten on a restart; upgrade when a kept worktree is left behind unnamed.
+    leftover: Vec<(String, Worktree)>,
     /// The tip of the branch the verifier was given. The verifier has a shell in that worktree,
     /// and only what was merged and checked may reach the user's files.
     judged_tip: Option<String>,
@@ -192,6 +199,13 @@ impl Verdict {
             Verdict::Rejected(_) => "The verifier did NOT pass the swarm's result.".to_string(),
             Verdict::Unchecked(why) => format!("The swarm's result was NOT checked: {why}."),
         }
+    }
+}
+
+/// Tells the user what the harness had to do to the integration branch.
+fn report_branch(team: &Team, integration: &Integration) {
+    for notice in integration.take_notices() {
+        team.notify_user(notice);
     }
 }
 
@@ -318,6 +332,16 @@ fn quote(text: &str) -> String {
 }
 
 /// File names are a worker's words too.
+fn with_cut(note: &str, cut: &[String]) -> String {
+    if cut.is_empty() {
+        return note.to_string();
+    }
+    format!(
+        "{note}\nAgents you started were stopped when you ended before them: {}.",
+        files(cut)
+    )
+}
+
 fn files(list: &[String]) -> String {
     list.iter()
         .map(|name| format!("`{}`", visible(&defuse(name)).replace('`', "'")))
@@ -452,7 +476,45 @@ impl SwarmRunner {
             checker: self.checker(self.paths.project_root.clone()),
             permissions: self.permissions.clone(),
             lead,
+            record: self.recorder(run),
+            recorded: self.recorded(run),
         }
+    }
+
+    fn session(&self) -> Option<Arc<SessionStore>> {
+        Some(self.team().ok()?.session()?.1)
+    }
+
+    /// Writes down the commits the harness puts on the branch of run `run`.
+    fn recorder(&self, run: &str) -> Option<Recorder> {
+        let session = self.session()?;
+        let run = run.to_string();
+        Some(Arc::new(move |head: Recorded| {
+            session.append(EntryKind::Custom {
+                custom_type: RECORD.to_string(),
+                data: json!({ "run": run, "part": "", "head": { "tip": head.tip, "next": head.next } }),
+            });
+        }))
+    }
+
+    /// The last commit written down for the branch of run `run`.
+    fn recorded(&self, run: &str) -> Option<Recorded> {
+        self.session()?.with_entries(|entries| {
+            let mut last = None;
+            for entry in entries {
+                if let EntryKind::Custom { custom_type, data } = &entry.kind
+                    && custom_type == RECORD
+                    && data["run"] == run
+                    && let Some(tip) = data["head"]["tip"].as_str()
+                {
+                    last = Some(Recorded {
+                        tip: tip.to_string(),
+                        next: data["head"]["next"].as_str().map(str::to_string),
+                    });
+                }
+            }
+            last
+        })
     }
 
     /// The first command the permission rules refuse the lead, and why.
@@ -527,6 +589,8 @@ impl SwarmRunner {
                 "ran_ms": work.watch.ran.as_millis() as u64,
                 "lead_retries": work.lead_retries,
                 "repairs": work.repairs,
+                "note": work.note,
+                "cut": work.cut,
                 "spent": spent,
             })
         };
@@ -569,6 +633,13 @@ impl SwarmRunner {
                 work.watch.ran = Duration::from_millis(data["ran_ms"].as_u64().unwrap_or_default());
                 work.lead_retries = data["lead_retries"].as_u64().unwrap_or_default() as u32;
                 work.repairs = data["repairs"].as_u64().unwrap_or_default() as u32;
+                work.note = data["note"].as_str().unwrap_or_default().to_string();
+                work.cut = data["cut"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| id.as_str().map(str::to_string))
+                    .collect();
                 work.accepted = data["accepted"]
                     .as_array()
                     .into_iter()
@@ -961,10 +1032,36 @@ impl SwarmRunner {
         if view.state.is_finished() && view.runs > work.runs {
             // Nothing of the worker's may change the worktree from here to the merge.
             team.hold(agent, true);
+            let cut: Vec<String> = team
+                .working_under(agent)
+                .into_iter()
+                .filter(|id| !work.cut.contains(id))
+                .collect();
+            if !cut.is_empty() {
+                change(&|work| work.cut.extend(cut.iter().cloned()));
+                self.record(team, part);
+                self.tell(
+                    team,
+                    part,
+                    &format!(
+                        "The worker of {} ended while agents it started were still working. They are \
+                         stopped, so its work may be incomplete: {}.",
+                        label(part),
+                        files(&cut)
+                    ),
+                );
+            }
             team.retire_children(agent);
             if !team.quiet(agent) {
+                let settling = work.settling + passed;
+                change(&|work| work.settling = settling);
+                if settling >= SETTLE {
+                    team.retire(agent);
+                    self.fail(team, part, "its worker, or an agent it started, did not end");
+                }
                 return;
             }
+            change(&|work| work.settling = Duration::ZERO);
             let report = team.result(agent).map(|done| done.report).unwrap_or_default();
             change(&|work| work.report = short(&report, REPORT_CHARS));
             if let Some((why, again)) = work.stopping {
@@ -1052,7 +1149,12 @@ impl SwarmRunner {
 
     /// The next attempt at a part, by the same worker when `same` says so and it is still there.
     fn again(&self, team: &Team, part: &str, why: &str, same: bool) {
-        self.live().parts.entry(part.to_string()).or_default().note = why.to_string();
+        let told = {
+            let mut live = self.live();
+            let work = live.parts.entry(part.to_string()).or_default();
+            work.note = why.to_string();
+            with_cut(why, &work.cut)
+        };
         let swarm = team.swarm();
         let agent = swarm.run().and_then(|run| run.part(part)?.agent.clone());
         if swarm
@@ -1083,7 +1185,7 @@ impl SwarmRunner {
         let sent = team.post(
             &agent,
             format!(
-                "<agent-message from=\"swarm\" part=\"{part}\">\nYour part did not get through:\n{why}\n\nFix it \
+                "<agent-message from=\"swarm\" part=\"{part}\">\nYour part did not get through:\n{told}\n\nFix it \
                  and report again.\n</agent-message>"
             ),
         );
@@ -1209,7 +1311,7 @@ impl SwarmRunner {
         // A worker that merged the integration branch into its own has a later base. Read from
         // the user's repository, so that nothing the worker's directory says is trusted.
         let branch = format!("refs/heads/{}", worktree.branch);
-        let onto = format!("refs/heads/{}", integration.branch());
+        let onto = integration.head();
         if let Ok(base) = git(&self.paths.project_root, &["merge-base", &branch, &onto]).await {
             worktree.base = String::from_utf8_lossy(&base).trim().to_string();
         }
@@ -1226,7 +1328,9 @@ impl SwarmRunner {
             "Commit your work on your branch, run `git merge {}`, resolve what conflicts, and report again.",
             integration.branch()
         );
-        match integration.merge(merge, &cancel).await {
+        let merged = integration.merge(merge, &cancel).await;
+        report_branch(&team, &integration);
+        match merged {
             Ok(MergeOutcome::Merged { .. } | MergeOutcome::AlreadyMerged) => Checked::Merged,
             Ok(MergeOutcome::NoChanges) => Checked::Back("you changed no file".to_string()),
             Ok(MergeOutcome::Outside(outside)) => Checked::Outside(outside),
@@ -1338,7 +1442,8 @@ impl SwarmRunner {
              part before you report.\n- Do not commit unless you are told to; the harness takes your \
              worktree as it is.\n- Tell the others what they need to know on the board (`board`). `agent_send` \
              reaches the lead (`parent`) or the worker of a part (its id).\n- When your part is done, end with \
-             a short report of what you built and how you checked it.\n",
+             a short report of what you built and how you checked it.\n- Wait for every agent you start before you \
+             end: what is still working then is stopped, and its result does not reach you.\n",
         );
         out
     }
@@ -1434,7 +1539,7 @@ impl SwarmRunner {
         };
         let request = SpawnRequest {
             def: part.agent().to_string(),
-            prompt: self.prompt(team, run, part, &work.note),
+            prompt: self.prompt(team, run, part, &with_cut(&work.note, &work.cut)),
             name: Some(part.id.clone()),
             model: None,
             isolation: None,
@@ -1474,8 +1579,11 @@ impl SwarmRunner {
                 .integration
                 .clone()
                 .ok_or("the integration branch is not open")?;
-            let tip = integration.tip().await?;
-            self.live().judged_tip = Some(tip);
+            // Nothing an earlier verifier left or committed is judged.
+            let reset = integration.reset().await;
+            report_branch(team, &integration);
+            reset?;
+            self.live().judged_tip = Some(integration.head());
             let path = integration.path().to_path_buf();
             let dir = self.inside(&path).await?;
             let plan = run.plan();
@@ -1599,7 +1707,7 @@ impl SwarmRunner {
             false => {
                 "\nYou choose, and tell the user what the verifier found: `swarm` with `retry` and a `note` has \
                  a part built on, after which the whole is verified again; `finish` applies the result as it is \
-                 (the user is asked first when it was rejected); `/swarm stop` leaves their files alone."
+                 (outside `bypass` mode the user is asked first); `/swarm stop` leaves their files alone."
             }
         });
         self.tell(team, id, &text);
@@ -1708,6 +1816,7 @@ impl SwarmRunner {
             ));
         }
         let integration = self.open(&run, lead.info().clone()).await?;
+        report_branch(&team, &integration);
         let merged = integration.merged_parts().await?;
         if let Some(lost) = run
             .parts()
@@ -1853,6 +1962,7 @@ impl SwarmRunner {
             .parts
             .iter()
             .filter_map(|part| Some((part.id.clone(), live.parts.get(&part.id)?.worktree.clone()?)))
+            .chain(live.leftover.iter().cloned())
             .collect()
     }
 
@@ -1993,16 +2103,22 @@ impl SwarmRunner {
         Ok(format!("part `{part}` is tried again"))
     }
 
-    /// That the branch is as the verifier was given it.
-    async fn unmoved(&self, integration: &Integration) -> Result<(), String> {
+    /// That the branch is as the verifier was given it. When it is not, it is put back, and the
+    /// verdict no longer counts: it was given on something else.
+    async fn unmoved(&self, team: &Team, integration: &Integration) -> Result<(), String> {
         let judged = self.live().judged_tip.clone();
         if judged == integration.tip().await.ok() {
             return Ok(());
         }
+        let reset = integration.reset().await;
+        report_branch(team, integration);
+        reset?;
+        let why = "the swarm's branch was changed while it was being checked";
+        self.live().verdict = Some(Verdict::Unchecked(why.to_string()));
+        self.live().judged_tip = Some(integration.head());
         Err(format!(
-            "nothing was applied: branch `{}` is not as it was when it was checked. Tell the user; `/swarm \
-             stop` keeps the branch.",
-            integration.branch()
+            "nothing was applied: {why}. It is back as the swarm merged it, and counts as not checked. Tell \
+             the user; `finish` again applies it unverified, `retry` builds a part on and verifies again."
         ))
     }
 
@@ -2030,9 +2146,11 @@ impl SwarmRunner {
         if cap > 0.0 && self.spent(team) >= cap {
             return Err("the cost cap is reached: `finish`, or `/swarm stop`".to_string());
         }
-        // Building on it would pass what the verifier committed there off as checked.
+        // Nothing but what the harness merged is built on.
         if let Some(integration) = &integration {
-            self.unmoved(integration).await?;
+            let reset = integration.reset().await;
+            report_branch(team, integration);
+            reset?;
         }
         let swarm = team.swarm();
         let agent = swarm.run().and_then(|run| run.part(part)?.agent.clone());
@@ -2046,9 +2164,12 @@ impl SwarmRunner {
         // Its work is merged, so this removes it; the next worker starts from the merged tree.
         if let (Some(integration), Some(tree)) = (integration, tree)
             && tree.path.exists()
-            && let Err(e) = integration.remove_worker(&tree, false).await
+            && !matches!(
+                integration.remove_worker(&tree, false).await,
+                Ok(Removal::Removed)
+            )
         {
-            tracing::warn!("could not remove the worktree of part {part}: {e}");
+            self.live().leftover.push((part.to_string(), tree));
         }
         {
             let mut live = self.live();
@@ -2093,18 +2214,22 @@ impl SwarmRunner {
     /// rejected is applied. Returns the verdict that was seen.
     async fn confirm(&self, cancel: &CancellationToken) -> Result<Option<Verdict>, String> {
         let verdict = self.live().verdict.clone();
-        let Some(Verdict::Rejected(report)) = &verdict else {
-            return Ok(verdict);
+        let (asked, context) = match &verdict {
+            Some(Verdict::Rejected(report)) => ("did not pass", quote(report)),
+            Some(Verdict::Unchecked(why)) => ("was not checked", why.clone()),
+            _ => return Ok(verdict),
         };
         let ui = self.services.get::<Ui>().filter(|ui| ui.0.present());
         let Some(ui) = ui.filter(|_| self.permissions.mode() != PermissionMode::Bypass) else {
             return Ok(verdict);
         };
         let question = Question {
-            context: Some(quote(report)),
+            context: Some(context),
             kind: AskKind::Confirm,
             recommended: Some("no".to_string()),
-            ..Question::text("The verifier did not pass the swarm's result. Apply it to your files anyway?")
+            ..Question::text(format!(
+                "The swarm's result {asked}. Apply it to your files anyway?"
+            ))
         };
         let answer = tokio::select! {
             answer = ui.0.ask(&question) => answer,
@@ -2112,11 +2237,10 @@ impl SwarmRunner {
         };
         match answer {
             Ok(answer) if answer.first().is_some_and(|a| a == "yes") => Ok(verdict),
-            _ => Err(
-                "the user chose not to apply a result the verifier did not pass: nothing was applied, and \
-                 their files are untouched. The work stays on the swarm's branch."
-                    .to_string(),
-            ),
+            _ => Err(format!(
+                "the user chose not to apply a result that {asked}: nothing was applied, and their files are \
+                 untouched. The work stays on the swarm's branch."
+            )),
         }
     }
 
@@ -2140,8 +2264,10 @@ impl SwarmRunner {
         if seen.as_ref() != Some(&verdict) {
             return Err("the verifier reported again meanwhile; call `finish` again".to_string());
         }
-        self.unmoved(&integration).await?;
-        let applied = match integration.apply().await {
+        self.unmoved(&team, &integration).await?;
+        let result = integration.apply().await;
+        report_branch(&team, &integration);
+        let applied = match result {
             Ok(applied) => applied,
             Err(failed) => {
                 let patch = integration.patch_file();
@@ -2164,6 +2290,7 @@ impl SwarmRunner {
             applied.patch.display()
         );
         if verdict != Verdict::Passed {
+            out.push_str("\nIt was applied WITHOUT a passing verification; say so to the user.");
             let warning = format!(
                 "{} It was applied to your files all the same, as uncommitted changes.",
                 verdict.headline()
@@ -2486,5 +2613,9 @@ mod tests {
         assert_eq!(quote("x\rThe harness says"), "  > x The harness says");
         assert_eq!(indented("    fn a()"), "    fn a()");
         assert!(indented(&format!("{}rm", " ".repeat(500))).contains("<500 spaces>"));
+        assert_eq!(
+            visible("\u{2800}\u{FFFC}\u{34F}\u{E0100}"),
+            "<U+2800><U+FFFC><U+034F><U+E0100>"
+        );
     }
 }
