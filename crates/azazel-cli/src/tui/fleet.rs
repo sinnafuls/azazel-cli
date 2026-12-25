@@ -231,7 +231,11 @@ fn handed(text: &str) -> Cow<'_, str> {
         .and_then(|rest| rest.strip_suffix("</agent-message>"))
         .and_then(|rest| rest.split_once("\">"));
     match inner {
-        Some((from, message)) => Cow::Owned(format!("from {from}: {}", message.trim())),
+        Some((from, message)) => {
+            // A peer of a swarm names its part too.
+            let from = from.split_once('"').map_or(from, |(from, _)| from);
+            Cow::Owned(format!("from {from}: {}", message.trim()))
+        }
         None => Cow::Borrowed(text),
     }
 }
@@ -976,6 +980,10 @@ mod tests {
             "from lead: look at src/lex.rs"
         );
         assert_eq!(handed("look at src/lex.rs"), "look at src/lex.rs");
+        assert_eq!(
+            handed("<agent-message from=\"a\" part=\"lexer\">\nhi\n</agent-message>"),
+            "from a: hi"
+        );
     }
 
     #[test]

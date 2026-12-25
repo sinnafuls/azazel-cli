@@ -14,4 +14,7 @@ pub(crate) use board::{BoardTools, defuse};
 pub use plan::{Contract, Part, Plan};
 pub use state::{PartEvent, PartState, PartStatus, Run, RunEvent, RunState};
 pub(crate) use store::Route;
-pub use store::{MAX_MESSAGE_CHARS, MAX_MESSAGES, SWARM_ENTRY, Swarm};
+pub use store::{
+    LEAD_NOTES, MAX_INBOX, MAX_INBOX_CHARS, MAX_MESSAGE_CHARS, MAX_MESSAGES, MAX_NOTES, MAX_WORKER_NOTES,
+    SWARM_ENTRY, Swarm,
+};

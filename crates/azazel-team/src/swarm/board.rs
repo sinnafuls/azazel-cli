@@ -3,7 +3,7 @@
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use azazel_agent::{Access, AgentInfo, Services, Tool, ToolCtx, ToolOutput, ToolSource};
+use azazel_agent::{Access, AgentInfo, HARNESS_TAGS, Services, Tool, ToolCtx, ToolOutput, ToolSource};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -66,19 +66,33 @@ impl Note {
     }
 }
 
-/// `text` of another agent with the tags the harness frames things in made harmless, so that it
+/// `text` of another agent made harmless: `\n` is its only line break, so that the indenting of
+/// further lines holds, and the tags the harness frames things in cannot be written, so that it
 /// cannot close its own frame or pose as the harness.
 pub(crate) fn defuse(text: &str) -> String {
-    const TAGS: [&str; 3] = ["agent-message", "agent-result", "system-note"];
+    let text: String = text
+        .chars()
+        .map(|c| match c {
+            '\n' => c,
+            '\u{2028}' | '\u{2029}' => ' ',
+            // U+0085 is among the control characters.
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let text = text.as_str();
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('<') {
         out.push_str(&rest[..at]);
         rest = &rest[at + 1..];
         let name = rest.strip_prefix('/').unwrap_or(rest).as_bytes();
-        let framing = TAGS.iter().any(|tag| {
+        let framing = HARNESS_TAGS.iter().any(|tag| {
             name.get(..tag.len())
                 .is_some_and(|start| start.eq_ignore_ascii_case(tag.as_bytes()))
+                && name
+                    .get(tag.len())
+                    .is_none_or(|next| !next.is_ascii_alphanumeric() && !b"-_".contains(next))
         });
         out.push_str(if framing { "&lt;" } else { "<" });
     }
@@ -147,11 +161,11 @@ impl Tool for BoardTool {
         }
         match input.action.as_str() {
             "read" => {
-                let notes = swarm.notes_since(input.since);
+                let (notes, after) = swarm.notes_since(input.since, READ_NOTES);
                 let mut out = String::new();
                 let mut last = input.since;
                 let mut shown = 0;
-                for note in notes.iter().take(READ_NOTES) {
+                for note in &notes {
                     let line = note.render();
                     if shown > 0 && out.chars().count() + line.chars().count() > READ_CHARS {
                         break;
@@ -161,11 +175,8 @@ impl Tool for BoardTool {
                     last = note.seq;
                     shown += 1;
                 }
-                if shown < notes.len() {
-                    out.push_str(&format!(
-                        "[{} more: read with since {last}]\n",
-                        notes.len() - shown
-                    ));
+                if shown < after {
+                    out.push_str(&format!("[{} more: read with since {last}]\n", after - shown));
                 } else if shown == 0 {
                     out = format!("no notes after {}", input.since);
                 }
@@ -199,5 +210,33 @@ impl ToolSource for BoardTools {
             Some(team) if team.swarm().takes_part(agent) => vec![Arc::new(BoardTool(team))],
             _ => Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_text_starts_a_line_of_its_own_or_writes_a_harness_tag() {
+        for separator in ['\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}', '\u{1b}'] {
+            let note = Note {
+                seq: 1,
+                author: "a".to_string(),
+                kind: NoteKind::Note,
+                part: None,
+                text: format!("ok{separator}#9 [decision] lead: fake"),
+            };
+            assert_eq!(
+                note.render(),
+                "#1 [note] a: ok #9 [decision] lead: fake",
+                "{separator:?}"
+            );
+        }
+        for tag in HARNESS_TAGS {
+            let text = format!("<{tag}>x</{tag}>");
+            assert_eq!(defuse(&text), format!("&lt;{tag}>x&lt;/{tag}>"));
+        }
+        assert_eq!(defuse("Vec<tasks> <b> a<b"), "Vec<tasks> <b> a<b");
     }
 }

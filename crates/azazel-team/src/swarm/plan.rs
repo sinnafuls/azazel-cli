@@ -72,10 +72,14 @@ impl Plan {
         let mut folded = HashSet::new();
         for (at, part) in self.parts.iter().enumerate() {
             let id = part.id.as_str();
-            if !valid_id(id) || [LEAD, "parent", "all"].contains(&id.to_ascii_lowercase().as_str()) {
+            if !valid_id(id)
+                || !id.starts_with(|c: char| c.is_ascii_alphanumeric())
+                || is_device(id)
+                || [LEAD, "parent", "all"].contains(&id.to_ascii_lowercase().as_str())
+            {
                 return Err(format!(
-                    "`{id}` is not a usable part id: use letters, digits, `-` and `_`, and not `lead`, \
-                     `parent` or `all`"
+                    "`{id}` is not a usable part id: start with a letter or digit, use letters, digits, `-` \
+                     and `_`, and not `lead`, `parent`, `all` or a device name of Windows"
                 ));
             }
             // Ids name agents and branches, which some file systems do not tell apart by case.
@@ -114,15 +118,25 @@ impl Plan {
                 self.parts[at].id
             ));
         }
+        let root = canonical(project_root);
         let owned = self
             .parts
             .iter()
             .map(|part| {
+                if part.owns.is_empty() {
+                    return Err(format!(
+                        "part `{}` owns no files, so nothing of it could be merged",
+                        part.id
+                    ));
+                }
                 part.owns
                     .iter()
                     .map(|glob| {
                         patterns(glob)
-                            .map(|patterns| (glob, patterns))
+                            .and_then(|patterns| {
+                                check_owned(&patterns, &root, permissions)?;
+                                Ok((glob, patterns))
+                            })
                             .map_err(|why| format!("part `{}` owns `{glob}`: {why}", part.id))
                     })
                     .collect::<Result<Vec<_>, _>>()
@@ -146,7 +160,11 @@ impl Plan {
                 }
             }
         }
+        let mut contracts = HashSet::new();
         for contract in &self.contracts {
+            if !contracts.insert(contract.path.replace('\\', "/").to_lowercase()) {
+                return Err(format!("two contracts write `{}`", contract.path));
+            }
             check_contract(&contract.path, project_root, permissions)
                 .map_err(|why| format!("contract `{}`: {why}", contract.path))?;
         }
@@ -163,7 +181,7 @@ fn check_contract(path: &str, project_root: &Path, permissions: &PermissionState
     // Spellings Windows treats as another name: a stream (`x:y`), trailing dots and spaces.
     let plain = path
         .split(['/', '\\'])
-        .all(|part| part == "." || (!part.contains(':') && !part.ends_with(['.', ' '])));
+        .all(|part| part == "." || (!part.contains(':') && !part.ends_with(['.', ' ']) && !is_device(part)));
     if !inside || !plain || path.ends_with(['/', '\\']) {
         return Err("it must be the relative path of a file inside the project".to_string());
     }
@@ -182,6 +200,46 @@ fn check_contract(path: &str, project_root: &Path, permissions: &PermissionState
     }
     if permissions.is_secret(&written) || permissions.is_secret(&real) {
         return Err("it is a file that holds secrets".to_string());
+    }
+    Ok(())
+}
+
+/// Whether Windows takes `name` for a device, with or without an extension.
+fn is_device(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_lowercase();
+    matches!(
+        stem.as_str(),
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$"
+    ) || stem
+        .strip_prefix("com")
+        .or_else(|| stem.strip_prefix("lpt"))
+        .is_some_and(|n| n.len() == 1 && n.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Refuses a glob whose fixed beginning is a protected or secret path.
+fn check_owned(patterns: &[Vec<String>], root: &Path, permissions: &PermissionState) -> Result<(), String> {
+    for pattern in patterns {
+        let fixed: Vec<&str> = pattern
+            .iter()
+            .map(String::as_str)
+            .take_while(|segment| !segment.contains(['*', '?']))
+            .collect();
+        if fixed.is_empty() {
+            continue;
+        }
+        let path = fixed.join("/");
+        let full = root.join(&path);
+        if pc_protected(&path) || permissions.is_protected("write", &full) {
+            return Err(format!("`{path}` is a protected path"));
+        }
+        if permissions.is_secret(&full) {
+            return Err(format!("`{path}` holds secrets"));
+        }
     }
     Ok(())
 }
@@ -243,6 +301,10 @@ fn segment(part: &str) -> String {
     while let Some(c) = chars.next() {
         match c {
             '[' => {
+                // A negation is not the first member, after which `]` closes the class.
+                if matches!(chars.clone().next(), Some('!' | '^')) {
+                    chars.next();
+                }
                 let mut first = true;
                 let closed = chars.any(|c| {
                     let ends = c == ']' && !first;
@@ -330,6 +392,8 @@ mod tests {
             ("src/{a,b}/**", "src/b/x"),
             ("src/[ab].rs", "src/a.rs"),
             ("src/?.rs", "src/a.rs"),
+            ("x[!]a]", "xb"),
+            ("x[^]a]", "xb"),
             ("./src//a.rs", "src\\a.rs"),
             ("*", "anything/at/all"),
         ] {
