@@ -2324,6 +2324,20 @@ impl Team {
         Ok(family)
     }
 
+    /// [`Team::stop`] for a worker of a swarm, which is never picked up again: a message it has
+    /// not read, such as the nudge of a stalled one, must not start it once more.
+    pub(crate) fn retire(&self, id: &str) {
+        let family = self.inner.family(id);
+        for member in self.inner.members().iter() {
+            if family.contains(&member.info.id)
+                && let Some(handle) = &member.handle
+            {
+                handle.close();
+            }
+        }
+        let _ = self.stop(id);
+    }
+
     /// Aborts every sub-agent.
     pub fn stop_all(&self) -> Vec<String> {
         let roots: Vec<String> = {

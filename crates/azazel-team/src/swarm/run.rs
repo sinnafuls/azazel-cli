@@ -768,7 +768,7 @@ impl SwarmRunner {
         change(&|work| work.ran = ran);
         let stop = |why: String, again: bool| {
             change(&|work| work.stopping = Some((why.clone(), again)));
-            let _ = team.stop(agent);
+            team.retire(agent);
         };
         if ran >= self.settings.max_part {
             let minutes = self.settings.max_part.as_secs() / 60;
@@ -1329,7 +1329,7 @@ impl SwarmRunner {
         let run = swarm.run().ok_or("there is no swarm")?;
         for part in run.parts() {
             if let Some(agent) = &part.agent {
-                let _ = team.stop(agent);
+                team.retire(agent);
             }
             if part.state == PartState::Queued {
                 let event = PartEvent::Fail { why: why.to_string() };
@@ -1350,7 +1350,7 @@ impl SwarmRunner {
             live.verifier.take()
         };
         if let Some(verifier) = verifier {
-            let _ = team.stop(&verifier);
+            team.retire(&verifier);
         }
         for part in run.parts() {
             self.record(team, &part.id);
@@ -1489,7 +1489,7 @@ impl SwarmRunner {
             let _ = driver.await;
         }
         for agent in &agents {
-            let _ = team.stop(agent);
+            team.retire(agent);
         }
         let cancel = CancellationToken::new();
         if tokio::time::timeout(SETTLE, team.wait_all(&agents, &cancel))

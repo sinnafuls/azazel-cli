@@ -156,7 +156,8 @@ const FRAGILE: &str = "---\nname: fragile\ndescription: Has a fallback model.\nm
 pub(crate) struct Bench {
     pub(crate) dir: tempfile::TempDir,
     pub(crate) team: Arc<Team>,
-    registry: Arc<Registry>,
+    pub(crate) registry: Arc<Registry>,
+    pub(crate) permissions: Arc<PermissionState>,
     pub(crate) mock: Arc<MockProvider>,
     pub(crate) lead: AgentHandle,
     pub(crate) session: Arc<SessionStore>,
@@ -208,6 +209,14 @@ impl Bench {
         ] {
             std::fs::write(agents.join(format!("{name}.md")), text).unwrap();
         }
+        // The workers of swarm tests, each with a script of its own.
+        for name in ["pa", "pb"] {
+            let text = format!(
+                "---\nname: {name}\ndescription: Builds a part.\nmodel: mock/{name}\ntools: read, write, nap\n\
+                 ---\nYou build.\n"
+            );
+            std::fs::write(agents.join(format!("{name}.md")), text).unwrap();
+        }
         std::fs::write(project.join("f.txt"), "one\n").unwrap();
         if repository {
             std::fs::write(project.join(".gitignore"), ".azazel/\n").unwrap();
@@ -235,6 +244,7 @@ impl Bench {
         )
         .unwrap();
         let permissions = Arc::new(PermissionState::new(&paths, &loaded).unwrap());
+        let shared_permissions = permissions.clone();
 
         let services = Arc::new(Services::new());
         services.insert(Arc::new(Ui(Arc::new(Headless))));
@@ -280,7 +290,7 @@ impl Bench {
             ..RetryPolicy::default()
         };
         // The built-in agents the commands start run on roles of their own.
-        let mut roles = ["reviewer", "scout"]
+        let mut roles = ["reviewer", "scout", "verifier"]
             .into_iter()
             .map(|role| (role.to_string(), vec![format!("mock/{role}").parse().unwrap()]))
             .collect::<BTreeMap<_, _>>();
@@ -370,6 +380,7 @@ impl Bench {
             dir,
             team,
             registry,
+            permissions: shared_permissions,
             mock,
             lead,
             session,
@@ -393,7 +404,7 @@ impl Bench {
         self.until_idle().await
     }
 
-    async fn until_idle(&mut self) -> Vec<(String, bool, String, Duration)> {
+    pub(crate) async fn until_idle(&mut self) -> Vec<(String, bool, String, Duration)> {
         let mut calls = Vec::new();
         loop {
             let event = tokio::time::timeout(Duration::from_secs(30), self.events.recv())
@@ -419,7 +430,7 @@ impl Bench {
     }
 
     /// Runs a slash command the way the UI does and returns what it says.
-    async fn command(&self, name: &str, args: &str) -> Result<String, String> {
+    pub(crate) async fn command(&self, name: &str, args: &str) -> Result<String, String> {
         let command = self.registry.command(name).unwrap();
         match command.handler.run(args, &self.registry.bus.ctx()).await {
             CommandOutcome::Show(text) => Ok(text),

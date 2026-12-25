@@ -407,6 +407,12 @@ impl AgentHandle {
         self.send(AgentCmd::Abort)
     }
 
+    /// Ends the agent for good without waiting for it: what runs is aborted, and nothing sent to
+    /// it and not yet read starts another run.
+    pub fn close(&self) -> bool {
+        self.send(AgentCmd::Shutdown)
+    }
+
     /// Events from now on. Subscribe before sending the prompt whose events you want.
     pub fn subscribe(&self) -> mpsc::UnboundedReceiver<AgentEvent> {
         self.hub.subscribe().0

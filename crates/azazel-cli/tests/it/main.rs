@@ -53,6 +53,7 @@ mod serve;
 mod sessions;
 mod setup;
 mod side;
+mod swarm;
 mod tools;
 mod traces;
 mod tui;
