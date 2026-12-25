@@ -573,12 +573,18 @@ impl Checkpoints {
             return Ok(before);
         };
         let failed = String::from(failed);
-        let back = self.without_withheld(&before).await?;
-        Err(match self.git(&["read-tree", "--reset", "-u", &back]).await {
+        // Nothing on this way out may take the place of the first error.
+        let rolled_back = async {
+            let back = self.without_withheld(&before).await?;
+            self.git(&["read-tree", "--reset", "-u", &back])
+                .await
+                .map_err(String::from)
+        };
+        Err(match rolled_back.await {
             Ok(_) => format!("{failed}; the files are as they were before the rewind"),
             Err(rollback) => format!(
                 "{failed}; putting the files back as they were failed too: {}",
-                String::from(rollback)
+                rollback
             ),
         })
     }
