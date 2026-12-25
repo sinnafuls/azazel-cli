@@ -108,6 +108,9 @@ pub enum Fetch {
 }
 
 /// The client of the driver. Making one starts nothing; the first call does.
+/// What has to hold when a request is written.
+pub type Check<'a> = &'a mut (dyn FnMut() -> Result<(), String> + Send);
+
 pub struct Cua {
     install: Install,
     /// The driver's home: its policy file, and whatever it writes.
@@ -264,6 +267,18 @@ impl Cua {
     ///
     /// A read whose connection ends is made once more on a new driver. An action never is.
     pub async fn call(&self, tool: Tool, args: Value, cancel: &CancellationToken) -> Result<Reply, Failure> {
+        self.call_if(tool, args, cancel, &mut || Ok(())).await
+    }
+
+    /// [`Cua::call`], with `check` run when the driver is up and only the request is left to
+    /// write; an error of it sends nothing.
+    pub async fn call_if(
+        &self,
+        tool: Tool,
+        args: Value,
+        cancel: &CancellationToken,
+        check: Check<'_>,
+    ) -> Result<Reply, Failure> {
         self.may_send(tool, &args)?;
         let stop = async {
             tokio::select! {
@@ -280,7 +295,7 @@ impl Cua {
         let mut again = tool.reads();
         loop {
             self.epoch();
-            match self.attempt(&mut state, tool, &args, stop.as_mut()).await {
+            match self.attempt(&mut state, tool, &args, check, stop.as_mut()).await {
                 Err(Failure::Lost) if again => again = false,
                 mut result => {
                     let mut epoch = self.epoch.lock().unwrap_or_else(|p| p.into_inner());
@@ -341,6 +356,7 @@ impl Cua {
         state: &mut State,
         tool: Tool,
         args: &Value,
+        check: Check<'_>,
         mut stop: Pinned<&mut impl Future<Output = ()>>,
     ) -> Result<Reply, Failure> {
         let Value::Object(mut arguments) = args.clone() else {
@@ -402,6 +418,7 @@ impl Cua {
         let params = CallToolRequestParams::new(tool.name()).with_arguments(arguments);
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
         let peer = connection.service.peer().clone();
+        check().map_err(Failure::Other)?;
         let sent = peer.send_cancellable_request(request, PeerRequestOptions::no_options());
         let Ok(mut handle) = sent.await else {
             self.drop_connection(state, true).await;

@@ -453,6 +453,63 @@ async fn a_listing_shows_of_an_unknown_field_only_what_ui_automation_lets_it() {
     rig.done().await;
 }
 
+/// [`may_inject`] copies these from the driver's source.
+#[test]
+fn the_injection_rules_are_for_the_pinned_driver() {
+    assert_eq!(
+        super::super::cua::pin::VERSION,
+        "0.85.0",
+        "before moving the pin, read again in platform-windows/src: hybrid_chromium.rs, \
+         input/delivery.rs (would_be_silently_dropped and the is_*_target_window detectors), \
+         input/mouse.rs, tools/click.rs, tools/double_click.rs, tools/right_click.rs, \
+         tools/drag.rs, tools/impl_.rs and tools/press_key.rs; then update `may_inject`"
+    );
+}
+
+#[test]
+fn each_of_the_drivers_detectors_is_covered() {
+    let single = json!({ "button": "left", "count": 1 });
+    let inject = |tool, classes: &[&str]| {
+        let classes: Vec<String> = classes.iter().map(|class| class.to_string()).collect();
+        may_inject(tool, &single, &classes)
+    };
+    let clicks = [Tool::Click, Tool::DoubleClick, Tool::RightClick];
+    for chromium in [
+        "Chrome_WidgetWin_0",
+        "CefBrowserWindow",
+        "Chrome_RenderWidgetHostHWND",
+    ] {
+        // A single left click is posted; every other one and a drag are not.
+        assert!(!inject(Tool::Click, &[chromium]), "{chromium}");
+        assert!(inject(Tool::DoubleClick, &[chromium]), "{chromium}");
+        assert!(inject(Tool::RightClick, &[chromium]), "{chromium}");
+        assert!(inject(Tool::Drag, &[chromium]), "{chromium}");
+        // Inside another window: clicks are posted, a drag is not.
+        for tool in clicks {
+            assert!(!inject(tool, &["Host", chromium]), "{chromium}");
+        }
+        assert!(inject(Tool::Drag, &["Host", "Static", chromium]), "{chromium}");
+    }
+    for (class, drags) in [
+        ("HwndWrapper[app;;1]", true),
+        ("TkTopLevel", false),
+        ("TkTopLevel.dialog", false),
+        ("gdkWindowToplevel", false),
+        ("gdkSurfaceToplevel", false),
+    ] {
+        for tool in clicks {
+            assert!(inject(tool, &[class]), "{class}");
+        }
+        assert_eq!(inject(Tool::Drag, &[class]), drags, "{class}");
+    }
+    for tool in clicks.into_iter().chain([Tool::Drag]) {
+        assert!(!inject(tool, &["Notepad", "Edit"]));
+        // Nothing is known of the window.
+        assert!(inject(tool, &[]));
+    }
+    assert!(!inject(Tool::Scroll, &["Chrome_WidgetWin_1"]));
+}
+
 /// The driver injects on these; nothing forbids it, so nothing is asked of it.
 #[tokio::test]
 async fn an_action_the_driver_could_only_inject_is_not_sent_under_never_either() {
@@ -462,7 +519,13 @@ async fn an_action_the_driver_could_only_inject_is_not_sent_under_never_either()
     let drag = json!({ "action": "drag", "from": [0, 0], "to": [10, 20] });
     let right = json!({ "action": "click", "ref": "e1", "button": "right" });
     let left = json!({ "action": "click", "ref": "e1" });
-    let refused: [(&[&str], &Value); 5] = [
+    let double = json!({ "action": "click", "ref": "e1", "double": true });
+    let refused: [(&[&str], &Value); 9] = [
+        (&["Chrome_WidgetWin_1"], &double),
+        (&["gdkWindowToplevel"], &left),
+        (&["TkTopLevel"], &double),
+        // A window whose classes cannot be read.
+        (&[], &left),
         (&["Chrome_WidgetWin_1"], &drag),
         (&["Chrome_WidgetWin_1"], &right),
         (&["Notepad", "Chrome_RenderWidgetHostHWND"], &drag),
@@ -482,7 +545,11 @@ async fn an_action_the_driver_could_only_inject_is_not_sent_under_never_either()
     rig.sent(left).await;
     locked(&rig.desk).classes = &["Notepad"];
     rig.sent(drag).await;
-    assert_eq!(rig.actions().len(), 2);
+    // A host with a Chromium child gets its right click posted.
+    locked(&rig.desk).classes = &["Notepad", "Chrome_RenderWidgetHostHWND"];
+    rig.sent(json!({ "action": "click", "ref": "e1", "button": "right" }))
+        .await;
+    assert_eq!(rig.actions().len(), 3);
     rig.done().await;
 }
 
@@ -688,7 +755,7 @@ mod live {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
 
-    use super::super::super::cua::WindowRead;
+    use super::super::super::cua::{Fetch, WindowRead};
     use super::*;
 
     /// How long an effect may take to show in the window.
@@ -737,13 +804,15 @@ $pad.BackColor = 'Silver'
 $pad.Add_Click({ $script:pads++ })
 $pad.Add_MouseDown({ $script:drag = 'down' })
 $pad.Add_MouseUp({ if ($script:drag -eq 'down') { $script:drag = 'dragged' } })
-Add-Type -AssemblyName PresentationFramework, WindowsFormsIntegration
-$doc = New-Object System.Windows.Controls.RichTextBox
-[System.Windows.Automation.AutomationProperties]::SetAutomationId($doc, 'doc')
-$hosted = New-Object System.Windows.Forms.Integration.ElementHost
-$hosted.SetBounds(320, 90, 190, 80)
-$hosted.Child = $doc
-$f.Controls.Add($hosted)
+if ($env:LIVE_DOC) {
+    Add-Type -AssemblyName PresentationFramework, WindowsFormsIntegration
+    $doc = New-Object System.Windows.Controls.RichTextBox
+    [System.Windows.Automation.AutomationProperties]::SetAutomationId($doc, 'doc')
+    $hosted = New-Object System.Windows.Forms.Integration.ElementHost
+    $hosted.SetBounds(320, 90, 190, 80)
+    $hosted.Child = $doc
+    $f.Controls.Add($hosted)
+}
 if ($env:LIVE_SECRET) { (add TextBox secret 320 50 180 24).UseSystemPasswordChar = $true }
 $t = New-Object System.Windows.Forms.Timer
 $t.Interval = 100
@@ -751,8 +820,11 @@ $script:deadline = (Get-Date).AddSeconds(120)
 $t.Add_Tick({
     $orphan = -not (Get-Process -Id $env:LIVE_PARENT -ErrorAction SilentlyContinue)
     if ($orphan -or (Get-Date) -gt $script:deadline) { $f.Close() }
+    $hosted_text = if ($doc) {
+        (New-Object System.Windows.Documents.TextRange($doc.Document.ContentStart, $doc.Document.ContentEnd)).Text.Trim()
+    }
     $line = 'clicks=' + $script:clicks + ';name=' + $name.Text + ';rich=' + $rich.Text +
-        ';doc=' + (New-Object System.Windows.Documents.TextRange($doc.Document.ContentStart, $doc.Document.ContentEnd)).Text.Trim() +
+        ';doc=' + $hosted_text +
         ';top=' + $list.TopIndex + ';pads=' + $script:pads + ';drag=' + $script:drag + ';'
     [System.IO.File]::WriteAllText($env:LIVE_STATE, $line)
 })
@@ -852,7 +924,18 @@ $t.Start()
         }
     }
 
-    async fn live_window(secret: bool, topmost: bool) -> Live {
+    /// What the window of a test holds and does.
+    #[derive(Default)]
+    struct Shape {
+        /// A password field.
+        secret: bool,
+        /// A WPF document inside it.
+        doc: bool,
+        /// Above every other window.
+        topmost: bool,
+    }
+
+    async fn live_window(shape: Shape) -> Live {
         static NUMBER: AtomicU32 = AtomicU32::new(0);
         one_coordinate_space();
         // Declared before the window, so that a panic here ends the window first.
@@ -865,21 +948,29 @@ $t.Start()
             .env("LIVE_TITLE", &title)
             .env("LIVE_STATE", home.path().join("state.txt"))
             .env("LIVE_PARENT", std::process::id().to_string())
-            .env("LIVE_TOPMOST", if topmost { "1" } else { "0" })
+            .env("LIVE_TOPMOST", if shape.topmost { "1" } else { "0" })
             // No console window of its own.
             .creation_flags(0x0800_0000);
-        if secret {
+        if shape.secret {
             command.env("LIVE_SECRET", "1");
         }
-        let window = Window(command.spawn().unwrap());
+        if shape.doc {
+            command.env("LIVE_DOC", "1");
+        }
         let tool = ScreenTool {
             state: Arc::default(),
             safety: Arc::new(Safety::new(home.path(), vec!["powershell".to_string()])),
-            // The real pin: the first `elements` downloads it into this scratch directory.
+            // The real pin, downloaded into this scratch directory.
             cua: Arc::new(Cua::new(home.path().join("cua-driver"), false)),
             driver: true,
             foreground: foreground::Gate::new(ScreenForeground::Never),
         };
+        // Before the window opens: its two minutes are not spent downloading.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let progress = |said| println!("{said}");
+        let fetched = tool.cua.ensure("live", progress, &cancel).await;
+        assert!(matches!(fetched, Ok(Fetch::Ready)), "no driver: {fetched:?}");
+        let window = Window(command.spawn().unwrap());
         let state = home.path().join("state.txt");
         let deadline = Instant::now() + Duration::from_secs(20);
         let found = loop {
@@ -892,7 +983,7 @@ $t.Start()
         };
         assert_eq!(found.len(), 1, "more than one window has the title");
         assert_eq!(found[0].pid, window.0.id(), "the window is another process's");
-        if topmost {
+        if shape.topmost {
             // Seen where it is, so that nothing of it is under another window.
             let at = tool.safety.apps.place(found[0].id).unwrap();
             let (width, height) = (at.extent.0 as i32, at.extent.1 as i32);
@@ -913,8 +1004,8 @@ $t.Start()
 
     /// Runs `body` on a window of its own, then ends the driver, the window and its directory in
     /// this order, also when `body` panics.
-    async fn with_window(secret: bool, topmost: bool, body: impl AsyncFnOnce(&Live)) {
-        let live = live_window(secret, topmost).await;
+    async fn with_window(shape: Shape, body: impl AsyncFnOnce(&Live)) {
+        let live = live_window(shape).await;
         let done = AssertUnwindSafe(body(&live)).catch_unwind().await;
         live.tool.cua.shutdown().await;
         drop(live);
@@ -988,7 +1079,12 @@ $t.Start()
     #[ignore = "opens a window and downloads the real driver"]
     async fn live_password_query_finds_the_drivers_elements() {
         let before = front();
-        with_window(true, false, async |live| {
+        let shape = Shape {
+            secret: true,
+            doc: true,
+            ..Shape::default()
+        };
+        with_window(shape, async |live| {
             live.refs(&["press"]).await;
             assert_eq!(front(), before, "the window took the foreground");
             let apps = &live.tool.safety.apps;
@@ -1014,7 +1110,11 @@ $t.Start()
             assert_eq!(apps.shows_password(live.id), Ok(true));
         })
         .await;
-        with_window(false, false, async |live| {
+        let shape = Shape {
+            doc: true,
+            ..Shape::default()
+        };
+        with_window(shape, async |live| {
             assert_eq!(live.tool.safety.apps.shows_password(live.id), Ok(false));
         })
         .await;
@@ -1024,7 +1124,12 @@ $t.Start()
     #[tokio::test]
     #[ignore = "sends input to its own window: ask the user first"]
     async fn live_background_actions_leave_the_pointer_and_the_foreground() {
-        with_window(false, true, async |live| {
+        let shape = Shape {
+            doc: true,
+            topmost: true,
+            ..Shape::default()
+        };
+        with_window(shape, async |live| {
             let names = ["press", "name", "doc", "list"];
             let [press, name, doc, list] = <[String; 4]>::try_from(live.refs(&names).await).unwrap();
             let watch = Watch::start();
@@ -1071,7 +1176,11 @@ $t.Start()
     #[tokio::test]
     #[ignore = "drags in its own window: ask the user first"]
     async fn live_background_drag_and_pixel_click() {
-        with_window(false, true, async |live| {
+        let shape = Shape {
+            topmost: true,
+            ..Shape::default()
+        };
+        with_window(shape, async |live| {
             live.call(json!({ "action": "capture" })).await;
             let map = live.tool.state.captures().find(None, None).unwrap().mapping;
             // A read of the elements keeps the picture's scale.

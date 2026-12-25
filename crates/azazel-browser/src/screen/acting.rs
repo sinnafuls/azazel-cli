@@ -2,7 +2,7 @@
 //! `drag`, by `ref` or by pixels of a window capture. The real pointer, the keyboard focus and the
 //! window order stay the user's. Nothing is sent twice, and nothing moves to the foreground.
 
-use super::cua::{Effect, Failure, Reply, Tool, WindowRead};
+use super::cua::{Check, Effect, Failure, Reply, Tool, WindowRead};
 use super::driven::{blocking, locked, writes};
 use super::elements::Named;
 use super::safety::Showing;
@@ -25,33 +25,60 @@ struct Aim {
     element: Option<Named>,
 }
 
-/// Whether the driver may carry out `tool` on a window of these classes by injecting pen or
-/// touch input, which lands on whatever is on top at those points and moves the real pointer.
-/// This is how Cua Driver 0.85.0 decides it (`would_be_silently_dropped` and the injecting
-/// routes of its clicks and `drag`); it takes no argument that forbids it.
+// Cua Driver 0.85.0's detectors. Paths are under `platform-windows/src/` of its tag, and a test
+// fails when the pin changes so that they are read again. It asks each of the class of the window
+// named to it; a class it cannot read matches none, which we refuse.
+
+/// `hybrid_chromium.rs:65` `is_chromium_window_class`, asked of the window (`input/mouse.rs:505`)
+/// and of every window inside it (`has_chromium_descendant`, `:534`).
+fn chromium(class: &str) -> bool {
+    class.starts_with("Chrome_WidgetWin_")
+        || class.starts_with("CefBrowser")
+        || class == "Chrome_RenderWidgetHostHWND"
+}
+
+/// `input/delivery.rs:243` `is_wpf_target_window`.
+fn wpf(class: &str) -> bool {
+    class.starts_with("HwndWrapper")
+}
+
+/// `input/delivery.rs:253` `is_tk_class_name`.
+fn tk(class: &str) -> bool {
+    class == "TkTopLevel" || class.starts_with("TkTopLevel.")
+}
+
+/// `input/delivery.rs:280` `is_gtk_target_window`.
+fn gtk(class: &str) -> bool {
+    class.starts_with("gdkWindow") || class.starts_with("gdkSurface")
+}
+
+/// Whether the driver may carry out `tool` on a window of these classes (its own, then those
+/// inside it) by injecting input, which lands on whatever is on top at those points and moves
+/// the real pointer. It takes no argument that forbids that. The routes: `tools/click.rs:1208`,
+/// `:1237`, `:1489`, `:1534`, `tools/impl_.rs:1212` for double and right clicks, and
+/// `tools/drag.rs:276`, all decided by `would_be_silently_dropped` (`input/delivery.rs:63`).
+///
+/// `scroll` and the keyboard tools send input only for foreground delivery or for the desktop as
+/// a whole, neither of which azazel sends. The one click `press_key` makes of its own, to focus
+/// an element inside a `WebView` (`tools/press_key.rs:342`), is a single left one on a window
+/// with a Chromium part, which is posted.
 fn may_inject(tool: Tool, args: &Value, classes: &[String]) -> bool {
-    let chromium = |class: &String| {
-        class.starts_with("Chrome_WidgetWin_")
-            || class.starts_with("CefBrowser")
-            || class == "Chrome_RenderWidgetHostHWND"
-    };
     let Some((top, inside)) = classes.split_first() else {
         return true;
     };
-    let embeds = inside.iter().any(chromium);
-    let wpf = top.starts_with("HwndWrapper");
+    let embeds = inside.iter().any(|class| chromium(class));
     match tool {
-        Tool::Drag => chromium(top) || embeds || wpf,
-        // A single left click, by element or by pixel, is posted to a Chromium window.
+        Tool::Drag => chromium(top) || embeds || wpf(top),
+        // A single left click on a Chromium window is posted, by element (`tools/click.rs:1141`)
+        // and by pixel (`:1458`); both return before any route that injects:
+        //     if delivery.is_background() && btn == "left" && count == 1
+        //         && crate::input::is_chromium_target_window(hwnd)
+        //     { .. crate::input::post_click_screen(hwnd, cx, cy, count, &btn) .. }
+        // which delivers with `PostMessageW` only (`input/mouse.rs:254`). The driver's comments that
+        // Chromium clicks go through `SendInput` (`tools/impl_.rs:1195`) do not hold for it.
         Tool::Click if chromium(top) => !(args["button"] == "left" && args["count"] == 1),
         Tool::Click | Tool::DoubleClick | Tool::RightClick => {
-            chromium(top)
-                || !embeds
-                    && (wpf
-                        || top.starts_with("gdkWindow")
-                        || top.starts_with("gdkSurface")
-                        || top == "TkTopLevel"
-                        || top.starts_with("TkTopLevel."))
+            chromium(top) || !embeds && (wpf(top) || tk(top) || gtk(top))
         }
         _ => false,
     }
@@ -204,15 +231,15 @@ impl ScreenTool {
                 return Err(format!("{}. Earlier presses were sent", run.why_stopped()));
             }
             for step in &steps {
-                // Right before the call: a cancel, an Esc, a window that changed hands, and
-                // one the driver could only reach by injecting.
-                let allowed = run
-                    .allow_background(aim.pid, &points)
-                    .and_then(|()| self.no_injection(input, step, &aim));
-                let reply = match allowed {
-                    Ok(()) => self.send(step, &aim, ctx).await,
-                    Err(why) => Err(why),
+                // The last checks, once nothing but the call is left: a cancel, an Esc, a window
+                // that changed hands, and one the driver could only reach by injecting. A
+                // window inside it can still come or go before the driver reads the classes
+                // itself; it has no switch against that.
+                let mut check = || {
+                    run.allow_background(aim.pid, &points)?;
+                    self.no_injection(input, step, &aim)
                 };
+                let reply = self.send(step, &aim, ctx, &mut check).await;
                 let reply = reply.map_err(|why| {
                     if sent == 0 {
                         return why;
@@ -235,8 +262,11 @@ impl ScreenTool {
         say(told(action, &target, effect))
     }
 
-    async fn send(&self, step: &Step, aim: &Aim, ctx: &ToolCtx) -> Result<Reply, String> {
-        let sent = self.cua.call(step.tool, step.args.clone(), &ctx.cancel).await;
+    async fn send(&self, step: &Step, aim: &Aim, ctx: &ToolCtx, check: Check<'_>) -> Result<Reply, String> {
+        let sent = self
+            .cua
+            .call_if(step.tool, step.args.clone(), &ctx.cancel, check)
+            .await;
         #[cfg(test)]
         if let Ok(reply) = &sent {
             locked(&self.state.replies).push(reply.text.clone());

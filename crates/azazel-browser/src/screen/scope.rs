@@ -19,6 +19,19 @@ pub fn permits(allowed: &[String], names: &[String]) -> bool {
         })
 }
 
+/// The process of the window `id`.
+#[cfg(windows)]
+pub(super) fn process_of_window(id: u32) -> Option<u32> {
+    win::process_of(id as i32 as isize as _)
+}
+
+/// What the process `pid` is called, for a message.
+#[cfg(windows)]
+pub(super) fn program(pid: u32) -> String {
+    let name = win::file_name(pid);
+    name.unwrap_or_else(|| format!("process {pid}"))
+}
+
 /// What the desktop says about who would receive input; a trait so that tests need no desktop.
 pub trait Apps: Send + Sync {
     /// The application that has the keyboard focus.
@@ -263,7 +276,7 @@ mod win {
         WindowFromPoint,
     };
 
-    fn process_of(hwnd: HWND) -> Option<u32> {
+    pub fn process_of(hwnd: HWND) -> Option<u32> {
         let mut pid = 0u32;
         // SAFETY: a plain query; a null or stale handle leaves `pid` 0.
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
@@ -390,7 +403,7 @@ mod win {
         Ok([names, top])
     }
 
-    fn file_name(pid: u32) -> Option<String> {
+    pub fn file_name(pid: u32) -> Option<String> {
         // SAFETY: the buffer and its length are passed together; the handle is closed.
         let path = unsafe {
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);

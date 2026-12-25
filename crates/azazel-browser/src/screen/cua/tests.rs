@@ -244,6 +244,26 @@ async fn a_killed_azazel_leaves_no_driver_behind() {
     gone(driver).await;
 }
 
+/// What has to hold for a request is asked when nothing but writing it is left.
+#[tokio::test]
+async fn the_check_of_a_call_runs_with_the_driver_up_and_can_still_stop_it() {
+    let bench = bench(json!({}));
+    let mut up = 0;
+    let mut check = || {
+        up = bench.pids().len();
+        Err("not now".to_string())
+    };
+    let cancel = CancellationToken::new();
+    let called = bench
+        .cua
+        .call_if(Tool::ListWindows, json!({}), &cancel, &mut check)
+        .await;
+    assert_eq!(called.unwrap_err().to_string(), "not now");
+    assert_eq!(up, 1, "asked before the driver ran");
+    assert_eq!(bench.got("tools/call"), [] as [Value; 0]);
+    bench.cua.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_shut_down_client_starts_no_driver() {
     let bench = bench(json!({}));

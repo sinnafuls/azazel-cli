@@ -1,8 +1,8 @@
 //! azazel's own questions to UI Automation about password fields, for where the driver does not
 //! say. No answer and no certain match are errors, never "no".
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::collections::BTreeSet;
+use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use windows::Win32::Foundation::HWND;
@@ -14,8 +14,10 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation2, IUIAutomationElement, TreeScope_Subtree, UIA_AutomationIdPropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsPasswordPropertyId,
 };
+use windows::core::BSTR;
 
-use super::scope::Wanted;
+use super::driven::locked;
+use super::scope::{self, Wanted};
 
 /// A program that does not answer is not waited for longer.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -79,17 +81,20 @@ struct Seen {
 /// found by frame and automation id; the control type decides only between several, and for an
 /// element with no id: clients of UI Automation do not all name a control's type alike.
 pub fn passwords(window: u32, wanted: &[Wanted]) -> Vec<Result<bool, String>> {
-    match asked(window, walk) {
+    let looked = wanted.to_vec();
+    match asked(window, move |uia, root| walk(uia, root, &looked)) {
         Ok(seen) => wanted.iter().map(|one| matched(&seen, one)).collect(),
         Err(why) => wanted.iter().map(|_| Err(why.clone())).collect(),
     }
 }
 
+fn control_type(name: &str) -> Option<i32> {
+    let at = CONTROLS.iter().position(|control| *control == name)?;
+    Some(50_000 + at as i32)
+}
+
 fn matched(seen: &[Seen], wanted: &Wanted) -> Result<bool, String> {
-    let kind = CONTROLS
-        .iter()
-        .position(|name| *name == wanted.control)
-        .map(|index| 50_000 + index as i32);
+    let kind = control_type(&wanted.control);
     // Elements that draw nothing share their frames with others that draw nothing.
     let frame = wanted
         .frame
@@ -123,8 +128,10 @@ fn within(inner: (i32, i32, u32, u32), outer: (i32, i32, u32, u32)) -> bool {
         && along(inner.1, inner.3, outer.1, outer.3)
 }
 
-/// Every element of the window, with what is matched on, in one call across processes.
-fn walk(uia: &IUIAutomation2, root: &IUIAutomationElement) -> Result<Vec<Seen>, String> {
+/// The elements of the window that can decide about `wanted`, with what is matched on, in one
+/// call across processes: every password field, and every element with a wanted id, or, for one
+/// that has no id, of its control type.
+fn walk(uia: &IUIAutomation2, root: &IUIAutomationElement, wanted: &[Wanted]) -> Result<Vec<Seen>, String> {
     // SAFETY: COM calls with live interfaces, on the thread that made them.
     unsafe {
         let cache = uia.CreateCacheRequest().map_err(said)?;
@@ -139,8 +146,36 @@ fn walk(uia: &IUIAutomation2, root: &IUIAutomationElement) -> Result<Vec<Seen>, 
         // Everything: the default leaves out what is in no control view.
         let all = uia.CreateTrueCondition().map_err(said)?;
         cache.SetTreeFilter(&all).map_err(said)?;
+        let ids: BTreeSet<&str> = wanted.iter().map(|one| one.automation_id.as_str()).collect();
+        let kinds: BTreeSet<i32> = wanted
+            .iter()
+            .filter(|one| one.automation_id.is_empty())
+            .filter_map(|one| control_type(&one.control))
+            .collect();
+        let values = std::iter::once((UIA_IsPasswordPropertyId, VARIANT::from(true)))
+            .chain(
+                ids.iter()
+                    .filter(|id| !id.is_empty())
+                    .map(|id| (UIA_AutomationIdPropertyId, VARIANT::from(BSTR::from(*id)))),
+            )
+            .chain(
+                kinds
+                    .iter()
+                    .map(|kind| (UIA_ControlTypePropertyId, VARIANT::from(*kind))),
+            );
+        let conditions = values
+            .map(|(property, value)| {
+                uia.CreatePropertyCondition(property, &value)
+                    .map(Some)
+                    .map_err(said)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let any = match conditions.as_slice() {
+            [Some(one)] => one.clone(),
+            several => uia.CreateOrConditionFromNativeArray(several).map_err(said)?,
+        };
         let found = root
-            .FindAllBuildCache(TreeScope_Subtree, &all, &cache)
+            .FindAllBuildCache(TreeScope_Subtree, &any, &cache)
             .map_err(said)?;
         (0..found.Length().map_err(said)?)
             .map(|index| {
@@ -186,31 +221,53 @@ fn said(error: windows::core::Error) -> String {
     format!("UI Automation failed: {}", error.message())
 }
 
-/// Set while a walk runs, also one nobody waits for any more.
-static BUSY: AtomicBool = AtomicBool::new(false);
+/// How many walks may run at once, one of each program. One that was given up on goes on until
+/// its program answers or closes, however long that is, and keeps its place until then.
+const WALKS: usize = 4;
 
-/// Runs `work` on a thread of its own that is given up on after `patience`, one at a time: while
-/// one that was given up on still runs, the next is refused at once.
-fn one_at_a_time<T: Send + 'static>(
-    busy: &'static AtomicBool,
+/// The processes being walked, also those nobody waits for any more.
+static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Runs `work`, a walk of the process `pid`, on a thread of its own that is given up on after
+/// `patience`. Refused at once while that process is walked, or [`WALKS`] others are.
+fn guarded<T: Send + 'static>(
+    running: &'static Mutex<Vec<u32>>,
+    pid: u32,
     patience: Duration,
+    name: fn(u32) -> String,
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    struct Free(&'static AtomicBool);
-    impl Drop for Free {
+    struct Place(&'static Mutex<Vec<u32>>, u32);
+    impl Drop for Place {
         fn drop(&mut self) {
-            self.0.store(false, Ordering::Release);
+            locked(self.0).retain(|pid| *pid != self.1);
         }
     }
-    if busy.swap(true, Ordering::AcqRel) {
-        return Err("UI Automation is still busy with an earlier question".to_string());
-    }
-    let free = Free(busy);
+    let place = {
+        let mut walked = locked(running);
+        if walked.contains(&pid) {
+            return Err(format!(
+                "UI Automation is still busy with an earlier question to {}; closing it or \
+                 restarting azazel clears a question it never answers",
+                name(pid)
+            ));
+        }
+        if walked.len() >= WALKS {
+            let names: Vec<String> = walked.iter().map(|pid| name(*pid)).collect();
+            return Err(format!(
+                "UI Automation is still waiting for {}; closing those programs or restarting \
+                 azazel clears it",
+                names.join(", ")
+            ));
+        }
+        walked.push(pid);
+        Place(running, pid)
+    };
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
         let found = work();
         // Before the answer, so that the next question finds it free.
-        drop(free);
+        drop(place);
         let _ = send.send(found);
     });
     receive
@@ -223,7 +280,8 @@ fn asked<T: Send + 'static>(
     window: u32,
     work: impl FnOnce(&IUIAutomation2, &IUIAutomationElement) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    one_at_a_time(&BUSY, PATIENCE, move || {
+    let pid = scope::process_of_window(window).ok_or_else(|| format!("window {window} is gone"))?;
+    guarded(&RUNNING, pid, PATIENCE, scope::program, move || {
         // SAFETY: a fresh thread, initialised here and uninitialised after every COM object made
         // on it has been dropped. A stale window handle makes the calls fail.
         unsafe {
@@ -286,20 +344,79 @@ mod tests {
     }
 
     #[test]
-    fn a_question_that_hangs_refuses_the_next_at_once() {
-        static BUSY: AtomicBool = AtomicBool::new(false);
+    fn a_field_that_moved_since_it_was_listed_is_not_cleared() {
+        let listed = (10, 10, 100, 20);
+        let moved = [seen((10, 60, 100, 20), "Group", false)];
+        assert!(matched(&moved, &wanted(listed)).is_err());
+        // A password field elsewhere says nothing about the one asked about.
+        let password = [seen((10, 60, 100, 20), "Edit", true)];
+        assert!(matched(&password, &wanted(listed)).is_err());
+    }
+
+    fn program(pid: u32) -> String {
+        format!("program {pid}")
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    /// A walk that hangs until the sender is used or dropped.
+    fn stuck(running: &'static Mutex<Vec<u32>>, pid: u32) -> mpsc::Sender<()> {
         let (release, held) = mpsc::channel::<()>();
-        let hung = one_at_a_time(&BUSY, Duration::from_millis(1), move || {
+        let walk = guarded(running, pid, Duration::from_millis(1), program, move || {
             let _ = held.recv();
             Ok(())
         });
-        assert!(hung.unwrap_err().contains("did not answer"));
-        let next = one_at_a_time(&BUSY, Duration::from_secs(60), || Ok(()));
-        assert!(next.unwrap_err().contains("still busy"));
-        release.send(()).unwrap();
-        while BUSY.load(Ordering::Acquire) {
+        assert!(walk.unwrap_err().contains("did not answer"));
+        release
+    }
+
+    fn ask(running: &'static Mutex<Vec<u32>>, pid: u32) -> Result<u32, String> {
+        guarded(running, pid, LONG, program, move || Ok(pid))
+    }
+
+    fn freed(running: &'static Mutex<Vec<u32>>, pid: u32) {
+        while locked(running).contains(&pid) {
             std::thread::yield_now();
         }
-        assert_eq!(one_at_a_time(&BUSY, Duration::from_secs(60), || Ok(1)), Ok(1));
+    }
+
+    #[test]
+    fn a_program_that_hangs_refuses_only_itself() {
+        static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let release = stuck(&RUNNING, 1);
+        assert_eq!(ask(&RUNNING, 2), Ok(2));
+        let again = ask(&RUNNING, 1).unwrap_err();
+        assert!(
+            again.contains("still busy") && again.contains("program 1"),
+            "{again}"
+        );
+        release.send(()).unwrap();
+        freed(&RUNNING, 1);
+        assert_eq!(ask(&RUNNING, 1), Ok(1));
+    }
+
+    #[test]
+    fn four_stuck_walks_refuse_a_fifth_until_one_returns() {
+        static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let mut held: Vec<_> = (1..=4).map(|pid| stuck(&RUNNING, pid)).collect();
+        let fifth = ask(&RUNNING, 5).unwrap_err();
+        assert!(
+            fifth.contains("program 1, program 2, program 3, program 4"),
+            "{fifth}"
+        );
+        assert!(fifth.contains("restarting azazel"), "{fifth}");
+        held.remove(0).send(()).unwrap();
+        freed(&RUNNING, 1);
+        assert_eq!(ask(&RUNNING, 5), Ok(5));
+    }
+
+    #[test]
+    fn a_walk_that_fails_or_panics_gives_its_place_back() {
+        static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let failed = guarded::<()>(&RUNNING, 1, LONG, program, || Err("no".to_string()));
+        assert_eq!(failed, Err("no".to_string()));
+        assert!(guarded::<()>(&RUNNING, 2, LONG, program, || panic!("walk")).is_err());
+        freed(&RUNNING, 2);
+        assert!(locked(&RUNNING).is_empty());
     }
 }
