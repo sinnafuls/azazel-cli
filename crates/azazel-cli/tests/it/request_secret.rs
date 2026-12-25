@@ -454,6 +454,24 @@ command = \"exit 2\"
     assert!(!sandbox.file(".env").exists());
 }
 
+#[test]
+fn a_session_does_not_start_when_the_list_cannot_be_read() {
+    let sandbox = Sandbox::new(vec![text("Hello.")]);
+    let home = sandbox.dir.path().join("home");
+    let paths = azazel_core::Paths::discover(&sandbox.file(""), Some(&home.to_string_lossy()));
+    let list = paths.shadow_git().join("info").join("azazel-withheld");
+    // A folder in its place: there, and not readable.
+    std::fs::create_dir_all(&list).unwrap();
+    let output = sandbox.azazel(&["-p", "hi"]).output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{said}");
+    assert!(
+        said.contains("azazel-withheld") && said.contains("delete it"),
+        "{said}"
+    );
+    assert!(sandbox.requests().is_empty());
+}
+
 #[cfg(windows)]
 #[test]
 fn a_network_share_is_refused_without_being_looked_at() {

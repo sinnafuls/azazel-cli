@@ -179,8 +179,8 @@ pub fn canonical(path: &Path) -> PathBuf {
     full
 }
 
-/// The file `~/…` or `~\…` names below `home`; `None` for any other path. Everything that opens
-/// a path written by a model and everything that judges one expands it here, so both see one file.
+/// The file `~/…` or `~\…` names below `home`; `None` for any other path. The file tools and the
+/// permission and rule checks expand a model's path here, so that they see one file.
 pub fn expand_home(path: &str, home: Option<&Path>) -> Option<PathBuf> {
     let rest = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"))?;
     home.map(|home| home.join(rest))

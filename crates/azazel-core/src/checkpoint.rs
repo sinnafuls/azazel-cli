@@ -155,7 +155,8 @@ impl Checkpoints {
         (self, hold)
     }
 
-    fn list_file(&self) -> PathBuf {
+    /// Where the files that hold credentials are listed.
+    pub fn list_file(&self) -> PathBuf {
         self.shadow.join("info").join("azazel-withheld")
     }
 
@@ -258,8 +259,9 @@ impl Checkpoints {
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
         // Held to the end, so that no snapshot or rewind runs between the list and the file.
         let _state = self.state.lock().await;
-        let before = self.listed()?;
-        let mut files = before.clone();
+        let mut files = self.listed()?;
+        let added = !files.iter().any(|(file, _)| *file == entry);
+        let entry_added = entry.clone();
         let at = match files.iter().position(|(file, _)| *file == entry) {
             Some(at) => at,
             None => {
@@ -285,10 +287,15 @@ impl Checkpoints {
             write()
         }
         .await;
-        if done.is_err()
-            && let Err(why) = self.save_list(&before)
-        {
-            tracing::warn!("checkpoints: a file that was not written stays withheld: {why}");
+        if done.is_err() && added {
+            // Read again: another process of the project may have added a file of its own.
+            let taken_back = self.listed().and_then(|mut files| {
+                files.retain(|(file, _)| *file != entry_added);
+                self.save_list(&files)
+            });
+            if let Err(why) = taken_back {
+                tracing::warn!("checkpoints: a file that was not written stays withheld: {why}");
+            }
         }
         done
     }
@@ -423,7 +430,7 @@ impl Checkpoints {
         let exclude = self.shadow.join("info").join("exclude");
         let wanted = self.exclude_text()?;
         if std::fs::read_to_string(&exclude).ok().as_deref() != Some(wanted.as_str()) {
-            std::fs::write(&exclude, &wanted).map_err(|e| format!("{}: {e}", exclude.display()))?;
+            replace(&exclude, &wanted)?;
         }
         // Counting is for the first snapshot only: afterwards the index says what the tree holds.
         if !self.shadow.join("index").exists() {
@@ -839,6 +846,22 @@ mod tests {
         write(&f, "vars.txt", b"A=last");
         ck.restore(&two).await.unwrap();
         assert_eq!(read(&f, "vars.txt").as_deref(), Some(&b"A=new"[..]));
+    }
+
+    #[tokio::test]
+    async fn taking_an_entry_back_keeps_what_was_added_meanwhile() {
+        let f = fixture();
+        let ck = checkpoints(&f, 100_000);
+        let file = f.paths.project_root.join("vars.txt");
+        let list = ck.list_file();
+        let failed = ck.withhold(&file, &[], || {
+            // As another process of the same project would.
+            let text = std::fs::read_to_string(&list).unwrap();
+            std::fs::write(&list, format!("{text}other.txt\t\n")).unwrap();
+            Err("disk full".to_string())
+        });
+        assert!(failed.await.is_err());
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), "other.txt\t\n");
     }
 
     /// git, held in `read-tree --reset` until `go` is there beside it.

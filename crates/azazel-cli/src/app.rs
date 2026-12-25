@@ -1904,6 +1904,16 @@ impl App {
         chain: Vec<ModelSpec>,
         thinking: Option<ThinkingLevel>,
     ) -> Result<Active> {
+        // Read before anything is made: without it the session would neither hide the values of
+        // earlier forms nor treat their files as secret, so it does not start.
+        let credentials = Checkpoints::new(&self.paths, "", &self.config.checkpoints)
+            .credential_files()
+            .map_err(|why| {
+                anyhow::anyhow!(
+                    "{why}. Make the file readable UTF-8 text again, or delete it: the files it \
+                     named are then ordinary files, and their values are not hidden from the model."
+                )
+            })?;
         let from_file = matches!(how, Open::File(_));
         let (session, resumed) = match how {
             Open::New => (
@@ -1966,10 +1976,7 @@ impl App {
         services.insert(checkpoints.clone());
         // What earlier forms wrote stays secret in this session.
         if let Some(redactor) = services.get::<OutputRedactor>() {
-            match checkpoints.credential_files() {
-                Ok(files) => azazel_tools::secret::remember(&files, &self.permissions, &redactor),
-                Err(why) => tracing::warn!("earlier credentials are not hidden in this session: {why}"),
-            }
+            azazel_tools::secret::remember(&credentials, &self.permissions, &redactor);
         }
         // The first prompt's snapshot runs while the rest of startup does. A UserPrompt handler
         // may change the tree first, so then it waits for the prompt as before.

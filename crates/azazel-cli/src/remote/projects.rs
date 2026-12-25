@@ -2,11 +2,12 @@
 //! A project id is a hash of the folder's real path; the page never names a path, and every path
 //! it sends is resolved by `rpc::gitview`, which keeps it inside the project.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use azazel_core::checkpoint::Checkpoints;
 use azazel_remote::StartError;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -403,6 +404,25 @@ fn secret(path: &Path) -> bool {
         || name.ends_with(".key")
 }
 
+/// [`secret`], and the files a form of this project wrote credentials to, whatever their name.
+/// Fails when their list cannot be read.
+// shortcut: reads the list of the project at `root` only; upgrade when a folder below it is a
+// project of its own that a form wrote in.
+fn secret_in(
+    root: &Path,
+    home: &Path,
+) -> Result<impl Fn(&Path) -> bool + Send + Sync + Clone + 'static, String> {
+    let paths = azazel_core::Paths::discover(root, Some(&home.to_string_lossy()));
+    let config = azazel_core::config::CheckpointsConfig::default();
+    let held: HashSet<PathBuf> = Checkpoints::new(&paths, "", &config)
+        .credential_files()?
+        .into_iter()
+        .map(|(file, _)| azazel_core::paths::canonical(&file))
+        .collect();
+    let held = Arc::new(held);
+    Ok(move |path: &Path| secret(path) || held.contains(&azazel_core::paths::canonical(path)))
+}
+
 fn text_arg<'a>(args: &'a Value, name: &str, max: usize) -> Result<&'a str, StartError> {
     args[name]
         .as_str()
@@ -486,16 +506,18 @@ async fn git_op(
             .await
             .ok_or_else(|| StartError::Invalid("this folder is not a git repository".to_string()))
     };
+    // Asked for by whatever stages, commits or shows what is in a file.
+    let held = || secret_in(root, &models.paths.home).map_err(bad);
     match op {
         "status" => {
-            let status = gitview::status(root, secret).await.map_err(bad)?;
+            let status = gitview::status(root, held()?).await.map_err(bad)?;
             let mut value = serde_json::to_value(&status).map_err(|e| StartError::Failed(e.to_string()))?;
             value["remote"] = json!(git::remote_url(&top().await?).await);
             Ok(value)
         }
         "diff" => {
             let path = text_arg(args, "path", 1000)?;
-            let status = gitview::status(root, secret).await.map_err(bad)?;
+            let status = gitview::status(root, held()?).await.map_err(bad)?;
             if !status.files.iter().any(|f| f.path == path) {
                 return Err(StartError::Invalid("that file has no changes".to_string()));
             }
@@ -505,7 +527,7 @@ async fn git_op(
         "stage" | "unstage" => {
             let paths = paths_arg(args)?;
             let done = if op == "stage" {
-                gitview::stage(root, &paths, secret).await
+                gitview::stage(root, &paths, held()?).await
             } else {
                 gitview::unstage(root, &paths, secret).await
             };
@@ -514,13 +536,15 @@ async fn git_op(
         "commit" => {
             let message = text_arg(args, "message", 100_000)?;
             let amend = args["amend"].as_bool().unwrap_or(false);
-            let done = gitview::commit(root, message, amend, secret).await.map_err(bad)?;
+            let done = gitview::commit(root, message, amend, held()?)
+                .await
+                .map_err(bad)?;
             Ok(json!({ "hash": done.hash, "short": done.short }))
         }
         "message" => {
             let hint = args["hint"].as_str().unwrap_or_default();
             let hint: String = hint.chars().take(500).collect();
-            let changes = git::changes_without(&top().await?, secret)
+            let changes = git::changes_without(&top().await?, held()?)
                 .await
                 .map_err(bad)?
                 .ok_or_else(|| {
@@ -578,5 +602,81 @@ async fn git_op(
             Ok(json!({ "url": url }))
         }
         _ => Err(StartError::Invalid("no such git operation".to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[tokio::test]
+    async fn the_project_panel_leaves_out_what_a_form_wrote_whatever_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, root) = (dir.path().join("home"), dir.path().join("project"));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        git_in(&root, &["init", "--quiet"]);
+        for (name, value) in [
+            ("user.name", "T"),
+            ("user.email", "t@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git_in(&root, &["config", name, value]);
+        }
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        std::fs::write(root.join("config/vars.txt"), "K=fake-held-value\n").unwrap();
+        let paths = azazel_core::Paths::discover(&root, Some(&home.to_string_lossy()));
+        let config = azazel_core::config::CheckpointsConfig::default();
+        let checkpoints = Checkpoints::new(&paths, "s", &config);
+        checkpoints
+            .withhold(&root.join("config/vars.txt"), &[], || Ok(()))
+            .await
+            .unwrap();
+
+        let load = azazel_core::config::LoadOptions::default();
+        let models = Models {
+            paths: &paths,
+            load: &load,
+        };
+        let run = |op: &'static str, args: Value| {
+            let (root, models) = (&paths.project_root, &models);
+            async move { git_op(root, op, &args, Path::new("."), models).await }
+        };
+        run("stage", json!({ "paths": ["."] })).await.unwrap();
+        run("commit", json!({ "message": "one" })).await.unwrap();
+        assert_eq!(git_in(&root, &["ls-files"]), "a.txt\n");
+        assert!(
+            run("stage", json!({ "paths": ["config/vars.txt"] }))
+                .await
+                .is_err()
+        );
+
+        // Staged in a terminal, it is not committed from the page either.
+        git_in(&root, &["add", "config/vars.txt"]);
+        assert!(run("commit", json!({ "message": "two" })).await.is_err());
+
+        // A list that cannot be read: nothing is staged or committed.
+        std::fs::remove_file(checkpoints.list_file()).unwrap();
+        std::fs::create_dir(checkpoints.list_file()).unwrap();
+        std::fs::write(root.join("a.txt"), "b\n").unwrap();
+        assert!(run("stage", json!({ "paths": ["a.txt"] })).await.is_err());
+        assert!(run("commit", json!({ "message": "three" })).await.is_err());
     }
 }

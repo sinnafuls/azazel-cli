@@ -165,14 +165,16 @@ fn check_path(path: &str) -> Result<(), String> {
         return Err("`path` cannot start with `pc:`".to_string());
     }
     let parts: Vec<&str> = path.split(['/', '\\']).filter(|part| !part.is_empty()).collect();
-    // Windows drops a trailing dot or space, and `name:x` is a stream of `name`.
-    if parts
-        .iter()
-        .any(|part| !matches!(*part, "." | "..") && part.ends_with(['.', ' ']))
-        || parts.last().is_some_and(|name| name.contains(':'))
-    {
+    // Only a drive at the very start takes a `:`.
+    let drive = |at: usize, part: &str| {
+        at == 0 && path.starts_with(part) && matches!(part.as_bytes(), [c, b':'] if c.is_ascii_alphabetic())
+    };
+    // Windows drops a trailing dot or space, and `name:x` is a stream of `name`, a folder's too.
+    if parts.iter().enumerate().any(|(at, part)| {
+        !matches!(*part, "." | "..") && part.ends_with(['.', ' ']) || part.contains(':') && !drive(at, part)
+    }) {
         return Err(
-            "no part of `path` may end in a dot or a space, and the file name takes no `:`".to_string(),
+            "no part of `path` may end in a dot or a space, or take a `:` other than a drive's".to_string(),
         );
     }
     Ok(())
@@ -203,10 +205,25 @@ fn read(path: &Path) -> Result<Option<String>, String> {
 
 /// Writes the file, readable by its owner only when it is new, with its mode kept otherwise.
 fn write(path: &Path, text: &str) -> io::Result<()> {
+    write_keeping(path, text, |path, mode| std::fs::set_permissions(path, mode))
+}
+
+/// [`write`] with `restore` putting the old mode back. An error means the file was not written:
+/// once the values are in it, a mode that cannot be set leaves it readable by its owner only.
+fn write_keeping(
+    path: &Path,
+    text: &str,
+    restore: impl FnOnce(&Path, std::fs::Permissions) -> io::Result<()>,
+) -> io::Result<()> {
     let permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
     write_atomic_private(path, text.as_bytes())?;
-    if let Some(permissions) = permissions {
-        std::fs::set_permissions(path, permissions)?;
+    if let Some(permissions) = permissions
+        && let Err(e) = restore(path, permissions)
+    {
+        tracing::warn!(
+            "{}: written, but its mode could not be restored: {e}",
+            path.display()
+        );
     }
     Ok(())
 }
@@ -369,12 +386,13 @@ impl Tool for RequestSecretTool {
 async fn run(input: Input, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     check_input(&input)?;
     let written: PathBuf = resolve_path(&ctx.cwd, &input.path);
-    let permissions = ctx.services.get::<PermissionState>();
+    // Without it nothing would hold the file to the rules.
+    let permissions = ctx
+        .services
+        .get::<PermissionState>()
+        .ok_or("the permission rules are not available; nothing was written")?;
     // Before anything looks at it: that alone talks to the share's server.
-    if permissions
-        .as_ref()
-        .is_some_and(|permissions| permissions.is_outside_share(&written))
-    {
+    if permissions.is_outside_share(&written) {
         return Err("credentials are not written to a network share outside the project".to_string());
     }
     let real = paths::canonical(&written);
@@ -383,16 +401,10 @@ async fn run(input: Input, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     }
     let shown = shown_path(ctx, &real);
     let failed = |why: String| format!("{shown}: {why}");
-    let refusal = || match &permissions {
-        Some(permissions) => permissions.secret_target_refusal(&ctx.agent, &written, &real),
-        None => Ok(()),
-    };
+    let refusal = || permissions.secret_target_refusal(&ctx.agent, &written, &real);
     refusal().map_err(failed)?;
     let names: Vec<&str> = input.secrets.iter().map(|wanted| wanted.name.as_str()).collect();
-    if permissions
-        .as_ref()
-        .is_some_and(|permissions| permissions.is_isolated(&ctx.agent_id))
-    {
+    if permissions.is_isolated(&ctx.agent_id) {
         // Its file would end up in the saved patch, or be deleted with the worktree.
         return Err(
             "an agent in a worktree of its own cannot ask for credentials; ask the lead to".to_string(),
@@ -405,10 +417,7 @@ async fn run(input: Input, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     let ui = ctx.services.get::<Ui>().filter(|ui| ui.0.present());
     let ui = ui.ok_or(NOBODY)?;
     let mut warnings = warnings(&real).await;
-    if permissions
-        .as_ref()
-        .is_some_and(|permissions| !permissions.in_working_dirs(&real))
-    {
+    if !permissions.in_working_dirs(&real) {
         warnings.insert(0, "this file is outside the project".to_string());
     }
     if others_can_read(&real) {
@@ -480,9 +489,7 @@ async fn run(input: Input, ctx: &ToolCtx) -> Result<ToolOutput, String> {
             hidden.push(wanted.name.clone());
         }
     }
-    if let Some(permissions) = &permissions {
-        permissions.holds_credentials(&real);
-    }
+    permissions.holds_credentials(&real);
     let save = || match new != old {
         true => write(&real, &new).map_err(|e| e.to_string()),
         false => Ok(()),
@@ -583,6 +590,10 @@ mod tests {
             "folder./vars.env",
             "folder /vars.env",
             "vars.env:stream",
+            "secrets::$INDEX_ALLOCATION/a.env",
+            r".azazel\skills::$INDEX_ALLOCATION\x\.env",
+            "c:vars.env",
+            "sub/C:/vars.env",
         ] {
             assert!(input(path, "p", "K", "d").is_err(), "{path}");
         }
@@ -595,6 +606,15 @@ mod tests {
         ] {
             input(path, "p", "K", "d").unwrap();
         }
+    }
+
+    #[test]
+    fn a_mode_that_cannot_be_restored_does_not_report_the_file_as_unwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vars.env");
+        std::fs::write(&file, "A=1\n").unwrap();
+        write_keeping(&file, "A=2\n", |_, _| Err(io::Error::other("no chmod here"))).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "A=2\n");
     }
 
     #[cfg(unix)]
@@ -619,6 +639,7 @@ mod tests {
 #[cfg(test)]
 mod target_tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use async_trait::async_trait;
     use azazel_agent::{AgentInfo, Services, UpdateSink};
@@ -635,6 +656,7 @@ mod target_tests {
     struct Answers {
         permissions: Arc<PermissionState>,
         deny: Option<&'static str>,
+        asked: Arc<AtomicBool>,
     }
 
     #[async_trait]
@@ -656,6 +678,7 @@ mod target_tests {
             None
         }
         async fn secret_form(&self, _: &SecretForm) -> Result<Vec<String>, UiError> {
+            self.asked.store(true, Ordering::Relaxed);
             if let Some(rule) = self.deny
                 && let Ok(rule) = rule.parse()
             {
@@ -691,9 +714,11 @@ mod target_tests {
             let permissions = Arc::new(PermissionState::new(&paths, &loaded).unwrap());
             let services = Arc::new(Services::new());
             services.insert(permissions.clone());
+            let asked = Arc::new(AtomicBool::new(false));
             services.insert(Arc::new(Ui(Arc::new(Answers {
                 permissions,
                 deny: added,
+                asked: asked.clone(),
             }))));
             let agent = AgentInfo {
                 id: "lead".into(),
@@ -716,6 +741,8 @@ mod target_tests {
             let output = RequestSecretTool.call(input, &ctx).await;
             let said = format!("{output:?}");
             assert!(output.is_error && said.contains(why), "{path}: {said}");
+            // What is refused from the start never shows a form.
+            assert_eq!(asked.load(Ordering::Relaxed), added.is_some(), "{path}");
             assert!(!project.join(path).exists(), "{path}");
         }
     }

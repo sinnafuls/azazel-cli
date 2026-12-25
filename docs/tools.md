@@ -1021,7 +1021,7 @@ invisible characters. Names that change what programs run or load are refused, i
 - **Refused before the form opens:** a directory, a file that is not UTF-8 or larger than 1 MiB, a file with a
   line that is not blank, a comment or an assignment, a requested name that the file sets twice, with a value
   over several lines or with text after the value that is no comment, a network share outside the project, a
-  `path` that starts with `pc:`, has a part ending in a dot or a space, a `:` in the file name or more than 1024
+  `path` that starts with `pc:`, has a part ending in a dot or a space, a `:` other than a drive's or more than 1024
   characters, and whatever would stop a write there (see [permissions](permissions.md#secret-files)). A link is followed, and
   the form shows the file it leads to.
 - **Warnings.** The form and the result say when the file is outside the working directories, when git tracks it
@@ -1036,7 +1036,9 @@ invisible characters. Names that change what programs run or load are refused, i
 - **The list.** Those files are listed, one per line with the names, in
   `~/.azazel/projects/<project>/shadow.git/info/azazel-withheld`. To take a file off it, delete its line and
   start a new session: it is then an ordinary file again, and later checkpoints hold what is in it. When the
-  list cannot be read, no checkpoint is taken, `/rewind` fails and the form writes nothing.
+  list cannot be read, a session does not start and names the file (make it readable again, or delete it), no
+  checkpoint is taken, `/rewind` fails, the form writes nothing, and the project panel of the web page does not
+  list changes, stage, commit, show a diff or draft a message.
 - **Checkpoints.** A file of the project is left out of every later [checkpoint](sessions-and-checkpoints.md),
   and `/rewind` does not write or remove it. A checkpoint taken before the form still holds what the file held
   then.

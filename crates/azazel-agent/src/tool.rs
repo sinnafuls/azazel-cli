@@ -374,6 +374,9 @@ pub trait ArtifactSink: Send + Sync {
     fn spill(&self, call_id: &str, text: &str) -> Option<String>;
 }
 
+/// The most characters a line of live output keeps; the rest of it is cut.
+pub const LIVE_LINE_CHARS: usize = 4000;
+
 /// A service: what takes secrets out of a tool's result before the model and the session file
 /// get it (`[tools] redact_output`), and out of what a summary keeps. It returns the text with
 /// each secret replaced by `[redacted:<kind>]`, or the text itself when it holds none.
@@ -455,7 +458,11 @@ impl OutputRedactor {
             return whole;
         }
         let mut cut = false;
-        // Lines are kept whole, so only the two ends of the view can stop inside a value.
+        // A line can stop inside a value when it is the last one or was cut at the cap. A rule
+        // that took several lines into one leaves no telling which, so then every end is looked at.
+        let raw: Vec<&str> = text.split('\n').collect();
+        let same = raw.len() == whole.split('\n').count();
+        let ends_cut = |number: usize| !same || raw[number].chars().count() >= LIVE_LINE_CHARS;
         let last = whole.trim_end_matches('\n').split('\n').count() - 1;
         let lines: Vec<String> = whole
             .split('\n')
@@ -466,7 +473,7 @@ impl OutputRedactor {
                     let edges: Vec<usize> = value.char_indices().map(|(at, _)| at).collect();
                     // The longest start of the value the line ends with.
                     let mut starts = edges.iter().skip(PIECE).rev();
-                    if number == last
+                    if (number == last || ends_cut(number))
                         && let Some(&at) = starts.find(|&&at| line.ends_with(&value[..at]))
                     {
                         line.truncate(line.len() - at);
@@ -594,6 +601,12 @@ mod redactor_tests {
             "[redacted:secret] tail\nA=[redacted:secret]"
         );
         assert_eq!(hidden.redact_view("nothing of it"), "nothing of it");
+        // A line cut at the cap ends inside a value, also when an earlier value shortened it.
+        let head = "fake-value-123456 ";
+        let pad = "x".repeat(super::LIVE_LINE_CHARS - head.len() - 8);
+        let view = format!("{head}{pad}fake-val\nnext");
+        let shown = hidden.redact_view(&view);
+        assert!(!shown.contains("fake-val"), "{}", &shown[shown.len() - 40..]);
         // A line in between is whole, so what looks like a piece there is ordinary text.
         let between = "first\nA=fake-val\nlue-123456 tail\nlast";
         assert_eq!(hidden.redact_view(between), between);
