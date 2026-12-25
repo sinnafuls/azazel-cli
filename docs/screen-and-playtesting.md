@@ -219,7 +219,7 @@ With it installed, `capture` and `zoom` of a window go through it. A change to t
 
 Clicks, typing and `focus` use your real mouse and keyboard. With the driver installed, `[screen] foreground` decides whether they may: `ask` (the default) asks for one action or for the session and refuses when nobody can answer, `allow` lets them through, `never` refuses them. In bypass mode `ask` asks nothing; `never` still holds. A first download can be stopped with Esc, and the input that asked for it is then not sent.
 
-`elements` lists at most 400 lines and 24,000 characters. A ref lasts until the window is read again. Password fields get no ref and show no value; a picture of the window is not masked. `[screen] allow_apps` limits input only, not reading.
+`elements` lists at most 400 lines and 24,000 characters. A ref lasts until the window is read again. Password fields get no ref and show no value; a picture of the window is not masked. Keys and text sent without a `ref` go where the keyboard is, a password field included. `[screen] allow_apps` limits input only, not reading.
 
 ```sh
 azazel screen status    # installed, not installed, or changed

@@ -1,6 +1,9 @@
 //! The one release of Cua Driver this azazel takes. The digests and sizes were taken from the
 //! release archives when pinning; each holds the driver at its top level, and no licence or notices
 //! file. The Windows binaries were signed by [`PUBLISHER`].
+//!
+//! Before a macOS or Linux pin is switched on: there a killed azazel leaves its driver running,
+//! as only Windows ends it with the job.
 
 pub const VERSION: &str = "0.85.0";
 /// Where the archives of [`VERSION`] are.
