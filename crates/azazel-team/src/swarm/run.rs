@@ -1721,6 +1721,8 @@ impl SwarmRunner {
             (_, MemberState::Done) => Verdict::Unchecked("the verifier gave no verdict".to_string()),
             _ => Verdict::Unchecked("the verifier did not finish".to_string()),
         };
+        // Nothing watches or caps it from here on, so nothing may start it again.
+        team.retire(&agent);
         self.judged(team, id, verdict, &report);
     }
 

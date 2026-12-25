@@ -1538,3 +1538,19 @@ async fn a_message_does_not_revive_a_worker_that_was_told_to_shut_down() {
         .await
         .expect("the retired agent never ends");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verifier_that_has_judged_is_not_started_again() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    to_verdict(
+        &mut bench,
+        "Yes.\n```json\n{\"pass\": true, \"failures\": []}\n```",
+    )
+    .await;
+    let team = bench.team.list();
+    let verifier = team.iter().find(|member| member.def == "verifier").unwrap();
+    bench.mock.push("verifier", MockStep::text("looking again"));
+    assert!(!bench.team.post(&verifier.id, "look again".to_string()));
+    assert_eq!(bench.mock.requests_for("verifier").len(), 1);
+}
