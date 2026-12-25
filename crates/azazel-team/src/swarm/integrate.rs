@@ -505,6 +505,17 @@ fn lock_run(path: &Path) -> Result<RunLock, String> {
     }
 }
 
+/// What `reference` points at, when it is a symbolic ref.
+async fn link_of(top: &Path, reference: &str) -> Result<Option<String>, String> {
+    let args = ["symbolic-ref", "--quiet", reference];
+    let output = run_env(top, &args, &[]).await?;
+    match output.status.code() {
+        Some(0) => Ok(Some(lossy(&output.stdout).trim().to_string())),
+        Some(1) => Ok(None),
+        _ => Err(failure(&args, &output)),
+    }
+}
+
 /// The commit `reference` is at, if it exists.
 async fn found_at(top: &Path, reference: &str) -> Result<Option<String>, String> {
     let args = ["rev-parse", "--verify", "--quiet", reference];
@@ -526,6 +537,17 @@ async fn put_back(
     head: &str,
 ) -> Result<Option<String>, String> {
     let reference = format!("refs/heads/{branch}");
+    // A link in the branch's place would carry every move of it to what it points at.
+    if let Some(target) = link_of(top, &reference).await? {
+        not_in_use(top, branch, path).await?;
+        git_to_end(top, &["update-ref", "--no-deref", &reference, head])
+            .await
+            .map_err(|e| format!("branch {branch} could not be put back to {head}: {e}"))?;
+        return Ok(Some(format!(
+            "Branch `{branch}` had been made a link to `{target}`. It is a branch again, on the swarm's last \
+             commit; `{target}` was not moved."
+        )));
+    }
     let found = found_at(top, &reference).await?;
     if found.as_deref() == Some(head) {
         return Ok(None);
@@ -535,14 +557,14 @@ async fn put_back(
     let kept = match &found {
         Some(found) => {
             let kept = format!("refs/azazel/kept/{run}/{found}");
-            git_to_end(top, &["update-ref", &kept, found]).await?;
+            git_to_end(top, &["update-ref", "--no-deref", &kept, found]).await?;
             Some(kept)
         }
         None => None,
     };
     // The old value: only when nothing moved it meanwhile. Empty: only while there is none.
     let old = found.as_deref().unwrap_or_default();
-    git_to_end(top, &["update-ref", &reference, head, old])
+    git_to_end(top, &["update-ref", "--no-deref", &reference, head, old])
         .await
         .map_err(|e| format!("branch {branch} could not be put back to {head}: {e}"))?;
     Ok(Some(match kept {
@@ -1325,12 +1347,15 @@ impl Integration {
         let _ = std::fs::remove_file(git_dir.join("index.lock"));
         let dir = &self.worktree.path;
         let reference = format!("refs/heads/{}", self.worktree.branch);
-        git_to_end(dir, &["symbolic-ref", "HEAD", &reference]).await?;
+        // Reset with `HEAD` detached: `reset` moves what `HEAD` leads to, and the branch could have
+        // been made a link to one of the user's.
+        git_to_end(dir, &["update-ref", "--no-deref", "HEAD", commit]).await?;
         still_ours(&self.worktrees, dir, Some(&self.admin))?;
         self.unflag().await?;
         git(dir, &["reset", "--hard", "--quiet", commit]).await?;
         still_ours(&self.worktrees, dir, Some(&self.admin))?;
         git(dir, &["clean", "-ffdq"]).await?;
+        git_to_end(dir, &["symbolic-ref", "HEAD", &reference]).await?;
         Ok(())
     }
 
@@ -1369,9 +1394,12 @@ impl Integration {
     async fn move_to(&self, commit: &str, before: &str) -> Result<(), String> {
         self.own_git_dir().await?;
         let reference = format!("refs/heads/{}", self.worktree.branch);
-        git_to_end(&self.top, &["update-ref", &reference, commit, before])
-            .await
-            .map_err(|e| format!("branch {} was moved meanwhile: {e}", self.worktree.branch))?;
+        git_to_end(
+            &self.top,
+            &["update-ref", "--no-deref", &reference, commit, before],
+        )
+        .await
+        .map_err(|e| format!("branch {} was moved meanwhile: {e}", self.worktree.branch))?;
         if let Err(e) = self.restore(commit).await {
             tracing::warn!("the integration worktree did not follow its branch: {e}");
         }
@@ -2579,6 +2607,44 @@ mod tests {
 
         assert_eq!(read(dir, "w.txt").as_deref(), Some("w\n"));
         assert_eq!(read(dir, "v.txt").as_deref(), Some("v\n"));
+    }
+
+    #[tokio::test]
+    async fn a_swarm_branch_that_points_at_the_users_moves_nothing_of_theirs() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "w.txt", "w\n");
+        try_merge(&integration, &worker, &[]).await.unwrap();
+        let users = git_ok(&fixture.root, &["symbolic-ref", "HEAD"]);
+        let at = git_ok(&fixture.root, &["rev-parse", "HEAD"]);
+        let branch = format!("refs/heads/{}", integration.branch());
+        let head = integration.head();
+        git_ok(&fixture.root, &["symbolic-ref", &branch, &users]);
+
+        integration.reset().await.unwrap();
+
+        assert_eq!(git_ok(&fixture.root, &["rev-parse", &users]), at);
+        assert_eq!(git_ok(&fixture.root, &["rev-parse", &branch]), head);
+        let second = integration.worker_worktree("s1", "v").await.unwrap();
+        write(&second.path, "v.txt", "v\n");
+        git_ok(&fixture.root, &["symbolic-ref", &branch, &users]);
+        let owns = strings(&["**"]);
+        let work = Merge {
+            part: "v",
+            worker: &second,
+            owns: &owns,
+            accepted: &[],
+            checks: &[],
+            repairs: 0,
+        };
+        let merged = integration.merge(work, &CancellationToken::new()).await.unwrap();
+        assert!(matches!(merged, MergeOutcome::Merged { .. }), "{merged:?}");
+        assert_eq!(git_ok(&fixture.root, &["rev-parse", &users]), at);
+        assert_eq!(
+            git_ok(&fixture.root, &["status", "--porcelain", "--untracked-files=no"]),
+            ""
+        );
     }
 
     #[tokio::test]
