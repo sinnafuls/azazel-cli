@@ -963,12 +963,14 @@ dependencies = [
  "azazel-agent",
  "azazel-ai",
  "azazel-core",
+ "azazel-tui",
  "base64 0.23.1",
  "enigo",
  "futures",
  "image",
  "jiff",
  "process-wrap",
+ "rmcp",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -2810,6 +2812,13 @@ version = "0.50.0"
 [[package]]
 name = "fake-cloudflared"
 version = "0.50.0"
+
+[[package]]
+name = "fake-cua-driver"
+version = "0.50.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "fake-dap"

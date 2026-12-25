@@ -1172,6 +1172,7 @@ impl App {
         #[cfg(feature = "screen")]
         if cli.machine.is_none() {
             registry.load(&azazel_browser::screen::ScreenExt {
+                cua_driver_dir: paths.cua_driver_dir(),
                 home: paths.home.clone(),
                 allow_apps: config.screen.allow_apps.clone(),
                 overlay: config.screen.overlay,

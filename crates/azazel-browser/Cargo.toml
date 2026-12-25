@@ -16,9 +16,11 @@ expect_used = "deny"
 test-support = []
 screen = [
     "dep:arboard",
+    "dep:azazel-tui",
     "dep:enigo",
     "dep:image",
     "dep:jiff",
+    "dep:rmcp",
     "dep:sha2",
     "dep:tempfile",
     "dep:winsafe",
@@ -32,6 +34,7 @@ arboard = { workspace = true, optional = true }
 async-trait.workspace = true
 azazel-agent.workspace = true
 azazel-ai.workspace = true
+azazel-tui = { workspace = true, optional = true }
 azazel-core.workspace = true
 base64.workspace = true
 futures.workspace = true
@@ -39,6 +42,7 @@ enigo = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
 process-wrap.workspace = true
+rmcp = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }

@@ -1665,6 +1665,8 @@ impl Tool for ScreenTool {
 pub struct ScreenExt {
     /// The azazel home, where the lock between sessions is kept.
     pub home: PathBuf,
+    /// [`azazel_core::Paths::cua_driver_dir`].
+    pub cua_driver_dir: PathBuf,
     /// `[screen] allow_apps`.
     pub allow_apps: Vec<String>,
     /// `[screen] overlay`: show on screen that an agent is using it.
@@ -1687,6 +1689,13 @@ impl azazel_core::Extension for ScreenExt {
         ] {
             r.on(kind, Arc::new(safety::Lifecycle(safety.clone())));
         }
+        // Starts nothing until something calls it, which nothing does yet.
+        let cua = Arc::new(cua::Cua::new(self.cua_driver_dir.clone(), false));
+        r.on(
+            azazel_core::EventKind::SessionEnd,
+            Arc::new(cua::Lifecycle(cua.clone())),
+        );
+        r.service(cua);
         // A run that is cancelled, fails or runs out of turns ends without a `Stop`.
         let (started, ended) = (safety.clone(), safety.clone());
         r.on_run_start(move |agent| started.run_started(&agent.id));

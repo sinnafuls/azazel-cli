@@ -74,6 +74,35 @@ impl Install {
         }
     }
 
+    /// [`Install::verified`] with the binary held open, so that it cannot be written, replaced
+    /// or deleted (Windows) until the result is dropped. Start the program before that.
+    pub(super) async fn hold(&self) -> Result<Option<Held>, String> {
+        let Some(pin) = self.pin else {
+            return Ok(None);
+        };
+        let mut options = File::options();
+        options.read(true);
+        // Others may read it, and nothing else.
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
+        let file = match options.open(self.root.join(VERSION).join(pin.binary)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot open the driver: {e}")),
+        };
+        // Checked after opening: with the file held, neither it nor a directory above it can be
+        // swapped for another, so the path that is hashed is the file that is held.
+        Ok(self.verified().await?.map(|path| Held { path, _file: file }))
+    }
+
+    /// An install of another pin, for the tests of what uses one.
+    #[cfg(test)]
+    pub(super) fn of(root: PathBuf, pin: Pin) -> Install {
+        let mut install = Install::new(root);
+        install.pin = Some(Box::leak(Box::new(pin)));
+        install
+    }
+
     /// The installed driver, downloading it first when it is missing or changed. Safe when other
     /// sessions do the same; a failure or a cancel installs nothing.
     pub async fn install(&self, cancel: &CancellationToken) -> Result<PathBuf, String> {
@@ -206,6 +235,12 @@ impl Install {
             }
         }
     }
+}
+
+/// A checked driver that stays what it is while this lives.
+pub(super) struct Held {
+    pub(super) path: PathBuf,
+    _file: File,
 }
 
 /// What is in the version's directory.
@@ -367,7 +402,7 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| e.to_string())?
 }
 
-fn digest(path: &Path) -> std::io::Result<String> {
+pub(super) fn digest(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let (mut hash, mut buffer) = (Sha256::new(), vec![0; 64 * 1024]);
     loop {
@@ -732,6 +767,25 @@ mod tests {
         // Ours was not needed, and theirs was not moved.
         assert!(ready.exists());
         assert_eq!(entries(staging.dir.path()), ["ready"]);
+    }
+
+    /// Windows denies the writing and deleting; elsewhere the hold is only the check.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_held_driver_cannot_be_written_or_replaced() {
+        let home = tempfile::tempdir().unwrap();
+        let (_server, install) = served(home.path(), Duration::ZERO, |_| {}).await;
+        let installed = install.install(&CancellationToken::new()).await.unwrap();
+        let held = install.hold().await.unwrap().unwrap();
+        assert!(std::fs::write(&installed, b"changed").is_err());
+        assert!(std::fs::remove_file(&installed).is_err());
+        assert!(std::fs::rename(&installed, installed.with_extension("moved")).is_err());
+        // Nor can the directory it is in be swapped for another.
+        let dir = installed.parent().unwrap();
+        assert!(std::fs::rename(dir, home.path().join("moved")).is_err());
+        drop(held);
+        std::fs::write(&installed, b"changed").unwrap();
+        assert!(install.hold().await.is_err());
     }
 
     #[tokio::test]
