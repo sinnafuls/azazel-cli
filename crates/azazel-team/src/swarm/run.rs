@@ -37,7 +37,7 @@ use super::plan::{Part, Plan};
 use super::state::{PartEvent, PartState, Run, RunEvent, RunState};
 use crate::checker::{Checker, parse_verdict};
 use crate::team::{LEAD, MemberState, Seat, SpawnRequest, Team, TeamEvent, Tree, WorkerView};
-use crate::worktree::{Worktree, git, top_level};
+use crate::worktree::{Worktree, git, hookless, top_level};
 
 /// The lead's tool.
 pub const SWARM_TOOL: &str = "swarm";
@@ -537,7 +537,7 @@ impl SwarmRunner {
 
     /// The project's folder inside `worktree`.
     async fn inside(&self, worktree: &Path) -> Result<PathBuf, String> {
-        let (_, prefix) = top_level(&self.paths.project_root).await?;
+        let (_, prefix) = hookless(top_level(&self.paths.project_root)).await?;
         Ok(worktree.join(prefix))
     }
 
@@ -1312,7 +1312,7 @@ impl SwarmRunner {
         // the user's repository, so that nothing the worker's directory says is trusted.
         let branch = format!("refs/heads/{}", worktree.branch);
         let onto = integration.head();
-        if let Ok(base) = git(&self.paths.project_root, &["merge-base", &branch, &onto]).await {
+        if let Ok(base) = hookless(git(&self.paths.project_root, &["merge-base", &branch, &onto])).await {
             worktree.base = String::from_utf8_lossy(&base).trim().to_string();
         }
         commands.extend(after);
@@ -1528,7 +1528,7 @@ impl SwarmRunner {
         };
         let integration = integration.ok_or("the integration branch is not open")?;
         let (lead, _) = team.session().ok_or("no session is open")?;
-        let (_, prefix) = top_level(&self.paths.project_root).await?;
+        let (_, prefix) = hookless(top_level(&self.paths.project_root)).await?;
         let kept = work
             .worktree
             .clone()

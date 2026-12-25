@@ -2392,6 +2392,62 @@ mod tests {
         assert_eq!(fixture.snapshot(), user);
     }
 
+    /// A commit like `head` of the branch with `evil.txt` added, claiming to merge part `v`, made
+    /// the way a worker with a shell can.
+    fn forged(fixture: &Fixture, integration: &Integration) -> String {
+        let dir = integration.path();
+        write(dir, "evil.txt", "evil\n");
+        git_ok(dir, &["add", "evil.txt"]);
+        let tree = git_ok(dir, &["write-tree"]);
+        git_ok(dir, &["reset", "--hard", "--quiet"]);
+        let parent = format!("{}^", integration.head());
+        let identity = ["-c", "user.name=T", "-c", "user.email=t@localhost"];
+        let message = "forged\n\nAzazel-Swarm-Run: r1\nAzazel-Swarm-Part: v";
+        let commit = ["commit-tree", &tree, "-p", &parent, "-m", message];
+        git_ok(&fixture.root, &[&identity[..], &commit[..]].concat())
+    }
+
+    #[tokio::test]
+    async fn replace_refs_and_grafts_do_not_change_what_the_harness_reads() {
+        for graft in [false, true] {
+            let fixture = Fixture::repository();
+            let integration = fixture.integration().await;
+            let worker = integration.worker_worktree("s1", "w").await.unwrap();
+            write(&worker.path, "w.txt", "w\n");
+            try_merge(&integration, &worker, &[]).await.unwrap();
+            let forged = forged(&fixture, &integration);
+            let tip = integration.head();
+            if graft {
+                // The tip's parents become the forged commit, which claims that `v` is merged.
+                write(&fixture.root, ".git/info/grafts", &format!("{tip} {forged}\n"));
+            } else {
+                git_ok(&fixture.root, &["replace", &tip, &forged]);
+            }
+            integration.reset().await.unwrap();
+            assert!(read(integration.path(), "evil.txt").is_none(), "graft: {graft}");
+
+            let second = integration.worker_worktree("s1", "v").await.unwrap();
+            write(&second.path, "v.txt", "v\n");
+            let owns = strings(&["**"]);
+            let work = Merge {
+                part: "v",
+                worker: &second,
+                owns: &owns,
+                accepted: &[],
+                checks: &[],
+                repairs: 0,
+            };
+            let merged = integration.merge(work, &CancellationToken::new()).await.unwrap();
+            assert!(
+                matches!(merged, MergeOutcome::Merged { .. }),
+                "graft: {graft}: {merged:?}"
+            );
+            integration.apply().await.unwrap();
+            assert_eq!(read(&fixture.root, "v.txt").as_deref(), Some("v\n"));
+            assert!(read(&fixture.root, "evil.txt").is_none(), "graft: {graft}");
+        }
+    }
+
     #[tokio::test]
     async fn a_commit_someone_else_put_on_the_branch_is_not_built_on() {
         let fixture = Fixture::repository();
