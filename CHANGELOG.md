@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.51.0] - 2026-12-25
+
 ### Added
 
 - `azazel screen status`, `install` and `remove` (Windows): install Cua Driver 0.85.0, checked against digests built into azazel and its publisher's signature, into `~/.azazel/cua-driver` with Cua's licence and notices beside it. The `screen` tool fetches it by itself when first needed; `[screen] driver = "off"` turns that off.
