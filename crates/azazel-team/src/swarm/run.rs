@@ -1585,7 +1585,7 @@ impl SwarmRunner {
         };
         let request = SpawnRequest {
             def: part.agent().to_string(),
-            prompt: self.prompt(team, run, part, &with_cut(&work.note, &work.cut)),
+            prompt: self.prompt(team, run, part, &work.note),
             name: Some(part.id.clone()),
             model: None,
             isolation: None,
@@ -1608,6 +1608,8 @@ impl SwarmRunner {
             work.watch.restart();
             work.stopping = None;
             work.held.clear();
+            // Whoever this is started none of them.
+            work.cut.clear();
         }
         self.record(team, &part.id);
         team.swarm().apply_part(&part.id, attempt, PartEvent::Start)?;
