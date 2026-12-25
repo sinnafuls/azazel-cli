@@ -1,6 +1,5 @@
 //! The client against `fake-cua-driver`, installed where the driver goes.
 
-use std::process::Stdio;
 use std::sync::{Arc, LazyLock};
 
 use rmcp::model::CallToolResult;
@@ -234,7 +233,7 @@ async fn a_killed_azazel_leaves_no_driver_behind() {
             "--ignored",
         ])
         .env("AZAZEL_TEST_OWNER", &root)
-        .stdout(Stdio::null())
+        .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
     until(|| root.join("owned").exists()).await;
