@@ -107,10 +107,10 @@ pub enum Fetch {
     Failed(String),
 }
 
-/// The client of the driver. Making one starts nothing; the first call does.
 /// What has to hold when a request is written.
 pub type Check<'a> = &'a mut (dyn FnMut() -> Result<(), String> + Send);
 
+/// The client of the driver. Making one starts nothing; the first call does.
 pub struct Cua {
     install: Install,
     /// The driver's home: its policy file, and whatever it writes.
