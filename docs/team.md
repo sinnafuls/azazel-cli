@@ -281,7 +281,7 @@ The run then goes on without the lead:
   approval or a check does not count. A part that has used its time is not tried again. A worker that has no model output and no running tool for 5 minutes is nudged, and after
   5 more stopped and replaced.
 - When the workers (with any agents they start) and the verifier have cost `[swarm] max_cost_usd`, the swarm
-  pauses. The lead's own turns are not counted. A result the verifier has already judged can still be applied.
+  pauses. The lead's own turns are not counted. A result the verifier has already judged can still be applied. A verifier whose last reply reaches the cap is let finish.
 - What a worker starts works in the worker's folder, never in yours. While a part is checked and merged,
   nothing starts its worker again: a message to it is read only if the
   worker is given work again. A worker that ends while agents it started are still working has them stopped,

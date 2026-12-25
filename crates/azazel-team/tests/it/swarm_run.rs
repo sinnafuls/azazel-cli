@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use azazel_core::Level;
 use azazel_core::PermissionMode;
 use azazel_core::SystemPartProvider;
 use azazel_core::ui::{ApprovalDecision, ApprovalRequest, Question, Ui, UiBridge, UiError};
+use azazel_core::{Event, EventHandler, EventKind, ExtCtx, Outcome};
 use azazel_core::{Rule, RuleKind};
 use azazel_team::Checker;
 use azazel_team::swarm::{PartState, RunState, SwarmExt, SwarmRunner, SwarmSettings};
@@ -91,8 +93,11 @@ fn swarm_with(bench: &Bench, settings: SwarmSettings, hand: Option<&Hand>) -> Ar
     let paths = azazel_core::Paths::discover(&bench.project(), bench.dir.path().join("home").to_str());
     let mut runner = SwarmRunner::new(settings, &checker, bench.permissions.clone(), paths);
     if let Some(hand) = hand {
-        let now = hand.0.clone();
-        runner = runner.with_clock(Arc::new(move || *now.lock().unwrap()));
+        let Hand(now, looks) = hand.clone();
+        runner = runner.with_clock(Arc::new(move || {
+            looks.fetch_add(1, Ordering::SeqCst);
+            *now.lock().unwrap()
+        }));
     }
     let runner = Arc::new(runner);
     bench
@@ -499,13 +504,14 @@ async fn a_held_part_the_lead_sends_back_goes_to_its_worker_and_uses_no_retry() 
     assert!(!matches!(a.state, PartState::Failed { .. }), "{:?}", a.state);
 }
 
-/// A clock the test moves on by hand.
+/// A clock the test moves on by hand. It counts how often it was read: once for each look of
+/// the driver.
 #[derive(Clone)]
-struct Hand(Arc<Mutex<Instant>>);
+struct Hand(Arc<Mutex<Instant>>, Arc<AtomicUsize>);
 
 impl Hand {
     fn new() -> Hand {
-        Hand(Arc::new(Mutex::new(Instant::now())))
+        Hand(Arc::new(Mutex::new(Instant::now())), Arc::default())
     }
 
     /// Moves on by `step` until `done`. The driver looks in between.
@@ -1417,4 +1423,92 @@ async fn a_worker_stopped_while_it_is_being_built_never_starts() {
         .await
         .expect("a stopped worker did not end");
     assert_eq!(bench.mock.requests_for("pb").len(), 0);
+}
+
+/// Holds the verifier where it has answered and has not finished yet.
+struct Lingers {
+    reached: Arc<tokio::sync::Notify>,
+    open: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl EventHandler for Lingers {
+    async fn handle(&self, event: &mut Event, _: &ExtCtx) -> Outcome {
+        if let Event::Stop { agent, .. } = event
+            && agent.def == "verifier"
+        {
+            self.reached.notify_one();
+            self.open.notified().await;
+        }
+        Outcome::Continue
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cap_does_not_pause_a_run_whose_verifier_has_answered() {
+    let mut bench = Bench::new(4, true).await;
+    let hand = Hand::new();
+    let settings = SwarmSettings {
+        max_cost_usd: 1.0,
+        ..settings()
+    };
+    swarm_with(&bench, settings, Some(&hand));
+    let (reached, open) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    bench.registry.bus.on(
+        EventKind::Stop,
+        "test",
+        Arc::new(Lingers {
+            reached: reached.clone(),
+            open: open.clone(),
+        }),
+    );
+    builds(&bench, "pa", "a/x.txt");
+    builds(&bench, "pb", "b/x.txt");
+    bench.mock.push(
+        "verifier",
+        MockStep::text("Yes.\n```json\n{\"pass\": true, \"failures\": []}\n```").with_usage(Usage {
+            cost_usd: Some(2.0),
+            ..Usage::default()
+        }),
+    );
+    start(&mut bench, two_parts(false)).await;
+    tokio::time::timeout(Duration::from_secs(60), reached.notified())
+        .await
+        .unwrap();
+    let looked = hand.1.load(Ordering::SeqCst);
+    until("the driver has looked again", || {
+        hand.1.load(Ordering::SeqCst) >= looked + 3
+    })
+    .await;
+    let run = bench.team.swarm().run().unwrap();
+    assert_eq!(run.state(), &RunState::Verifying);
+    open.notify_one();
+    told(&mut bench, "The verifier passed").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cap_pauses_a_verifier_that_goes_on() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(
+        &bench,
+        SwarmSettings {
+            max_cost_usd: 1.0,
+            ..settings()
+        },
+    );
+    builds(&bench, "pa", "a/x.txt");
+    builds(&bench, "pb", "b/x.txt");
+    bench.mock.push(
+        "verifier",
+        MockStep::tools("", &[("l", "shell", json!({ "command": "ls" }))]).with_usage(Usage {
+            cost_usd: Some(2.0),
+            ..Usage::default()
+        }),
+    );
+    bench.mock.push("verifier", hangs());
+    start(&mut bench, two_parts(false)).await;
+    told(&mut bench, "cost cap").await;
 }

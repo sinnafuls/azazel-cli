@@ -196,6 +196,9 @@ pub(crate) struct WorkerView {
     pub tool_running: bool,
     /// Changes whenever it does anything.
     pub beat: u64,
+    /// See [`Track::goes_on`] and [`Track::replied_usd`].
+    pub goes_on: bool,
+    pub replied_usd: f64,
 }
 
 /// What came of `@name text` typed by the user.
@@ -323,6 +326,11 @@ struct Track {
     said: String,
     /// How much it has done: the events seen from it.
     beats: u64,
+    /// Whether the last reply seen called a tool, so that another request follows.
+    goes_on: bool,
+    /// What the replies seen cost. Taken from the same events as `goes_on`: the handle's own
+    /// count is ahead of them.
+    replied_usd: f64,
     files: Vec<String>,
 }
 
@@ -336,6 +344,10 @@ impl Track {
                 let text = message.text();
                 if !text.trim().is_empty() {
                     self.said = text;
+                }
+                if let Some(meta) = &message.meta {
+                    self.goes_on = message.tool_calls().next().is_some();
+                    self.replied_usd += meta.usage.cost_usd.unwrap_or_default();
                 }
                 self.live.clear();
             }
@@ -2674,6 +2686,8 @@ impl Team {
             runs: member.runs,
             tool_running: !member.track.running.is_empty(),
             beat: member.track.beats,
+            goes_on: member.track.goes_on,
+            replied_usd: member.track.replied_usd,
         })
     }
 

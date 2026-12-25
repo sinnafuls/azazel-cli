@@ -576,6 +576,27 @@ impl SwarmRunner {
         live.spent_before + mine
     }
 
+    /// Whether the cap stops the verification. A verifier whose own last reply took the run over
+    /// it has spent the money, and its verdict is on the way: only one that goes on is stopped.
+    fn verifier_over(&self, team: &Team, cap: f64) -> bool {
+        let spent = self.spent(team);
+        if spent < cap {
+            return false;
+        }
+        let verifier = self.live().verifier.clone();
+        let Some((agent, view)) = verifier.and_then(|id| Some((id.clone(), team.worker_view(&id)?))) else {
+            return true;
+        };
+        let own: f64 = team
+            .list()
+            .iter()
+            .filter(|member| member.id == agent)
+            .filter_map(|member| member.cost_usd)
+            .sum();
+        let others = spent - own;
+        others >= cap || (view.goes_on && others + view.replied_usd >= cap)
+    }
+
     /// Writes down what a resumed run needs of `part`.
     fn record(&self, team: &Team, part: &str) {
         let spent = self.spent(team);
@@ -995,7 +1016,12 @@ impl SwarmRunner {
         // What is left after the verdict costs the run nothing.
         let judged = *run.state() == RunState::Verifying && self.live().verdict.is_some();
         let cap = self.settings.max_cost_usd;
-        if !judged && cap > 0.0 && self.spent(team) >= cap {
+        let over = cap > 0.0
+            && match *run.state() {
+                RunState::Verifying => self.verifier_over(team, cap),
+                _ => self.spent(team) >= cap,
+            };
+        if !judged && over {
             let why = format!("the cost cap of {} is reached", usd(cap));
             let _telling = self.telling();
             if self.halt(team, &why).is_ok() {
@@ -2594,6 +2620,8 @@ mod tests {
             runs: 0,
             tool_running: false,
             beat,
+            goes_on: false,
+            replied_usd: 0.0,
         };
         let ten = Duration::from_secs(10);
         let mut watch = Watch::default();
