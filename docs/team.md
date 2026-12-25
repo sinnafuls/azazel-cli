@@ -283,7 +283,9 @@ The run then goes on without the lead:
 - When the workers (with any agents they start) and the verifier have cost `[swarm] max_cost_usd`, the swarm
   pauses. The lead's own turns are not counted. A result the verifier has already judged can still be applied.
 - What a worker starts works in the worker's folder, never in yours. While a part is checked and merged,
-  nothing starts its worker again: a message to it waits.
+  nothing starts its worker again: a message to it is read only if the
+  worker is given work again. A worker that ends while agents it started are still working has them stopped,
+  and the lead is told which.
 
 When every part is merged, a `verifier` agent with a fresh context checks the whole, under the same time limit
 and 5-minute rule as a part; one that runs out of them gives no verdict. The lead applies the result to your
@@ -291,10 +293,11 @@ files as uncommitted changes. Azazel commits nothing to your branch. Worktrees a
 are then removed; those that hold work which is not merged are kept and named.
 
 A result the verifier did not pass, or did not check, can still be applied, and azazel says so itself when it
-reports the verdict and again when it applies. Outside `bypass` mode, where there is someone to ask, a
-rejected result is applied only when you say so. Instead of applying it, the lead can `retry` merged parts:
-their workers build on the merged result, and the whole is verified again. Nothing is applied when the swarm's
-branch has changed since the verifier was given it. When applying fails, the message says whether your files
+reports the verdict and again when it applies. Outside `bypass` mode, where there is someone to ask, such a
+result is applied only when you say so. Instead of applying it, the lead can `retry` merged parts:
+their workers build on the merged result, and the whole is verified again. Only commits the
+harness made on the swarm's branch are built on or applied: anything else found there is moved to
+`refs/azazel/kept/<run>/`, the branch is put back, and you are told. When applying fails, the message says whether your files
 are untouched or may be partly changed, and names the branch and the patch that hold the work.
 
 | Command | Does |

@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, TryLockError};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use azazel_agent::{Access, AgentInfo, ArtifactSink, OutputRedactor};
 use azazel_core::artifacts::ArtifactStore;
@@ -331,7 +331,22 @@ pub struct Setup {
     pub permissions: Arc<PermissionState>,
     /// Whose permissions the check commands and contract files are held to.
     pub lead: AgentInfo,
+    /// Told the commits the harness puts on the branch, to be written down.
+    pub record: Option<Recorder>,
+    /// What an earlier process wrote down last; [`Integration::open`] holds the branch to it.
+    pub recorded: Option<Recorded>,
 }
+
+/// The last commit the harness put on the integration branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    pub tip: String,
+    /// The commit about to replace it: written down before the branch moves, so that a process
+    /// that ends in between leaves either of the two, and both are the harness's own.
+    pub next: Option<String>,
+}
+
+pub type Recorder = Arc<dyn Fn(Recorded) + Send + Sync>;
 
 /// One part's work to take in.
 #[derive(Debug, Clone, Copy)]
@@ -437,6 +452,11 @@ pub struct Integration {
     /// (`lock_file`, held as a [`RunLock`]; the system releases it when its holder dies).
     lock: Arc<Mutex<()>>,
     lock_file: PathBuf,
+    /// The last commit the harness put on the branch. The repository is shared with the workers
+    /// and the verifier, so the branch itself says nothing about who moved it.
+    head: StdMutex<String>,
+    /// What the user has to be told about the branch.
+    notices: StdMutex<Vec<String>>,
 }
 
 /// The right to change a run. The fields drop in this order: the file is free before the next in this
@@ -479,6 +499,55 @@ fn lock_run(path: &Path) -> Result<RunLock, String> {
         ),
         Err(TryLockError::Error(e)) => Err(fail(e)),
     }
+}
+
+/// The commit `reference` is at, if it exists.
+async fn found_at(top: &Path, reference: &str) -> Result<Option<String>, String> {
+    let args = ["rev-parse", "--verify", "--quiet", reference];
+    let output = run_env(top, &args, &[]).await?;
+    match output.status.code() {
+        Some(0) => Ok(Some(lossy(&output.stdout).trim().to_string())),
+        Some(1) => Ok(None),
+        _ => Err(failure(&args, &output)),
+    }
+}
+
+/// Puts `branch` of run `run` back on `head`, keeping what was there instead. Returns what to
+/// tell the user, or nothing when the branch was on `head`.
+async fn put_back(
+    top: &Path,
+    run: &str,
+    branch: &str,
+    path: &Path,
+    head: &str,
+) -> Result<Option<String>, String> {
+    let reference = format!("refs/heads/{branch}");
+    let found = found_at(top, &reference).await?;
+    if found.as_deref() == Some(head) {
+        return Ok(None);
+    }
+    // Moving a branch someone else has checked out would change what their tree is compared with.
+    not_in_use(top, branch, path).await?;
+    let kept = match &found {
+        Some(found) => {
+            let kept = format!("refs/azazel/kept/{run}/{found}");
+            git_to_end(top, &["update-ref", &kept, found]).await?;
+            Some(kept)
+        }
+        None => None,
+    };
+    // The old value: only when nothing moved it meanwhile. Empty: only while there is none.
+    let old = found.as_deref().unwrap_or_default();
+    git_to_end(top, &["update-ref", &reference, head, old])
+        .await
+        .map_err(|e| format!("branch {branch} could not be put back to {head}: {e}"))?;
+    Ok(Some(match kept {
+        Some(kept) => format!(
+            "Branch `{branch}` held a commit the swarm did not make. It is back on the last commit the swarm \
+             made; what was there is kept at `{kept}`."
+        ),
+        None => format!("Branch `{branch}` had been deleted. The swarm made it again from its last commit."),
+    }))
 }
 
 /// The repository's git directory, shared by all its worktrees.
@@ -840,6 +909,7 @@ impl Integration {
         let worktree = new_worktree(&project, &top, &setup.worktrees_dir, "swarm", &run, "HEAD").await?;
         let worktrees = canonical(&setup.worktrees_dir);
         let admin = linked_git_dir(&top, &worktrees, &worktree.path).await?;
+        let head = StdMutex::new(worktree.base.clone());
         let this = Integration {
             setup,
             top,
@@ -849,7 +919,11 @@ impl Integration {
             admin,
             lock: Arc::default(),
             lock_file,
+            head,
+            notices: StdMutex::default(),
         };
+        // Written down with or without contracts: a resumed run holds the branch to it.
+        this.note(&this.head(), None);
         let committed = this.commit_contracts(contracts).await;
         let result = match committed {
             Ok(()) => Ok(()),
@@ -895,7 +969,53 @@ impl Integration {
             &["commit-tree", &tree, "-p", &base, "-m", &message],
         )
         .await?;
-        self.move_to(&commit, &base).await
+        self.note(&base, Some(&commit));
+        self.move_to(&commit, &base).await?;
+        self.note(&commit, None);
+        Ok(())
+    }
+
+    /// The last commit the harness put on the branch.
+    pub fn head(&self) -> String {
+        self.head.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn note(&self, tip: &str, next: Option<&str>) {
+        if next.is_none() {
+            *self.head.lock().unwrap_or_else(PoisonError::into_inner) = tip.to_string();
+        }
+        if let Some(record) = &self.setup.record {
+            record(Recorded {
+                tip: tip.to_string(),
+                next: next.map(str::to_string),
+            });
+        }
+    }
+
+    /// What the user has to be told since the last call.
+    pub fn take_notices(&self) -> Vec<String> {
+        std::mem::take(&mut self.notices.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Puts the branch back on the last commit of the harness when something else moved or
+    /// removed it. What was there stays under `refs/azazel/kept/`, so nothing is lost. The
+    /// caller holds the run.
+    async fn guard(&self) -> Result<(), String> {
+        let head = self.head();
+        let (branch, path) = (&self.worktree.branch, &self.worktree.path);
+        let notice = put_back(&self.top, &self.setup.run, branch, path, &head).await?;
+        self.notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(notice);
+        Ok(())
+    }
+
+    /// The branch and its worktree as the harness left them: nothing foreign, nothing uncommitted.
+    pub async fn reset(&self) -> Result<(), String> {
+        let _turn = self.turn().await?;
+        self.guard().await?;
+        self.restore(&self.head()).await
     }
 
     async fn turn(&self) -> Result<Turn, String> {
@@ -938,6 +1058,23 @@ impl Integration {
         let locked = lock_run(&lock_file)?;
         let branch = branch_of(&run);
         let reference = format!("refs/heads/{branch}");
+        let path = std::path::absolute(setup.worktrees_dir.join(&run))
+            .map_err(|e| format!("{}: {e}", setup.worktrees_dir.display()))?;
+        // Before anything is read from the branch: a forged commit could name another base or
+        // claim parts as merged.
+        let mut notice = None;
+        let mut ours_tip = None;
+        if let Some(recorded) = &setup.recorded {
+            let found = found_at(&top, &reference).await?;
+            let ours = found.filter(|found| *found == recorded.tip || recorded.next.as_ref() == Some(found));
+            ours_tip = Some(match ours {
+                Some(found) => found,
+                None => {
+                    notice = put_back(&top, &run, &branch, &path, &recorded.tip).await?;
+                    recorded.tip.clone()
+                }
+            });
+        }
         let found = run_env(&top, &["show-ref", "--verify", "--quiet", &reference], &[]).await?;
         match found.status.code() {
             Some(0) => {}
@@ -963,8 +1100,6 @@ impl Integration {
             .next()
             .ok_or_else(|| format!("branch {branch} is not the integration branch of this run"))?
             .to_string();
-        let path = std::path::absolute(setup.worktrees_dir.join(&run))
-            .map_err(|e| format!("{}: {e}", setup.worktrees_dir.display()))?;
         not_in_use(&top, &branch, &path).await?;
         if std::fs::symlink_metadata(&path).is_err() {
             // `--force`: git may still list the directory that is gone. `restore` checks it out.
@@ -1004,9 +1139,15 @@ impl Integration {
             admin,
             lock: Arc::default(),
             lock_file,
+            head: StdMutex::default(),
+            notices: StdMutex::new(notice.into_iter().collect()),
         };
-        let tip = this.tip().await?;
-        this.restore(&tip).await?;
+        let head = match ours_tip {
+            Some(head) => head,
+            None => this.tip().await?,
+        };
+        this.note(&head, None);
+        this.restore(&head).await?;
         drop(locked);
         Ok(Some(this))
     }
@@ -1033,7 +1174,7 @@ impl Integration {
 
     /// A worktree for a worker, on `azazel/<session_short>/<id>`, starting at the tip of the branch.
     pub async fn worker_worktree(&self, session_short: &str, id: &str) -> Result<Worktree, String> {
-        let tip = self.tip().await?;
+        let tip = self.head();
         let project = &self.setup.checker.project_root;
         let dir = &self.setup.worktrees_dir;
         new_worktree(project, &self.top, dir, session_short, id, &tip).await
@@ -1041,7 +1182,7 @@ impl Integration {
 
     /// The trailers of the merges on the branch that start with `trailer`.
     async fn trailers(&self, trailer: &str) -> Result<Vec<String>, String> {
-        let range = format!("{}..refs/heads/{}", self.worktree.base, self.worktree.branch);
+        let range = format!("{}..{}", self.worktree.base, self.head());
         let log = git(
             &self.top,
             &["log", "--first-parent", "--reverse", "--format=%B", &range],
@@ -1216,6 +1357,7 @@ impl Integration {
         if part.trim() != part || part.is_empty() || part.chars().any(char::is_control) {
             return Err(format!("invalid part id {part:?}"));
         }
+        self.guard().await?;
         let earlier = self.merged_parts().await?;
         if earlier.iter().filter(|merged| *merged == part).count() > merge.repairs {
             return Ok(MergeOutcome::AlreadyMerged);
@@ -1224,7 +1366,7 @@ impl Integration {
             return Ok(MergeOutcome::Refused { command, why });
         }
         let owns = owned(merge.owns)?;
-        let before = self.tip().await?;
+        let before = self.head();
         // The worker's work as one commit on what it started from, on no branch: its own stays as it is.
         let worker = merge.worker;
         let ancestor = ["merge-base", "--is-ancestor", &worker.base, &before];
@@ -1282,21 +1424,31 @@ impl Integration {
             .await;
         match outcome {
             Ok(Ok(commit)) => {
+                self.note(&before, Some(&commit));
                 if let Err(why) = self.move_to(&commit, &before).await {
+                    self.note(&before, None);
                     // Whoever moved the branch keeps it; only the worktree is cleaned.
                     if let Err(e) = async { self.restore(&self.tip().await?).await }.await {
                         tracing::warn!("could not clean the integration worktree: {e}");
                     }
                     return Err(why);
                 }
+                self.note(&commit, None);
                 Ok(MergeOutcome::Merged { commit, files })
             }
             Ok(Err(outcome)) => {
+                // A check may have moved the branch; restoring would drop that without a trace.
+                self.guard().await?;
                 self.restore(&before).await?;
                 Ok(outcome)
             }
             Err(why) => {
-                if let Err(e) = self.restore(&before).await {
+                if let Err(e) = async {
+                    self.guard().await?;
+                    self.restore(&before).await
+                }
+                .await
+                {
                     return Err(format!(
                         "{why}; the integration worktree could not be restored: {e}"
                     ));
@@ -1378,7 +1530,8 @@ impl Integration {
     pub async fn apply(&self) -> Result<Applied, ApplyFailed> {
         let fail = ApplyFailed::Unchanged;
         let turn = self.turn().await.map_err(fail)?;
-        let tip = self.tip().await.map_err(fail)?;
+        self.guard().await.map_err(fail)?;
+        let tip = self.head();
         let base = self.worktree.base.as_str();
         let files = self.changed(base, &tip).await.map_err(fail)?;
         let diff = [
@@ -1549,8 +1702,9 @@ impl Integration {
     /// hold what they hold, or when `discard_work` says it is not wanted.
     pub async fn remove(&self, discard_work: bool) -> Result<Removal, String> {
         let _turn = self.turn().await?;
+        self.guard().await?;
         if !discard_work {
-            let tip = self.tip().await?;
+            let tip = self.head();
             // The workers' branches do not count: they go when the run is cleaned up.
             let contains = format!("--contains={tip}");
             let refs = [
@@ -1576,7 +1730,7 @@ impl Integration {
 
     /// Whether every file the run changed reads in the user's tree as it does on the branch.
     async fn in_user_tree(&self) -> Result<bool, String> {
-        let tip = self.tip().await?;
+        let tip = self.head();
         let changed = git(
             &self.top,
             &[
@@ -1724,6 +1878,8 @@ mod tests {
             services.insert(Arc::new(ArtifactStore::new(self.tmp.path().join("artifacts"))));
             Setup {
                 run: "r1".to_string(),
+                record: None,
+                recorded: None,
                 worktrees_dir: self.root.join(".azazel").join("worktrees"),
                 checker: Checker {
                     commands: Vec::new(),
@@ -2234,6 +2390,83 @@ mod tests {
         assert!(integration.remove_worker(&worker, false).await.is_err());
         assert!(integration.remove_worker(&worker, true).await.is_err());
         assert_eq!(fixture.snapshot(), user);
+    }
+
+    #[tokio::test]
+    async fn a_commit_someone_else_put_on_the_branch_is_not_built_on() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "w.txt", "w\n");
+        // As a worker with a shell can: the repository is shared.
+        let tree = git_ok(&worker.path, &["stash", "create"]);
+        let tree = match tree.is_empty() {
+            true => "HEAD^{tree}".to_string(),
+            false => format!("{tree}^{{tree}}"),
+        };
+        let identity = ["-c", "user.name=T", "-c", "user.email=t@localhost"];
+        let commit = ["commit-tree", &tree, "-p", "HEAD", "-m", "foreign"];
+        let foreign = git_ok(&fixture.root, &[&identity[..], &commit[..]].concat());
+        let branch = format!("refs/heads/{}", integration.branch());
+        git_ok(&fixture.root, &["update-ref", &branch, &foreign]);
+        let before = integration.head();
+
+        let merged = try_merge(&integration, &worker, &[]).await.unwrap();
+
+        let MergeOutcome::Merged { commit, .. } = merged else {
+            panic!("{merged:?}");
+        };
+        let parents = git_ok(
+            &fixture.root,
+            &["log", "--format=%H", &format!("{before}..{commit}")],
+        );
+        assert!(!parents.contains(&foreign), "{parents}");
+        let kept = format!("refs/azazel/kept/r1/{foreign}");
+        assert_eq!(git_ok(&fixture.root, &["rev-parse", &kept]), foreign);
+        assert!(integration.take_notices()[0].contains(&kept));
+    }
+
+    #[tokio::test]
+    async fn a_reopened_branch_is_held_to_what_was_written_down() {
+        let fixture = Fixture::repository();
+        let written: Arc<StdMutex<Vec<Recorded>>> = Arc::default();
+        let into = written.clone();
+        let mut setup = fixture.setup();
+        setup.record = Some(Arc::new(move |recorded| into.lock().unwrap().push(recorded)));
+        let integration = Integration::start(setup, &[]).await.unwrap();
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "w.txt", "w\n");
+        try_merge(&integration, &worker, &[]).await.unwrap();
+        // As a process that ended between the move of the branch and the record of it left it.
+        let intent = written
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|r| r.next.is_some())
+            .cloned();
+        let intent = intent.unwrap();
+        let merged = integration.head();
+        assert_eq!(intent.next.as_deref(), Some(merged.as_str()));
+        drop(integration);
+
+        let mut setup = fixture.setup();
+        setup.recorded = Some(intent.clone());
+        let reopened = Integration::open(setup).await.unwrap().unwrap();
+        assert_eq!(reopened.head(), merged);
+        assert!(reopened.take_notices().is_empty());
+        drop(reopened);
+
+        // A branch that is gone is made again.
+        git_ok(&fixture.root, &["update-ref", "-d", "refs/heads/azazel/swarm/r1"]);
+        let mut setup = fixture.setup();
+        setup.recorded = Some(Recorded {
+            tip: merged.clone(),
+            next: None,
+        });
+        let reopened = Integration::open(setup).await.unwrap().unwrap();
+        assert_eq!(reopened.tip().await.unwrap(), merged);
+        assert!(reopened.take_notices()[0].contains("had been deleted"));
     }
 
     #[tokio::test]

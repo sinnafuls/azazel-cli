@@ -167,11 +167,6 @@ pub(crate) struct Seat<'a> {
 
 /// Has the environment part of the prompt name the folder the agent works in, not the session's.
 fn move_environment(system: &mut [SystemPart], paths: &Paths, cwd: &Path) {
-    let below = paths
-        .cwd
-        .strip_prefix(&paths.project_root)
-        .map_or(0, |prefix| prefix.components().count());
-    let root = cwd.ancestors().nth(below).unwrap_or(cwd);
     for part in system.iter_mut().filter(|part| part.name == "environment") {
         let lines: Vec<String> = part
             .text
@@ -183,7 +178,7 @@ fn move_environment(system: &mut [SystemPart], paths: &Paths, cwd: &Path) {
                 if line.starts_with("- Working directory: ") {
                     moved(&paths.cwd, cwd)
                 } else if line.starts_with("- Project root: ") {
-                    moved(&paths.project_root, root)
+                    moved(&paths.project_root, cwd)
                 } else {
                     line.to_string()
                 }
@@ -299,6 +294,8 @@ pub enum Delivery {
     Queued,
     /// A worker wrote to a worker of its swarm that has finished: the message is on the board.
     Board,
+    /// A worker whose part is being checked: nothing may start it now.
+    Held,
 }
 
 impl fmt::Display for Delivery {
@@ -308,6 +305,9 @@ impl fmt::Display for Delivery {
             Delivery::Woke => "woke it",
             Delivery::Queued => "queued",
             Delivery::Board => "it has finished, so the message is on the board",
+            Delivery::Held => {
+                "its part is being checked: it reads this only if it is given work again, otherwise never"
+            }
         })
     }
 }
@@ -1341,7 +1341,7 @@ The agent left these terminals running (use or stop them with the pty tool):
                 if !handle.send(AgentCmd::Append(input)) {
                     return Err(format!("agent `{target}` has shut down"));
                 }
-                Delivery::Queued
+                Delivery::Held
             }
             None if member.state.is_finished() => {
                 return Err(format!("agent `{target}` ended before it started"));
@@ -1364,6 +1364,10 @@ The agent left these terminals running (use or stop them with the pty tool):
                 if !handle.prompt(input) {
                     return Err(format!("agent `{target}` has shut down"));
                 }
+                // Under the same lock: it must not look finished while its prompt is on the way.
+                member.state = MemberState::Running {
+                    activity: "starting".to_string(),
+                };
                 Delivery::Woke
             }
         };
@@ -2655,6 +2659,18 @@ impl Team {
         })
     }
 
+    /// The agents `id` started, directly or not, that are still at work.
+    pub(crate) fn working_under(&self, id: &str) -> Vec<String> {
+        let family = self.inner.family(id);
+        self.inner
+            .members()
+            .iter()
+            .filter(|member| member.info.id != id && family.contains(&member.info.id))
+            .filter(|member| member.state.is_active())
+            .map(|member| member.info.id.clone())
+            .collect()
+    }
+
     /// [`Team::retire`] for what `id` started, leaving `id` itself.
     pub(crate) fn retire_children(&self, id: &str) {
         let children: Vec<String> = self
@@ -2755,7 +2771,12 @@ impl Team {
     }
 
     fn isolated(&self, id: &str) -> Result<(Worktree, Option<PathBuf>, bool), String> {
+        // What it started works in its worktree too.
+        let family = self.inner.family(id);
         let members = self.inner.members();
+        let busy = members
+            .iter()
+            .any(|member| family.contains(&member.info.id) && member.active());
         let member = members
             .iter()
             .find(|member| member.info.id == id)
@@ -2769,7 +2790,7 @@ impl Team {
             .worktree
             .clone()
             .ok_or_else(|| format!("agent `{id}` has no worktree"))?;
-        Ok((worktree, member.patch.clone(), member.active()))
+        Ok((worktree, member.patch.clone(), busy))
     }
 
     /// Brings an isolated agent's changes into the main tree and removes its worktree. On a
@@ -2928,10 +2949,10 @@ mod tests {
         };
         let lines = "- Working directory: /repo/app/src\n- Project root: /repo/app";
         let mut system = [part("environment", lines), part("other", lines)];
-        super::move_environment(&mut system, &paths, std::path::Path::new("/tree/app/src"));
+        super::move_environment(&mut system, &paths, std::path::Path::new("/tree/app"));
         assert_eq!(
             system[0].text,
-            "- Working directory: /tree/app/src\n- Project root: /tree/app"
+            "- Working directory: /tree/app\n- Project root: /tree/app"
         );
         assert_eq!(system[1].text, lines);
     }
