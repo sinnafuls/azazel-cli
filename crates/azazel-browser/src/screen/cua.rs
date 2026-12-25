@@ -11,6 +11,7 @@ pub mod pin;
 mod policy;
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::pin::Pin as Pinned;
 use std::process::Stdio;
@@ -22,6 +23,7 @@ use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest, ServerResult,
 };
 use rmcp::service::{PeerRequestOptions, RunningService};
+use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, ReadBuf};
@@ -35,11 +37,9 @@ use pin::VERSION;
 /// What the driver is started with. `--legacy-mcp`: its tools one by one, not the two that stand
 /// for all of them. `--no-overlay`: it draws no cursor.
 const ARGS: [&str; 4] = ["mcp", "--direct", "--legacy-mcp", "--no-overlay"];
-/// The variables it gets from ours. Nothing else passes: no keys, no tokens, no `PATH`.
-const PASSED: [&str; 8] = [
-    "SystemRoot",
-    "windir",
-    "SystemDrive",
+/// The variables it gets from ours. Nothing else passes: no keys, no tokens, no `PATH`. Where
+/// Windows is, it is told from what Windows says.
+const PASSED: [&str; 5] = [
     "ProgramData",
     "ALLUSERSPROFILE",
     "ProgramFiles",
@@ -66,6 +66,8 @@ const OFF: [(&str, &str); 3] = [
 ];
 /// The longest line read from the driver: a picture of a large screen fits many times.
 const MAX_ANSWER: usize = 32 * 1024 * 1024;
+/// What is read of one line of its stderr to redact it, before it is cut to [`MAX_LOG_LINE`].
+const MAX_LOG_READ: u64 = 8 * 1024;
 /// The longest line of its stderr that is logged.
 const MAX_LOG_LINE: usize = 500;
 /// This many failures within [`FAILURE_WINDOW`] and no further driver is started until it passes.
@@ -106,7 +108,7 @@ pub enum Fetch {
 /// The client of the driver. Making one starts nothing; the first call does.
 pub struct Cua {
     install: Install,
-    /// The driver's working directory and home: its policy file, and whatever it writes.
+    /// The driver's home: its policy file, and whatever it writes.
     state_dir: PathBuf,
     /// Whether input may be delivered in the foreground.
     foreground: bool,
@@ -114,8 +116,8 @@ pub struct Cua {
     session: String,
     limits: Limits,
     state: tokio::sync::Mutex<State>,
-    /// Cancelled by [`Cua::shutdown`] to end the call under way.
-    closing: std::sync::Mutex<CancellationToken>,
+    /// Cancelled by [`Cua::shutdown`]: the call under way ends and no other starts.
+    closing: CancellationToken,
     /// See [`Cua::epoch`], and when the driver last answered.
     epoch: std::sync::Mutex<(u64, Instant)>,
     /// The session in which a download failed, and why.
@@ -133,6 +135,8 @@ struct Connection {
     child: Box<dyn ChildWrapper>,
     /// Each tool the driver lists, and whether it takes `session`.
     tools: HashMap<String, bool>,
+    /// The policy it was started with, held so that no one rewrites it.
+    _policy: File,
 }
 
 impl Connection {
@@ -153,7 +157,7 @@ impl Cua {
             session: format!("azazel-{}", std::process::id()),
             limits: Limits::default(),
             state: tokio::sync::Mutex::default(),
-            closing: std::sync::Mutex::default(),
+            closing: CancellationToken::new(),
             epoch: std::sync::Mutex::new((0, Instant::now())),
             fetch_failed: tokio::sync::Mutex::default(),
         }
@@ -228,11 +232,11 @@ impl Cua {
     ///
     /// A read whose connection ends is made once more on a new driver. An action never is.
     pub async fn call(&self, tool: Tool, args: Value, cancel: &CancellationToken) -> Result<Reply, Failure> {
-        let closing = self.closing().clone();
+        self.may_send(tool, &args)?;
         let stop = async {
             tokio::select! {
                 () = cancel.cancelled() => {}
-                () = closing.cancelled() => {}
+                () = self.closing.cancelled() => {}
             }
         };
         tokio::pin!(stop);
@@ -254,9 +258,32 @@ impl Cua {
         }
     }
 
-    /// Ends the driver's session and the driver. A later call starts a new one.
+    /// Refuses arguments azazel does not send, whoever asks: the driver has more, which reach
+    /// the whole desktop, the real pointer and files.
+    fn may_send(&self, tool: Tool, args: &Value) -> Result<(), Failure> {
+        let Some(args) = args.as_object() else {
+            return Err(Failure::Other("the arguments are not an object".to_string()));
+        };
+        let refused = args.iter().find(|(name, value)| {
+            // `session` is replaced by ours or removed.
+            let known = *name == "session" || tool.arguments().contains(&name.as_str());
+            let foreground = *name == "delivery_mode"
+                && *value != "background"
+                && !(self.foreground && *value == "foreground");
+            !known || foreground
+        });
+        match refused {
+            None => Ok(()),
+            Some((name, _)) => Err(Failure::Other(format!(
+                "azazel does not send that `{name}` to `{}`",
+                tool.name()
+            ))),
+        }
+    }
+
+    /// Ends the driver's session and the driver, for good: no later call starts another.
     pub async fn shutdown(&self) {
-        std::mem::take(&mut *self.closing()).cancel();
+        self.closing.cancel();
         let mut state = self.state.lock().await;
         let Some(connection) = state.connection.take() else {
             return;
@@ -270,12 +297,6 @@ impl Cua {
             let _ = timeout(self.limits.grace, connection.service.call_tool(end)).await;
         }
         connection.close(self.limits.grace).await;
-    }
-
-    fn closing(&self) -> std::sync::MutexGuard<'_, CancellationToken> {
-        self.closing
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     async fn attempt(
@@ -363,24 +384,25 @@ impl Cua {
         };
         if let Some(failure) = gave_up {
             let notice = CancelledNotificationParam::new(Some(handle.id.clone()), None);
-            // The notice also ends rmcp's own wait, and the driver may read one request at a
-            // time without heeding it: only an answer to something further shows it is free.
-            let free = timeout(self.limits.grace, async {
+            // A driver that answers something further may still be at an action, which would
+            // land later: after one it always goes. For a read it is kept if it answers.
+            let keep = timeout(self.limits.grace, async {
                 let _ = peer.notify_cancelled(notice).await;
-                peer.list_tools(None).await.is_ok()
+                tool.reads() && peer.list_tools(None).await.is_ok()
             })
             .await;
-            // One that does not stop is not left working: it goes, and the next call starts anew.
-            if free != Ok(true) {
+            if keep != Ok(true) {
                 self.drop_connection(state, failure != Failure::Stopped).await;
             }
             return Err(failure);
         }
         match answer {
-            Some(Ok(Ok(ServerResult::CallToolResult(result)))) => calls::reply(result),
-            Some(Ok(Ok(_))) => Err(Failure::Other(
-                "Cua Driver answered with no tool result".to_string(),
-            )),
+            Some(Ok(Ok(ServerResult::CallToolResult(result)))) => calls::reply(tool, result),
+            Some(Ok(Ok(_))) => Err(Failure::Other(if tool.reads() {
+                "Cua Driver answered with no tool result".to_string()
+            } else {
+                "Cua Driver answered with no tool result; the action may have happened".to_string()
+            })),
             Some(Ok(Err(rmcp::service::ServiceError::McpError(e)))) => {
                 Err(Failure::Other(e.message.into_owned()))
             }
@@ -405,19 +427,28 @@ impl Cua {
     async fn start(&self, held: install::Held) -> Result<Connection, String> {
         std::fs::create_dir_all(&self.state_dir)
             .map_err(|e| format!("cannot create {}: {e}", self.state_dir.display()))?;
-        // A file per variant, so that two sessions do not overwrite each other's.
-        let policy_file = self.state_dir.join(if self.foreground {
-            "policy-foreground.yaml"
-        } else {
-            "policy-background.yaml"
-        });
-        write(&policy_file, &policy::policy(self.foreground))
-            .map_err(|e| format!("cannot write {}: {e}", policy_file.display()))?;
+        if !std::fs::symlink_metadata(&self.state_dir).is_ok_and(|meta| meta.is_dir()) {
+            return Err(format!(
+                "{} is a link; `azazel screen remove` deletes it",
+                self.state_dir.display()
+            ));
+        }
+        // Named by what it says, so that sessions and versions of azazel never share one that
+        // says something else.
+        let policy = policy::policy(self.foreground);
+        let digest = install::digest_of(policy.as_bytes()).map_err(|e| e.to_string())?;
+        let policy_file = self
+            .state_dir
+            .join(format!("policy-{}.yaml", digest.get(..16).unwrap_or(&digest)));
+        let pinned = pin_file(&policy_file, &policy)?;
+        // Not its home: Windows looks for libraries in the working directory.
+        let system = system_directory()?;
         let mut command = azazel_core::process::helper_command(&held.path, |command| {
             command
                 .args(ARGS)
-                .current_dir(&self.state_dir)
+                .current_dir(&system)
                 .env_clear()
+                .envs(windows_variables(&system))
                 .envs(
                     PASSED
                         .iter()
@@ -431,6 +462,8 @@ impl Cua {
                 .stderr(Stdio::piped());
         });
         let mut child = command.spawn().map_err(|e| e.to_string())?;
+        // Dropping the child ends it.
+        held.alone()?;
         drop(held);
         let (Some(stdin), Some(stdout)) = (child.stdin().take(), child.stdout().take()) else {
             return Err("it has no stdin or stdout".to_string());
@@ -438,16 +471,13 @@ impl Cua {
         if let Some(stderr) = child.stderr().take() {
             tokio::spawn(log(stderr, |line| tracing::debug!("cua-driver stderr: {line}")));
         }
-        let service = ()
-            .serve((
-                Capped {
-                    inner: stdout,
-                    line: 0,
-                },
-                stdin,
-            ))
-            .await
-            .map_err(|e| format!("the handshake failed: {e}"))?;
+        let answers = Capped {
+            inner: stdout,
+            line: 0,
+        };
+        // One limit, [`MAX_ANSWER`]: rmcp's own would drop a longer line without a word.
+        let transport = AsyncRwTransport::new_client(answers, stdin).with_max_line_length(usize::MAX);
+        let service = ().serve(transport).await.map_err(|e| format!("the handshake failed: {e}"))?;
         let version = service
             .peer_info()
             .and_then(|info| info.server_info.as_ref().map(|server| server.version.clone()))
@@ -472,6 +502,7 @@ impl Cua {
             service,
             child,
             tools,
+            _policy: pinned,
         })
     }
 }
@@ -492,13 +523,14 @@ async fn log(pipe: impl AsyncRead + Unpin, mut to: impl FnMut(String)) {
     let mut pipe = BufReader::new(pipe);
     let mut line = Vec::new();
     loop {
-        let limit = MAX_LOG_LINE as u64;
-        match (&mut pipe).take(limit).read_until(b'\n', &mut line).await {
+        match (&mut pipe).take(MAX_LOG_READ).read_until(b'\n', &mut line).await {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
         let whole = line.ends_with(b"\n");
-        to(azazel_tui::text::redact(String::from_utf8_lossy(&line).trim_end()).into_owned());
+        // Redacted before it is cut, so that a secret over the cut is still known for one.
+        let redacted = azazel_tui::text::redact(String::from_utf8_lossy(&line).trim_end()).into_owned();
+        to(redacted.chars().take(MAX_LOG_LINE).collect());
         line.clear();
         if whole {
             continue;
@@ -518,6 +550,51 @@ async fn log(pipe: impl AsyncRead + Unpin, mut to: impl FnMut(String)) {
                 break;
             }
         }
+    }
+}
+
+/// The Windows system directory, asked of Windows.
+#[cfg(windows)]
+fn system_directory() -> Result<PathBuf, String> {
+    winsafe::GetSystemDirectory()
+        .map(PathBuf::from)
+        .map_err(|e| format!("cannot find the Windows system directory: {e}"))
+}
+
+#[cfg(not(windows))]
+fn system_directory() -> Result<PathBuf, String> {
+    Ok(PathBuf::from("/"))
+}
+
+/// Where Windows is, from its system directory rather than from our environment.
+fn windows_variables(system: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
+    let Some(windows) = system.parent().filter(|_| cfg!(windows)) else {
+        return Vec::new();
+    };
+    let mut variables = vec![("SystemRoot", windows.into()), ("windir", windows.into())];
+    if let Some(drive) = windows.components().next() {
+        variables.push(("SystemDrive", drive.as_os_str().into()));
+    }
+    variables
+}
+
+/// Writes `text` to `path` unless it is there, and holds the file so that it cannot be changed
+/// or replaced (Windows) while the driver may read it.
+fn pin_file(path: &Path, text: &str) -> Result<File, String> {
+    // Another session can have written and be holding it; what it says is what counts.
+    let written = write(path, text);
+    let mut held = String::new();
+    let file = install::hold_open(path).and_then(|mut file| {
+        std::io::Read::read_to_string(&mut file, &mut held)?;
+        Ok(file)
+    });
+    match file {
+        Ok(file) if held == text => Ok(file),
+        _ => Err(format!(
+            "cannot write {}{}",
+            path.display(),
+            written.err().map_or_else(String::new, |e| format!(": {e}"))
+        )),
     }
 }
 

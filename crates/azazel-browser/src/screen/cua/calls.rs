@@ -54,6 +54,79 @@ impl Tool {
         }
     }
 
+    /// The names of the arguments azazel may send with it; anything else is refused before a
+    /// driver is asked. `session` is added by the client.
+    pub(super) fn arguments(self) -> &'static [&'static str] {
+        match self {
+            Tool::ListWindows => &["pid", "on_screen_only"],
+            Tool::GetWindowState => &[
+                "pid",
+                "window_id",
+                "include_accessibility_tree",
+                "include_screenshot",
+                "tree_format",
+                "max_elements",
+                "query",
+                "max_image_dimension",
+            ],
+            Tool::Click => &[
+                "pid",
+                "window_id",
+                "element_token",
+                "x",
+                "y",
+                "button",
+                "count",
+                "modifier",
+                "delivery_mode",
+            ],
+            Tool::DoubleClick | Tool::RightClick => {
+                &["pid", "window_id", "element_token", "x", "y", "delivery_mode"]
+            }
+            Tool::TypeText => &[
+                "pid",
+                "window_id",
+                "element_token",
+                "text",
+                "delay_ms",
+                "delivery_mode",
+            ],
+            Tool::SetValue => &["pid", "window_id", "element_token", "value"],
+            Tool::PressKey => &[
+                "pid",
+                "window_id",
+                "element_token",
+                "key",
+                "modifiers",
+                "delivery_mode",
+            ],
+            Tool::Hotkey => &["pid", "window_id", "keys", "delivery_mode"],
+            Tool::Scroll => &[
+                "pid",
+                "window_id",
+                "element_token",
+                "x",
+                "y",
+                "direction",
+                "by",
+                "amount",
+                "delivery_mode",
+            ],
+            Tool::Drag => &[
+                "pid",
+                "window_id",
+                "from_x",
+                "from_y",
+                "to_x",
+                "to_y",
+                "duration_ms",
+                "steps",
+                "delivery_mode",
+            ],
+            Tool::EndSession => &[],
+        }
+    }
+
     /// Whether the tool only looks, so that a call lost with the connection may be made again.
     pub fn reads(self) -> bool {
         matches!(self, Tool::ListWindows | Tool::GetWindowState)
@@ -122,7 +195,7 @@ impl std::fmt::Display for Failure {
 }
 
 /// A tool result as a reply, or as the failure the driver reports in it.
-pub fn reply(result: CallToolResult) -> Result<Reply, Failure> {
+pub fn reply(tool: Tool, result: CallToolResult) -> Result<Reply, Failure> {
     let data = result.structured_content.unwrap_or(Value::Null);
     let text = result
         .content
@@ -144,9 +217,9 @@ pub fn reply(result: CallToolResult) -> Result<Reply, Failure> {
         return Err(Failure::Other(text));
     }
     let effect = match data["effect"].as_str() {
-        None => Effect::None,
+        None if tool.reads() => Effect::None,
         Some("confirmed") => Effect::Confirmed,
-        Some(_) => Effect::Unconfirmed,
+        _ => Effect::Unconfirmed,
     };
     let image = match result.content.iter().find_map(|block| block.as_image()) {
         Some(image) => Some(

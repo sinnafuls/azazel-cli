@@ -1,7 +1,9 @@
 //! The client against `fake-cua-driver`, installed where the driver goes.
 
+use std::process::Stdio;
 use std::sync::{Arc, LazyLock};
 
+use rmcp::model::CallToolResult;
 use serde_json::json;
 
 use super::pin::Pin;
@@ -30,14 +32,10 @@ struct Bench {
     cua: Arc<Cua>,
 }
 
-fn bench(script: Value) -> Bench {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().join("cua-driver");
+/// A client of the stand-in installed under `root`.
+fn client(root: &Path) -> Cua {
     let name = FAKE.file_name().unwrap().to_str().unwrap().to_string();
-    let binary = root.join(VERSION).join(&name);
-    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
-    std::fs::copy(&*FAKE, &binary).unwrap();
-    let digest = install::digest(&binary).unwrap();
+    let digest = install::digest(&root.join(VERSION).join(&name)).unwrap();
     let pin = Pin {
         file: "unused",
         size: 0,
@@ -46,18 +44,37 @@ fn bench(script: Value) -> Bench {
         binary_size: 0,
         binary_sha256: digest.leak(),
     };
+    let mut cua = Cua::new(root.to_path_buf(), false);
+    cua.install = Install::of(root.to_path_buf(), pin, "http://127.0.0.1:1/".to_string());
+    // Long, so that a loaded machine does not give up on an answer that is coming. A test that
+    // waits for one that is not coming shortens it.
+    cua.limits.grace = Duration::from_secs(20);
+    cua
+}
+
+fn bench(script: Value) -> Bench {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("cua-driver");
+    let binary = root.join(VERSION).join(FAKE.file_name().unwrap());
+    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    std::fs::copy(&*FAKE, &binary).unwrap();
     let state = root.join("state");
     std::fs::create_dir_all(&state).unwrap();
     std::fs::write(state.join("fake.json"), script.to_string()).unwrap();
-    let mut cua = Cua::new(root.clone(), false);
-    cua.install = Install::of(root, pin, "http://127.0.0.1:1/".to_string());
-    cua.limits.grace = Duration::from_millis(500);
+    let cua = client(&root);
     Bench {
         _home: home,
         state,
         binary,
         cua: Arc::new(cua),
     }
+}
+
+/// A bench that gives up soon on what does not come.
+fn impatient(script: Value) -> Bench {
+    let mut bench = bench(script);
+    Arc::get_mut(&mut bench.cua).unwrap().limits.grace = Duration::from_millis(500);
+    bench
 }
 
 impl Bench {
@@ -133,11 +150,18 @@ async fn it_starts_on_the_first_call_with_nothing_of_ours_and_ends_on_shutdown()
     let start: Value =
         serde_json::from_slice(&std::fs::read(bench.state.join("start.json")).unwrap()).unwrap();
     assert_eq!(start["args"], json!(ARGS));
+    // Not its home, where it writes: Windows looks for libraries in the working directory.
+    let system = system_directory().unwrap();
+    assert_eq!(
+        azazel_core::paths::canonical(Path::new(start["cwd"].as_str().unwrap())),
+        azazel_core::paths::canonical(&system)
+    );
     let env = start["env"].as_object().unwrap();
     let allowed = |name: &str| {
         // Windows has hidden variables that start with `=`.
         name.starts_with('=')
             || PASSED.iter().chain(&HOMES).any(|a| a.eq_ignore_ascii_case(name))
+            || ["SystemRoot", "windir", "SystemDrive"].contains(&name)
             || OFF.iter().any(|(off, _)| *off == name)
             || name == "CUA_DRIVER_POLICY_FILE"
     };
@@ -169,17 +193,130 @@ async fn it_starts_on_the_first_call_with_nothing_of_ours_and_ends_on_shutdown()
 
 #[tokio::test]
 async fn a_driver_that_stays_after_its_stdin_closed_is_ended_with_the_handle() {
-    let shut = bench(json!({ "linger": true }));
+    let shut = impatient(json!({ "linger": true }));
     shut.call(Tool::Click).await.unwrap();
     shut.cua.shutdown().await;
     gone(shut.pids()[0]).await;
 
-    // Without a shutdown, as when azazel ends and the system closes its handles.
-    let dropped = bench(json!({ "linger": true }));
+    let dropped = impatient(json!({ "linger": true }));
     dropped.call(Tool::Click).await.unwrap();
     let pid = dropped.pids()[0];
     drop(dropped.cua);
     gone(pid).await;
+}
+
+/// Not a test of its own: the azazel that the next one kills.
+#[tokio::test]
+#[ignore = "run by another test"]
+async fn owns_a_driver_until_killed() {
+    let Some(root) = std::env::var_os("AZAZEL_TEST_OWNER") else {
+        return;
+    };
+    let cua = client(Path::new(&root));
+    let cancel = CancellationToken::new();
+    cua.call(Tool::Click, json!({}), &cancel).await.unwrap();
+    std::fs::write(Path::new(&root).join("owned"), "").unwrap();
+    // Ends by itself should the test that started it be gone.
+    tokio::time::sleep(Duration::from_secs(120)).await;
+}
+
+/// Windows only: there the system closes the job of a killed process, which ends what is in it.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_killed_azazel_leaves_no_driver_behind() {
+    // It stays when its stdin closes, so only the job can end it.
+    let bench = bench(json!({ "linger": true }));
+    let root = bench.state.parent().unwrap().to_path_buf();
+    let mut owner = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "screen::cua::tests::owns_a_driver_until_killed",
+            "--exact",
+            "--ignored",
+        ])
+        .env("AZAZEL_TEST_OWNER", &root)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    until(|| root.join("owned").exists()).await;
+    let driver = bench.pids()[0];
+    assert!(azazel_core::process::pid_alive(driver));
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    gone(driver).await;
+}
+
+#[tokio::test]
+async fn a_shut_down_client_starts_no_driver() {
+    let bench = bench(json!({}));
+    bench.cua.shutdown().await;
+    assert_eq!(bench.call(Tool::ListWindows).await.unwrap_err(), Failure::Stopped);
+    assert_eq!(bench.pids(), [0u32; 0]);
+}
+
+#[tokio::test]
+async fn arguments_azazel_does_not_send_are_refused_before_anything_starts() {
+    let bench = bench(json!({}));
+    for (tool, args) in [
+        (Tool::GetWindowState, json!({ "screenshot_out_file": "x.png" })),
+        (Tool::Click, json!({ "scope": "desktop" })),
+        (Tool::Click, json!({ "delivery_mode": "foreground" })),
+        (Tool::Click, json!({ "delivery_mode": null })),
+        (Tool::ListWindows, json!({ "delivery_mode": "background" })),
+        (Tool::EndSession, json!({ "pid": 1 })),
+        (Tool::ListWindows, json!([1])),
+    ] {
+        let cancel = CancellationToken::new();
+        let refused = bench.cua.call(tool, args.clone(), &cancel).await;
+        assert!(matches!(refused, Err(Failure::Other(_))), "{args}: {refused:?}");
+    }
+    assert_eq!(bench.pids(), [0u32; 0]);
+
+    let cancel = CancellationToken::new();
+    let background = json!({ "delivery_mode": "background" });
+    bench.cua.call(Tool::Click, background, &cancel).await.unwrap();
+    let mut front = client(bench.state.parent().unwrap());
+    front.foreground = true;
+    let foreground = json!({ "delivery_mode": "foreground" });
+    front.call(Tool::Click, foreground, &cancel).await.unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn the_policy_cannot_be_rewritten_while_the_driver_runs() {
+    let bench = bench(json!({}));
+    bench.call(Tool::ListWindows).await.unwrap();
+    let start: Value =
+        serde_json::from_slice(&std::fs::read(bench.state.join("start.json")).unwrap()).unwrap();
+    let file = PathBuf::from(start["env"]["CUA_DRIVER_POLICY_FILE"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), policy::policy(false));
+    assert!(std::fs::write(&file, "allow: everything").is_err());
+    assert!(std::fs::remove_file(&file).is_err());
+    // A second session takes the same file while the first holds it.
+    let other = client(bench.state.parent().unwrap());
+    let cancel = CancellationToken::new();
+    other.call(Tool::ListWindows, json!({}), &cancel).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_linked_home_of_the_driver_is_refused() {
+    let bench = bench(json!({}));
+    let elsewhere = bench.state.with_file_name("elsewhere");
+    std::fs::rename(&bench.state, &elsewhere).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&elsewhere, &bench.state).unwrap();
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&bench.state, &elsewhere])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let failure = bench.call(Tool::ListWindows).await.unwrap_err();
+    assert!(failure.to_string().contains("is a link"), "{failure}");
+    assert!(!elsewhere.join("starts").exists());
 }
 
 #[tokio::test]
@@ -262,40 +399,87 @@ async fn a_lost_read_is_made_once_more_and_a_lost_action_is_not() {
 /// A line that is not JSON is skipped, so the call it should have answered runs out of time.
 #[tokio::test]
 async fn a_malformed_answer_is_not_taken_for_one() {
-    let mut bench = bench(json!({ "calls": { "click": "garbage" } }));
-    Arc::get_mut(&mut bench.cua).unwrap().limits.call = Duration::from_secs(1);
-    let failure = bench.call(Tool::Click).await.unwrap_err();
-    assert!(failure.to_string().contains("did not answer"), "{failure}");
-    assert_eq!(bench.got("tools/call").len(), 1, "an action is not made again");
-    bench.call(Tool::ListWindows).await.unwrap();
-    assert_eq!(bench.pids().len(), 1, "a driver that still answers is kept");
+    for (tool, kept) in [(Tool::Click, false), (Tool::GetWindowState, true)] {
+        let mut bench = bench(json!({ "calls": { tool.name(): "garbage" } }));
+        Arc::get_mut(&mut bench.cua).unwrap().limits.call = Duration::from_secs(1);
+        let failure = bench.call(tool).await.unwrap_err();
+        assert!(failure.to_string().contains("did not answer"), "{failure}");
+        assert_eq!(bench.got("tools/call").len(), 1, "it is not made again");
+        bench.call(Tool::ListWindows).await.unwrap();
+        assert_eq!(bench.pids().len() == 1, kept, "{tool:?}");
+    }
 }
 
 #[tokio::test]
 async fn a_call_that_is_not_answered_times_out_and_the_driver_is_replaced() {
-    let mut bench = bench(json!({ "calls": { "click": "hang" } }));
+    let mut bench = impatient(json!({ "calls": { "click": "hang" } }));
     Arc::get_mut(&mut bench.cua).unwrap().limits.call = Duration::from_secs(1);
     let failure = bench.call(Tool::Click).await.unwrap_err();
     assert!(failure.to_string().contains("did not answer"), "{failure}");
-    assert_eq!(bench.got("notifications/cancelled").len(), 1);
     gone(bench.pids()[0]).await;
+    assert_eq!(bench.got("notifications/cancelled").len(), 1);
 }
 
 #[tokio::test]
-async fn a_cancelled_call_stops_at_once_and_keeps_a_driver_that_answers() {
-    for (fault, kept) in [("cancellable", true), ("hang", false)] {
-        let bench = bench(json!({ "calls": { "click": fault } }));
+async fn after_a_cancelled_action_the_driver_goes_and_a_read_may_keep_it() {
+    // `ignore`: a driver that goes on answering while a call is under way.
+    for (tool, fault, kept) in [
+        (Tool::Click, "cancellable", false),
+        (Tool::Click, "ignore", false),
+        (Tool::Click, "hang", false),
+        (Tool::GetWindowState, "cancellable", true),
+        (Tool::GetWindowState, "ignore", true),
+        (Tool::GetWindowState, "hang", false),
+    ] {
+        let script = json!({ "calls": { tool.name(): fault } });
+        let bench = if fault == "hang" {
+            impatient(script)
+        } else {
+            bench(script)
+        };
         let cancel = CancellationToken::new();
         let asked = async {
             until(|| !bench.got("tools/call").is_empty()).await;
             cancel.cancel();
         };
-        let (result, ()) = tokio::join!(bench.cua.call(Tool::Click, json!({}), &cancel), asked);
-        assert_eq!(result.unwrap_err(), Failure::Stopped, "{fault}");
-        assert_eq!(bench.got("notifications/cancelled").len(), 1, "{fault}");
+        let (result, ()) = tokio::join!(bench.cua.call(tool, json!({}), &cancel), asked);
+        assert_eq!(result.unwrap_err(), Failure::Stopped, "{tool:?} {fault}");
         bench.call(Tool::ListWindows).await.unwrap();
-        assert_eq!(bench.pids().len() == 1, kept, "{fault}");
+        assert_eq!(bench.pids().len() == 1, kept, "{tool:?} {fault}");
+        assert_eq!(bench.got("notifications/cancelled").len(), 1, "{tool:?} {fault}");
     }
+}
+
+#[tokio::test]
+async fn a_cancel_during_the_start_ends_the_driver() {
+    let bench = bench(json!({ "start": "hang" }));
+    let cancel = CancellationToken::new();
+    let asked = async {
+        until(|| !bench.got("initialize").is_empty()).await;
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(bench.cua.call(Tool::Click, json!({}), &cancel), asked);
+    assert_eq!(result.unwrap_err(), Failure::Stopped);
+    gone(bench.pids()[0]).await;
+}
+
+#[tokio::test]
+async fn one_limit_on_a_line_and_a_long_answer_under_it_is_read() {
+    let bench = bench(json!({ "calls": { "get_window_state": "big" } }));
+    let reply = bench.call(Tool::GetWindowState).await.unwrap();
+    assert_eq!(reply.text.len(), 20 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn an_action_that_says_nothing_of_its_effect_is_not_confirmed() {
+    let bench = bench(json!({ "state": {}, "calls": {} }));
+    let read = bench.call(Tool::GetWindowState).await.unwrap();
+    assert_eq!(read.effect, Effect::None);
+    let quiet = CallToolResult::success(Vec::new());
+    assert_eq!(
+        calls::reply(Tool::Click, quiet).unwrap().effect,
+        Effect::Unconfirmed
+    );
 }
 
 #[tokio::test]
@@ -354,12 +538,12 @@ async fn a_window_is_read_with_our_arguments_into_typed_rows() {
 
 #[tokio::test]
 async fn a_new_driver_is_a_new_epoch() {
-    let bench = bench(json!({}));
+    let bench = bench(json!({ "calls": { "click": "die" } }));
     bench.call(Tool::ListWindows).await.unwrap();
     let first = bench.cua.epoch();
     bench.call(Tool::ListWindows).await.unwrap();
     assert_eq!(bench.cua.epoch(), first);
-    bench.cua.shutdown().await;
+    bench.call(Tool::Click).await.unwrap_err();
     bench.call(Tool::ListWindows).await.unwrap();
     assert_ne!(bench.cua.epoch(), first);
 }
@@ -422,12 +606,22 @@ async fn the_drivers_refusals_have_names() {
 
 #[tokio::test]
 async fn stderr_is_logged_cut_and_redacted() {
-    let secret = "Authorization: Bearer sk-ant-REDACTED";
-    let text = format!("{secret}\n{}\nlast\n", "x".repeat(5000));
+    // Put together here, so that no source file holds anything that looks like a key.
+    let body = "Zq7".repeat(12);
+    let token = ["sk", "ant", "api03", body.as_str()].join("-");
+    // The second one stands over the cut.
+    let text = format!(
+        "Authorization: Bearer {token}\n{}Authorization: Bearer {token}\n{}\nlast\n",
+        "y".repeat(MAX_LOG_LINE - 30),
+        "x".repeat(20_000),
+    );
     let mut lines = Vec::new();
     log(text.as_bytes(), |line| lines.push(line)).await;
-    assert_eq!(lines.len(), 3, "{lines:?}");
-    assert!(!lines[0].contains("abcdefghij"), "{}", lines[0]);
-    assert_eq!(lines[1].len(), MAX_LOG_LINE);
-    assert_eq!(lines[2], "last");
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    for line in &lines {
+        assert!(!line.contains("Zq7Zq7"), "{line}");
+        assert!(line.chars().count() <= MAX_LOG_LINE);
+    }
+    assert_eq!(lines[2].len(), MAX_LOG_LINE);
+    assert_eq!(lines[3], "last");
 }

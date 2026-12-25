@@ -75,24 +75,13 @@ impl Install {
     }
 
     /// [`Install::verified`] with the binary held open, so that it cannot be written, replaced
-    /// or deleted (Windows) until the result is dropped. Start the program before that.
+    /// or deleted (Windows) until the result is dropped. Start [`Held::path`] before that.
     pub(super) async fn hold(&self) -> Result<Option<Held>, String> {
         let Some(pin) = self.pin else {
             return Ok(None);
         };
-        let mut options = File::options();
-        options.read(true);
-        // Others may read it, and nothing else.
-        #[cfg(windows)]
-        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
-        let file = match options.open(self.root.join(VERSION).join(pin.binary)) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("cannot open the driver: {e}")),
-        };
-        // Checked after opening: with the file held, neither it nor a directory above it can be
-        // swapped for another, so the path that is hashed is the file that is held.
-        Ok(self.verified().await?.map(|path| Held { path, _file: file }))
+        let path = self.root.join(VERSION).join(pin.binary);
+        blocking(move || Held::take(pin, &path)).await
     }
 
     /// An install of another pin, for the tests of what uses one.
@@ -240,8 +229,79 @@ impl Install {
 
 /// A checked driver that stays what it is while this lives.
 pub(super) struct Held {
+    /// With no link or junction in it.
     pub(super) path: PathBuf,
+    pin: &'static Pin,
     _file: File,
+}
+
+impl Held {
+    /// Opens the driver by a path with no link in it and checks what is behind that handle.
+    /// While a file is open no directory above it can be renamed, and one that is not empty
+    /// cannot be made a junction: the path stays the path of the file that was checked.
+    fn take(pin: &'static Pin, installed: &Path) -> Result<Option<Held>, String> {
+        let path = azazel_core::paths::canonical(installed);
+        let file = match hold_open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot open the driver: {e}")),
+        };
+        if azazel_core::paths::canonical(&path) != path {
+            return Err(format!("{} was moved while it was checked", path.display()));
+        }
+        let actual = digest_of(&file).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if actual != pin.binary_sha256 {
+            return Err(changed(&path));
+        }
+        let held = Held {
+            path,
+            pin,
+            _file: file,
+        };
+        held.alone()?;
+        Ok(Some(held))
+    }
+
+    /// Fails when anything an install does not put there is beside the driver, which would load
+    /// a library from its own directory. Ask again once it runs.
+    pub(super) fn alone(&self) -> Result<(), String> {
+        let dir = self.path.parent().unwrap_or(&self.path);
+        match stray(self.pin, dir) {
+            Ok(None) => Ok(()),
+            Ok(Some(other)) => Err(changed(&other)),
+            Err(e) => Err(format!("cannot read {}: {e}", dir.display())),
+        }
+    }
+}
+
+/// Opens a file for reading; on Windows others may then read it and nothing else.
+pub(super) fn hold_open(path: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
+    options.open(path)
+}
+
+fn changed(what: &Path) -> String {
+    format!(
+        "{} is not the file azazel installed; `azazel screen install` replaces it",
+        what.display()
+    )
+}
+
+/// The first entry of `dir` that an install does not put there.
+fn stray(pin: &Pin, dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        // The type of the entry itself: a link is not a file here.
+        let file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        if !file || (name != pin.binary && !NOTICES.iter().any(|(notice, _)| name == *notice)) {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
 }
 
 /// What is in the version's directory.
@@ -256,37 +316,26 @@ enum Found {
 
 fn found(pin: &Pin, dir: &Path) -> Found {
     let binary = dir.join(pin.binary);
-    let changed = |what: &Path| {
-        Found::Changed(format!(
-            "{} is not the file azazel installed; `azazel screen install` replaces it",
-            what.display()
-        ))
-    };
     let unreadable = |what: &Path, e: std::io::Error| match e.kind() {
         ErrorKind::NotFound => Found::Missing,
         _ => Found::Unreadable(format!("cannot read {}: {e}", what.display())),
     };
     match std::fs::symlink_metadata(dir) {
         // A file, a link or a junction.
-        Ok(meta) if !meta.is_dir() => return changed(dir),
+        Ok(meta) if !meta.is_dir() => return Found::Changed(changed(dir)),
         Ok(_) => {}
         Err(e) => return unreadable(dir, e),
     }
-    let entries = match std::fs::read_dir(dir).and_then(Iterator::collect::<std::io::Result<Vec<_>>>) {
-        Ok(entries) => entries,
+    let actual = digest(&binary);
+    // Listed after the digest, which takes a while: what was put there meanwhile is seen.
+    match stray(pin, dir) {
+        Ok(None) => {}
+        Ok(Some(other)) => return Found::Changed(changed(&other)),
         Err(e) => return unreadable(dir, e),
-    };
-    for entry in entries {
-        let name = entry.file_name();
-        // The type of the entry itself: a link is not a file here.
-        let file = entry.file_type().is_ok_and(|kind| kind.is_file());
-        if !file || (name != pin.binary && !NOTICES.iter().any(|(notice, _)| name == *notice)) {
-            return changed(&entry.path());
-        }
     }
-    match digest(&binary) {
+    match actual {
         Ok(actual) if actual == pin.binary_sha256 => Found::Good(binary),
-        Ok(_) => changed(&binary),
+        Ok(_) => Found::Changed(changed(&binary)),
         Err(e) => unreadable(&binary, e),
     }
 }
@@ -404,10 +453,14 @@ async fn blocking<T: Send + 'static>(
 }
 
 pub(super) fn digest(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
+    digest_of(File::open(path)?)
+}
+
+/// The SHA-256 of everything `from` reads, in hex.
+pub(super) fn digest_of(mut from: impl Read) -> std::io::Result<String> {
     let (mut hash, mut buffer) = (Sha256::new(), vec![0; 64 * 1024]);
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = from.read(&mut buffer)?;
         if read == 0 {
             return Ok(hex(&hash.finalize()));
         }
@@ -790,6 +843,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_is_started_has_no_link_in_its_path_and_nothing_beside_it() {
+        let home = tempfile::tempdir().unwrap();
+        let real = home.path().join("real");
+        let (_server, install) = served(&real, Duration::ZERO, |_| {}).await;
+        install.install(&CancellationToken::new()).await.unwrap();
+        let through = home.path().join("cua-driver");
+        link(&through, &real);
+        let (_other, linked) = served(&through, Duration::ZERO, |_| {}).await;
+
+        let held = linked.hold().await.unwrap().unwrap();
+        let expected = azazel_core::paths::canonical(&real).join(VERSION).join(BINARY);
+        assert_eq!(held.path, expected);
+        held.alone().unwrap();
+        std::fs::write(held.path.with_file_name("version.dll"), b"planted").unwrap();
+        assert!(held.alone().unwrap_err().contains("version.dll"));
+    }
+
+    #[tokio::test]
     async fn a_cancel_ends_the_wait_for_the_lock() {
         let home = tempfile::tempdir().unwrap();
         let (_server, install) = served(home.path(), Duration::ZERO, |_| {}).await;
@@ -797,7 +868,13 @@ mod tests {
         let held = File::create(home.path().join(LOCK)).unwrap();
         held.lock().unwrap();
         let cancel = CancellationToken::new();
-        let (result, ()) = tokio::join!(install.install(&cancel), async { cancel.cancel() });
+        // The paused clock moves only when everything waits, so when this wakes the lock has
+        // been asked for several times.
+        tokio::time::pause();
+        let (result, ()) = tokio::join!(install.install(&cancel), async {
+            tokio::time::sleep(LOCK_RETRY * 5).await;
+            cancel.cancel();
+        });
         assert_eq!(result, Err(CANCELLED.to_string()));
         assert_eq!(entries(home.path()), [LOCK]);
     }

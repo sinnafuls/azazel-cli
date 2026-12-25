@@ -1,8 +1,8 @@
 //! A stand-in for Cua Driver in `mcp` mode, for the tests of azazel's client of it.
 //!
-//! It reads `fake.json` in its working directory: `version`, `start` (`"hang"`), `linger` (stay
+//! It reads `fake.json` in its home, `CUA_DRIVER_RS_HOME`: `version`, `start` (`"hang"`), `linger` (stay
 //! after stdin closes) and `calls`, which gives a tool one of `die`, `die_once`, `hang`,
-//! `cancellable`, `garbage`, `huge` or `refuse:<code>`. What it was started with goes to
+//! `ignore`, `cancellable`, `garbage`, `big`, `huge` or `refuse:<code>`. What it was started with goes to
 //! `start.json` and every message it gets to `messages.jsonl`.
 
 use std::io::{BufRead, Write};
@@ -10,12 +10,18 @@ use std::io::{BufRead, Write};
 use serde_json::{Value, json};
 
 fn main() {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    // Its files are in its home; where it is started says nothing about that.
+    if let Some(home) = std::env::var_os("CUA_DRIVER_RS_HOME") {
+        let _ = std::env::set_current_dir(home);
+    }
     let script: Value = std::fs::read("fake.json")
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     let started = json!({
         "pid": std::process::id(),
+        "cwd": cwd,
         "args": std::env::args().skip(1).collect::<Vec<_>>(),
         "env": std::env::vars().collect::<std::collections::BTreeMap<_, _>>(),
     });
@@ -95,6 +101,13 @@ fn call(script: &Value, id: &Value, params: &Value) -> bool {
             std::process::exit(3);
         }
         "hang" => return true,
+        // Never answered, while everything further is.
+        "ignore" => {}
+        // A line longer than rmcp takes by default, and shorter than azazel's limit.
+        "big" => answer(
+            id,
+            json!({ "content": [{ "type": "text", "text": "x".repeat(20 * 1024 * 1024) }] }),
+        ),
         "cancellable" => {
             let _ = std::fs::write("cancellable", id.to_string());
         }

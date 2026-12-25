@@ -39,7 +39,8 @@ pub const WINDOWS_ARM64: Pin = Pin {
     binary_sha256: "a909817f92b06984d6f77d42f53a88f42857d528b02f9862732af390e39563f8",
 };
 
-/// Not switched on yet: see [`pin`].
+/// Not switched on yet: see [`pin`]. Before it is, and the Linux ones: there a driver outlives an
+/// azazel that is killed, as nothing like a Windows job ends it.
 pub const MACOS: Pin = Pin {
     file: "cua-driver-rs-0.85.0-darwin-universal-binary.tar.gz",
     size: 45_969_372,

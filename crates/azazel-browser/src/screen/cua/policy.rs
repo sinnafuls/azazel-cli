@@ -23,3 +23,104 @@ pub fn policy(foreground: bool) -> String {
     }
     yaml
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BACKGROUND: &str = r"allow:
+  rules:
+    - tool: list_windows
+      constraints:
+        scope: { optional: true, allowed: [] }
+        target: { optional: true, allowed: [] }
+        screenshot_out_file: { optional: true, allowed: [] }
+        debug_image_out: { optional: true, allowed: [] }
+        delivery_mode: { optional: true, allowed: [background] }
+    - tool: get_window_state
+      constraints:
+        scope: { optional: true, allowed: [] }
+        target: { optional: true, allowed: [] }
+        screenshot_out_file: { optional: true, allowed: [] }
+        debug_image_out: { optional: true, allowed: [] }
+        delivery_mode: { optional: true, allowed: [background] }
+    - tool: click
+      constraints:
+        scope: { optional: true, allowed: [] }
+        target: { optional: true, allowed: [] }
+        screenshot_out_file: { optional: true, allowed: [] }
+        debug_image_out: { optional: true, allowed: [] }
+        delivery_mode: { optional: true, allowed: [background] }
+    - tool: double_click
+      constraints:
+        scope: { optional: true, allowed: [] }
+        target: { optional: true, allowed: [] }
+        screenshot_out_file: { optional: true, allowed: [] }
+        debug_image_out: { optional: true, allowed: [] }
+        delivery_mode: { optional: true, allowed: [background] }
+    - tool: right_click
+      constraints:
+        scope: { optional: true, allowed: [] }
+        target: { optional: true, allowed: [] }
+        screenshot_out_file: { optional: true, allowed: [] }
+        debug_image_out: { optional: true, allowed: [] }
+        delivery_mode: { optional: true, allowed: [background] }
+    - tool: type_text
+      constraints:
+        scope: { optional: true, allowed: [] }
+        target: { optional: true, allowed: [] }
+        screenshot_out_file: { optional: true, allowed: [] }
+        debug_image_out: { optional: true, allowed: [] }
+        delivery_mode: { optional: true, allowed: [background] }
+    - tool: set_value
+      constraints:
+        scope: { optional: true, allowed: [] }
+        target: { optional: true, allowed: [] }
+        screenshot_out_file: { optional: true, allowed: [] }
+        debug_image_out: { optional: true, allowed: [] }
+        delivery_mode: { optional: true, allowed: [background] }
+    - tool: press_key
+      constraints:
+        scope: { optional: true, allowed: [] }
+        target: { optional: true, allowed: [] }
+        screenshot_out_file: { optional: true, allowed: [] }
+        debug_image_out: { optional: true, allowed: [] }
+        delivery_mode: { optional: true, allowed: [background] }
+    - tool: hotkey
+      constraints:
+        scope: { optional: true, allowed: [] }
+        target: { optional: true, allowed: [] }
+        screenshot_out_file: { optional: true, allowed: [] }
+        debug_image_out: { optional: true, allowed: [] }
+        delivery_mode: { optional: true, allowed: [background] }
+    - tool: scroll
+      constraints:
+        scope: { optional: true, allowed: [] }
+        target: { optional: true, allowed: [] }
+        screenshot_out_file: { optional: true, allowed: [] }
+        debug_image_out: { optional: true, allowed: [] }
+        delivery_mode: { optional: true, allowed: [background] }
+    - tool: drag
+      constraints:
+        scope: { optional: true, allowed: [] }
+        target: { optional: true, allowed: [] }
+        screenshot_out_file: { optional: true, allowed: [] }
+        debug_image_out: { optional: true, allowed: [] }
+        delivery_mode: { optional: true, allowed: [background] }
+    - tool: end_session
+      constraints:
+        scope: { optional: true, allowed: [] }
+        target: { optional: true, allowed: [] }
+        screenshot_out_file: { optional: true, allowed: [] }
+        debug_image_out: { optional: true, allowed: [] }
+        delivery_mode: { optional: true, allowed: [background] }
+";
+
+    /// The driver enforces this text, so every character of it counts.
+    #[test]
+    fn the_policy_says_exactly_this() {
+        assert_eq!(policy(false), BACKGROUND);
+        let delivery = "        delivery_mode: { optional: true, allowed: [background] }\n";
+        assert_eq!(policy(true), BACKGROUND.replace(delivery, ""));
+    }
+}
