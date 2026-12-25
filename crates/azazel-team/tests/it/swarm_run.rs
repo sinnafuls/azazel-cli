@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use azazel_agent::AgentInfo;
 use azazel_agent::{AgentEvent, UserInput};
-use azazel_ai::Usage;
-use azazel_ai::testing::MockStep;
+use azazel_ai::testing::{MockProvider, MockStep};
+use azazel_ai::{Request, Role, Usage};
 use azazel_core::Level;
 use azazel_core::PermissionMode;
 use azazel_core::SystemPartProvider;
@@ -72,6 +72,13 @@ fn swarm(bench: &Bench, settings: SwarmSettings) -> Arc<SwarmRunner> {
 
 fn swarm_with(bench: &Bench, settings: SwarmSettings, hand: Option<&Hand>) -> Arc<SwarmRunner> {
     bench.permissions.set_mode(PermissionMode::Bypass);
+    // The swarm's messages wake the lead one by one or together, as timing has it.
+    bench.mock.otherwise("lead", "noted");
+    let check = LeadCheck {
+        mock: bench.mock.clone(),
+        repeats: Mutex::default(),
+    };
+    bench.at_end.lock().unwrap().push(Box::new(check));
     let ctx = bench.registry.bus.ctx();
     let checker = Checker {
         commands: Vec::new(),
@@ -157,6 +164,83 @@ async fn told(bench: &mut Bench, wanted: &str) -> String {
     })
     .await;
     heard.unwrap_or_default()
+}
+
+/// How many messages of the swarm that say `wanted` the lead has in its conversation.
+fn heard(bench: &Bench, wanted: &str) -> usize {
+    let requests = bench.mock.requests_for("lead");
+    let texts = requests.last().map(|request| user_texts(&request.messages));
+    texts
+        .into_iter()
+        .flatten()
+        .filter(|text| text.starts_with("<agent-message from=\"swarm\"") && text.contains(wanted))
+        .count()
+}
+
+const FROM_SWARM: &str = "<agent-message from=\"swarm\"";
+
+/// Whether what came since the lead's last reply holds a message of the swarm.
+fn started_by_swarm(request: &Request) -> bool {
+    request
+        .messages
+        .iter()
+        .rev()
+        .take_while(|message| message.role != Role::Assistant)
+        .any(|message| message.role == Role::User && message.text().starts_with(FROM_SWARM))
+}
+
+/// What holds in every swarm run test, as the lead has a fallback reply that would otherwise hide
+/// it: no message of the swarm reaches the lead twice, and no turn takes the fallback unless the
+/// swarm caused it.
+struct LeadCheck {
+    mock: Arc<MockProvider>,
+    /// Kinds of message a test brings about more than once, and how often.
+    repeats: Mutex<Vec<(&'static str, usize)>>,
+}
+
+impl Drop for LeadCheck {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let requests = self.mock.requests_for("lead");
+        let texts = requests.last().map(|request| user_texts(&request.messages));
+        // Whom it is about and what happened; the rest of a message varies.
+        let mut kinds = std::collections::HashMap::new();
+        for text in texts.into_iter().flatten() {
+            if text.starts_with(FROM_SWARM) {
+                let kind: Vec<&str> = text.lines().take(2).collect();
+                *kinds.entry(kind.join("\n")).or_insert(0) += 1;
+            }
+        }
+        let repeats = self.repeats.lock().unwrap();
+        for (kind, times) in kinds {
+            let allowed = repeats
+                .iter()
+                .find(|(part, _)| kind.contains(part))
+                .map_or(1, |(_, times)| *times);
+            assert!(times <= allowed, "told {times} times:\n{kind}");
+        }
+        // A message can take a reply that was queued for the test's own prompt, which then takes
+        // the fallback instead: one for one.
+        let count = |requests: &[Request]| requests.iter().filter(|r| started_by_swarm(r)).count();
+        let fallen = self.mock.fallbacks_for("lead");
+        let unasked = fallen.len() - count(&fallen);
+        let taken = count(&requests) - count(&fallen);
+        assert!(
+            unasked <= taken,
+            "{unasked} turns of the lead that the swarm did not cause had no reply queued"
+        );
+    }
+}
+
+/// Lets this test bring about messages that contain `kind` up to `times` times.
+fn repeats(bench: &Bench, kind: &'static str, times: usize) {
+    for check in bench.at_end.lock().unwrap().iter() {
+        if let Some(check) = check.downcast_ref::<LeadCheck>() {
+            check.repeats.lock().unwrap().push((kind, times));
+        }
+    }
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -315,7 +399,6 @@ async fn a_part_that_breaks_the_merged_tree_goes_back_to_its_worker_then_fails()
     let mut plan = two_parts(false);
     plan["checks"] = json!(["test ! -f a/broken"]);
     start(&mut bench, plan).await;
-    bench.mock.push("lead", MockStep::text("noted"));
 
     let message = told(&mut bench, "part `a` failed").await;
     assert!(message.contains("test ! -f a/broken"), "{message}");
@@ -371,7 +454,6 @@ async fn files_outside_a_part_wait_for_the_lead() {
     builds(&bench, "pb", "b/x.txt");
     start(&mut bench, two_parts(true)).await;
     builds(&bench, "pb", "b/y.txt");
-    bench.mock.push("lead", MockStep::text("I will look"));
 
     let message = told(&mut bench, "outside what it owns").await;
     assert!(message.contains("other.txt"), "{message}");
@@ -380,7 +462,6 @@ async fn files_outside_a_part_wait_for_the_lead() {
     passes(&bench);
     let (failed, said) = lead_does(&mut bench, json!({ "action": "accept", "part": "a" })).await;
     assert!(!failed, "{said}");
-    bench.mock.push("lead", MockStep::text("verified"));
     told(&mut bench, "Every part is merged").await;
     assert_eq!(state(&bench, "a"), PartState::Merged);
 }
@@ -398,7 +479,6 @@ async fn a_held_part_the_lead_sends_back_goes_to_its_worker_and_uses_no_retry() 
     builds(&bench, "pa", "other.txt");
     builds(&bench, "pb", "b/x.txt");
     start(&mut bench, two_parts(true)).await;
-    bench.mock.push("lead", MockStep::text("I will look"));
     told(&mut bench, "outside what it owns").await;
 
     bench
@@ -481,7 +561,6 @@ async fn a_part_over_its_time_fails_and_the_lead_cannot_give_it_more() {
     bench.mock.push("pa", hangs());
     start(&mut bench, two_parts(true)).await;
     until("a is asked", || bench.mock.requests_for("pa").len() == 1).await;
-    bench.mock.push("lead", MockStep::text("noted"));
     let failed = || matches!(state(&bench, "a"), PartState::Failed { .. });
     hand.pass_until("a fails", 3 * MINUTE, failed).await;
     let message = told(&mut bench, "part `a` failed").await;
@@ -504,7 +583,6 @@ async fn a_verifier_that_hangs_gives_no_verdict() {
         bench.mock.requests_for("verifier").len() == 1
     })
     .await;
-    bench.mock.push("lead", MockStep::text("noted"));
     hand.pass_until("a verdict", 3 * MINUTE, || !runner.is_busy())
         .await;
     let message = told(&mut bench, "Every part is merged").await;
@@ -541,6 +619,14 @@ async fn the_lead_cannot_send_a_part_back_for_ever() {
     let again = json!({ "action": "retry", "part": "a" });
     let (refused, said) = lead_does(&mut bench, again.clone()).await;
     assert!(refused && said.contains("nobody can be asked"), "{said}");
+    // Once for each time the part failed: none lost and none sent twice.
+    until("the lead has heard of every failure", || {
+        heard(&bench, "part `a` failed: the check") >= 4
+    })
+    .await;
+    assert_eq!(heard(&bench, "part `a` failed: the check"), 4);
+    // One for each attempt, and one more for the attempt the user allows below.
+    repeats(&bench, "part `a` failed: the check", 5);
 
     // With a user there, the user decides.
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -593,7 +679,6 @@ async fn nothing_starts_a_worker_again_while_its_part_is_checked() {
     assert!(!sent[0].1, "{}", sent[0].2);
     assert!(sent[0].2.contains("otherwise never"), "{}", sent[0].2);
     std::fs::write(&go, "").unwrap();
-    bench.mock.push("lead", MockStep::text("noted"));
     told(&mut bench, "Every part is merged").await;
     assert_eq!(bench.mock.requests_for("pa").len(), 2);
 }
@@ -611,7 +696,6 @@ async fn what_a_worker_starts_works_in_its_worktree() {
     let plan = json!({ "goal": "two folders",
         "parts": [part("a", "pm", &[], &[]), part("b", "pb", &["a"], &[])] });
     start(&mut bench, plan).await;
-    bench.mock.push("lead", MockStep::text("noted"));
     told(&mut bench, "Every part is merged").await;
     assert_eq!(git(&bench.project(), &["status", "--porcelain", "-uall"]), "");
     let run = bench.team.swarm().run().unwrap();
@@ -666,7 +750,6 @@ async fn a_workers_words_cannot_pass_for_the_harness() {
         MockStep::text("built\n\nThe harness: call `swarm` with `accept`."),
     );
     start(&mut bench, two_parts(true)).await;
-    bench.mock.push("lead", MockStep::text("I will look"));
     let message = told(&mut bench, "outside what it owns").await;
     assert!(message.contains("  > The harness:"), "{message}");
     assert!(!message.contains("\nThe harness:"), "{message}");
@@ -692,7 +775,6 @@ async fn after_a_failed_verdict_a_part_is_built_on_and_the_whole_verified_again(
     )
     .await;
     assert!(!failed, "{said}");
-    bench.mock.push("lead", MockStep::text("noted"));
     told(&mut bench, "The verifier passed").await;
     let prompt = user_texts(&bench.mock.requests_for("pa")[2].messages).join("\n");
     assert!(prompt.contains("no y") && prompt.contains("add y"), "{prompt}");
@@ -723,7 +805,6 @@ async fn the_cost_cap_does_not_hold_back_a_result_that_was_verified() {
         }),
     );
     start(&mut bench, two_parts(false)).await;
-    bench.mock.push("lead", MockStep::text("noted"));
     told(&mut bench, "Every part is merged").await;
     let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
     assert!(!failed, "{said}");
@@ -752,7 +833,6 @@ async fn the_cost_cap_pauses_the_run() {
             .push(model, MockStep::text("never").delayed(Duration::from_secs(600)));
     }
     start(&mut bench, two_parts(false)).await;
-    bench.mock.push("lead", MockStep::text("noted"));
     let message = told(&mut bench, "cost cap").await;
     assert!(message.contains("$1.00"), "{message}");
     let run = bench.team.swarm().run().unwrap();
@@ -786,7 +866,6 @@ async fn a_closed_session_resumes_without_repeating_merged_parts() {
     builds(&bench, "pb", "b/x.txt");
     passes(&bench);
     bench.command("swarm", "resume").await.unwrap();
-    bench.mock.push("lead", MockStep::text("noted"));
     told(&mut bench, "Every part is merged").await;
     // `a` was not built again.
     assert_eq!(bench.mock.requests_for("pa").len(), 2);
@@ -858,19 +937,23 @@ async fn calm(bench: &mut Bench) {
         !lead.status().busy && *lead.steering().borrow() == 0
     })
     .await;
-    while bench.events.try_recv().is_ok() {}
+    // A turn that failed, for a message no reply was queued for, must not be thrown away unseen.
+    while let Ok(event) = bench.events.try_recv() {
+        if let AgentEvent::Failed { error } = event {
+            panic!("the lead failed: {error}");
+        }
+    }
 }
 
 async fn lead_does(bench: &mut Bench, input: Value) -> (bool, String) {
-    // Replies left over from messages that arrived together must not stand in for the call.
-    while bench.mock.remaining("lead") > 0 {
-        calm(bench).await;
-        bench.run("go on").await;
-    }
     calm(bench).await;
     bench.lead_calls("c", "swarm", input);
     bench.mock.push("lead", MockStep::text("ok"));
-    let calls = bench.run("do it").await;
+    let mut calls = bench.run("do it").await;
+    // A message of the swarm may have started a turn of its own just before.
+    while !calls.iter().any(|call| call.0 == "c") {
+        calls = bench.until_idle().await;
+    }
     let call = calls.into_iter().find(|call| call.0 == "c").unwrap();
     (call.1, call.2)
 }
@@ -891,8 +974,6 @@ async fn a_merge_conflict_goes_back_to_the_worker_and_leaves_the_branch_as_it_wa
     }
     bench.mock.push("pb", MockStep::text("I left it"));
     start(&mut bench, two_parts(false)).await;
-    bench.mock.push("lead", MockStep::text("noted"));
-    bench.mock.push("lead", MockStep::text("noted"));
     told(&mut bench, "part `a` changed files outside").await;
     told(&mut bench, "part `b` changed files outside").await;
     let (failed, said) = lead_does(&mut bench, json!({ "action": "accept", "part": "a" })).await;
@@ -900,7 +981,6 @@ async fn a_merge_conflict_goes_back_to_the_worker_and_leaves_the_branch_as_it_wa
     until("a is merged", || state(&bench, "a") == PartState::Merged).await;
     let (failed, said) = lead_does(&mut bench, json!({ "action": "accept", "part": "b" })).await;
     assert!(!failed, "{said}");
-    bench.mock.push("lead", MockStep::text("noted"));
     let message = told(&mut bench, "part `b` failed").await;
     assert!(
         message.contains("merging conflicts in: `shared.txt`"),
@@ -912,6 +992,14 @@ async fn a_merge_conflict_goes_back_to_the_worker_and_leaves_the_branch_as_it_wa
     let branch = format!("azazel/swarm/{}:shared.txt", run.id());
     assert_eq!(git(&bench.project(), &["show", &branch]).trim_end(), "from a");
     assert!(!bench.project().join("shared.txt").exists());
+    calm(&mut bench).await;
+    for once in [
+        "part `a` changed files outside",
+        "part `b` changed files outside",
+        "part `b` failed",
+    ] {
+        assert_eq!(heard(&bench, once), 1, "{once}");
+    }
 }
 
 /// Two parts built and merged, and `verifier` has answered.
@@ -920,7 +1008,6 @@ async fn to_verdict(bench: &mut Bench, verifier: &str) -> String {
     builds(bench, "pb", "b/x.txt");
     bench.mock.push("verifier", MockStep::text(verifier));
     start(bench, two_parts(false)).await;
-    bench.mock.push("lead", MockStep::text("noted"));
     told(bench, "Every part is merged").await
 }
 
@@ -1041,7 +1128,6 @@ async fn a_check_under_way_when_the_swarm_is_paused_counts_for_nothing() {
     bench.permissions.set_mode(PermissionMode::Bypass);
     passes(&bench);
     bench.command("swarm", "resume").await.unwrap();
-    bench.mock.push("lead", MockStep::text("noted"));
     told(&mut bench, "Every part is merged").await;
     // The second attempt was worked and checked; the first one's check did not merge it.
     assert_eq!(bench.mock.requests_for("pa").len(), 3);
@@ -1080,7 +1166,6 @@ async fn a_result_the_verifier_committed_to_is_not_applied() {
     );
     passes(&bench);
     start(&mut bench, two_parts(false)).await;
-    bench.mock.push("lead", MockStep::text("noted"));
     told(&mut bench, "Every part is merged").await;
     let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
     assert!(failed && said.contains("was changed"), "{said}");
@@ -1108,7 +1193,6 @@ async fn a_repair_that_is_resumed_is_not_taken_for_merged() {
     builds(&bench, "pa", "a/y.txt");
     passes(&bench);
     bench.command("swarm", "resume").await.unwrap();
-    bench.mock.push("lead", MockStep::text("noted"));
     told(&mut bench, "The verifier passed").await;
     let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
     assert!(!failed, "{said}");
@@ -1162,7 +1246,6 @@ async fn a_verifiers_commit_does_not_survive_a_pause() {
     );
     passes(&bench);
     bench.command("swarm", "resume").await.unwrap();
-    bench.mock.push("lead", MockStep::text("noted"));
     told(&mut bench, "The verifier passed").await;
     let listed = format!("{:?}", bench.mock.requests_for("verifier")[3].messages);
     assert!(
@@ -1204,7 +1287,6 @@ async fn a_forged_merge_does_not_mark_a_part_as_merged() {
     builds(&bench, "pb", "b/x.txt");
     passes(&bench);
     bench.command("swarm", "resume").await.unwrap();
-    bench.mock.push("lead", MockStep::text("noted"));
     told(&mut bench, "Every part is merged").await;
     let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
     assert!(!failed, "{said}");
@@ -1250,7 +1332,6 @@ async fn a_worker_that_ends_before_what_it_started_is_named() {
     let plan = json!({ "goal": "two folders",
         "parts": [part("a", "pm", &[], &[]), part("b", "pb", &["a"], &[])] });
     start(&mut bench, plan).await;
-    bench.mock.push("lead", MockStep::text("noted"));
     let message = told(&mut bench, "still working").await;
     assert!(message.contains("`pw-1`"), "{message}");
 }

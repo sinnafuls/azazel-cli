@@ -269,6 +269,10 @@ pub type MockScript = BTreeMap<String, Vec<MockStep>>;
 #[derive(Default)]
 pub struct MockProvider {
     queues: Mutex<HashMap<String, VecDeque<MockStep>>>,
+    /// What a model answers once its queue is empty.
+    fallbacks: Mutex<HashMap<String, String>>,
+    /// The requests such an answer went to.
+    fallen: Mutex<Vec<(String, Request)>>,
     requests: Mutex<Vec<(String, Request)>>,
     /// Every request is also appended here as one JSON line `{"model", "request"}`, so a test
     /// driving the binary can see what was sent.
@@ -315,6 +319,21 @@ impl MockProvider {
             .entry(model.to_string())
             .or_default()
             .push_back(step);
+    }
+
+    /// Has `mock/<model>` answer `text` whenever its queue is empty, for a test in which how
+    /// many requests arrive depends on timing.
+    pub fn otherwise(&self, model: &str, text: &str) {
+        locked(&self.fallbacks).insert(model.to_string(), text.to_string());
+    }
+
+    /// The requests of `mock/<model>` that [`MockProvider::otherwise`] answered.
+    pub fn fallbacks_for(&self, model: &str) -> Vec<Request> {
+        locked(&self.fallen)
+            .iter()
+            .filter(|(m, _)| m == model)
+            .map(|(_, r)| r.clone())
+            .collect()
     }
 
     /// Every request received so far as `(model id, request)`, in arrival order.
@@ -392,7 +411,14 @@ impl Provider for MockProvider {
             true => model.id.as_str(),
             false => MOCK_SEARCH_QUEUE,
         };
-        let step = locked(&self.queues).get_mut(queue).and_then(VecDeque::pop_front);
+        let step = locked(&self.queues)
+            .get_mut(queue)
+            .and_then(VecDeque::pop_front)
+            .or_else(|| {
+                let text = locked(&self.fallbacks).get(queue).cloned()?;
+                locked(&self.fallen).push((model.id.clone(), req.clone()));
+                Some(MockStep::text(text))
+            });
         let Some(step) = step else {
             return Err(AiError::InvalidRequest(format!(
                 "mock script exhausted for {queue}"
