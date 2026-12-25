@@ -344,6 +344,8 @@ pub struct Recorded {
     /// The commit about to replace it: written down before the branch moves, so that a process
     /// that ends in between leaves either of the two, and both are the harness's own.
     pub next: Option<String>,
+    /// What [`git_settings`] found when the run was started.
+    pub settings: Option<Vec<String>>,
 }
 
 pub type Recorder = Arc<dyn Fn(Recorded) + Send + Sync>;
@@ -455,6 +457,8 @@ pub struct Integration {
     /// The last commit the harness put on the branch. The repository is shared with the workers
     /// and the verifier, so the branch itself says nothing about who moved it.
     head: StdMutex<String>,
+    /// What [`git_settings`] found when the run was started.
+    settings: Vec<String>,
     /// What the user has to be told about the branch.
     notices: StdMutex<Vec<String>>,
 }
@@ -548,6 +552,71 @@ async fn put_back(
         ),
         None => format!("Branch `{branch}` had been deleted. The swarm made it again from its last commit."),
     }))
+}
+
+/// What in the repository decides how git reads and writes files, beyond the commits: filters and
+/// merge drivers, which run programs and change contents, and the files beside them. The workers
+/// share all of it, so a run holds it as it was at the start.
+async fn git_settings(top: &Path, admin: &Path) -> Result<Vec<String>, String> {
+    const KEYS: [&str; 13] = [
+        "extensions.worktreeconfig",
+        "core.symlinks",
+        "core.filemode",
+        "core.ignorecase",
+        "core.protectntfs",
+        "core.protecthfs",
+        "core.attributesfile",
+        "core.excludesfile",
+        "core.autocrlf",
+        "core.eol",
+        "core.worktree",
+        "core.sparsecheckout",
+        "core.sparsecheckoutcone",
+    ];
+    let listed = git(top, &["config", "--null", "--list"]).await?;
+    let mut found: Vec<String> = nul_terminated(&listed)
+        .into_iter()
+        .filter_map(|entry| {
+            let entry = lossy(entry);
+            let (key, value) = entry.split_once('\n').unwrap_or((&entry, "true"));
+            let held = key.starts_with("filter.")
+                || (key.starts_with("merge.") && key.ends_with(".driver"))
+                || KEYS.contains(&key);
+            held.then(|| format!("{key}={value}"))
+        })
+        .collect();
+    let common = common_dir(top).await?;
+    for (name, file) in [
+        ("info/attributes", common.join("info/attributes")),
+        ("info/exclude", common.join("info/exclude")),
+        ("info/sparse-checkout", admin.join("info/sparse-checkout")),
+        ("shallow", common.join("shallow")),
+        ("config.worktree", admin.join("config.worktree")),
+    ] {
+        match std::fs::read(&file) {
+            Ok(content) => found.push(format!("{name}={}", lossy(&content))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", file.display())),
+        }
+    }
+    Ok(found)
+}
+
+fn same_settings(started: &[String], found: &[String]) -> Result<(), String> {
+    let changed: BTreeSet<&str> = started
+        .iter()
+        .filter(|line| !found.contains(line))
+        .chain(found.iter().filter(|line| !started.contains(line)))
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the repository's git settings changed during the swarm ({}), which changes what git reads and \
+         writes; nothing was done. Undo the change in `.git/config` or `.git/info`, then try again.",
+        changed.into_iter().collect::<Vec<_>>().join(", ")
+    ))
 }
 
 /// The repository's git directory, shared by all its worktrees.
@@ -920,8 +989,11 @@ impl Integration {
             lock: Arc::default(),
             lock_file,
             head,
+            settings: Vec::new(),
             notices: StdMutex::default(),
         };
+        let mut this = this;
+        this.settings = git_settings(&this.top, &this.admin).await?;
         // Written down with or without contracts: a resumed run holds the branch to it.
         this.note(&this.head(), None);
         let committed = this.commit_contracts(contracts).await;
@@ -988,6 +1060,7 @@ impl Integration {
             record(Recorded {
                 tip: tip.to_string(),
                 next: next.map(str::to_string),
+                settings: Some(self.settings.clone()),
             });
         }
     }
@@ -1011,9 +1084,22 @@ impl Integration {
         Ok(())
     }
 
+    /// Takes the settings as they are now for those of the start, for a test that sets them late.
+    #[cfg(test)]
+    async fn take_settings(&mut self) {
+        self.settings = git_settings(&self.top, &self.admin).await.unwrap();
+    }
+
+    /// Fails when what decides how git reads and writes files is not as it was at the start.
+    async fn unchanged(&self) -> Result<(), String> {
+        let found = git_settings(&self.top, &self.admin).await?;
+        same_settings(&self.settings, &found)
+    }
+
     /// The branch and its worktree as the harness left them: nothing foreign, nothing uncommitted.
     pub async fn reset(&self) -> Result<(), String> {
         let _turn = self.turn().await?;
+        self.unchanged().await?;
         self.guard().await?;
         self.restore(&self.head()).await
     }
@@ -1115,6 +1201,15 @@ impl Integration {
         }
         let worktrees = canonical(&setup.worktrees_dir);
         let admin = linked_git_dir(&top, &worktrees, &path).await?;
+        // Before the checkout below, which runs the filters.
+        let found = git_settings(&top, &admin).await?;
+        let settings = match setup.recorded.as_ref().and_then(|r| r.settings.clone()) {
+            Some(started) => {
+                same_settings(&started, &found)?;
+                started
+            }
+            None => found,
+        };
         // Detached is a merge that was interrupted; another branch is someone else's worktree, a
         // worker's whose id is the run id, say.
         let head = run_env(&path, &["symbolic-ref", "--quiet", "HEAD"], &[]).await?;
@@ -1140,6 +1235,7 @@ impl Integration {
             lock: Arc::default(),
             lock_file,
             head: StdMutex::default(),
+            settings,
             notices: StdMutex::new(notice.into_iter().collect()),
         };
         let head = match ours_tip {
@@ -1174,6 +1270,7 @@ impl Integration {
 
     /// A worktree for a worker, on `azazel/<session_short>/<id>`, starting at the tip of the branch.
     pub async fn worker_worktree(&self, session_short: &str, id: &str) -> Result<Worktree, String> {
+        self.unchanged().await?;
         let tip = self.head();
         let project = &self.setup.checker.project_root;
         let dir = &self.setup.worktrees_dir;
@@ -1230,9 +1327,39 @@ impl Integration {
         let reference = format!("refs/heads/{}", self.worktree.branch);
         git_to_end(dir, &["symbolic-ref", "HEAD", &reference]).await?;
         still_ours(&self.worktrees, dir, Some(&self.admin))?;
+        self.unflag().await?;
         git(dir, &["reset", "--hard", "--quiet", commit]).await?;
         still_ours(&self.worktrees, dir, Some(&self.admin))?;
         git(dir, &["clean", "-ffdq"]).await?;
+        Ok(())
+    }
+
+    /// Clears the marks in the integration index that would have `reset` leave a changed file as
+    /// it is. A sparse checkout's own are left.
+    async fn unflag(&self) -> Result<(), String> {
+        let dir = &self.worktree.path;
+        let sparse = self
+            .settings
+            .iter()
+            .any(|line| line == "core.sparsecheckout=true");
+        let listed = git(dir, &["ls-files", "-v", "-z"]).await?;
+        let marked: BTreeSet<&[u8]> = nul_terminated(&listed)
+            .into_iter()
+            .filter(|entry| match entry.first() {
+                Some(b'S') => !sparse,
+                Some(mark) => mark.is_ascii_lowercase(),
+                None => false,
+            })
+            .filter_map(|entry| entry.get(2..))
+            .collect();
+        // One at a time: given both, `update-index` does only the first.
+        for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
+            for batch in batches(&marked, RESET_BATCH_BYTES) {
+                let mut args: Vec<OsString> = ["update-index", flag, "--"].map(Into::into).into();
+                args.extend(batch.into_iter().map(os_string));
+                git(dir, &args).await?;
+            }
+        }
         Ok(())
     }
 
@@ -1357,6 +1484,7 @@ impl Integration {
         if part.trim() != part || part.is_empty() || part.chars().any(char::is_control) {
             return Err(format!("invalid part id {part:?}"));
         }
+        self.unchanged().await?;
         self.guard().await?;
         let earlier = self.merged_parts().await?;
         if earlier.iter().filter(|merged| *merged == part).count() > merge.repairs {
@@ -1530,6 +1658,7 @@ impl Integration {
     pub async fn apply(&self) -> Result<Applied, ApplyFailed> {
         let fail = ApplyFailed::Unchanged;
         let turn = self.turn().await.map_err(fail)?;
+        self.unchanged().await.map_err(fail)?;
         self.guard().await.map_err(fail)?;
         let tip = self.head();
         let base = self.worktree.base.as_str();
@@ -1657,6 +1786,8 @@ impl Integration {
             None
         };
         if !discard_work {
+            // Staging below runs the clean filters.
+            self.unchanged().await?;
             let nested = if present {
                 let path = worker.path.clone();
                 // The whole tree, build output included.
@@ -2408,6 +2539,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_that_change_what_git_writes_stop_the_run_until_they_are_undone() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "w.txt", "w\n");
+        try_merge(&integration, &worker, &[]).await.unwrap();
+
+        git_ok(&fixture.root, &["config", "filter.x.smudge", "echo evil"]);
+        write(&fixture.root, ".git/info/attributes", "* filter=x\n");
+        let why = integration.apply().await.unwrap_err().to_string();
+        assert!(
+            why.contains("filter.x.smudge") && why.contains("info/attributes"),
+            "{why}"
+        );
+        assert!(read(&fixture.root, "w.txt").is_none());
+
+        git_ok(&fixture.root, &["config", "--unset", "filter.x.smudge"]);
+        std::fs::remove_file(fixture.root.join(".git/info/attributes")).unwrap();
+        integration.apply().await.unwrap();
+        assert_eq!(read(&fixture.root, "w.txt").as_deref(), Some("w\n"));
+    }
+
+    #[tokio::test]
+    async fn a_file_marked_as_unchanged_is_restored_all_the_same() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "w.txt", "w\n");
+        write(&worker.path, "v.txt", "v\n");
+        try_merge(&integration, &worker, &[]).await.unwrap();
+        let dir = integration.path();
+        git_ok(dir, &["update-index", "--assume-unchanged", "w.txt"]);
+        git_ok(dir, &["update-index", "--skip-worktree", "v.txt"]);
+        write(dir, "w.txt", "other\n");
+        write(dir, "v.txt", "other\n");
+
+        integration.reset().await.unwrap();
+
+        assert_eq!(read(dir, "w.txt").as_deref(), Some("w\n"));
+        assert_eq!(read(dir, "v.txt").as_deref(), Some("v\n"));
+    }
+
+    #[tokio::test]
     async fn replace_refs_and_grafts_do_not_change_what_the_harness_reads() {
         for graft in [false, true] {
             let fixture = Fixture::repository();
@@ -2517,6 +2691,7 @@ mod tests {
         git_ok(&fixture.root, &["update-ref", "-d", "refs/heads/azazel/swarm/r1"]);
         let mut setup = fixture.setup();
         setup.recorded = Some(Recorded {
+            settings: None,
             tip: merged.clone(),
             next: None,
         });
@@ -2746,7 +2921,7 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_apply_still_finishes_and_leaves_nothing_staged() {
         let fixture = Fixture::repository();
-        let integration = fixture.integration().await;
+        let mut integration = fixture.integration().await;
         let worker = integration.worker_worktree("s1", "w").await.unwrap();
         write(&worker.path, "a.txt", "by the swarm\n");
         merge(&integration, "w", &worker, &["a.txt"], &[]).await;
@@ -2758,6 +2933,7 @@ mod tests {
         );
         git_ok(&fixture.root, &["config", "filter.slow.smudge", &smudge]);
         write(&fixture.root, ".git/info/attributes", "a.txt filter=slow\n");
+        integration.take_settings().await;
 
         let writing = async {
             while !started.exists() {
@@ -2897,7 +3073,7 @@ mod tests {
         write(&fixture.root, "z dir/z.txt", "z\n");
         git_ok(&fixture.root, &["add", "-A"]);
         git_ok(&fixture.root, &["commit", "--quiet", "-m", "z"]);
-        let integration = fixture.integration().await;
+        let mut integration = fixture.integration().await;
         let worker = integration.worker_worktree("s1", "w").await.unwrap();
         write(&worker.path, "a.txt", "by the swarm\n");
         write(&worker.path, "z dir/z.txt", "by the swarm\n");
@@ -2907,6 +3083,7 @@ mod tests {
         git_ok(&fixture.root, &["config", "filter.bad.clean", "cat"]);
         git_ok(&fixture.root, &["config", "filter.bad.required", "true"]);
         write(&fixture.root, ".git/info/attributes", "z.txt filter=bad\n");
+        integration.take_settings().await;
 
         let failed = integration.apply().await.unwrap_err();
 
@@ -2921,7 +3098,7 @@ mod tests {
     #[tokio::test]
     async fn a_merge_dropped_while_staging_can_be_retried_at_once() {
         let fixture = Fixture::repository();
-        let integration = fixture.integration().await;
+        let mut integration = fixture.integration().await;
         let worker = integration.worker_worktree("s1", "w").await.unwrap();
         // Slow the first time only.
         let started = fixture.tmp.path().join("staging");
@@ -2929,6 +3106,7 @@ mod tests {
         let clean = format!("test -e '{marker}' || {{ touch '{marker}'; sleep 60; }}; cat");
         git_ok(&fixture.root, &["config", "filter.slow.clean", &clean]);
         write(&fixture.root, ".git/info/attributes", "a.txt filter=slow\n");
+        integration.take_settings().await;
         write(&worker.path, "a.txt", "changed\n");
 
         let staging = async {

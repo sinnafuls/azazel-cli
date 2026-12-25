@@ -297,7 +297,9 @@ reports the verdict and again when it applies. Outside `bypass` mode, where ther
 result is applied only when you say so. Instead of applying it, the lead can `retry` merged parts:
 their workers build on the merged result, and the whole is verified again. Only commits the
 harness made on the swarm's branch are built on or applied: anything else found there is moved to
-`refs/azazel/kept/<run>/`, the branch is put back, and you are told. When applying fails, the message says whether your files
+`refs/azazel/kept/<run>/`, the branch is put back, and you are told. A change during the run
+to the repository's filters, merge drivers, line-ending settings or `.git/info` stops the run's git work
+until you undo it. When applying fails, the message says whether your files
 are untouched or may be partly changed, and names the branch and the patch that hold the work.
 
 | Command | Does |

@@ -492,7 +492,11 @@ impl SwarmRunner {
         Some(Arc::new(move |head: Recorded| {
             session.append(EntryKind::Custom {
                 custom_type: RECORD.to_string(),
-                data: json!({ "run": run, "part": "", "head": { "tip": head.tip, "next": head.next } }),
+                data: json!({
+                    "run": run,
+                    "part": "",
+                    "head": { "tip": head.tip, "next": head.next, "settings": head.settings },
+                }),
             });
         }))
     }
@@ -510,6 +514,12 @@ impl SwarmRunner {
                     last = Some(Recorded {
                         tip: tip.to_string(),
                         next: data["head"]["next"].as_str().map(str::to_string),
+                        settings: data["head"]["settings"].as_array().map(|lines| {
+                            lines
+                                .iter()
+                                .filter_map(|line| line.as_str().map(str::to_string))
+                                .collect()
+                        }),
                     });
                 }
             }
