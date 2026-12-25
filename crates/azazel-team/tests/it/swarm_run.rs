@@ -1512,3 +1512,29 @@ async fn the_cap_pauses_a_verifier_that_goes_on() {
     start(&mut bench, two_parts(false)).await;
     told(&mut bench, "cost cap").await;
 }
+
+// On one thread, so that the agent cannot act on its shutdown before the message is sent.
+#[tokio::test]
+async fn a_message_does_not_revive_a_worker_that_was_told_to_shut_down() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    let task = json!({ "agents": [{ "agent": "pw", "prompt": "write it" }] });
+    bench.mock.push("pm", MockStep::tools("", &[("t", "task", task)]));
+    bench.mock.push("pm", hangs());
+    builds(&bench, "pw", "a/child.txt");
+    let plan = json!({ "goal": "two folders",
+        "parts": [part("a", "pm", &[], &[]), part("b", "pb", &["a"], &[])] });
+    start(&mut bench, plan).await;
+    until("the child is done and its parent goes on", || {
+        bench.mock.requests_for("pm").len() == 2
+    })
+    .await;
+    bench.command("swarm", "pause").await.unwrap();
+
+    assert!(!bench.team.post("pw-1", "one more thing".to_string()));
+    let ids = ["pw-1".to_string()];
+    let cancel = tokio_util::sync::CancellationToken::new();
+    tokio::time::timeout(Duration::from_secs(20), bench.team.wait_all(&ids, &cancel))
+        .await
+        .expect("the retired agent never ends");
+}

@@ -487,6 +487,8 @@ struct Member {
     cwd: Option<PathBuf>,
     /// Its work is being checked or merged: nothing may start it again meanwhile.
     held: bool,
+    /// Told to shut down for good ([`Team::retire`]): its handle may still take a command.
+    retired: bool,
     stop: CancellationToken,
     track: Track,
     /// What the questions it asked on the side cost.
@@ -1365,6 +1367,9 @@ The agent left these terminals running (use or stop them with the pty tool):
             .iter_mut()
             .find(|member| member.info.id == target)
             .ok_or_else(|| format!("no agent named `{target}`"))?;
+        if member.retired {
+            return Err(format!("agent `{target}` has shut down"));
+        }
         let delivery = match member.handle.clone() {
             // Read when the swarm next gives it work: a run now would change what is being merged.
             Some(handle) if member.held => {
@@ -1922,6 +1927,7 @@ impl Team {
             swarm,
             cwd,
             held: false,
+            retired: false,
             stop: CancellationToken::new(),
             track: Track::default(),
             asked: None,
@@ -2453,11 +2459,13 @@ impl Team {
     /// not read, such as the nudge of a stalled one, must not start it once more.
     pub(crate) fn retire(&self, id: &str) {
         let family = self.inner.family(id);
-        for member in self.inner.members().iter() {
-            if family.contains(&member.info.id)
-                && let Some(handle) = &member.handle
-            {
-                handle.close();
+        for member in self.inner.members().iter_mut() {
+            if family.contains(&member.info.id) {
+                // Under the lock `deliver` revives under.
+                member.retired = true;
+                if let Some(handle) = &member.handle {
+                    handle.close();
+                }
             }
         }
         let _ = self.stop(id);
