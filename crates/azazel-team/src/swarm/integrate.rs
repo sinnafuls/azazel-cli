@@ -676,7 +676,7 @@ fn same_settings(
             .map(|(_, value)| {
                 // Before it is cut, so that no half of a secret is left unrecognised.
                 let value = match &redactor {
-                    Some(redactor) => (redactor.0)(&value).into_owned(),
+                    Some(redactor) => redactor.redact(&value).into_owned(),
                     None => value,
                 };
                 let mut out: String = value
@@ -2854,7 +2854,7 @@ mod tests {
             text.replace("hunter2", "[hidden]").into()
         }
         let services = Services::default();
-        services.insert(Arc::new(OutputRedactor(hide)));
+        services.insert(Arc::new(OutputRedactor::new(hide)));
         let found = strings(&[&format!("filter.x.clean=hunter2 {}", "y".repeat(500))]);
 
         let why = same_settings(&[], &found, "b", &services).unwrap_err();
