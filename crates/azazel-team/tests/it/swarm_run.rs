@@ -997,6 +997,8 @@ async fn a_merge_conflict_goes_back_to_the_worker_and_leaves_the_branch_as_it_wa
         "part `a` changed files outside",
         "part `b` changed files outside",
         "part `b` failed",
+        // Once: `b` is still held when `a`, which the lead accepted, has merged.
+        "The swarm cannot go on",
     ] {
         assert_eq!(heard(&bench, once), 1, "{once}");
     }
