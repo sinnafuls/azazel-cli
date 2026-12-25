@@ -673,6 +673,8 @@ config_table!(AccountsConfig {
 });
 config_table!(CompatConfig { claude: bool = true });
 config_table!(ScreenConfig {
+    /// Use Cua Driver to read windows by their elements; it is downloaded when first needed.
+    driver: ScreenDriver = ScreenDriver::On,
     /// Applications the `screen` tool may send mouse and keyboard input to, by program file or
     /// app name; empty permits any application.
     allow_apps: Vec<String> = Vec::new(),
@@ -872,6 +874,7 @@ macro_rules! config_enum {
     };
 }
 
+config_enum!(ScreenDriver { On = "on", Off = "off" } default On);
 config_enum!(DestructivePolicy { Ask = "ask", Allow = "allow", Deny = "deny" } default Ask);
 config_enum!(BackgroundApproval { Pause = "pause", Deny = "deny" } default Pause);
 config_enum!(ImageMode { Auto = "auto", Off = "off", Kitty = "kitty", Iterm = "iterm", Sixel = "sixel" } default Auto);
@@ -1758,7 +1761,7 @@ pub fn concatenates(path: &[String]) -> bool {
 /// What a project's configuration may set only once the project is trusted, as `(table, key)`; no
 /// key means the whole table. Each of these names a program to run or widens permissions.
 /// `permissions.mode` joins them when it is `bypass`; see [`gated_settings`].
-const TRUST_GATED: [(&str, Option<&str>); 41] = [
+const TRUST_GATED: [(&str, Option<&str>); 42] = [
     ("hooks", None),
     // They choose which models, and so which providers and accounts, the work is sent to.
     ("roles", None),
@@ -1812,6 +1815,8 @@ const TRUST_GATED: [(&str, Option<&str>); 41] = [
     ("screen", Some("allow_apps")),
     // Switching it off would hide from the user that an agent has their desktop.
     ("screen", Some("overlay")),
+    // Switching it on downloads and runs another publisher's program.
+    ("screen", Some("driver")),
     // Folders outside the project that agents may work in without being asked.
     ("permissions", Some("additional_dirs")),
     // They delete the user's old sessions and sub-agent transcripts.
@@ -2589,6 +2594,7 @@ on_reset = \"sometimes\"
             ("voice", "stt_command", r#""whisper {file}""#, r#""""#),
             ("review", "enabled", "true", "false"),
             ("screen", "overlay", "true", "false"),
+            ("screen", "driver", r#""off""#, r#""on""#),
             ("permissions", "additional_dirs", r#"["../lib"]"#, r#"["/"]"#),
             ("session", "retention_days", "0", "1"),
             ("team", "agent_retention_days", "0", "1"),

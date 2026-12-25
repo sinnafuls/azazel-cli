@@ -26,6 +26,8 @@ use crate::page::{self, ALT, CONTROL, META, SHIFT};
 
 mod abort;
 pub mod cua;
+mod driven;
+mod elements;
 mod hook;
 mod lock;
 mod overlay;
@@ -171,6 +173,8 @@ struct Capture {
     /// The whole target when the capture was taken, also when only a region of it was captured.
     base: Placement,
     mapping: Mapping,
+    /// Taken through Cua Driver, and so zoomed into through it.
+    driver: bool,
 }
 
 /// The captures whose coordinates can still be used, oldest first.
@@ -191,8 +195,17 @@ impl Captures {
             target,
             base,
             mapping,
+            driver: false,
         });
         self.last_id
+    }
+
+    fn add_driven(&mut self, target: Target, base: Placement, mapping: Mapping) -> u32 {
+        let id = self.add(target, base, mapping);
+        if let Some(capture) = self.items.last_mut() {
+            capture.driver = true;
+        }
+        id
     }
 
     /// The capture `id` names; else the latest of `target`; else the latest of all.
@@ -493,7 +506,10 @@ fn grab(window: Option<&Value>, display: Option<usize>, region: Option<[u32; 4]>
                 base: Placement { origin, extent },
                 origin,
                 extent,
-                label: format!("window \"{}\"", window.title().unwrap_or_default()),
+                label: format!(
+                    "window \"{}\"",
+                    elements::clean(&window.title().unwrap_or_default())
+                ),
             }
         }
         None => {
@@ -545,8 +561,9 @@ fn list_windows() -> Result<String, String> {
             continue;
         }
         out.push_str(&format!(
-            "{id} \"{title}\" {} at {},{} {}×{}{}\n",
-            window.app_name().unwrap_or_default(),
+            "{id} \"{}\" {} at {},{} {}×{}{}\n",
+            elements::clean(&title),
+            elements::clean(&window.app_name().unwrap_or_default()),
             window.x().unwrap_or(0),
             window.y().unwrap_or(0),
             window.width().unwrap_or(0),
@@ -674,6 +691,10 @@ fn focus(window: &xcap::Window, _: impl FnOnce() -> Result<(), String>) -> Resul
 #[serde(default)]
 struct Input {
     action: String,
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    query: Option<String>,
+    image: bool,
     window: Option<Value>,
     display: Option<usize>,
     region: Option<[u32; 4]>,
@@ -729,6 +750,8 @@ impl Pick {
 struct State {
     captures: Mutex<Captures>,
     zooms: AtomicU32,
+    /// The names given to the elements of windows.
+    refs: Mutex<elements::Refs>,
 }
 
 impl State {
@@ -1017,6 +1040,9 @@ fn one_coordinate_space() {
 pub struct ScreenTool {
     state: Arc<State>,
     safety: Arc<Safety>,
+    cua: Arc<cua::Cua>,
+    /// `[screen] driver`: use Cua Driver.
+    driver: bool,
 }
 
 const DESCRIPTION: &str = "Operate the desktop: list windows, capture a window or display, zoom into a \
@@ -1301,7 +1327,10 @@ impl ScreenTool {
                     run.window_listed(window.id().map_err(|e| e.to_string())?)?;
                 }
                 focus(&window, || run.may_deliver(&[]))?;
-                say(format!("focused \"{}\"", window.title().unwrap_or_default()))
+                say(format!(
+                    "focused \"{}\"",
+                    elements::clean(&window.title().unwrap_or_default())
+                ))
             }
             "open" => {
                 let app = input.app.as_deref().filter(|app| !app.trim().is_empty());
@@ -1567,8 +1596,10 @@ impl Tool for ScreenTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["windows", "capture", "zoom", "cursor", "focus", "open", "click", "move", "drag", "scroll", "key", "type", "wait", "record"],
-                    "description": "windows: list id, title, app, position and size. capture: image of `window`, \
+                    "enum": ["windows", "elements", "capture", "zoom", "cursor", "focus", "open", "click", "move", "drag", "scroll", "key", "type", "wait", "record"],
+                    "description": "windows: list id, title, app, position and size. elements: the elements of `window` by role, name and ref, \
+                        read through Cua Driver (Windows); narrow with `query`, add a picture with `image`. \
+                        capture: image of `window`, \
                         else of `display` (the primary one by default), optionally only `region`; returns a capture id. \
                         zoom: the `region` of the last capture of that target, at full resolution, for reading; \
                         coordinates stay those of the capture. cursor: where the pointer is, in pixels of the last \
@@ -1578,6 +1609,8 @@ impl Tool for ScreenTool {
                         wait: `ms`. record: frames of `window` or the display for `seconds`."
                 },
                 "window": { "type": ["string", "integer"], "description": "Window id, or part of its title; for pointing actions, whose capture the pixels belong to" },
+                "query": { "type": "string", "description": "elements: only rows containing this text (a|b for either), with their parents" },
+                "image": { "type": "boolean", "description": "elements: also return a picture of the window" },
                 "display": { "type": "integer", "minimum": 0, "description": "Display index" },
                 "capture_id": { "type": "integer", "minimum": 1, "description": "Pixels belong to this capture instead of the latest of `window`/`display`" },
                 "region": {
@@ -1630,7 +1663,22 @@ impl Tool for ScreenTool {
         };
         one_coordinate_space();
         let store = ctx.services.get::<ArtifactStore>();
-        let done = match input.action.as_str() {
+        if let Some(reference) = &input.reference {
+            // No action takes one yet, and a click that ignored it would land at the pointer.
+            let refs = self.state.refs.lock().unwrap_or_else(|p| p.into_inner());
+            return ToolOutput::error(match refs.find(reference, self.cua.epoch()) {
+                Ok(_) => "acting on a `ref` is not available yet; use `x` and `y` of a capture".to_string(),
+                Err(why) => why,
+            });
+        }
+        if let Some(done) = self.driven(&input, ctx, store.as_deref()).await {
+            return finish(done);
+        }
+        let real = match self.fetch_for_input(&input, ctx).await {
+            Ok(note) => note,
+            Err(why) => return ToolOutput::error(why),
+        };
+        let mut done = match input.action.as_str() {
             "wait" => match input.ms {
                 Some(ms) if ms <= MAX_WAIT_MS => tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(ms)) => say(format!("waited {ms} ms")),
@@ -1650,14 +1698,21 @@ impl Tool for ScreenTool {
                     .unwrap_or_else(|e| Err(e.to_string()))
             }
         };
-        match done {
-            Ok(content) => ToolOutput {
-                content,
-                is_error: false,
-                details: None,
-            },
-            Err(why) => ToolOutput::error(why),
+        if let (Ok(content), Some(note)) = (&mut done, real) {
+            content.push(Block::text(note));
         }
+        finish(done)
+    }
+}
+
+fn finish(done: Done) -> ToolOutput {
+    match done {
+        Ok(content) => ToolOutput {
+            content,
+            is_error: false,
+            details: None,
+        },
+        Err(why) => ToolOutput::error(why),
     }
 }
 
@@ -1667,6 +1722,8 @@ pub struct ScreenExt {
     pub home: PathBuf,
     /// [`azazel_core::Paths::cua_driver_dir`].
     pub cua_driver_dir: PathBuf,
+    /// `[screen] driver`: use Cua Driver.
+    pub driver: bool,
     /// `[screen] allow_apps`.
     pub allow_apps: Vec<String>,
     /// `[screen] overlay`: show on screen that an agent is using it.
@@ -1689,13 +1746,13 @@ impl azazel_core::Extension for ScreenExt {
         ] {
             r.on(kind, Arc::new(safety::Lifecycle(safety.clone())));
         }
-        // Starts nothing until something calls it, which nothing does yet.
+        // Starts nothing until a reading needs it.
         let cua = Arc::new(cua::Cua::new(self.cua_driver_dir.clone(), false));
         r.on(
             azazel_core::EventKind::SessionEnd,
             Arc::new(cua::Lifecycle(cua.clone())),
         );
-        r.service(cua);
+        r.service(cua.clone());
         // A run that is cancelled, fails or runs out of turns ends without a `Stop`.
         let (started, ended) = (safety.clone(), safety.clone());
         r.on_run_start(move |agent| started.run_started(&agent.id));
@@ -1703,6 +1760,8 @@ impl azazel_core::Extension for ScreenExt {
         r.tool(Arc::new(ScreenTool {
             state: Arc::default(),
             safety,
+            cua,
+            driver: self.driver,
         }));
         Ok(())
     }
@@ -1981,6 +2040,8 @@ mod tests {
         let tool = ScreenTool {
             state: Arc::default(),
             safety: Arc::new(Safety::new(home.path(), Vec::new())),
+            cua: Arc::new(cua::Cua::new(home.path().join("cua-driver"), false)),
+            driver: false,
         };
         let schema = tool.schema();
         let actions: Vec<&str> = schema["properties"]["action"]["enum"]

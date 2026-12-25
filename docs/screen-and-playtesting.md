@@ -20,6 +20,7 @@ One tool with an `action`.
 | Action | Parameters | Result |
 |---|---|---|
 | `windows` | | One line per titled window: id, title, app, position, size, and `minimised` when it is |
+| `elements` | `window`, `query?`, `image?` | The elements of the window, one per line: role, name, value and a ref such as `[ref=e12]`; needs [Cua Driver](#cua-driver). `query` keeps the rows with that text, `image` adds a picture |
 | `capture` | `window?`, `display?`, `region?` | An image of the window, else of the display (the primary one by default). The text names the capture id |
 | `zoom` | `region`, `window?`, `display?`, `capture_id?` | The `region` (`[x, y, width, height]` in pixels of the capture) of that capture's target as it is now, at the screen's own resolution, for reading small text. It does not change what `x` and `y` mean |
 | `cursor` | `window?`, `display?`, `capture_id?` | Where the pointer is, in pixels of the capture, or that it is off the capture, or its screen position when there is no capture |
@@ -210,7 +211,13 @@ macOS and Linux have no overlay yet.
 
 ## Cua Driver
 
-Cua Driver is a program by Cua AI that azazel will use to work with the elements of windows. The `screen` tool does not use it yet: for now you can only install, check and remove it.
+Cua Driver is a program by Cua AI that azazel uses to work with windows without your mouse and keyboard. For now it only reads them: `elements`, and `capture` and `zoom` of a window. Clicks and typing still use the real pointer. Windows only.
+
+It is downloaded the first time it is needed, without a question: by `elements`, or by the first click, drag, scroll or key press. A line says what is downloaded. If the download fails, clicks and typing work as before and say so, `elements` fails, and no further download is tried in that session. `[screen] driver = "off"` stops azazel from downloading or using it.
+
+With it installed, `capture` and `zoom` of a window go through it. A change to the installed file is an error until `azazel screen install` replaces it.
+
+`elements` lists at most 400 lines and 24,000 characters. A ref lasts until the window is read again. Password fields get no ref and show no value; a picture of the window is not masked. `[screen] allow_apps` limits input only, not reading.
 
 ```sh
 azazel screen status    # installed, not installed, or changed

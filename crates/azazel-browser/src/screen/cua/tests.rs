@@ -50,7 +50,7 @@ fn bench(script: Value) -> Bench {
     std::fs::create_dir_all(&state).unwrap();
     std::fs::write(state.join("fake.json"), script.to_string()).unwrap();
     let mut cua = Cua::new(root.clone(), false);
-    cua.install = Install::of(root, pin);
+    cua.install = Install::of(root, pin, "http://127.0.0.1:1/".to_string());
     cua.limits.grace = Duration::from_millis(500);
     Bench {
         _home: home,
@@ -309,6 +309,101 @@ async fn shutdown_ends_a_call_under_way() {
     let (result, ()) = tokio::join!(bench.cua.call(Tool::Click, json!({}), &cancel), asked);
     assert_eq!(result.unwrap_err(), Failure::Stopped);
     gone(bench.pids()[0]).await;
+}
+
+#[tokio::test]
+async fn a_window_is_read_with_our_arguments_into_typed_rows() {
+    let bench = bench(json!({ "state": {
+        "elements": [
+            { "element_index": 0, "role": "Window", "depth": 0, "label": "App" },
+            { "element_index": 1, "parent_index": 0, "role": "Edit", "element_token": "s00000001:1",
+              "label": "Key", "is_password": true, "enabled": false },
+        ],
+        "observations": [{ "role": "Text", "label": "Hello", "parent_index": 0 }],
+        "truncated": true,
+        "window_bounds": { "x": -8, "y": 3, "width": 640, "height": 480 },
+    } }));
+    let read = WindowRead {
+        pid: 4,
+        window: 9,
+        elements: true,
+        picture: None,
+        query: Some("ok|cancel"),
+    };
+    let state = bench
+        .cua
+        .window_state(&read, &CancellationToken::new())
+        .await
+        .unwrap();
+    let field = &state.elements[1];
+    assert_eq!(
+        (field.parent, field.token.as_str(), field.password, field.disabled),
+        (Some(0), "s00000001:1", Some(true), true)
+    );
+    assert_eq!(state.notes[0].label, "Hello");
+    assert_eq!((state.truncated, state.bounds), (true, Some((-8, 3, 640, 480))));
+    assert_eq!(
+        bench.got("tools/call")[0]["params"]["arguments"],
+        json!({
+            "pid": 4, "window_id": 9, "include_accessibility_tree": true,
+            "include_screenshot": false, "tree_format": "elements", "max_elements": 1000,
+            "query": "ok|cancel", "session": bench.cua.session,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_new_driver_is_a_new_epoch() {
+    let bench = bench(json!({}));
+    bench.call(Tool::ListWindows).await.unwrap();
+    let first = bench.cua.epoch();
+    bench.call(Tool::ListWindows).await.unwrap();
+    assert_eq!(bench.cua.epoch(), first);
+    bench.cua.shutdown().await;
+    bench.call(Tool::ListWindows).await.unwrap();
+    assert_ne!(bench.cua.epoch(), first);
+}
+
+#[tokio::test]
+async fn a_failed_download_is_tried_once_in_a_session() {
+    let server = wiremock::MockServer::start().await;
+    let mut bench = bench(json!({}));
+    let root = bench.state.parent().unwrap().join("nothing-installed");
+    let pin = Pin {
+        file: "driver.zip",
+        size: 1,
+        archive_sha256: "",
+        binary: "not-there",
+        binary_size: 1,
+        binary_sha256: "",
+    };
+    Arc::get_mut(&mut bench.cua).unwrap().install = Install::of(root, pin, format!("{}/", server.uri()));
+    let cancel = CancellationToken::new();
+    let mut said = Vec::new();
+    for session in ["a", "a", "b"] {
+        let fetch = bench.cua.ensure(session, |line| said.push(line), &cancel).await;
+        let Ok(Fetch::Failed(why)) = fetch else {
+            panic!("{fetch:?}");
+        };
+        assert!(why.contains("azazel screen install"), "{why}");
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(said.len(), 2);
+
+    cancel.cancel();
+    let stopped = bench.cua.ensure("c", |_| {}, &cancel).await;
+    assert_eq!(stopped, Err(Failure::Stopped));
+}
+
+#[tokio::test]
+async fn an_installed_driver_that_was_changed_is_not_downloaded_over_in_silence() {
+    let bench = bench(json!({}));
+    let cancel = CancellationToken::new();
+    let ready = bench.cua.ensure("a", |_| {}, &cancel).await;
+    assert_eq!(ready, Ok(Fetch::Ready));
+    std::fs::write(&bench.binary, b"changed").unwrap();
+    let failure = bench.cua.ensure("a", |_| {}, &cancel).await.unwrap_err();
+    assert!(failure.to_string().contains("not the file"), "{failure}");
 }
 
 #[tokio::test]

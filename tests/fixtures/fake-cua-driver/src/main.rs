@@ -112,6 +112,9 @@ fn call(script: &Value, id: &Value, params: &Value) -> bool {
         }
         _ => {
             let mut structured = json!({ "effect": "confirmed" });
+            if name == "get_window_state" && script["state"].is_object() {
+                structured = script["state"].clone();
+            }
             if let Some(code) = what.strip_prefix("refuse:") {
                 structured = json!({ "code": code });
             }

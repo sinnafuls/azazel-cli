@@ -9,7 +9,6 @@ use serde_json::Value;
 pub enum Tool {
     ListWindows,
     GetWindowState,
-    Zoom,
     Click,
     DoubleClick,
     RightClick,
@@ -23,10 +22,9 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 13] = [
+    pub const ALL: [Tool; 12] = [
         Tool::ListWindows,
         Tool::GetWindowState,
-        Tool::Zoom,
         Tool::Click,
         Tool::DoubleClick,
         Tool::RightClick,
@@ -43,7 +41,6 @@ impl Tool {
         match self {
             Tool::ListWindows => "list_windows",
             Tool::GetWindowState => "get_window_state",
-            Tool::Zoom => "zoom",
             Tool::Click => "click",
             Tool::DoubleClick => "double_click",
             Tool::RightClick => "right_click",
@@ -59,7 +56,7 @@ impl Tool {
 
     /// Whether the tool only looks, so that a call lost with the connection may be made again.
     pub fn reads(self) -> bool {
-        matches!(self, Tool::ListWindows | Tool::GetWindowState | Tool::Zoom)
+        matches!(self, Tool::ListWindows | Tool::GetWindowState)
     }
 }
 
@@ -165,4 +162,128 @@ pub fn reply(result: CallToolResult) -> Result<Reply, Failure> {
         image,
         effect,
     })
+}
+
+/// The most elements the driver is asked to walk; what is shown of them is limited again.
+const MAX_WALK: u32 = 1000;
+
+/// What to read of one window.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowRead<'a> {
+    pub pid: u32,
+    pub window: u64,
+    /// The elements of its accessibility tree.
+    pub elements: bool,
+    /// A picture whose longer side is at most this; 0 for the window's own size.
+    pub picture: Option<u32>,
+    pub query: Option<&'a str>,
+}
+
+impl WindowRead<'_> {
+    /// The arguments of `get_window_state`.
+    pub(super) fn arguments(&self) -> Value {
+        let mut args = serde_json::json!({
+            "pid": self.pid,
+            "window_id": self.window,
+            "include_accessibility_tree": self.elements,
+            "include_screenshot": self.picture.is_some(),
+        });
+        if self.elements {
+            args["tree_format"] = "elements".into();
+            args["max_elements"] = MAX_WALK.into();
+            if let Some(query) = self.query {
+                args["query"] = query.into();
+            }
+        }
+        if let Some(side) = self.picture {
+            args["max_image_dimension"] = side.into();
+        }
+        args
+    }
+}
+
+/// An element that can be acted on. Its texts come from another program.
+#[derive(Debug, Default, Clone)]
+pub struct Element {
+    pub index: u64,
+    pub parent: Option<u64>,
+    /// The control type as the platform names it, such as `Edit`.
+    pub role: String,
+    pub label: String,
+    pub value: String,
+    /// What the driver knows it by.
+    pub token: String,
+    /// Whether it is a password field; `None` when the driver does not say.
+    pub password: Option<bool>,
+    pub disabled: bool,
+    pub selected: bool,
+}
+
+/// Something that is shown but cannot be acted on, mostly text.
+#[derive(Debug, Default, Clone)]
+pub struct Note {
+    pub parent: Option<u64>,
+    pub role: String,
+    pub label: String,
+}
+
+#[derive(Debug, Default)]
+pub struct WindowState {
+    pub elements: Vec<Element>,
+    pub notes: Vec<Note>,
+    /// The driver stopped before the end of the window.
+    pub truncated: bool,
+    /// The picture, a PNG.
+    pub picture: Option<Vec<u8>>,
+    /// Where on screen the picture is from: `x`, `y`, width, height.
+    pub bounds: Option<(i32, i32, u32, u32)>,
+    /// Why there is no picture.
+    pub no_picture: Option<String>,
+}
+
+impl WindowState {
+    pub(super) fn read(reply: Reply) -> WindowState {
+        let data = &reply.data;
+        let text = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_string();
+        let rows = |key: &str| data[key].as_array().into_iter().flatten();
+        let elements = rows("elements")
+            .filter_map(|row| {
+                Some(Element {
+                    index: row["element_index"].as_u64()?,
+                    parent: row["parent_index"].as_u64(),
+                    role: text(row, "role"),
+                    label: text(row, "label"),
+                    value: text(row, "value"),
+                    token: text(row, "element_token"),
+                    password: row["is_password"].as_bool(),
+                    disabled: row["enabled"] == false,
+                    selected: row["selected"] == true,
+                })
+            })
+            .collect();
+        let notes = rows("observations")
+            .map(|row| Note {
+                parent: row["parent_index"].as_u64(),
+                role: text(row, "role"),
+                label: text(row, "label"),
+            })
+            .collect();
+        let at = |key: &str| data["window_bounds"][key].as_i64();
+        let bounds = (|| {
+            Some((
+                i32::try_from(at("x")?).ok()?,
+                i32::try_from(at("y")?).ok()?,
+                u32::try_from(at("width")?).ok()?,
+                u32::try_from(at("height")?).ok()?,
+            ))
+        })();
+        WindowState {
+            elements,
+            notes,
+            truncated: data["truncated"] == true,
+            bounds,
+            no_picture: data["screenshot_error"].as_str().map(str::to_string),
+            picture: reply.image,
+        }
+    }
 }

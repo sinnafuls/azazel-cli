@@ -97,8 +97,9 @@ impl Install {
 
     /// An install of another pin, for the tests of what uses one.
     #[cfg(test)]
-    pub(super) fn of(root: PathBuf, pin: Pin) -> Install {
+    pub(super) fn of(root: PathBuf, pin: Pin, base: String) -> Install {
         let mut install = Install::new(root);
+        install.base = base;
         install.pin = Some(Box::leak(Box::new(pin)));
         install
     }

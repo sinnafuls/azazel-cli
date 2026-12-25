@@ -19,7 +19,7 @@ pub struct Snapshot {
     pub refs: HashMap<u32, i64>,
 }
 
-fn interactive(role: &str) -> bool {
+pub(crate) fn interactive(role: &str) -> bool {
     matches!(
         role,
         "button"
@@ -49,6 +49,11 @@ fn label(value: Option<&Value>) -> String {
         Some(Value::Null) | None => String::new(),
         Some(other) => other.to_string(),
     };
+    clip(&text)
+}
+
+/// `text` as one line of at most [`MAX_NAME`] characters that can stand between double quotes.
+pub(crate) fn clip(text: &str) -> String {
     let mut out = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if out.chars().count() > MAX_NAME {
         out = out.chars().take(MAX_NAME).collect::<String>() + "…";

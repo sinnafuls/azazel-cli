@@ -28,7 +28,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, ReadBuf};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
-pub use calls::{Effect, Failure, Reply, Tool};
+pub use calls::{Effect, Element, Failure, Note, Reply, Tool, WindowRead, WindowState};
 use install::Install;
 use pin::VERSION;
 
@@ -71,6 +71,8 @@ const MAX_LOG_LINE: usize = 500;
 /// This many failures within [`FAILURE_WINDOW`] and no further driver is started until it passes.
 const MAX_FAILURES: usize = 3;
 const FAILURE_WINDOW: Duration = Duration::from_secs(600);
+/// After this long without a call the driver forgets the session, and with it every element.
+const SESSION_IDLE: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy)]
 struct Limits {
@@ -90,6 +92,17 @@ impl Default for Limits {
     }
 }
 
+/// What [`Cua::ensure`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Fetch {
+    /// The driver is installed.
+    Ready,
+    /// There is none for this platform.
+    NoPlatform,
+    /// It could not be downloaded; why, and what to do about it.
+    Failed(String),
+}
+
 /// The client of the driver. Making one starts nothing; the first call does.
 pub struct Cua {
     install: Install,
@@ -103,6 +116,10 @@ pub struct Cua {
     state: tokio::sync::Mutex<State>,
     /// Cancelled by [`Cua::shutdown`] to end the call under way.
     closing: std::sync::Mutex<CancellationToken>,
+    /// See [`Cua::epoch`], and when the driver last answered.
+    epoch: std::sync::Mutex<(u64, Instant)>,
+    /// The session in which a download failed, and why.
+    fetch_failed: tokio::sync::Mutex<Option<(String, String)>>,
 }
 
 #[derive(Default)]
@@ -137,7 +154,74 @@ impl Cua {
             limits: Limits::default(),
             state: tokio::sync::Mutex::default(),
             closing: std::sync::Mutex::default(),
+            epoch: std::sync::Mutex::new((0, Instant::now())),
+            fetch_failed: tokio::sync::Mutex::default(),
         }
+    }
+
+    /// Whether the driver is installed. Nothing is downloaded or started.
+    pub async fn installed(&self) -> Result<bool, Failure> {
+        let found = self.install.verified().await.map_err(Failure::NoDriver)?;
+        Ok(found.is_some())
+    }
+
+    /// Downloads the driver when it is missing, telling `progress` first. A download that failed
+    /// is not tried again in the same session; one that was cancelled is. An installed driver that
+    /// is not the pinned one is an error.
+    pub async fn ensure(
+        &self,
+        session: &str,
+        progress: impl FnOnce(String),
+        cancel: &CancellationToken,
+    ) -> Result<Fetch, Failure> {
+        // Held over the download, so that two calls do not both make it.
+        let mut failed = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Failure::Stopped),
+            failed = self.fetch_failed.lock() => failed,
+        };
+        if self.installed().await? {
+            return Ok(Fetch::Ready);
+        }
+        let Some(pin) = self.install.pin() else {
+            return Ok(Fetch::NoPlatform);
+        };
+        if let Some((_, why)) = failed.as_ref().filter(|(of, _)| of == session) {
+            return Ok(Fetch::Failed(why.clone()));
+        }
+        progress(format!(
+            "downloading Cua Driver {VERSION} ({} MB) from github.com/trycua/cua",
+            pin.size.div_ceil(1_000_000)
+        ));
+        match self.install.install(cancel).await {
+            Ok(_) => Ok(Fetch::Ready),
+            Err(_) if cancel.is_cancelled() => Err(Failure::Stopped),
+            Err(why) => {
+                let why = format!("Cua Driver is not installed: {why}. `azazel screen install` tries again");
+                *failed = Some((session.to_string(), why.clone()));
+                Ok(Fetch::Failed(why))
+            }
+        }
+    }
+
+    /// Reads a window.
+    pub async fn window_state(
+        &self,
+        read: &WindowRead<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<WindowState, Failure> {
+        let reply = self.call(Tool::GetWindowState, read.arguments(), cancel).await?;
+        Ok(WindowState::read(reply))
+    }
+
+    /// Changes whenever the driver may no longer know what it told: it was started again, or it
+    /// was idle long enough to forget.
+    pub fn epoch(&self) -> u64 {
+        let mut epoch = self.epoch.lock().unwrap_or_else(|p| p.into_inner());
+        if epoch.1.elapsed() >= SESSION_IDLE {
+            *epoch = (epoch.0 + 1, Instant::now());
+        }
+        epoch.0
     }
 
     /// Calls `tool` with the arguments `args`, an object, starting the driver if none runs.
@@ -159,9 +243,13 @@ impl Cua {
         };
         let mut again = tool.reads();
         loop {
+            self.epoch();
             match self.attempt(&mut state, tool, &args, stop.as_mut()).await {
                 Err(Failure::Lost) if again => again = false,
-                result => return result,
+                result => {
+                    self.epoch.lock().unwrap_or_else(|p| p.into_inner()).1 = Instant::now();
+                    return result;
+                }
             }
         }
     }
@@ -236,7 +324,11 @@ impl Cua {
                     started = timeout(self.limits.start, self.start(held)) => started,
                 };
                 match started.unwrap_or_else(|_| Err("it did not answer in time".to_string())) {
-                    Ok(connection) => empty.insert(connection),
+                    Ok(connection) => {
+                        let mut epoch = self.epoch.lock().unwrap_or_else(|p| p.into_inner());
+                        *epoch = (epoch.0 + 1, Instant::now());
+                        empty.insert(connection)
+                    }
                     Err(why) => {
                         state.failures.push_back(Instant::now());
                         return Err(Failure::NoDriver(format!("could not start Cua Driver: {why}")));

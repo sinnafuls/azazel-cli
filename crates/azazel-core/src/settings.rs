@@ -14,8 +14,8 @@ use crate::config::{
     AdvisorWhen, Autocomplete, BackgroundApproval, CacheWarming, CheckReport, CodeFirstListing, Config,
     DesktopNotify, DestructivePolicy, DiffView, DigestMode, EditorMode, GlyphSetting, ImageMode, Indicator,
     LspInstall, ModelRouting, PasteMode, PatchMode, PermissionMode, ProcessPriority, ProfileReset, QueueMode,
-    ReadGuard, RemoteAccess, SessionResume, StatusPreset, StatusSeparator, TelemetryExporter, ToolStyle,
-    WorktreeTarget, WriteSeverity,
+    ReadGuard, RemoteAccess, ScreenDriver, SessionResume, StatusPreset, StatusSeparator, TelemetryExporter,
+    ToolStyle, WorktreeTarget, WriteSeverity,
 };
 
 /// A page of the settings screen.
@@ -477,6 +477,8 @@ settings! {
         "browser.live_max_width": Number, "Live view width", "Width in pixels the live view is scaled down to (320 to 1920).";
     }
     Tools / "Screen" {
+        "screen.driver": Choice(ScreenDriver::NAMES), "Act on elements (Cua Driver)",
+            "Read windows by their elements with Cua Driver, a program by Cua AI that is downloaded when first needed.";
         "screen.allow_apps": List, "Apps screen input may go to",
             "Program files or app names (notepad.exe, Notepad) the screen tool may send mouse and keyboard input to; empty permits any application.";
         "screen.overlay": Switch, "Screen overlay",
