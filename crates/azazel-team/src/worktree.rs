@@ -124,17 +124,6 @@ pub(crate) async fn run_env<S: AsRef<OsStr>>(
     args: &[S],
     env: &[(&str, &OsStr)],
 ) -> Result<Output, String> {
-    run_locking(dir, args, env, None).await
-}
-
-/// [`run_env`] for a call that holds the lock file `lock`. A call that can be stopped refuses to run
-/// while the file is there, and removes the one it leaves when it is stopped.
-async fn run_locking<S: AsRef<OsStr>>(
-    dir: &Path,
-    args: &[S],
-    env: &[(&str, &OsStr)],
-    lock: Option<&Path>,
-) -> Result<Output, String> {
     let swarm = HOOKLESS.try_with(|limit| *limit).ok();
     let quiet: &[&str] = if swarm.is_some() { &QUIET_GIT } else { &[] };
     let configure = |command: &mut Command| {
@@ -162,68 +151,39 @@ async fn run_locking<S: AsRef<OsStr>>(
             configure(&mut command);
             command.output().await
         }
-        Some(limit) => {
-            let command = helper_command("git", configure);
-            let stopped = || format!("git took longer than {} s and was stopped", limit.as_secs());
-            match lock {
-                None => tokio::time::timeout(limit, tree_output(command))
-                    .await
-                    .map_err(|_| stopped())?,
-                Some(lock) => {
-                    // Whoever made it may still be at work, a worker's own git say.
-                    if std::fs::symlink_metadata(lock).is_ok() {
-                        return Err(format!(
-                            "{} exists: another git works in that worktree, or one was cut off; remove \
-                             the file once none does",
-                            lock.display()
-                        ));
-                    }
-                    locking_output(command, limit, lock.to_path_buf())
-                        .await?
-                        .ok_or_else(stopped)?
-                }
-            }
-        }
+        Some(limit) => tokio::time::timeout(limit, tree_output(helper_command("git", configure)))
+            .await
+            .map_err(|_| format!("git took longer than {} s and was stopped", limit.as_secs()))?,
     };
     output.map_err(|e| format!("could not run git: {e}"))
-}
-
-/// A process tree, killed when dropped before it ended.
-struct Tree {
-    child: Box<dyn ChildWrapper>,
-    ended: bool,
-}
-
-impl Drop for Tree {
-    fn drop(&mut self) {
-        if !self.ended {
-            let _ = self.child.start_kill();
-        }
-    }
-}
-
-impl Tree {
-    fn spawn(command: &mut CommandWrap) -> std::io::Result<Self> {
-        Ok(Tree {
-            child: command.spawn()?,
-            ended: false,
-        })
-    }
-}
-
-async fn read_all(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
-    let mut read = Vec::new();
-    if let Some(mut pipe) = pipe {
-        pipe.read_to_end(&mut read).await?;
-    }
-    Ok(read)
 }
 
 /// Runs a [`helper_command`] to its end. Dropped before that, it takes the whole process tree with
 /// it: `helper_output` kills only the direct child on Unix, and `git` leaves filters and merge
 /// drivers holding its locks.
 async fn tree_output(mut command: CommandWrap) -> std::io::Result<Output> {
-    let mut tree = Tree::spawn(&mut command)?;
+    struct Tree {
+        child: Box<dyn ChildWrapper>,
+        ended: bool,
+    }
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            if !self.ended {
+                let _ = self.child.start_kill();
+            }
+        }
+    }
+    async fn read_all(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+        let mut read = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut read).await?;
+        }
+        Ok(read)
+    }
+    let mut tree = Tree {
+        child: command.spawn()?,
+        ended: false,
+    };
     let stdout = tree.child.stdout().take();
     let stderr = tree.child.stderr().take();
     let (status, stdout, stderr) = tokio::try_join!(
@@ -237,70 +197,6 @@ async fn tree_output(mut command: CommandWrap) -> std::io::Result<Output> {
         stdout,
         stderr,
     })
-}
-
-/// How long a killed tree may take to be gone before its lock is left where it is.
-const DEATH_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// [`tree_output`] for a call that holds `lock`, which was not there before it. `None` when the call
-/// took longer than `limit`. Stopped by that, or by dropping this future, the tree is killed and,
-/// once no process of it is left, `lock` is removed. The call has a task of its own for that: a
-/// dropped future cannot wait.
-async fn locking_output(
-    mut command: CommandWrap,
-    limit: Duration,
-    lock: PathBuf,
-) -> Result<Option<std::io::Result<Output>>, String> {
-    let (mut report, reported) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let mut tree = match Tree::spawn(&mut command) {
-            Ok(tree) => tree,
-            Err(e) => {
-                let _ = report.send(Some(Err(e)));
-                return;
-            }
-        };
-        let stdout = tree.child.stdout().take();
-        let stderr = tree.child.stderr().take();
-        // The git that holds the lock holds these pipes too, also when the child is a wrapper that
-        // started it: their end means it is gone.
-        let mut pipes = std::pin::pin!(async { tokio::try_join!(read_all(stdout), read_all(stderr)) });
-        let mut read = None;
-        let ended = tokio::select! {
-            status = async {
-                read = Some((&mut pipes).await);
-                tree.child.wait().await
-            } => Some(status),
-            () = tokio::time::sleep(limit) => None,
-            () = report.closed() => None,
-        };
-        let Some(status) = ended else {
-            let _ = tree.child.start_kill();
-            let gone = async {
-                if read.is_none() {
-                    pipes.await?;
-                }
-                tree.child.wait().await
-            };
-            if matches!(tokio::time::timeout(DEATH_TIMEOUT, gone).await, Ok(Ok(_))) {
-                tree.ended = true;
-                let _ = std::fs::remove_file(&lock);
-            }
-            let _ = report.send(None);
-            return;
-        };
-        tree.ended = true;
-        let output = status.and_then(|status| {
-            let (stdout, stderr) = read.unwrap_or_else(|| Ok(Default::default()))?;
-            Ok(Output {
-                status,
-                stdout,
-                stderr,
-            })
-        });
-        let _ = report.send(Some(output));
-    });
-    reported.await.map_err(|e| format!("could not run git: {e}"))
 }
 
 /// Runs git in `dir` and returns its stdout; a non-zero exit is an error carrying git's stderr.
@@ -560,24 +456,12 @@ pub(crate) async fn create_with(
 /// without staging anything when the directory is no longer the top of its own work tree, where git
 /// would act on the enclosing main repository instead.
 pub async fn changes(worktree: &Worktree) -> Result<Option<Changes>, String> {
-    changes_locking(worktree, None).await
-}
-
-/// [`changes`] with `lock`, the index lock of the worktree, looked after as [`run_locking`] does.
-pub(crate) async fn changes_locking(
-    worktree: &Worktree,
-    lock: Option<&Path>,
-) -> Result<Option<Changes>, String> {
     let dir = worktree.path.as_path();
     let position = git(dir, &["rev-parse", "--show-prefix"]).await?;
     if !position.trim_ascii().is_empty() {
         return Err(format!("{} is no longer a git worktree", dir.display()));
     }
-    let add = ["add", "-A"];
-    let added = run_locking(dir, &add, &[], lock).await?;
-    if !added.status.success() {
-        return Err(failure(&add, &added));
-    }
+    git(dir, &["add", "-A"]).await?;
     let patch = git(dir, &diff_against("--binary", &worktree.base)).await?;
     if patch.is_empty() {
         return Ok(None);
@@ -807,27 +691,31 @@ pub(crate) async fn remove_checked(
         OsStr::new("--force"),
         path.as_os_str(),
     ];
-    if let Err(message) = git(project_root, &command).await {
-        let exists = tokio::fs::try_exists(path)
+    let removed = git(project_root, &command).await;
+    // Whatever git said: git for Windows exits 0 and leaves a junction and the directories above it.
+    let left = match tokio::fs::symlink_metadata(path).await {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if left {
+        let own_repository = tokio::fs::metadata(path.join(".git"))
             .await
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        if exists {
-            let own_repository = tokio::fs::metadata(path.join(".git"))
-                .await
-                .is_ok_and(|meta| meta.is_dir());
-            let listed = git(project_root, &["worktree", "list", "--porcelain"]).await?;
-            let listed = String::from_utf8_lossy(&listed).lines().any(|line| {
-                line.strip_prefix("worktree ")
-                    .is_some_and(|listed| same_path(Path::new(listed), path))
-            });
-            if own_repository || listed {
-                return Err(message);
-            }
-            still_ours()?;
-            tokio::fs::remove_dir_all(path)
-                .await
-                .map_err(|e| format!("could not remove {}: {e}", path.display()))?;
+            .is_ok_and(|meta| meta.is_dir());
+        let listed = git(project_root, &["worktree", "list", "--porcelain"]).await?;
+        let listed = String::from_utf8_lossy(&listed).lines().any(|line| {
+            line.strip_prefix("worktree ")
+                .is_some_and(|listed| same_path(Path::new(listed), path))
+        });
+        if own_repository || listed {
+            return Err(removed
+                .err()
+                .unwrap_or_else(|| format!("{} is still there after git removed it", path.display())));
         }
+        still_ours()?;
+        tokio::fs::remove_dir_all(path)
+            .await
+            .map_err(|e| format!("could not remove {}: {e}", path.display()))?;
     }
 
     let ahead = commits_ahead(project_root, worktree).await?;
@@ -1060,60 +948,6 @@ mod tests {
         assert_eq!(repo.branches(), "");
     }
 
-    /// A repository whose `a.txt` was edited and then takes a minute to stage.
-    async fn slow_to_stage(dir: &Path) -> Worktree {
-        git(dir, &["init", "--quiet"]).await.unwrap();
-        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
-        git(dir, &["add", "a.txt"]).await.unwrap();
-        let identity = ["-c", "user.name=T", "-c", "user.email=t@localhost"];
-        let commit = ["commit", "--quiet", "-m", "first"];
-        git(dir, &[&identity[..], &commit[..]].concat()).await.unwrap();
-        let clean = "touch .git/started; sleep 60; cat";
-        git(dir, &["config", "filter.slow.clean", clean]).await.unwrap();
-        std::fs::write(dir.join(".git/info/attributes"), "a.txt filter=slow\n").unwrap();
-        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
-        let head = git(dir, &["rev-parse", "HEAD"]).await.unwrap();
-        Worktree {
-            path: dir.to_path_buf(),
-            branch: "azazel/s1/w".to_string(),
-            base: String::from_utf8_lossy(&head).trim().to_string(),
-            started_dirty: false,
-        }
-    }
-
-    #[tokio::test]
-    async fn a_stopped_add_leaves_no_index_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let worktree = slow_to_stage(dir.path()).await;
-        let lock = dir.path().join(".git/index.lock");
-        let limit = Some(Duration::from_secs(8));
-
-        let stopped = HOOKLESS
-            .scope(limit, changes_locking(&worktree, Some(&lock)))
-            .await;
-
-        assert!(stopped.unwrap_err().contains("was stopped"));
-        assert!(
-            dir.path().join(".git/started").exists(),
-            "it never got to the lock"
-        );
-        assert!(!lock.exists());
-    }
-
-    #[tokio::test]
-    async fn an_index_lock_that_was_there_is_named_and_left() {
-        let dir = tempfile::tempdir().unwrap();
-        let worktree = slow_to_stage(dir.path()).await;
-        let lock = dir.path().join(".git/index.lock");
-        std::fs::write(&lock, "theirs").unwrap();
-
-        let refused = hookless(changes_locking(&worktree, Some(&lock))).await;
-
-        let error = refused.unwrap_err();
-        assert!(error.contains("index.lock exists"), "{error}");
-        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "theirs");
-    }
-
     /// A link to the directory `target`; on Windows a junction, which needs no privilege.
     fn link_dir(target: &Path, link: &Path) {
         #[cfg(unix)]
@@ -1131,8 +965,7 @@ mod tests {
     }
 
     /// Both ways a worktree is deleted: by git, and by `remove_dir_all` once git no longer lists it.
-    /// git for Windows leaves a junction and its parents behind, so there the first way needs the
-    /// second after it.
+    /// git for Windows leaves a junction behind, so there the first way ends in the second.
     #[tokio::test]
     async fn removing_a_worktree_does_not_follow_a_link_inside_it() {
         for listed in [true, false] {
@@ -1155,8 +988,6 @@ mod tests {
 
             let kept = || std::fs::read_to_string(outside.join("deep/precious.txt")).unwrap();
 
-            remove(&root, &worktree, true).await.unwrap();
-            assert_eq!(kept(), "keep\n", "listed: {listed}");
             remove(&root, &worktree, true).await.unwrap();
 
             assert!(!worktree.path.exists(), "listed: {listed}");

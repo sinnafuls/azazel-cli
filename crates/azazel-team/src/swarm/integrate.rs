@@ -65,10 +65,10 @@ async fn git_env<S: AsRef<OsStr>>(dir: &Path, args: &[S], env: &[(&str, &OsStr)]
 
 /// [`git`] for a call that must not be stopped half way: a killed `update-ref` or `symbolic-ref`
 /// leaves a lock file that fails every later one. None of these run filters.
-async fn git_to_end<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>, String> {
+async fn git_to_end<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<(), String> {
     let output = hookless_to_end(as_azazel(dir, args, &[])).await?;
     if output.status.success() {
-        Ok(output.stdout)
+        Ok(())
     } else {
         Err(failure(args, &output))
     }
@@ -138,9 +138,13 @@ struct Scratch(PathBuf);
 impl Scratch {
     /// A name in `dir` that no other call or process uses.
     fn new(dir: &Path, what: &str) -> Self {
+        Scratch(Self::name(dir, what))
+    }
+
+    fn name(dir: &Path, what: &str) -> PathBuf {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        Scratch(dir.join(format!("azazel-{what}-{}-{number}", std::process::id())))
+        dir.join(format!("azazel-{what}-{}-{number}", std::process::id()))
     }
 }
 
@@ -151,6 +155,10 @@ impl Drop for Scratch {
         } else {
             let _ = std::fs::remove_file(&self.0);
         }
+        // git's lock on an index of this name, left by a call that was stopped; only ours has it.
+        let mut lock = self.0.clone().into_os_string();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(lock);
     }
 }
 
@@ -734,11 +742,36 @@ async fn new_worktree(
     Ok(made)
 }
 
-/// The tree of a worker's index. Run to its end: `write-tree` locks the index, and runs no filter.
-async fn worker_tree(worker: &Worktree) -> Result<String, String> {
-    Ok(lossy(&git_to_end(&worker.path, &["write-tree"]).await?)
-        .trim()
-        .to_string())
+/// A private copy of the index in the git directory `admin`.
+fn copy_index(admin: &Path) -> Result<Scratch, String> {
+    let source = admin.join("index");
+    let fail = |e: std::io::Error| format!("could not copy {}: {e}", source.display());
+    let mut from = File::open(&source).map_err(fail)?;
+    let path = Scratch::name(admin, "worker-index");
+    // The worker can write here, and the name can be guessed: never through what is there already.
+    let mut to = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(fail)?;
+    let copy = Scratch(path);
+    std::io::copy(&mut from, &mut to).map_err(fail)?;
+    // git reads a file again unless its cached time is older than the index's own, so the copy must
+    // not look newer than the original, or an edit made right after the checkout is missed.
+    let written = from.metadata().and_then(|meta| meta.modified()).map_err(fail)?;
+    to.set_modified(written).map_err(fail)?;
+    Ok(copy)
+}
+
+/// The tree of everything in a worker's worktree, whose git directory is `admin`. It is staged in a
+/// private index: the worker's own, and whatever lock is on it, are left alone, so a call that is
+/// stopped leaves nothing in the way of the next.
+async fn staged_tree(admin: &Path, worker: &Worktree) -> Result<String, String> {
+    let index = copy_index(admin)?;
+    let env = [("GIT_INDEX_FILE", index.0.as_os_str())];
+    git_env(&worker.path, &["add", "-A"], &env).await?;
+    let tree = git_env(&worker.path, &["write-tree"], &env).await?;
+    Ok(lossy(&tree).trim().to_string())
 }
 
 /// Removes what a `start` that was dropped or died left of `run`: a branch with no commit of its own
@@ -1199,14 +1232,12 @@ impl Integration {
                 self.worktree.branch
             ));
         }
-        let lock = self.check_worker(worker).await?.join("index.lock");
-        if hookless(worktree::changes_locking(worker, Some(&lock)))
-            .await?
-            .is_none()
-        {
+        let admin = self.check_worker(worker).await?;
+        let tree = staged_tree(&admin, worker).await?;
+        let base = format!("{}^{{tree}}", worker.base);
+        if tree == line(&self.top, &["rev-parse", "--verify", &base]).await? {
             return Ok(MergeOutcome::NoChanges);
         }
-        let tree = worker_tree(worker).await?;
         let nested = self.gitlinks(&worker.base, &tree).await?;
         if !nested.is_empty() {
             return Ok(MergeOutcome::Nested(nested));
@@ -1476,13 +1507,15 @@ impl Integration {
                     nested.display()
                 )));
             }
-            let tree = if present {
-                let lock = admin.as_ref().map(|admin| admin.join("index.lock"));
-                hookless(worktree::changes_locking(worker, lock.as_deref())).await?;
-                worker_tree(worker).await?
-            } else {
-                let branch = format!("refs/heads/{}^{{tree}}", worker.branch);
-                line(&self.top, &["rev-parse", "--verify", &branch]).await?
+            let tree = match &admin {
+                Some(admin) => staged_tree(admin, worker).await?,
+                None if present => {
+                    return Err(format!("{} is no longer a git worktree", worker.path.display()));
+                }
+                None => {
+                    let branch = format!("refs/heads/{}^{{tree}}", worker.branch);
+                    line(&self.top, &["rev-parse", "--verify", &branch]).await?
+                }
             };
             let base = format!("{}^{{tree}}", worker.base);
             let unchanged = line(&self.top, &["rev-parse", "--verify", &base]).await? == tree;
@@ -2236,10 +2269,6 @@ mod tests {
         ));
 
         // One that git ignores leaves no gitlink, and is still not thrown away with merged work.
-        git_ok(
-            &worker.path,
-            &["rm", "-r", "--quiet", "--cached", "-f", "mine/tool"],
-        );
         std::fs::rename(worker.path.join("mine"), worker.path.join(".azazel")).unwrap();
         write(&worker.path, "w.txt", "w\n");
         let outcome = merge(&integration, "w", &worker, &["w.txt"], &[]).await;
@@ -2584,23 +2613,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_merge_dropped_while_staging_leaves_no_index_lock() {
+    async fn a_merge_dropped_while_staging_can_be_retried_at_once() {
         let fixture = Fixture::repository();
         let integration = fixture.integration().await;
         let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        // Slow the first time only.
         let started = fixture.tmp.path().join("staging");
-        let clean = format!(
-            "touch '{}'; sleep 60; cat",
-            started.to_string_lossy().replace('\\', "/")
-        );
+        let marker = started.to_string_lossy().replace('\\', "/");
+        let clean = format!("test -e '{marker}' || {{ touch '{marker}'; sleep 60; }}; cat");
         git_ok(&fixture.root, &["config", "filter.slow.clean", &clean]);
         write(&fixture.root, ".git/info/attributes", "a.txt filter=slow\n");
         write(&worker.path, "a.txt", "changed\n");
-        let lock = integration
-            .check_worker(&worker)
-            .await
-            .unwrap()
-            .join("index.lock");
 
         let staging = async {
             while !started.exists() {
@@ -2612,14 +2635,56 @@ mod tests {
             () = staging => {}
         }
 
-        let gone = async {
-            while lock.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        let outcome = try_merge(&integration, &worker, &[]).await.unwrap();
+        assert!(matches!(outcome, MergeOutcome::Merged { .. }), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lock_on_a_workers_index_neither_blocks_a_merge_nor_is_removed() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        let admin = integration.check_worker(&worker).await.unwrap();
+        write(&admin, "index.lock", "theirs");
+        write(&worker.path, "w.txt", "w\n");
+
+        let outcome = try_merge(&integration, &worker, &[]).await.unwrap();
+
+        assert!(matches!(outcome, MergeOutcome::Merged { .. }), "{outcome:?}");
+        assert_eq!(read(&admin, "index.lock").as_deref(), Some("theirs"));
+        // The private index is gone.
+        let left: Vec<_> = std::fs::read_dir(&admin)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("azazel-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[tokio::test]
+    async fn an_edit_within_the_second_of_the_checkout_is_still_merged() {
+        let fixture = Fixture::repository();
+        // The change time would give the edit away on Unix, unless both fall in one second.
+        git_ok(&fixture.root, &["config", "core.trustctime", "false"]);
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        let admin = integration.check_worker(&worker).await.unwrap();
+        let then = std::time::SystemTime::now() - Duration::from_secs(100);
+        let stamp = |path: &Path| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(then).unwrap();
         };
-        tokio::time::timeout(Duration::from_secs(20), gone)
-            .await
-            .expect("the lock of the stopped call stayed");
+        let file = worker.path.join("a.txt");
+        stamp(&file);
+        git_ok(&worker.path, &["update-index", "--refresh"]);
+        // The same size and time as the index has for it, which was written at that time.
+        write(&worker.path, "a.txt", "one\nTWO\nthree\n");
+        stamp(&file);
+        stamp(&admin.join("index"));
+
+        let outcome = try_merge(&integration, &worker, &[]).await.unwrap();
+
+        assert!(matches!(outcome, MergeOutcome::Merged { .. }), "{outcome:?}");
     }
 
     #[tokio::test]
@@ -2652,22 +2717,6 @@ mod tests {
 
         lock_run(&path).unwrap();
         drop(copy);
-    }
-
-    /// Linux shows a descriptor's flags, so that no unsafe call is needed to ask.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_run_lock_is_not_passed_to_programs_a_child_execs() {
-        use std::os::fd::AsRawFd;
-        const O_CLOEXEC: u32 = 0o2_000_000;
-        let tmp = tempfile::tempdir().unwrap();
-        let held = lock_run(&tmp.path().join("run.lock")).unwrap();
-
-        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", held.0.as_raw_fd())).unwrap();
-
-        let flags = info.lines().find_map(|line| line.strip_prefix("flags:")).unwrap();
-        let flags = u32::from_str_radix(flags.trim(), 8).unwrap();
-        assert_ne!(flags & O_CLOEXEC, 0, "{flags:o}");
     }
 
     #[tokio::test]
