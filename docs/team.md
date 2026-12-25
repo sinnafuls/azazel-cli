@@ -255,9 +255,13 @@ A plan holds the goal; contracts (files every part builds against, committed bef
 parts, each with a brief, the path globs it `owns`, the parts it depends on, the commands that test it and
 its agent definition (`coder` by default); commands for the merged tree; and what a verifier checks at the
 end. A plan with fewer than two parts, a cycle, or two unordered parts that own the same files is refused.
+So is a plan too large to read: more than 32 parts, 20 contracts or 10 check commands in a list, a check
+command over 500 characters, a brief over 4,000, a contract over 16,000, or 64,000 characters in all.
 
-Before any worker starts you are shown the parts, their owners and dependencies, the contracts and every
-check command, and asked to approve. In `bypass` mode the split is shown and the run starts. Where nobody can
+Before any worker starts you are shown, in this order, every command and check the approval lets run; the
+parts with their owners, dependencies and briefs; and the contracts. Line breaks and characters that do not
+show are written out (`<U+202E>`), so that no text of the plan can pass for another line of the question.
+You are then asked to approve. In `bypass` mode the split is shown and the run starts. Where nobody can
 be asked (`-p` outside `bypass`), a swarm does not start. In a folder that is not a git repository, or has no
 commit, the approval says that azazel will run `git init` and make a first commit; `.gitignore` is respected
 and secret files are not added.
@@ -270,21 +274,27 @@ The run then goes on without the lead:
   A worker starts from commits: it does not see your uncommitted changes.
 - A finished part is checked in its worktree, then merged, one at a time, and the merged tree is checked. A
   failed check or a conflict goes back to the same worker with the last 60 lines of output, up to
-  `[swarm] retries` times; then the part is failed and the lead is told. The lead can `retry` it.
+  `[swarm] retries` times; then the part is failed and the lead is told. The lead can `retry` it three times;
+  after that you are asked, and where nobody can be asked the part stays failed.
 - A part that changed files outside what it owns is not merged until the lead `accept`s them or sends it back.
-- A part's workers may run for `[swarm] max_part_minutes` in all; waiting for a slot, an approval or a check
-  does not count. A worker that has no model output and no running tool for 5 minutes is nudged, and after
+- A part's workers may run for `[swarm] max_part_minutes` in all, over every attempt; waiting for a slot, an
+  approval or a check does not count. A part that has used its time is not tried again. A worker that has no model output and no running tool for 5 minutes is nudged, and after
   5 more stopped and replaced.
 - When the workers (with any agents they start) and the verifier have cost `[swarm] max_cost_usd`, the swarm
-  pauses. The lead's own turns are not counted.
+  pauses. The lead's own turns are not counted. A result the verifier has already judged can still be applied.
+- What a worker starts works in the worker's folder, never in yours. While a part is checked and merged,
+  nothing starts its worker again: a message to it waits.
 
-When every part is merged, a `verifier` agent with a fresh context checks the whole, and the lead applies the
-result to your files as uncommitted changes. Azazel commits nothing to your branch. Worktrees and branches
+When every part is merged, a `verifier` agent with a fresh context checks the whole, under the same time limit
+and 5-minute rule as a part; one that runs out of them gives no verdict. The lead applies the result to your
+files as uncommitted changes. Azazel commits nothing to your branch. Worktrees and branches
 are then removed; those that hold work which is not merged are kept and named.
 
 A result the verifier did not pass, or did not check, can still be applied, and azazel says so itself when it
 reports the verdict and again when it applies. Outside `bypass` mode, where there is someone to ask, a
-rejected result is applied only when you say so. When applying fails, the message says whether your files
+rejected result is applied only when you say so. Instead of applying it, the lead can `retry` merged parts:
+their workers build on the merged result, and the whole is verified again. Nothing is applied when the swarm's
+branch has changed since the verifier was given it. When applying fails, the message says whether your files
 are untouched or may be partly changed, and names the branch and the patch that hold the work.
 
 | Command | Does |

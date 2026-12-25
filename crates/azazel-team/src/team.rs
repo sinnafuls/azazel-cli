@@ -11,7 +11,7 @@ use azazel_agent::{
     Agent, AgentCmd, AgentConfig, AgentEvent, AgentHandle, AgentHooks, AgentInfo, ArtifactSink,
     CompactionSettings, Gate, Limits, Services, Tool, ToolSource, UserInput,
 };
-use azazel_ai::{Block, ModelRef, ModelSpec, Router, StopReason, StreamEvent, Usage};
+use azazel_ai::{Block, ModelRef, ModelSpec, Router, StopReason, StreamEvent, SystemPart, Usage};
 use azazel_core::agents::{AgentDef, AgentDefs, Isolation};
 use azazel_core::config::ModelRouting;
 use azazel_core::side::{Btw, Side, SideQuestion};
@@ -165,14 +165,42 @@ pub(crate) struct Seat<'a> {
     pub prefix: PathBuf,
 }
 
+/// Has the environment part of the prompt name the folder the agent works in, not the session's.
+fn move_environment(system: &mut [SystemPart], paths: &Paths, cwd: &Path) {
+    let below = paths
+        .cwd
+        .strip_prefix(&paths.project_root)
+        .map_or(0, |prefix| prefix.components().count());
+    let root = cwd.ancestors().nth(below).unwrap_or(cwd);
+    for part in system.iter_mut().filter(|part| part.name == "environment") {
+        let lines: Vec<String> = part
+            .text
+            .lines()
+            .map(|line| {
+                let moved = |from: &Path, to: &Path| {
+                    line.replacen(&from.display().to_string(), &to.display().to_string(), 1)
+                };
+                if line.starts_with("- Working directory: ") {
+                    moved(&paths.cwd, cwd)
+                } else if line.starts_with("- Project root: ") {
+                    moved(&paths.project_root, root)
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
+        part.text = lines.join("\n");
+    }
+}
+
 /// What the driver of a swarm looks at.
 pub(crate) struct WorkerView {
     pub state: MemberState,
     /// Pieces of work it has ended.
     pub runs: u64,
     pub tool_running: bool,
-    /// Since the last thing it did.
-    pub idle: Duration,
+    /// Changes whenever it does anything.
+    pub beat: u64,
 }
 
 /// What came of `@name text` typed by the user.
@@ -293,14 +321,14 @@ struct Track {
     live: String,
     /// The last message that had text.
     said: String,
-    /// When it last did anything.
-    heard: Option<Instant>,
+    /// How much it has done: the events seen from it.
+    beats: u64,
     files: Vec<String>,
 }
 
 impl Track {
     fn see(&mut self, event: &AgentEvent) {
-        self.heard = Some(Instant::now());
+        self.beats += 1;
         match event {
             AgentEvent::MessageStart => self.live.clear(),
             AgentEvent::Stream(StreamEvent::TextDelta { delta, .. }) => self.live.push_str(delta),
@@ -445,6 +473,8 @@ struct Member {
     swarm: bool,
     /// Where it works, when that is not the session's folder.
     cwd: Option<PathBuf>,
+    /// Its work is being checked or merged: nothing may start it again meanwhile.
+    held: bool,
     stop: CancellationToken,
     track: Track,
     /// What the questions it asked on the side cost.
@@ -638,6 +668,13 @@ impl Inner {
             .and_then(|member| member.handle.clone())
     }
 
+    /// Whether `id` belongs to a swarm.
+    fn is_worker(&self, id: &str) -> bool {
+        self.members()
+            .iter()
+            .any(|member| member.info.id == id && member.swarm)
+    }
+
     /// `id` and every agent it spawned, directly or not.
     fn family(&self, id: &str) -> Vec<String> {
         let members = self.members();
@@ -713,7 +750,10 @@ impl Inner {
                 .map_err(|e| format!("cannot write {}: {e}", transcript.display()))?,
         );
         let can_spawn = !def.spawns.is_empty() && info.depth < deps.max_depth;
-        let system = deps.prompt.render(&info).await;
+        let mut system = deps.prompt.render(&info).await;
+        if cwd != deps.paths.cwd {
+            move_environment(&mut system, &deps.paths, &cwd);
+        }
         let tools = Arc::new(MemberTools {
             registry: deps.tools.clone(),
             def: def.clone(),
@@ -866,7 +906,13 @@ The agent left these terminals running (use or stop them with the pty tool):
             }
             patch = saved;
             keep_worktree = keep;
-            if !keep && let Err(e) = remove_worktree(&self.deps, id, worktree, false).await {
+            // What it started may still be working there.
+            let family = self.family(id);
+            keep_worktree |= self
+                .members()
+                .iter()
+                .any(|m| m.info.id != id && family.contains(&m.info.id) && m.state.is_active());
+            if !keep_worktree && let Err(e) = remove_worktree(&self.deps, id, worktree, false).await {
                 tracing::warn!("could not remove the worktree of {id}: {e}");
                 keep_worktree = true;
             }
@@ -954,7 +1000,18 @@ The agent left these terminals running (use or stop them with the pty tool):
         }
         self.announce();
         if deliver && let Some(parent) = info.parent.as_deref().and_then(|parent| self.handle_of(parent)) {
-            parent.follow_up(UserInput::text(finished.as_message()));
+            let message = UserInput::text(finished.as_message());
+            // A worker of a swarm is never started again by what it started: its part may be
+            // under check already. It reads the result at its next step, if it has one.
+            if info
+                .parent
+                .as_deref()
+                .is_some_and(|parent| self.is_worker(parent))
+            {
+                parent.send(AgentCmd::Append(message));
+            } else {
+                parent.follow_up(message);
+            }
         }
     }
 
@@ -1100,11 +1157,20 @@ The agent left these terminals running (use or stop them with the pty tool):
         };
         if let Some((notify, parent, waited)) = waited {
             self.announce();
-            if notify && let Some(parent) = parent.as_deref().and_then(|parent| self.handle_of(parent)) {
-                parent.follow_up(UserInput::text(format!(
+            if notify
+                && let Some(parent_id) = parent
+                && let Some(parent) = self.handle_of(&parent_id)
+            {
+                let started = UserInput::text(format!(
                     "<agent-started id=\"{id}\" queued=\"{}s\">it has a slot and is working</agent-started>",
                     waited.as_secs()
-                )));
+                ));
+                // As for a result: a worker of a swarm is not started by it.
+                if self.is_worker(&parent_id) {
+                    parent.send(AgentCmd::Append(started));
+                } else {
+                    parent.follow_up(started);
+                }
             }
         }
         let handle = match self.build(&id).await {
@@ -1129,7 +1195,6 @@ The agent left these terminals running (use or stop them with the pty tool):
                 content.extend(input.content);
             }
             handle.prompt(UserInput::blocks(content));
-            member.track.heard = Some(Instant::now());
             member.handle = Some(handle.clone());
             member.state = MemberState::Running {
                 activity: "starting".to_string(),
@@ -1271,6 +1336,13 @@ The agent left these terminals running (use or stop them with the pty tool):
             .find(|member| member.info.id == target)
             .ok_or_else(|| format!("no agent named `{target}`"))?;
         let delivery = match member.handle.clone() {
+            // Read when the swarm next gives it work: a run now would change what is being merged.
+            Some(handle) if member.held => {
+                if !handle.send(AgentCmd::Append(input)) {
+                    return Err(format!("agent `{target}` has shut down"));
+                }
+                Delivery::Queued
+            }
             None if member.state.is_finished() => {
                 return Err(format!("agent `{target}` ended before it started"));
             }
@@ -1288,7 +1360,7 @@ The agent left these terminals running (use or stop them with the pty tool):
             Some(handle) => {
                 // Revived: whoever spawned it hears about the outcome without having to ask.
                 member.stop = CancellationToken::new();
-                member.notify_parent = !member.swarm;
+                member.notify_parent = !(member.swarm && member.info.depth == 1);
                 if !handle.prompt(input) {
                     return Err(format!("agent `{target}` has shut down"));
                 }
@@ -1700,7 +1772,18 @@ impl Team {
             }
         };
         let id = reservation.id.clone();
-        let swarm = seat.is_some();
+        // A child of an agent that works somewhere else works there too, and so does everything it
+        // starts: the session's folder is the user's.
+        let (inherited, of_swarm) = if seat.is_none() {
+            inner
+                .members()
+                .iter()
+                .find(|member| member.info.id == parent.id)
+                .map_or((None, false), |member| (member.cwd.clone(), member.swarm))
+        } else {
+            (None, false)
+        };
+        let swarm = seat.is_some() || of_swarm;
         let Seat { part, tree, prefix } = seat.unwrap_or_default();
         let short: String = session_id
             .chars()
@@ -1715,18 +1798,25 @@ impl Team {
                 cwd = Some(folder);
                 (None, false)
             }
-            None => match request.isolation.unwrap_or(def.isolation) {
-                Isolation::None => (None, false),
-                Isolation::Worktree => {
-                    let worktree =
-                        worktree::create(&deps.paths.project_root, &deps.paths.worktrees_dir(), &short, &id)
-                            .await?;
-                    (Some(worktree), true)
-                }
-            },
+            // A worktree of its own would start from the user's commit, not from what the swarm's
+            // worker has, and could be applied to the user's tree.
+            None if of_swarm || request.isolation.unwrap_or(def.isolation) == Isolation::None => {
+                cwd = inherited;
+                (None, false)
+            }
+            None => {
+                let worktree =
+                    worktree::create(&deps.paths.project_root, &deps.paths.worktrees_dir(), &short, &id)
+                        .await?;
+                (Some(worktree), true)
+            }
         };
         if let Some(worktree) = &worktree {
-            cwd = Some(worktree.path.join(&prefix));
+            // Joining nothing would add a separator.
+            cwd = Some(match prefix.as_os_str().is_empty() {
+                true => worktree.path.clone(),
+                false => worktree.path.join(&prefix),
+            });
             if created {
                 let mut event = Event::WorktreeCreate {
                     agent_id: id.clone(),
@@ -1797,6 +1887,7 @@ impl Team {
             patch: None,
             swarm,
             cwd,
+            held: false,
             stop: CancellationToken::new(),
             track: Track::default(),
             asked: None,
@@ -2560,8 +2651,55 @@ impl Team {
             state: member.state.clone(),
             runs: member.runs,
             tool_running: !member.track.running.is_empty(),
-            idle: member.track.heard.map(|at| at.elapsed()).unwrap_or_default(),
+            beat: member.track.beats,
         })
+    }
+
+    /// [`Team::retire`] for what `id` started, leaving `id` itself.
+    pub(crate) fn retire_children(&self, id: &str) {
+        let children: Vec<String> = self
+            .inner
+            .members()
+            .iter()
+            .filter(|member| member.info.parent.as_deref() == Some(id))
+            .map(|member| member.info.id.clone())
+            .collect();
+        for child in children {
+            self.retire(&child);
+        }
+    }
+
+    /// Keeps `id` and everything it started from being started again, or lets them go.
+    pub(crate) fn hold(&self, id: &str, held: bool) {
+        let family = self.inner.family(id);
+        for member in self.inner.members().iter_mut() {
+            if family.contains(&member.info.id) {
+                member.held = held;
+            }
+        }
+    }
+
+    /// Whether neither `id` nor anything it started runs or is about to.
+    pub(crate) fn quiet(&self, id: &str) -> bool {
+        let family = self.inner.family(id);
+        self.inner
+            .members()
+            .iter()
+            .filter(|member| family.contains(&member.info.id))
+            .all(|member| {
+                member.state.is_finished()
+                    && member
+                        .handle
+                        .as_ref()
+                        .is_none_or(|handle| !handle.status().busy && *handle.steering().borrow() == 0)
+            })
+    }
+
+    /// A line for `id` that it reads before its next step and that never starts it.
+    pub(crate) fn nudge(&self, id: &str, text: String) {
+        if let Some(handle) = self.inner.handle_of(id) {
+            handle.send(AgentCmd::Append(UserInput::text(text)));
+        }
     }
 
     pub(crate) fn worktree_of(&self, id: &str) -> Option<Worktree> {
@@ -2775,6 +2913,28 @@ fn terminal_label(command: &str, redactor: Option<&azazel_agent::OutputRedactor>
 mod tests {
     use async_trait::async_trait;
     use azazel_agent::{Access, ToolCtx, ToolOutput};
+
+    #[test]
+    fn an_agent_elsewhere_is_told_its_own_folder() {
+        let paths = azazel_core::Paths {
+            cwd: "/repo/app/src".into(),
+            project_root: "/repo/app".into(),
+            ..azazel_core::Paths::discover(std::path::Path::new("."), Some("/nowhere"))
+        };
+        let part = |name: &str, text: &str| azazel_ai::SystemPart {
+            text: text.to_string(),
+            name: name.to_string(),
+            cache_boundary: false,
+        };
+        let lines = "- Working directory: /repo/app/src\n- Project root: /repo/app";
+        let mut system = [part("environment", lines), part("other", lines)];
+        super::move_environment(&mut system, &paths, std::path::Path::new("/tree/app/src"));
+        assert_eq!(
+            system[0].text,
+            "- Working directory: /tree/app/src\n- Project root: /tree/app"
+        );
+        assert_eq!(system[1].text, lines);
+    }
 
     #[test]
     fn terminal_label_keeps_one_short_redacted_line() {

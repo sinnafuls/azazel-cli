@@ -13,7 +13,7 @@ mod store;
 pub use board::{BOARD_TOOL, Note, NoteKind};
 pub(crate) use board::{BoardTools, defuse};
 pub use plan::{Contract, Part, Plan};
-pub use run::{SWARM_TOOL, SwarmExt, SwarmRunner, SwarmSettings};
+pub use run::{Clock, SWARM_TOOL, SwarmExt, SwarmRunner, SwarmSettings};
 pub use state::{PartEvent, PartState, PartStatus, Run, RunEvent, RunState};
 pub(crate) use store::Route;
 pub use store::{

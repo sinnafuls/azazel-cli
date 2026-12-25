@@ -10,6 +10,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::team::{LEAD, valid_id};
 
+/// The user approves a plan by reading all of it, so a plan too large to read is refused.
+const MAX_PARTS: usize = 32;
+const MAX_CONTRACTS: usize = 20;
+/// Check commands of one part, and of the merged tree.
+const MAX_CHECKS: usize = 10;
+const MAX_OWNS: usize = 20;
+const MAX_NAME_CHARS: usize = 200;
+const MAX_COMMAND_CHARS: usize = 500;
+const MAX_GOAL_CHARS: usize = 2000;
+const MAX_BRIEF_CHARS: usize = 4000;
+const MAX_CONTRACT_CHARS: usize = 16_000;
+const MAX_PLAN_CHARS: usize = 64_000;
 /// Longest `owns` glob that is looked at.
 const MAX_GLOB_CHARS: usize = 512;
 /// Most alternatives a `{a,b}` glob is expanded into before its braces count as `*`.
@@ -61,6 +73,62 @@ impl Part {
 }
 
 impl Plan {
+    fn check_size(&self) -> Result<(), String> {
+        let mut total = 0;
+        let mut text = |what: &str, value: &str, most: usize| {
+            let length = value.chars().count();
+            total += length;
+            if length > most {
+                return Err(format!(
+                    "{what} has {length} characters; at most {most} are allowed: the user has to read the \
+                     whole plan"
+                ));
+            }
+            Ok(())
+        };
+        let count = |what: &str, length: usize, most: usize| match length > most {
+            true => Err(format!("{what}: {length}, at most {most}")),
+            false => Ok(()),
+        };
+        count("parts", self.parts.len(), MAX_PARTS)?;
+        count("contracts", self.contracts.len(), MAX_CONTRACTS)?;
+        count("checks of the merged tree", self.checks.len(), MAX_CHECKS)?;
+        text("the goal", &self.goal, MAX_GOAL_CHARS)?;
+        text("`final_check`", &self.final_check, MAX_GOAL_CHARS)?;
+        for check in &self.checks {
+            text("a check command", check, MAX_COMMAND_CHARS)?;
+        }
+        for contract in &self.contracts {
+            text("a contract path", &contract.path, MAX_NAME_CHARS)?;
+            text("a contract", &contract.content, MAX_CONTRACT_CHARS)?;
+        }
+        for part in &self.parts {
+            count("checks of one part", part.checks.len(), MAX_CHECKS)?;
+            count("`owns` globs of one part", part.owns.len(), MAX_OWNS)?;
+            count("dependencies of one part", part.depends_on.len(), MAX_PARTS)?;
+            text("a part id", &part.id, MAX_NAME_CHARS)?;
+            text("a title", &part.title, MAX_NAME_CHARS)?;
+            text("an agent name", part.agent(), MAX_NAME_CHARS)?;
+            text("a brief", &part.brief, MAX_BRIEF_CHARS)?;
+            for glob in &part.owns {
+                text("an `owns` glob", glob, MAX_GLOB_CHARS)?;
+            }
+            for name in &part.depends_on {
+                text("a dependency", name, MAX_NAME_CHARS)?;
+            }
+            for check in &part.checks {
+                text("a check command", check, MAX_COMMAND_CHARS)?;
+            }
+        }
+        if total > MAX_PLAN_CHARS {
+            return Err(format!(
+                "the plan has {total} characters; at most {MAX_PLAN_CHARS} are allowed: the user has to \
+                 read the whole plan"
+            ));
+        }
+        Ok(())
+    }
+
     /// Refuses a plan that could not be run: fewer than two parts, ids that are unusable or used
     /// twice, unknown or circular dependencies, parts that may run at the same time and own the
     /// same files, and contract paths that leave the project or name a protected or secret file.
@@ -68,6 +136,7 @@ impl Plan {
         if self.parts.len() < 2 {
             return Err("a swarm needs at least two parts".to_string());
         }
+        self.check_size()?;
         let mut index = HashMap::new();
         let mut folded = HashSet::new();
         for (at, part) in self.parts.iter().enumerate() {

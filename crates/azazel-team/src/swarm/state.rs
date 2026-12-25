@@ -96,6 +96,8 @@ pub enum PartEvent {
     Merged,
     /// Another attempt, after a stall, a failed check, a conflict or a failure.
     Retry,
+    /// A merged part is built on again, after the verifier did not pass the whole.
+    Reopen,
     Fail {
         why: String,
     },
@@ -111,6 +113,8 @@ pub enum RunEvent {
     },
     Resume,
     Verify,
+    /// Back from the verification to repair what it did not pass.
+    Repair,
     Finish,
     Fail {
         why: String,
@@ -237,7 +241,8 @@ impl Run {
             return Err(format!("the swarm is {}", self.state.label()));
         }
         // A part that has its worker may still start: a pause came after it was given one.
-        let starts = event == PartEvent::Queue || (event == PartEvent::Start && part.agent.is_none());
+        let starts = matches!(event, PartEvent::Queue | PartEvent::Reopen)
+            || (event == PartEvent::Start && part.agent.is_none());
         if starts && self.state != RunState::Running {
             return Err(format!(
                 "no part starts while the swarm is {}",
@@ -255,6 +260,7 @@ impl Run {
             (S::Working, PartEvent::Check) => S::Checking,
             (S::Checking, PartEvent::Merge) => S::Merging,
             (S::Merging, PartEvent::Merged) => S::Merged,
+            (S::Merged, PartEvent::Reopen) => S::Waiting,
             (S::Working | S::Checking | S::Merging | S::Failed { .. } | S::Stopped, PartEvent::Retry) => {
                 S::Waiting
             }
@@ -273,7 +279,7 @@ impl Run {
             }
         };
         let part = &mut self.parts[at];
-        if event == PartEvent::Retry {
+        if matches!(event, PartEvent::Retry | PartEvent::Reopen) {
             part.attempt += 1;
             part.agent = None;
         }
@@ -294,6 +300,7 @@ impl Run {
                 }
                 S::Verifying
             }
+            (S::Verifying, RunEvent::Repair) => S::Running,
             (S::Verifying, RunEvent::Finish) => S::Done,
             (S::Running | S::Verifying | S::Paused { .. }, RunEvent::Fail { why }) => {
                 S::Failed { why: why.clone() }

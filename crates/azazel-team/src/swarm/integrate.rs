@@ -344,6 +344,8 @@ pub struct Merge<'a> {
     pub accepted: &'a [String],
     /// Commands the merged tree must pass, run in order.
     pub checks: &'a [String],
+    /// Merges of this part the branch already holds that this one builds on.
+    pub repairs: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1214,7 +1216,8 @@ impl Integration {
         if part.trim() != part || part.is_empty() || part.chars().any(char::is_control) {
             return Err(format!("invalid part id {part:?}"));
         }
-        if self.merged_parts().await?.iter().any(|merged| merged == part) {
+        let earlier = self.merged_parts().await?;
+        if earlier.iter().filter(|merged| *merged == part).count() > merge.repairs {
             return Ok(MergeOutcome::AlreadyMerged);
         }
         if let Some((command, why)) = self.refused(merge.checks) {
@@ -1786,6 +1789,7 @@ mod tests {
             owns: &owns,
             accepted: &[],
             checks: &checks,
+            repairs: 0,
         };
         integration.merge(merge, &CancellationToken::new()).await.unwrap()
     }
@@ -1940,6 +1944,7 @@ mod tests {
             owns: &owns,
             accepted: &outside,
             checks: &[],
+            repairs: 0,
         };
         let outcome = integration
             .merge(accepted, &CancellationToken::new())
@@ -1976,6 +1981,7 @@ mod tests {
             owns: &owns,
             accepted: &[],
             checks: &checks,
+            repairs: 0,
         };
         let stop = async {
             while !started.exists() {
@@ -2179,6 +2185,7 @@ mod tests {
             owns: &owns,
             accepted: &[],
             checks: &checks,
+            repairs: 0,
         };
         integration.merge(work, &CancellationToken::new()).await
     }
@@ -2315,6 +2322,7 @@ mod tests {
             owns: &owns,
             accepted: &accepted,
             checks: &[],
+            repairs: 0,
         };
 
         let outcome = integration.merge(work, &CancellationToken::new()).await.unwrap();

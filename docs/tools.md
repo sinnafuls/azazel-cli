@@ -1108,7 +1108,7 @@ Offered to the lead only; the workers of a swarm cannot start one. See [swarms](
 
 | Tool | Parameters | What it does |
 |---|---|---|
-| `swarm` | `action` (`start`, `status`, `retry`, `accept`, `finish`), `plan?` (`goal`, `contracts`, `parts`, `checks`, `final_check`), `part?`, `note?` | `start` checks the plan, asks you to approve the split and starts the run; `status` shows it; `retry` tries a failed or held part again, with `note` for its worker; `accept` merges a held part with the files it changed outside what it owns; `finish` applies the verified result to your files as uncommitted changes |
+| `swarm` | `action` (`start`, `status`, `retry`, `accept`, `finish`), `plan?` (`goal`, `contracts`, `parts`, `checks`, `final_check`), `part?`, `note?` | `start` checks the plan, asks you to approve the split and starts the run; `status` shows it; `retry` tries a failed or held part again, or builds on a merged one after a verdict that is not a pass, with `note` for its worker; `accept` merges a held part with the files it changed outside what it owns; `finish` applies the verified result to your files as uncommitted changes |
 
 ## The swarm's board
 

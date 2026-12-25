@@ -217,6 +217,16 @@ impl Bench {
             );
             std::fs::write(agents.join(format!("{name}.md")), text).unwrap();
         }
+        // One that may start a writing agent, and that agent.
+        for (name, more) in [
+            ("pm", "tools: read, nap\nspawns: [pw]"),
+            ("pw", "tools: write\nisolation: worktree"),
+        ] {
+            let text = format!(
+                "---\nname: {name}\ndescription: Builds.\nmodel: mock/{name}\n{more}\n---\nYou build.\n"
+            );
+            std::fs::write(agents.join(format!("{name}.md")), text).unwrap();
+        }
         std::fs::write(project.join("f.txt"), "one\n").unwrap();
         if repository {
             std::fs::write(project.join(".gitignore"), ".azazel/\n").unwrap();
