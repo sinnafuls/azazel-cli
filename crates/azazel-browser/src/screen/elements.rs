@@ -50,7 +50,26 @@ fn role_name(role: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Named {
     pub window: u64,
+    /// The process the window was of when it was read.
+    pub pid: u32,
     pub token: String,
+    /// The driver says it is no password field.
+    plain: bool,
+}
+
+impl Named {
+    /// Refuses unless the element is known to be no password field: what the driver does not
+    /// say is not known.
+    pub fn may_be_written(&self) -> Result<(), String> {
+        if self.plain {
+            return Ok(());
+        }
+        Err(
+            "azazel does not type into a field that may be a password field; ask the user to \
+             type it (for a web login, `browser` has `fill_login`)"
+                .to_string(),
+        )
+    }
 }
 
 /// One listing of one window.
@@ -58,10 +77,12 @@ struct Reading {
     /// The first and last number it gave out.
     numbers: (u32, u32),
     window: u64,
+    pid: u32,
     title: String,
     epoch: u64,
-    /// Number to token; emptied when a later reading of the window replaces this one.
-    tokens: HashMap<u32, String>,
+    /// Number to token and whether it may be written into; emptied when a later reading of the
+    /// window replaces this one.
+    tokens: HashMap<u32, (String, bool)>,
 }
 
 /// The refs given out. Numbers rise for as long as this lives and are never used again, so an old
@@ -96,9 +117,11 @@ impl Refs {
             ));
         };
         match reading.tokens.get(&number) {
-            Some(token) if reading.epoch == epoch => Ok(Named {
+            Some((token, plain)) if reading.epoch == epoch => Ok(Named {
                 window: reading.window,
+                pid: reading.pid,
                 token: token.clone(),
+                plain: *plain,
             }),
             _ => Err(format!(
                 "e{number} is from an earlier reading of \"{}\"; run `elements` again",
@@ -108,7 +131,7 @@ impl Refs {
     }
 
     /// The listing of a fresh reading of `window`, which replaces its earlier refs.
-    pub fn list(&mut self, window: u64, title: &str, epoch: u64, state: &WindowState) -> String {
+    pub fn list(&mut self, window: u64, pid: u32, title: &str, epoch: u64, state: &WindowState) -> String {
         self.retire(window);
         let title = clean(title);
         let first = self.last + 1;
@@ -169,7 +192,8 @@ impl Refs {
                     depths.insert(element.index, depth);
                     if let Some(number) = number {
                         self.last = number;
-                        tokens.insert(number, element.token.clone());
+                        let plain = element.password == Some(false);
+                        tokens.insert(number, (element.token.clone(), plain));
                     }
                 }
             }
@@ -190,6 +214,7 @@ impl Refs {
             self.readings.push(Reading {
                 numbers: (first, self.last),
                 window,
+                pid,
                 title: title.clone(),
                 epoch,
                 tokens,
@@ -304,7 +329,7 @@ mod tests {
                 label: "Sign in".to_string(),
             },
         ];
-        let text = Refs::default().list(7, "App", 1, &state);
+        let text = Refs::default().list(7, 4, "App", 1, &state);
         assert_eq!(
             text,
             "elements of \"App\" (window 7):\n- group \"Login\" [ref=e1]\n  - text \"Sign in\"\n  \
@@ -338,7 +363,7 @@ mod tests {
                 label: "typed".to_string(),
             },
         ];
-        let text = Refs::default().list(7, "App", 1, &state);
+        let text = Refs::default().list(7, 4, "App", 1, &state);
         assert_eq!(
             text,
             "elements of \"App\" (window 7):\n- textbox \"Password\" (password)\n\
@@ -347,11 +372,28 @@ mod tests {
     }
 
     #[test]
+    fn only_a_field_known_to_be_no_password_field_is_written_into() {
+        let mut unknown = element(1, "Edit", "B");
+        unknown.password = None;
+        let mut refs = Refs::default();
+        refs.list(7, 4, "App", 1, &state(vec![element(0, "Edit", "A")]));
+        assert!(refs.find("e1", 1).unwrap().may_be_written().is_ok());
+
+        let rows = vec![element(0, "Edit", "A"), unknown, element(2, "Button", "C")];
+        refs.list(7, 4, "App", 1, &state(rows));
+        let written = |r: &str| refs.find(r, 1).unwrap().may_be_written().is_ok();
+        assert_eq!(
+            [written("e2"), written("e3"), written("e4")],
+            [true, false, false]
+        );
+    }
+
+    #[test]
     fn text_from_another_program_cannot_break_its_line() {
         let hostile = "Save\"\r\n- button \u{202e}evil\u{200b}\u{e0041}\u{7}\u{1b}[31m";
         let mut row = element(0, "Button", hostile);
         row.value = "x".repeat(500);
-        let text = Refs::default().list(7, hostile, 1, &state(vec![row]));
+        let text = Refs::default().list(7, 4, hostile, 1, &state(vec![row]));
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(
             text.contains("- button \"Save' - button evil[31m\" value=\""),
@@ -368,10 +410,10 @@ mod tests {
     fn a_new_reading_or_driver_ends_the_earlier_refs_and_numbers_are_not_reused() {
         let mut refs = Refs::default();
         let one = state(vec![element(0, "Button", "A")]);
-        refs.list(1, "One", 1, &one);
-        refs.list(2, "Two", 1, &one);
+        refs.list(1, 4, "One", 1, &one);
+        refs.list(2, 4, "Two", 1, &one);
         assert_eq!(refs.find("e1", 1).unwrap().window, 1);
-        assert!(refs.list(1, "One", 1, &one).contains("[ref=e3]"));
+        assert!(refs.list(1, 4, "One", 1, &one).contains("[ref=e3]"));
         assert_eq!(
             refs.find("e1", 1).unwrap_err(),
             "e1 is from an earlier reading of \"One\"; run `elements` again"
@@ -387,12 +429,12 @@ mod tests {
     fn a_long_window_is_cut_and_says_so() {
         let many = (0..600).map(|i| element(i, "Button", "b")).collect();
         let mut refs = Refs::default();
-        let text = refs.list(7, "App", 1, &state(many));
+        let text = refs.list(7, 4, "App", 1, &state(many));
         assert!(text.contains("200 more lines left out"), "{text}");
         assert!(refs.find("e400", 1).is_ok() && refs.find("e401", 1).is_err());
 
         let long = (0..400).map(|i| element(i, "Button", &"w".repeat(200))).collect();
-        let text = refs.list(7, "App", 1, &state(long));
+        let text = refs.list(7, 4, "App", 1, &state(long));
         assert!(text.chars().count() < MAX_CHARS + 200, "{}", text.len());
         assert!(text.contains("more lines left out"));
     }

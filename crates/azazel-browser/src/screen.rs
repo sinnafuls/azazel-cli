@@ -28,6 +28,7 @@ mod abort;
 pub mod cua;
 mod driven;
 mod elements;
+mod foreground;
 mod hook;
 mod lock;
 mod overlay;
@@ -1043,6 +1044,7 @@ pub struct ScreenTool {
     cua: Arc<cua::Cua>,
     /// `[screen] driver`: use Cua Driver.
     driver: bool,
+    foreground: foreground::Gate,
 }
 
 const DESCRIPTION: &str = "Operate the desktop: list windows, capture a window or display, zoom into a \
@@ -1663,20 +1665,19 @@ impl Tool for ScreenTool {
         };
         one_coordinate_space();
         let store = ctx.services.get::<ArtifactStore>();
+        let run = Run::new(&self.safety, ctx);
         if let Some(reference) = &input.reference {
-            // No action takes one yet, and a click that ignored it would land at the pointer.
-            let refs = self.state.refs.lock().unwrap_or_else(|p| p.into_inner());
-            return ToolOutput::error(match refs.find(reference, self.cua.epoch()) {
-                Ok(_) => "acting on a `ref` is not available yet; use `x` and `y` of a capture".to_string(),
-                Err(why) => why,
-            });
+            return ToolOutput::error(self.refuse_ref(&input, reference, &run));
         }
-        if let Some(done) = self.driven(&input, ctx, store.as_deref()).await {
+        if let Some(done) = self.driven(&input, &run, ctx, store.as_deref()).await {
             return finish(done);
         }
-        let real = match self.fetch_for_input(&input, ctx).await {
+        let real = match self.before_input(&input, &run, ctx).await {
             Ok(note) => note,
-            Err(why) => return ToolOutput::error(why),
+            Err(why) => {
+                run.give_back();
+                return ToolOutput::error(why);
+            }
         };
         let mut done = match input.action.as_str() {
             "wait" => match input.ms {
@@ -1692,7 +1693,6 @@ impl Tool for ScreenTool {
             },
             _ => {
                 let state = self.state.clone();
-                let run = Run::new(&self.safety, ctx);
                 tokio::task::spawn_blocking(move || Self::act(&state, &input, store.as_deref(), &run))
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()))
@@ -1724,6 +1724,8 @@ pub struct ScreenExt {
     pub cua_driver_dir: PathBuf,
     /// `[screen] driver`: use Cua Driver.
     pub driver: bool,
+    /// `[screen] foreground`.
+    pub foreground: azazel_core::config::ScreenForeground,
     /// `[screen] allow_apps`.
     pub allow_apps: Vec<String>,
     /// `[screen] overlay`: show on screen that an agent is using it.
@@ -1762,6 +1764,7 @@ impl azazel_core::Extension for ScreenExt {
             safety,
             cua,
             driver: self.driver,
+            foreground: foreground::Gate::new(self.foreground),
         }));
         Ok(())
     }
@@ -2042,6 +2045,7 @@ mod tests {
             safety: Arc::new(Safety::new(home.path(), Vec::new())),
             cua: Arc::new(cua::Cua::new(home.path().join("cua-driver"), false)),
             driver: false,
+            foreground: foreground::Gate::default(),
         };
         let schema = tool.schema();
         let actions: Vec<&str> = schema["properties"]["action"]["enum"]
@@ -2237,6 +2241,9 @@ mod tests {
     }
 
     impl scope::Apps for Log {
+        fn owner(&self, _: u32) -> Option<u32> {
+            None
+        }
         fn foreground(&self) -> Result<scope::Names, String> {
             self.add("check");
             Ok(vec![self.front.lock().unwrap().unwrap_or("game").to_string()])

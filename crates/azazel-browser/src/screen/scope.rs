@@ -25,6 +25,8 @@ pub trait Apps: Send + Sync {
     fn foreground(&self) -> Result<Names, String>;
     /// The application of the window `id`, as `windows` lists it.
     fn window(&self, id: u32) -> Result<Names, String>;
+    /// The process of the window `id`; `None` when there is no such window.
+    fn owner(&self, id: u32) -> Option<u32>;
     /// The applications a click or a turn of the wheel at `x`,`y` of the screen reaches (`None`:
     /// wherever the pointer is): that of the window under the point and that of the top-level
     /// window it is in, which both have to be listed. The answer is `None` where the platform
@@ -81,6 +83,13 @@ impl Apps for Desktop {
             other::of_window(window)
         };
         identified(names, "of that window")
+    }
+
+    fn owner(&self, id: u32) -> Option<u32> {
+        // Asked as `elements` asked when it read the window.
+        let windows = xcap::Window::all().ok()?;
+        let window = windows.iter().find(|w| w.id().is_ok_and(|own| own == id))?;
+        window.pid().ok()
     }
 
     #[cfg(windows)]

@@ -163,6 +163,32 @@ impl Cua {
         }
     }
 
+    /// A client that finds a stand-in file installed, which is never started.
+    #[cfg(test)]
+    pub(super) fn installed_for_test(root: &Path) -> Cua {
+        let version = root.join(pin::VERSION);
+        std::fs::create_dir_all(&version).unwrap_or_default();
+        std::fs::write(version.join("driver"), b"driver").unwrap_or_default();
+        Cua::missing_for_test(root, "http://127.0.0.1:1")
+    }
+
+    /// A client whose driver, if not under `root`, is downloaded from `server`.
+    #[cfg(test)]
+    pub(super) fn missing_for_test(root: &Path, server: &str) -> Cua {
+        let digest = install::digest_of(&b"driver"[..]).unwrap_or_default();
+        let pin = pin::Pin {
+            file: "driver.zip",
+            size: 1,
+            archive_sha256: "",
+            binary: "driver",
+            binary_size: 6,
+            binary_sha256: digest.leak(),
+        };
+        let mut cua = Cua::new(root.to_path_buf(), false);
+        cua.install = Install::of(root.to_path_buf(), pin, format!("{server}/"));
+        cua
+    }
+
     /// Whether the driver is installed. Nothing is downloaded or started.
     pub async fn installed(&self) -> Result<bool, Failure> {
         let found = self.install.verified().await.map_err(Failure::NoDriver)?;

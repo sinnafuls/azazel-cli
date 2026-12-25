@@ -335,6 +335,7 @@ Hook events: `pre_tool_use`, `post_tool_use`, `post_tool_use_failure`, `user_pro
 | | `ledger` | `true` | Append every answered model request (time, provider, model, project, session, agent or purpose, tokens, estimated cost) to `~/.azazel/usage/YYYY-MM.jsonl`, the history `azazel stats` and `/stats` read. Session and agent retention never delete it |
 | `[accounts]` | `order` | `{}` | Provider id to account labels in the order work moves through them when the account in use runs out, such as `{ anthropic = ["work", "default"] }`. Accounts that are not listed follow: the default one, then the rest by label; see [several accounts](models-and-logins.md#several-accounts) |
 | `[screen]` | `driver` | `"on"` | `on` or `off`: use [Cua Driver](screen-and-playtesting.md#cua-driver) to read windows by their elements, downloading it when first needed (Windows). Trust-gated |
+| | `foreground` | `"ask"` | `ask`, `allow` or `never`: whether input may take your real mouse and keyboard while [Cua Driver](screen-and-playtesting.md#cua-driver) is installed. `ask` asks for one action or the session, and nothing in bypass mode. Trust-gated |
 | | `allow_apps` | `[]` | Applications the `screen` tool may send mouse and keyboard input to, by program file or app name, case ignored (`["notepad.exe", "MyGame"]`); input is refused while another application would receive it. Empty permits any application. Trust-gated; see [safety](screen-and-playtesting.md#safety) |
 | | `overlay` | `true` | While an agent uses the mouse or keyboard, show a glow round the monitor, how to stop it and the agent's cursor, which travels to where the pointer will act (Windows); see [what you see](screen-and-playtesting.md#what-you-see) |
 | `[browser]` | `path` | `""` | Browser binary; empty means look for Chrome, Chromium, Edge or Brave |
@@ -470,7 +471,7 @@ Gated settings: `hooks`, `roles`, `profiles`, `presets`, `providers`, `permissio
 is `bypass`, `lsp`, `debug.adapters`, `verify.commands`,
 `tools.shell`, `tools.format`, `tools.format_on_write`, `tools.check`, `tools.scan`, `tools.eval`, `browser.path`, `editor.command`,
 `connect.folders`, `connect.allow`, `voice.record_command`, `voice.stt_command`, `voice.stt`, `voice.play_command`, `advisor`, `telemetry`, `statusline.command`,
-`triggers.mode`, `triggers.github_authors`, `triggers.slack_users`, `triggers.slack_url`, `remote`, `skills.agent_write`, `review.enabled`, `review.skills`, `serve`, `screen.allow_apps`, `screen.overlay`, `screen.driver`, `permissions.additional_dirs`, `session.retention_days`, `team.agent_retention_days`.
+`triggers.mode`, `triggers.github_authors`, `triggers.slack_users`, `triggers.slack_url`, `remote`, `skills.agent_write`, `review.enabled`, `review.skills`, `serve`, `screen.allow_apps`, `screen.overlay`, `screen.driver`, `screen.foreground`, `permissions.additional_dirs`, `session.retention_days`, `team.agent_retention_days`.
 
 Any value counts, `false` and an empty string or list included, since it would replace yours. Only what adds
 nothing is not mentioned: an empty table, or an empty list that is appended (`permissions.allow`, `hooks`).
