@@ -1188,7 +1188,14 @@ The agent left these terminals running (use or stop them with the pty tool):
         });
         // Messages sent while it was queued go with its prompt, so its first request has them.
         // The roster is held meanwhile: a later message finds the handle and comes after.
+        let mut stopped = false;
         self.update(&id, |member| {
+            // A stop that came while the agent was being built found no handle to abort: it must
+            // not be given its prompt. Read under the lock `stop` cancels under.
+            if member.stop.is_cancelled() {
+                stopped = true;
+                return;
+            }
             member.slot = Some(slot);
             let mut content = UserInput::text(prompt).content;
             for input in std::mem::take(&mut member.pending) {
@@ -1200,6 +1207,17 @@ The agent left these terminals running (use or stop them with the pty tool):
                 activity: "starting".to_string(),
             };
         });
+        if stopped {
+            handle.close();
+            return self
+                .finish(
+                    &id,
+                    MemberState::Stopped,
+                    "stopped before it started".to_string(),
+                    None,
+                )
+                .await;
+        }
 
         let mut said = String::new();
         while let Some(event) = events.recv().await {

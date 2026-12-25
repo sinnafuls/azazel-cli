@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use azazel_agent::AgentInfo;
 use azazel_agent::{AgentEvent, UserInput};
 use azazel_ai::Usage;
 use azazel_ai::testing::MockStep;
 use azazel_core::Level;
 use azazel_core::PermissionMode;
+use azazel_core::SystemPartProvider;
 use azazel_core::ui::{ApprovalDecision, ApprovalRequest, Question, Ui, UiBridge, UiError};
 use azazel_core::{Rule, RuleKind};
 use azazel_team::Checker;
@@ -1280,4 +1282,56 @@ async fn a_worktree_an_agents_child_works_in_is_kept() {
         assert!(why.contains("still working"), "{why}");
     }
     bench.team.stop_all();
+}
+
+/// Holds the building of agent `id` where its prompt is rendered, until `open` is notified.
+struct Gate {
+    id: &'static str,
+    reached: Arc<tokio::sync::Notify>,
+    open: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl SystemPartProvider for Gate {
+    async fn render(&self, agent: &AgentInfo) -> Option<String> {
+        if agent.id == self.id {
+            self.reached.notify_one();
+            self.open.notified().await;
+        }
+        None
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_stopped_while_it_is_being_built_never_starts() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    let (reached, open) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    bench.registry.prompt.add(
+        "test",
+        "gate",
+        Arc::new(Gate {
+            id: "b",
+            reached: reached.clone(),
+            open: open.clone(),
+        }),
+    );
+    bench.mock.push("pa", hangs());
+    bench.mock.push("pb", hangs());
+    start(&mut bench, two_parts(false)).await;
+    tokio::time::timeout(Duration::from_secs(60), reached.notified())
+        .await
+        .unwrap();
+    bench.command("swarm", "pause").await.unwrap();
+    open.notify_one();
+
+    let ids = ["a".to_string(), "b".to_string()];
+    let cancel = tokio_util::sync::CancellationToken::new();
+    tokio::time::timeout(Duration::from_secs(20), bench.team.wait_all(&ids, &cancel))
+        .await
+        .expect("a stopped worker did not end");
+    assert_eq!(bench.mock.requests_for("pb").len(), 0);
 }
