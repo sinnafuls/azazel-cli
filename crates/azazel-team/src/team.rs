@@ -2653,12 +2653,17 @@ impl Team {
                 asked: member.asked,
                 routing: member.routing.clone(),
             });
-            worktrees.push(member.worktree.clone());
+            worktrees.push(member.worktree.clone().map(|worktree| (worktree, member.swarm)));
         }
         // Git is asked once the roster is let go, so no other caller waits for it.
         for (status, worktree) in out.iter_mut().zip(worktrees) {
-            if let Some(worktree) = worktree {
-                status.worktree = Some(worktree::progress(&worktree).await);
+            if let Some((worktree, swarm)) = worktree {
+                let progress = worktree::progress(&worktree);
+                // The repository's hooks and replace refs are a swarm worker's to write.
+                status.worktree = Some(match swarm {
+                    true => worktree::hookless(progress).await,
+                    false => progress.await,
+                });
             }
         }
         Ok(out)

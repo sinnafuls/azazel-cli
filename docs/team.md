@@ -299,7 +299,8 @@ their workers build on the merged result, and the whole is verified again. Only 
 harness made on the swarm's branch are built on or applied: anything else found there is moved to
 `refs/azazel/kept/<run>/`, the branch is put back, and you are told. A change during the run
 to the repository's filters, merge drivers, line-ending settings or `.git/info` stops the run's git work
-until you undo it. When applying fails, the message says whether your files
+until you undo it. In `auto` and `bypass` mode a worker's shell is trusted like your own: these checks at
+merge guard against mistakes, not against such a shell. When applying fails, the message says whether your files
 are untouched or may be partly changed, and names the branch and the patch that hold the work.
 
 | Command | Does |

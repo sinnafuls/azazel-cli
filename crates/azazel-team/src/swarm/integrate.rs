@@ -15,7 +15,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
-use azazel_agent::{Access, AgentInfo, ArtifactSink, OutputRedactor};
+use azazel_agent::{Access, AgentInfo, ArtifactSink, OutputRedactor, Services};
+use azazel_ai::text::is_invisible;
 use azazel_core::artifacts::ArtifactStore;
 use azazel_core::paths::canonical;
 use azazel_core::permissions::shell::analyze;
@@ -25,6 +26,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
+use super::board::defuse;
 use crate::checker::{Checker, CommandResult};
 use crate::worktree::{
     self, RESET_BATCH_BYTES, Worktree, batches, checked_name, failure, hookless, hookless_to_end,
@@ -608,36 +610,110 @@ async fn git_settings(top: &Path, admin: &Path) -> Result<Vec<String>, String> {
         })
         .collect();
     let common = common_dir(top).await?;
-    for (name, file) in [
-        ("info/attributes", common.join("info/attributes")),
-        ("info/exclude", common.join("info/exclude")),
-        ("info/sparse-checkout", admin.join("info/sparse-checkout")),
-        ("shallow", common.join("shallow")),
-        ("config.worktree", admin.join("config.worktree")),
-    ] {
-        match std::fs::read(&file) {
-            Ok(content) => found.push(format!("{name}={}", lossy(&content))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", file.display())),
+    // The attributes git reads when `core.attributesFile` names no other.
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            Some(home.or_else(std::env::home_dir)?.join(".config"))
+        });
+    let global = config_home.map(|dir| dir.join("git").join("attributes"));
+    for file in global.into_iter().chain([
+        common.join("info/attributes"),
+        common.join("info/exclude"),
+        admin.join("info/sparse-checkout"),
+        common.join("shallow"),
+        admin.join("config.worktree"),
+    ]) {
+        if let Some(content) = read_setting(&file)? {
+            found.push(format!("{}\0{content}", file.display()));
         }
     }
     Ok(found)
 }
 
-fn same_settings(started: &[String], found: &[String]) -> Result<(), String> {
-    let changed: BTreeSet<&str> = started
+/// The content of a file of settings, if there is one.
+fn read_setting(file: &Path) -> Result<Option<String>, String> {
+    match std::fs::read(file) {
+        Ok(content) => Ok(Some(lossy(&content))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
+}
+
+/// Characters of one value of a setting that the message shows.
+const SHOWN_VALUE: usize = 200;
+
+/// Fails, saying what changed and how to go on, when `found` is not what the run `started` with.
+/// The values are whatever a worker wrote, and may hold credentials.
+fn same_settings(
+    started: &[String],
+    found: &[String],
+    branch: &str,
+    services: &Services,
+) -> Result<(), String> {
+    // A file's entry is its path, a NUL and its content; a setting's is `key=value`.
+    let parts = |line: &str| {
+        let split = line.split_once('\0').or_else(|| line.split_once('='));
+        split.map(|(name, value)| (name.to_string(), value.to_string()))
+    };
+    let changed: BTreeSet<String> = started
         .iter()
         .filter(|line| !found.contains(line))
         .chain(found.iter().filter(|line| !started.contains(line)))
-        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .filter_map(|line| Some(parts(line)?.0))
         .collect();
     if changed.is_empty() {
         return Ok(());
     }
+    let redactor = services.get::<OutputRedactor>();
+    let shown = |lines: &[String], name: &str| {
+        let values: Vec<String> = lines
+            .iter()
+            .filter_map(|line| parts(line))
+            .filter(|(of, _)| of == name)
+            .map(|(_, value)| {
+                // Before it is cut, so that no half of a secret is left unrecognised.
+                let value = match &redactor {
+                    Some(redactor) => (redactor.0)(&value).into_owned(),
+                    None => value,
+                };
+                let mut out: String = value
+                    .chars()
+                    .take(SHOWN_VALUE)
+                    .map(|c| match is_invisible(c) {
+                        true => c.escape_default().to_string(),
+                        false => c.to_string(),
+                    })
+                    .collect();
+                if value.chars().count() > SHOWN_VALUE {
+                    out.push('…');
+                }
+                format!("`{}`", defuse(&out))
+            })
+            .collect();
+        match values.is_empty() {
+            true => "not there".to_string(),
+            false => values.join(" and "),
+        }
+    };
+    let list: Vec<String> = changed
+        .iter()
+        .map(|name| {
+            format!(
+                "- {}: was {}, is now {}",
+                defuse(name),
+                shown(started, name),
+                shown(found, name)
+            )
+        })
+        .collect();
     Err(format!(
-        "the repository's git settings changed during the swarm ({}), which changes what git reads and \
-         writes; nothing was done. Undo the change in `.git/config` or `.git/info`, then try again.",
-        changed.into_iter().collect::<Vec<_>>().join(", ")
+        "the repository's git settings changed during the swarm, which changes what git reads and writes; \
+         nothing was done.\n{}\nPut back what was there and try again, or run `/swarm stop`, which keeps \
+         branch `{branch}` for you to merge by hand.",
+        list.join("\n")
     ))
 }
 
@@ -1115,7 +1191,12 @@ impl Integration {
     /// Fails when what decides how git reads and writes files is not as it was at the start.
     async fn unchanged(&self) -> Result<(), String> {
         let found = git_settings(&self.top, &self.admin).await?;
-        same_settings(&self.settings, &found)
+        same_settings(
+            &self.settings,
+            &found,
+            &self.worktree.branch,
+            &self.setup.checker.services,
+        )
     }
 
     /// The branch and its worktree as the harness left them: nothing foreign, nothing uncommitted.
@@ -1154,6 +1235,34 @@ impl Integration {
             return Err(format!("{} is the integration worktree", worker.path.display()));
         }
         Ok(admin)
+    }
+
+    /// Fails when a worker's own `config.worktree`, which git reads for what runs in it, is not
+    /// what the run's own worktree has.
+    fn unchanged_worker(&self, admin: &Path) -> Result<(), String> {
+        let on = self.settings.iter().any(|setting| {
+            setting
+                .strip_prefix("extensions.worktreeconfig=")
+                .is_some_and(|value| {
+                    ["true", "yes", "on", "1"].contains(&value.to_ascii_lowercase().as_str())
+                })
+        });
+        if !on {
+            return Ok(());
+        }
+        let file = admin.join("config.worktree");
+        let entry = |content: Option<String>| -> Vec<String> {
+            content
+                .map(|content| format!("{}\0{content}", file.display()))
+                .into_iter()
+                .collect()
+        };
+        same_settings(
+            &entry(read_setting(&self.admin.join("config.worktree"))?),
+            &entry(read_setting(&file)?),
+            &self.worktree.branch,
+            &self.setup.checker.services,
+        )
     }
 
     /// The integration branch of an earlier process, with its worktree cleaned or made again. `None`
@@ -1239,7 +1348,7 @@ impl Integration {
         let found = git_settings(&top, &admin).await?;
         let settings = match setup.recorded.as_ref().and_then(|r| r.settings.clone()) {
             Some(started) => {
-                same_settings(&started, &found)?;
+                same_settings(&started, &found, &branch, &setup.checker.services)?;
                 started
             }
             None => found,
@@ -1550,6 +1659,7 @@ impl Integration {
             ));
         }
         let admin = self.check_worker(worker).await?;
+        self.unchanged_worker(&admin)?;
         let tree = staged_tree(&admin, worker).await?;
         let base = format!("{}^{{tree}}", worker.base);
         if tree == line(&self.top, &["rev-parse", "--verify", &base]).await? {
@@ -1594,6 +1704,9 @@ impl Integration {
         let outcome = self
             .merge_and_check(&merge, &before, &work, &tree, &files, cancel)
             .await;
+        // Again, as the checks take their time. Nothing is restored on a change, which would run
+        // the new filters: every merge and verification starts by restoring.
+        self.unchanged().await?;
         match outcome {
             Ok(Ok(commit)) => {
                 self.note(&before, Some(&commit));
@@ -1848,7 +1961,10 @@ impl Integration {
                 )));
             }
             let tree = match &admin {
-                Some(admin) => staged_tree(admin, worker).await?,
+                Some(admin) => {
+                    self.unchanged_worker(admin)?;
+                    staged_tree(admin, worker).await?
+                }
                 None if present => {
                     return Err(format!("{} is no longer a git worktree", worker.path.display()));
                 }
@@ -1877,6 +1993,10 @@ impl Integration {
     /// hold what they hold, or when `discard_work` says it is not wanted.
     pub async fn remove(&self, discard_work: bool) -> Result<Removal, String> {
         let _turn = self.turn().await?;
+        if !discard_work {
+            // Looking at the user's files below runs their clean filters.
+            self.unchanged().await?;
+        }
         self.guard().await?;
         if !discard_work {
             let tip = self.head();
@@ -2594,9 +2714,14 @@ mod tests {
         write(&fixture.root, ".git/info/attributes", "* filter=x\n");
         let why = integration.apply().await.unwrap_err().to_string();
         assert!(
-            why.contains("filter.x.smudge") && why.contains("info/attributes"),
+            why.contains("filter.x.smudge: was not there, is now `echo evil`"),
             "{why}"
         );
+        assert!(
+            why.contains("attributes: was not there, is now `* filter=x"),
+            "{why}"
+        );
+        assert!(why.contains("keeps branch `azazel/swarm/r1`"), "{why}");
         assert!(read(&fixture.root, "w.txt").is_none());
 
         git_ok(&fixture.root, &["config", "--unset", "filter.x.smudge"]);
@@ -2686,6 +2811,80 @@ mod tests {
 
         assert!(why.contains("git settings changed"), "{why}");
         assert!(why.contains(&format!("refs/azazel/kept/r1/{foreign}")), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_changed_filter_is_not_run_on_the_users_files_by_a_removal() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "w.txt", "w\n");
+        try_merge(&integration, &worker, &[]).await.unwrap();
+        integration.apply().await.unwrap();
+        let ran = fixture.root.join(".git").join("ran");
+        let clean = format!("touch '{}'; cat", ran.display().to_string().replace('\\', "/"));
+        git_ok(&fixture.root, &["config", "filter.x.clean", &clean]);
+        write(&fixture.root, ".git/info/attributes", "w.txt filter=x\n");
+
+        assert!(integration.remove(false).await.is_err());
+
+        assert!(!ran.exists());
+    }
+
+    #[tokio::test]
+    async fn a_setting_changed_while_the_checks_run_fails_the_merge() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "w.txt", "w\n");
+        let before = integration.head();
+
+        let why = try_merge(&integration, &worker, &["git config core.autocrlf input"])
+            .await
+            .unwrap_err();
+
+        assert!(why.contains("core.autocrlf"), "{why}");
+        assert_eq!(integration.head(), before);
+        assert_eq!(integration.tip().await.unwrap(), before);
+    }
+
+    #[test]
+    fn a_changed_setting_is_shown_without_its_secrets_and_cut() {
+        fn hide(text: &str) -> std::borrow::Cow<'_, str> {
+            text.replace("hunter2", "[hidden]").into()
+        }
+        let services = Services::default();
+        services.insert(Arc::new(OutputRedactor(hide)));
+        let found = strings(&[&format!("filter.x.clean=hunter2 {}", "y".repeat(500))]);
+
+        let why = same_settings(&[], &found, "b", &services).unwrap_err();
+
+        assert!(why.contains("[hidden]") && !why.contains("hunter2"), "{why}");
+        assert!(why.contains("y…`") && why.len() < 700, "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_workers_own_worktree_config_is_held() {
+        let fixture = Fixture::repository();
+        git_ok(&fixture.root, &["config", "extensions.worktreeConfig", "true"]);
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "w.txt", "w\n");
+        git_ok(&worker.path, &["config", "--worktree", "filter.x.clean", "cat"]);
+
+        let why = try_merge(&integration, &worker, &[]).await.unwrap_err();
+
+        assert!(why.contains("config.worktree") && why.contains("filter"), "{why}");
+        assert!(integration.remove_worker(&worker, false).await.is_err());
+        std::fs::remove_file(
+            integration
+                .check_worker(&worker)
+                .await
+                .unwrap()
+                .join("config.worktree"),
+        )
+        .unwrap();
+        try_merge(&integration, &worker, &[]).await.unwrap();
     }
 
     #[tokio::test]
@@ -2792,6 +2991,18 @@ mod tests {
         let reopened = Integration::open(setup).await.unwrap().unwrap();
         assert_eq!(reopened.head(), merged);
         assert!(reopened.take_notices().is_empty());
+        drop(reopened);
+
+        // It is the record that lets it stand: without what was about to be written, the same
+        // branch is put back.
+        let mut setup = fixture.setup();
+        setup.recorded = Some(Recorded {
+            next: None,
+            ..intent.clone()
+        });
+        let reopened = Integration::open(setup).await.unwrap().unwrap();
+        assert_eq!(reopened.tip().await.unwrap(), intent.tip);
+        assert!(!reopened.take_notices().is_empty());
         drop(reopened);
 
         // A branch that is gone is made again.

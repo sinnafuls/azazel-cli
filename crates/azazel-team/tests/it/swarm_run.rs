@@ -184,19 +184,31 @@ fn heard(bench: &Bench, wanted: &str) -> usize {
 
 const FROM_SWARM: &str = "<agent-message from=\"swarm\"";
 
-/// Whether what came since the lead's last reply holds a message of the swarm.
-fn started_by_swarm(request: &Request) -> bool {
-    request
+/// Where the messages that came since the lead's last reply begin.
+fn new_from(request: &Request) -> usize {
+    let replied = request
         .messages
         .iter()
-        .rev()
-        .take_while(|message| message.role != Role::Assistant)
-        .any(|message| message.role == Role::User && message.text().starts_with(FROM_SWARM))
+        .rposition(|message| message.role == Role::Assistant);
+    replied.map_or(0, |at| at + 1)
+}
+
+/// What the tests themselves ask of the lead.
+const PROMPTS: [&str; 4] = ["go", "do it", "tell a", "wait for b"];
+
+/// Whether what came since the lead's last reply may be answered by the fallback: a message of
+/// the swarm, a tool's result, or one of the test's own prompts, whose queued reply a message of
+/// the swarm took.
+fn expected_turn(request: &Request) -> bool {
+    request.messages[new_from(request)..].iter().any(|message| {
+        let text = message.text();
+        message.role != Role::User || text.starts_with(FROM_SWARM) || PROMPTS.contains(&text.as_str())
+    })
 }
 
 /// What holds in every swarm run test, as the lead has a fallback reply that would otherwise hide
-/// it: no message of the swarm reaches the lead twice, and no turn takes the fallback unless the
-/// swarm caused it.
+/// it: no message of the swarm reaches the lead twice, every turn of the lead has something new
+/// to answer that started no other turn, and none takes the fallback for something unexpected.
 struct LeadCheck {
     mock: Arc<MockProvider>,
     /// Kinds of message a test brings about more than once, and how often.
@@ -226,16 +238,22 @@ impl Drop for LeadCheck {
                 .map_or(1, |(_, times)| *times);
             assert!(times <= allowed, "told {times} times:\n{kind}");
         }
-        // A message can take a reply that was queued for the test's own prompt, which then takes
-        // the fallback instead: one for one.
-        let count = |requests: &[Request]| requests.iter().filter(|r| started_by_swarm(r)).count();
-        let fallen = self.mock.fallbacks_for("lead");
-        let unasked = fallen.len() - count(&fallen);
-        let taken = count(&requests) - count(&fallen);
-        assert!(
-            unasked <= taken,
-            "{unasked} turns of the lead that the swarm did not cause had no reply queued"
-        );
+        let mut answered = 0;
+        for (turn, request) in requests.iter().enumerate() {
+            let from = new_from(request);
+            assert!(
+                from < request.messages.len() && from >= answered,
+                "turn {turn} of the lead has nothing new to answer"
+            );
+            answered = request.messages.len();
+        }
+        for request in self.mock.fallbacks_for("lead") {
+            let last = request.messages.last().map(|message| message.text());
+            assert!(
+                expected_turn(&request),
+                "nothing should have started a turn for: {last:?}"
+            );
+        }
     }
 }
 
@@ -1178,6 +1196,13 @@ async fn a_result_the_verifier_committed_to_is_not_applied() {
     let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
     assert!(failed && said.contains("was changed"), "{said}");
     assert_eq!(git(&bench.project(), &["status", "--porcelain", "-uall"]), "");
+
+    let (failed, said) = lead_does(&mut bench, json!({ "action": "finish" })).await;
+    assert!(
+        !failed && said.contains("WITHOUT a passing verification"),
+        "{said}"
+    );
+    assert!(bench.project().join("a/x.txt").is_file());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1537,4 +1562,57 @@ async fn a_message_does_not_revive_a_worker_that_was_told_to_shut_down() {
     tokio::time::timeout(Duration::from_secs(20), bench.team.wait_all(&ids, &cancel))
         .await
         .expect("the retired agent never ends");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verifier_that_has_judged_is_not_started_again() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    to_verdict(
+        &mut bench,
+        "Yes.\n```json\n{\"pass\": true, \"failures\": []}\n```",
+    )
+    .await;
+    let team = bench.team.list();
+    let verifier = team.iter().find(|member| member.def == "verifier").unwrap();
+    bench.mock.push("verifier", MockStep::text("looking again"));
+    assert!(!bench.team.post(&verifier.id, "look again".to_string()));
+    assert_eq!(bench.mock.requests_for("verifier").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_ends_the_run_and_keeps_the_branch_when_git_settings_changed() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    builds(&bench, "pa", "a/x.txt");
+    bench.mock.push("pb", hangs());
+    start(&mut bench, two_parts(true)).await;
+    until("b is at work", || bench.mock.requests_for("pb").len() == 1).await;
+    git(&bench.project(), &["config", "core.autocrlf", "input"]);
+
+    let said = bench.command("swarm", "stop").await.unwrap();
+
+    assert!(said.contains("Kept branch"), "{said}");
+    assert_eq!(bench.team.swarm().run().unwrap().state(), &RunState::Stopped);
+    let branches = git(&bench.project(), &["branch", "--list", "azazel/swarm/*"]);
+    assert!(!branches.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn looking_at_a_swarm_worker_runs_no_hook_of_the_repository() {
+    let mut bench = Bench::new(4, true).await;
+    swarm(&bench, settings());
+    builds(&bench, "pa", "a/x.txt");
+    bench.mock.push("pb", hangs());
+    start(&mut bench, two_parts(true)).await;
+    until("b is at work", || bench.mock.requests_for("pb").len() == 1).await;
+    let ran = bench.project().join(".git").join("ran");
+    let monitor = format!("touch '{}'", ran.display().to_string().replace('\\', "/"));
+    git(&bench.project(), &["config", "core.fsmonitor", &monitor]);
+
+    let team = bench.team.list();
+    let worker = team.iter().find(|member| member.def == "pb").unwrap();
+    bench.team.status(&worker.id).await.unwrap();
+
+    assert!(!ran.exists());
 }
