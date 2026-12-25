@@ -1675,9 +1675,10 @@ impl Tool for ScreenTool {
         one_coordinate_space();
         let store = ctx.services.get::<ArtifactStore>();
         let run = Run::new(&self.safety, ctx);
-        if let Some(done) = self.driven(&input, &run, ctx, store.as_deref()).await {
-            return finish(done);
-        }
+        let fallback = match self.driven(&input, &run, ctx, store.as_deref()).await {
+            Ok(done) => return finish(done),
+            Err(note) => note,
+        };
         let real = match self.route(&input, &run, ctx).await {
             Ok(driven::Route::Background) => return finish(self.act_in_background(&input, &run, ctx).await),
             Ok(driven::Route::Real(note)) => note,
@@ -1705,7 +1706,7 @@ impl Tool for ScreenTool {
                     .unwrap_or_else(|e| Err(e.to_string()))
             }
         };
-        if let (Ok(content), Some(note)) = (&mut done, real) {
+        if let (Ok(content), Some(note)) = (&mut done, real.or(fallback)) {
             content.push(Block::text(note));
         }
         finish(done)

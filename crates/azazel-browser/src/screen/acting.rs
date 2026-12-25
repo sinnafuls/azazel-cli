@@ -110,8 +110,8 @@ fn refused(failure: Failure) -> String {
         Failure::Unavailable(_) => "; `foreground: true` raises the window and asks the user",
         _ => "",
     };
-    let text = failure.to_string().replace(char::is_control, " ");
-    format!("{}{more}", text.chars().take(600).collect::<String>())
+    let text = elements::visible(&failure.to_string());
+    format!("{}{more}", text.chars().take(700).collect::<String>())
 }
 
 impl ScreenTool {
@@ -442,10 +442,14 @@ impl ScreenTool {
             window: u64::from(aim.window),
             elements: false,
             picture: Some(0),
-            query: None,
         };
         let _hidden = self.safety.conceal();
-        let state = self.cua.window_state(&read, &ctx.cancel).await.map_err(refused)?;
+        let state = self.cua.window_state(&read, &ctx.cancel).await;
+        let state = state.map_err(|failure| match failure {
+            // Only a read so far: nothing was sent.
+            Failure::Stopped => "cancelled; nothing was sent".to_string(),
+            other => refused(other),
+        })?;
         let (x, y, width, height) = state
             .bounds
             .ok_or("Cua Driver does not say where its picture of the window is")?;

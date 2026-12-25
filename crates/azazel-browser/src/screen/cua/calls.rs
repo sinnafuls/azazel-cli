@@ -66,7 +66,6 @@ impl Tool {
                 "include_screenshot",
                 "tree_format",
                 "max_elements",
-                "query",
                 "max_image_dimension",
             ],
             Tool::Click => &[
@@ -152,6 +151,8 @@ pub struct Reply {
     pub text: String,
     pub image: Option<Vec<u8>>,
     pub effect: Effect,
+    /// [`super::Cua::epoch`] of the driver that answered.
+    pub epoch: u64,
 }
 
 /// Why a call did not do what was asked.
@@ -195,6 +196,15 @@ impl std::fmt::Display for Failure {
     }
 }
 
+/// The driver's words, which can quote another program: cleaned, cut and said to be its own.
+pub(super) fn words(text: &str) -> String {
+    let text = crate::screen::elements::visible(text).replace('"', "'");
+    format!(
+        "Cua Driver says: \"{}\"",
+        text.chars().take(600).collect::<String>()
+    )
+}
+
 /// A tool result as a reply, or as the failure the driver reports in it.
 pub fn reply(tool: Tool, result: CallToolResult) -> Result<Reply, Failure> {
     let data = result.structured_content.unwrap_or(Value::Null);
@@ -209,13 +219,13 @@ pub fn reply(tool: Tool, result: CallToolResult) -> Result<Reply, Failure> {
         Some(
             "stale_element_token" | "stale_bare_row" | "stale_observation" | "stale_target" | "target_stale",
         ) => return Err(Failure::Stale),
-        Some("background_unavailable") => return Err(Failure::Unavailable(text)),
+        Some("background_unavailable") => return Err(Failure::Unavailable(words(&text))),
         Some("background_uipi_blocked") => return Err(Failure::Elevated),
         Some("user_busy" | "input_busy") => return Err(Failure::UserBusy),
         _ => {}
     }
     if result.is_error == Some(true) {
-        return Err(Failure::Other(text));
+        return Err(Failure::Other(words(&text)));
     }
     let effect = match data["effect"].as_str() {
         None if tool.reads() => Effect::None,
@@ -235,6 +245,7 @@ pub fn reply(tool: Tool, result: CallToolResult) -> Result<Reply, Failure> {
         text,
         image,
         effect,
+        epoch: 0,
     })
 }
 
@@ -243,17 +254,16 @@ const MAX_WALK: u32 = 1000;
 
 /// What to read of one window.
 #[derive(Debug, Clone, Copy)]
-pub struct WindowRead<'a> {
+pub struct WindowRead {
     pub pid: u32,
     pub window: u64,
     /// The elements of its accessibility tree.
     pub elements: bool,
     /// A picture whose longer side is at most this; 0 for the window's own size.
     pub picture: Option<u32>,
-    pub query: Option<&'a str>,
 }
 
-impl WindowRead<'_> {
+impl WindowRead {
     /// The arguments of `get_window_state`.
     pub(super) fn arguments(&self) -> Value {
         let mut args = serde_json::json!({
@@ -265,9 +275,6 @@ impl WindowRead<'_> {
         if self.elements {
             args["tree_format"] = "elements".into();
             args["max_elements"] = MAX_WALK.into();
-            if let Some(query) = self.query {
-                args["query"] = query.into();
-            }
         }
         if let Some(side) = self.picture {
             args["max_image_dimension"] = side.into();
@@ -289,6 +296,8 @@ pub struct Element {
     pub token: String,
     /// Whether it is a password field; `None` when the driver does not say.
     pub password: Option<bool>,
+    /// azazel's own answer to the same, where the driver gives none.
+    pub asked: Option<bool>,
     pub disabled: bool,
     pub selected: bool,
     pub automation_id: String,
@@ -316,6 +325,8 @@ pub struct WindowState {
     pub bounds: Option<(i32, i32, u32, u32)>,
     /// Why there is no picture.
     pub no_picture: Option<String>,
+    /// [`super::Cua::epoch`] of the driver that read it.
+    pub epoch: u64,
 }
 
 fn frame(at: &Value) -> Option<(i32, i32, u32, u32)> {
@@ -343,6 +354,7 @@ impl WindowState {
                     value: text(row, "value"),
                     token: text(row, "element_token"),
                     password: row["is_password"].as_bool(),
+                    asked: None,
                     disabled: row["enabled"] == false,
                     selected: row["selected"] == true,
                     automation_id: text(row, "automation_id"),
@@ -371,7 +383,8 @@ impl WindowState {
             notes,
             truncated: data["truncated"] == true,
             bounds,
-            no_picture: data["screenshot_error"].as_str().map(str::to_string),
+            no_picture: data["screenshot_error"].as_str().map(words),
+            epoch: reply.epoch,
             picture: reply.image,
         }
     }

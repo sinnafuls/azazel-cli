@@ -31,45 +31,68 @@ pub(super) async fn blocking<T: Send + 'static>(
         .map_err(|e| e.to_string())?
 }
 
-async fn look_up(selector: Value) -> Result<Found, String> {
-    blocking(move || {
-        let window = find_window(&selector)?;
-        let lib = |e: xcap::XCapError| e.to_string();
-        let id = u64::from(window.id().map_err(lib)?);
-        Ok(Found {
-            id,
-            pid: window.pid().map_err(lib)?,
-            title: elements::clean(&window.title().unwrap_or_default()),
-            at: placement(Target::Window(id))?,
-        })
-    })
-    .await
-}
+/// The longest `query` of `elements`.
+const MAX_QUERY: usize = 200;
 
-/// The driver's words, which can quote another program, on one line.
+/// Why a reading, or the download before one, did not happen. Nothing was to be done, so nothing
+/// may have been.
 fn said(failure: Failure) -> String {
-    let text = failure.to_string().replace(char::is_control, " ");
-    text.chars().take(600).collect()
+    match failure {
+        Failure::Stopped => "cancelled".to_string(),
+        Failure::Lost => "the connection to Cua Driver ended".to_string(),
+        other => elements::visible(&other.to_string()).chars().take(700).collect(),
+    }
 }
 
-/// The picture of a reading, and the part of the screen it covers.
-fn picture(state: &WindowState, found: &Found) -> Result<(RgbaImage, Placement), String> {
-    let Some(bytes) = &state.picture else {
+/// A picture as the model gets it, and the part of the screen it covers.
+struct Shown {
+    bytes: Vec<u8>,
+    size: (u32, u32),
+    covers: Placement,
+}
+
+/// What of a picture is wanted.
+#[derive(Clone, Copy)]
+enum Cut {
+    Whole,
+    /// A region of the window, in its own pixels.
+    Region([u32; 4]),
+    /// A region of the capture with this mapping, as it lies in the window now.
+    Zoom(Mapping, [u32; 4]),
+}
+
+/// The picture of a reading, cut and encoded off the async threads.
+async fn shown(state: &mut WindowState, found: &Found, cut: Cut) -> Result<Shown, String> {
+    let bytes = state.picture.take().ok_or_else(|| {
         let why = state.no_picture.as_deref().unwrap_or("it gave none");
-        return Err(format!(
-            "no picture of window \"{}\": {}",
-            found.title,
-            elements::clean(why)
-        ));
-    };
-    let image = image::load_from_memory(bytes)
-        .map_err(|e| format!("Cua Driver sent a broken picture: {e}"))?
-        .into_rgba8();
-    let covers = state.bounds.map_or(found.at, |(x, y, width, height)| Placement {
+        format!("no picture of window \"{}\": {why}", found.title)
+    })?;
+    let at = found.at;
+    let covers = state.bounds.map_or(at, |(x, y, width, height)| Placement {
         origin: (x, y),
         extent: (width, height),
     });
-    Ok((image, covers))
+    blocking(move || {
+        let mut image = image::load_from_memory(&bytes)
+            .map_err(|e| format!("Cua Driver sent a broken picture: {e}"))?
+            .into_rgba8();
+        let mut covers = covers;
+        let part = match cut {
+            Cut::Whole => None,
+            Cut::Region(region) => Some(in_picture(region, at, covers)?),
+            Cut::Zoom(mapping, region) => Some(mapping.region_in_target(region, covers.origin)?),
+        };
+        if let Some(part) = part {
+            image = crop(&image, covers.extent, part)?;
+            covers = Placement {
+                origin: (covers.origin.0 + part[0] as i32, covers.origin.1 + part[1] as i32),
+                extent: (part[2], part[3]),
+            };
+        }
+        let (bytes, size) = shown_jpeg(&image)?;
+        Ok(Shown { bytes, size, covers })
+    })
+    .await
 }
 
 /// `region` of the window at `window`, as a region of the picture that covers `covers`: the two
@@ -105,22 +128,48 @@ fn in_picture(region: [u32; 4], window: Placement, covers: Placement) -> Result<
 }
 
 impl ScreenTool {
-    /// The result of an action that goes through the driver; `None` for one that does not.
+    async fn look_up(&self, selector: Value) -> Result<Found, String> {
+        let safety = self.safety.clone();
+        blocking(move || {
+            let window = safety.apps.find(&selector)?;
+            Ok(Found {
+                id: u64::from(window.id),
+                pid: window.pid,
+                title: elements::clean(&window.title),
+                at: safety.apps.place(window.id)?,
+            })
+        })
+        .await
+    }
+
+    /// The result of an action that goes through the driver. `Err` for one that goes the
+    /// ordinary way, with what to tell the model about why.
     pub(super) async fn driven(
         &self,
         input: &Input,
         run: &Run,
         ctx: &ToolCtx,
         store: Option<&ArtifactStore>,
-    ) -> Option<Done> {
+    ) -> Result<Done, Option<String>> {
         match input.action.as_str() {
-            "elements" => Some(self.elements(input, run, ctx, store).await),
-            // Never fetched for a picture: without the driver it is taken as ever.
-            "capture" if self.driver && input.window.is_some() => match self.cua.installed().await {
-                Ok(true) => Some(self.driven_capture(input, ctx, store).await),
-                Ok(false) => None,
-                Err(why) => Some(Err(said(why))),
-            },
+            "elements" => Ok(self.elements(input, run, ctx, store).await),
+            // Never fetched for a picture: without the driver it is taken as ever, and so it is
+            // with one that cannot be started. A picture sends nothing.
+            "capture" if self.driver && input.window.is_some() => {
+                let captured = match self.cua.installed().await {
+                    Ok(true) => self.driven_capture(input, ctx, store).await,
+                    Ok(false) => return Err(None),
+                    Err(why) => Err(why),
+                };
+                match captured {
+                    Ok(content) => Ok(Ok(content)),
+                    Err(Failure::NoDriver(why)) => Err(Some(format!(
+                        "captured without Cua Driver: {}",
+                        elements::visible(&why)
+                    ))),
+                    Err(why) => Ok(Err(said(why))),
+                }
+            }
             "zoom" if input.region.is_some() => {
                 let state = self.state.clone();
                 let (id, window, display) = (input.capture_id, input.window.clone(), input.display);
@@ -136,10 +185,13 @@ impl ScreenTool {
                 })
                 .await
                 .ok()
-                .filter(|capture| capture.driver)?;
-                Some(self.driven_zoom(input, capture, ctx, store).await)
+                .filter(|capture| capture.driver);
+                match capture {
+                    Some(capture) => Ok(self.driven_zoom(input, capture, ctx, store).await),
+                    None => Err(None),
+                }
             }
-            _ => None,
+            _ => Err(None),
         }
     }
 
@@ -148,19 +200,48 @@ impl ScreenTool {
         found: &Found,
         elements: bool,
         side: Option<u32>,
-        query: Option<&str>,
         ctx: &ToolCtx,
-    ) -> Result<WindowState, String> {
+    ) -> Result<WindowState, Failure> {
         let read = WindowRead {
             pid: found.pid,
             window: found.id,
             elements,
             picture: side,
-            query,
         };
         // The overlay stays out of the picture.
         let _hidden = side.and_then(|_| self.safety.conceal());
-        self.cua.window_state(&read, &ctx.cancel).await.map_err(said)
+        self.cua.window_state(&read, &ctx.cancel).await
+    }
+
+    /// Asks UI Automation what the driver does not say: which fields are password fields.
+    async fn ask_about_passwords(&self, window: u64, state: &mut WindowState) -> Result<(), String> {
+        let unknown: Vec<usize> = (0..state.elements.len())
+            .filter(|&at| {
+                let element = &state.elements[at];
+                element.password.is_none() && elements::may_hold(element)
+            })
+            .collect();
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        let wanted: Vec<scope::Wanted> = unknown
+            .iter()
+            .map(|&at| {
+                let element = &state.elements[at];
+                scope::Wanted {
+                    control: element.role.clone(),
+                    frame: element.frame,
+                    automation_id: element.automation_id.clone(),
+                }
+            })
+            .collect();
+        let safety = self.safety.clone();
+        let window = u32::try_from(window).map_err(|e| e.to_string())?;
+        let answers = blocking(move || Ok(safety.apps.passwords(window, &wanted))).await?;
+        for (at, answer) in unknown.into_iter().zip(answers) {
+            state.elements[at].asked = answer.ok();
+        }
+        Ok(())
     }
 
     /// How `input` is sent: through the driver in the background, or with the real mouse and
@@ -214,13 +295,14 @@ impl ScreenTool {
             .services
             .get::<PermissionState>()
             .is_some_and(|p| p.mode_for(&ctx.agent) == PermissionMode::Bypass);
+        let question = format!("{what} {}", self.where_to(input, front).await);
         let asked = self
             .foreground
             .permit(
                 ui.as_ref().map(|ui| &*ui.0),
                 bypass,
                 &ctx.session_id,
-                &what,
+                &question,
                 &ctx.cancel,
             )
             .await?;
@@ -229,6 +311,41 @@ impl ScreenTool {
             self.restore(input, front, run).await?;
         }
         Ok(Route::Real(None))
+    }
+
+    /// The window the call is meant for, as the question to the user names it. Never what is to
+    /// be typed.
+    async fn where_to(&self, input: &Input, front: Option<(u32, u32)>) -> String {
+        let meant = input
+            .window
+            .clone()
+            .or_else(|| match self.captured_window(input) {
+                Some(id) => Some(json!(id)),
+                None => front.map(|(id, _)| json!(id)),
+            });
+        let safety = self.safety.clone();
+        let found = match meant {
+            Some(selector) => blocking(move || safety.apps.find(&selector)).await.ok(),
+            None => None,
+        };
+        match found {
+            Some(window) => format!("in the window \"{}\"", elements::clean(&window.title)),
+            None => "in whatever window is in front".to_string(),
+        }
+    }
+
+    /// The window whose capture the pixels of the call are of.
+    fn captured_window(&self, input: &Input) -> Option<u64> {
+        // Pixels are of the capture named, else of the latest.
+        let pixels =
+            input.capture_id.is_some() || input.x.is_some() || input.from.is_some() || input.to.is_some();
+        let capture = pixels
+            .then(|| self.state.captures().find(input.capture_id, None).ok())
+            .flatten()?;
+        match capture.target {
+            Target::Window(id) => Some(id),
+            Target::Display(_) => None,
+        }
     }
 
     /// Answering a question takes the keyboard to wherever it was answered. Brings back the window
@@ -240,16 +357,7 @@ impl ScreenTool {
         let (window, pid) = if let Some(selector) = &input.window {
             let found = apps.find(selector)?;
             (found.id, found.pid)
-        } else if let Some(Target::Window(id)) =
-            // Pixels are of the capture named, else of the latest.
-            (input.capture_id.is_some()
-                || input.x.is_some()
-                || input.from.is_some()
-                || input.to.is_some())
-            .then(|| self.state.captures().find(input.capture_id, None).ok())
-            .flatten()
-            .map(|capture| capture.target)
-        {
+        } else if let Some(id) = self.captured_window(input) {
             let id = u32::try_from(id).map_err(|e| e.to_string())?;
             let pid = apps.owner(id).ok_or(format!("{UNSENT} window {id} is gone"))?;
             (id, pid)
@@ -276,6 +384,10 @@ impl ScreenTool {
         if self.cua.installed().await.map_err(said)? {
             return Ok(Fetch::Ready);
         }
+        // Nothing to wait for, and so nothing to take the desktop for.
+        if !self.cua.supported() {
+            return Ok(Fetch::NoPlatform);
+        }
         // Another session with the desktop does not keep a reading from being made.
         if let Err(why) = run.watch_ahead()
             && (input || run.stopped())
@@ -298,6 +410,13 @@ impl ScreenTool {
             .window
             .clone()
             .ok_or("`elements` needs `window`, an id or part of a title")?;
+        if input
+            .query
+            .as_ref()
+            .is_some_and(|q| q.chars().count() > MAX_QUERY)
+        {
+            return Err(format!("`query` is at most {MAX_QUERY} characters"));
+        }
         if !self.driver {
             return Err("`elements` needs Cua Driver, and `[screen] driver` is \"off\"".to_string());
         }
@@ -310,45 +429,50 @@ impl ScreenTool {
             }
             Fetch::Failed(why) => return Err(why),
         }
-        let found = look_up(selector).await?;
+        let found = self.look_up(selector).await?;
         let side = input.image.then_some(MAX_IMAGE_SIDE);
-        let state = self.read(&found, true, side, input.query.as_deref(), ctx).await?;
-        let text = locked(&self.state.refs).list(found.id, found.pid, &found.title, self.cua.epoch(), &state);
+        let mut state = self.read(&found, true, side, ctx).await.map_err(said)?;
+        self.ask_about_passwords(found.id, &mut state).await?;
+        let text = locked(&self.state.refs).list(
+            found.id,
+            found.pid,
+            &found.title,
+            state.epoch,
+            &state,
+            input.query.as_deref(),
+        );
         let mut content = vec![Block::text(text)];
         if input.image {
-            let (image, covers) = picture(&state, &found)?;
-            content.extend(self.keep(&found, image, covers, store)?);
+            let picture = shown(&mut state, &found, Cut::Whole).await?;
+            content.extend(self.keep(&found, picture, store)?);
         }
         Ok(content)
     }
 
-    async fn driven_capture(&self, input: &Input, ctx: &ToolCtx, store: Option<&ArtifactStore>) -> Done {
-        let selector = input.window.clone().ok_or("`capture` needs `window`")?;
-        let found = look_up(selector).await?;
-        let state = self.read(&found, false, Some(MAX_IMAGE_SIDE), None, ctx).await?;
-        let (mut image, mut covers) = picture(&state, &found)?;
+    async fn driven_capture(
+        &self,
+        input: &Input,
+        ctx: &ToolCtx,
+        store: Option<&ArtifactStore>,
+    ) -> Result<Vec<Block>, Failure> {
+        let selector = input.window.clone().ok_or("`capture` needs `window`");
+        let selector = selector.map_err(|e| Failure::Other(e.to_string()))?;
+        let found = self.look_up(selector).await.map_err(Failure::Other)?;
+        let mut state = self.read(&found, false, Some(MAX_IMAGE_SIDE), ctx).await?;
+        let cut = input.region.map_or(Cut::Whole, Cut::Region);
+        let picture = shown(&mut state, &found, cut).await.map_err(Failure::Other)?;
         locked(&self.state.refs).retire(found.id);
-        if let Some(region) = input.region {
-            let part = in_picture(region, found.at, covers)?;
-            image = crop(&image, covers.extent, part)?;
-            covers = Placement {
-                origin: (covers.origin.0 + part[0] as i32, covers.origin.1 + part[1] as i32),
-                extent: (part[2], part[3]),
-            };
-        }
-        self.keep(&found, image, covers, store)
+        self.keep(&found, picture, store).map_err(Failure::Other)
     }
 
     /// Saves a picture as a capture that `x` and `y` can be pixels of.
-    fn keep(
-        &self,
-        found: &Found,
-        image: RgbaImage,
-        covers: Placement,
-        store: Option<&ArtifactStore>,
-    ) -> Done {
+    fn keep(&self, found: &Found, picture: Shown, store: Option<&ArtifactStore>) -> Done {
         let store = store.ok_or("there is nowhere to save the capture")?;
-        let (bytes, shown) = shown_jpeg(&image)?;
+        let Shown {
+            bytes,
+            size: shown,
+            covers,
+        } = picture;
         let mapping = Mapping {
             origin: covers.origin,
             extent: covers.extent,
@@ -387,11 +511,12 @@ impl ScreenTool {
         let Target::Window(id) = capture.target else {
             return Err("that capture is not of a window".to_string());
         };
-        let found = look_up(json!(id)).await?;
-        let state = self.read(&found, false, Some(0), None, ctx).await?;
-        let (image, covers) = picture(&state, &found)?;
-        let part = capture.mapping.region_in_target(region, covers.origin)?;
-        let (bytes, shown) = shown_jpeg(&crop(&image, covers.extent, part)?)?;
+        let found = self.look_up(json!(id)).await?;
+        let mut state = self.read(&found, false, Some(0), ctx).await.map_err(said)?;
+        let cut = Cut::Zoom(capture.mapping, region);
+        let Shown {
+            bytes, size: shown, ..
+        } = shown(&mut state, &found, cut).await?;
         let number = self.state.zooms.fetch_add(1, Ordering::Relaxed) + 1;
         let name = format!("zoom-{number}.jpg");
         let path = store
@@ -533,6 +658,54 @@ mod tests {
         ctx.cancel.cancel();
         let stopped = refused(&tool, &ctx, click).await;
         assert!(stopped.contains(ABORTED_TEXT), "{stopped}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_a_driver_keeps_neither_the_lock_nor_the_watch() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("cua-driver");
+        let failing = Cua::missing_for_test(&root, "http://127.0.0.1:1");
+        // Whether the desktop is taken before the refusal: only where there is a download to
+        // wait for.
+        for (cua, watched) in [(failing, true), (Cua::unsupported_for_test(&root), false)] {
+            let mut tool = tool(home.path(), cua, &["game"]);
+            let armed: Arc<Mutex<u32>> = Arc::default();
+            let seen = armed.clone();
+            Arc::get_mut(&mut tool.safety).unwrap().watch = Box::new(move |_| {
+                *locked(&seen) += 1;
+                Ok(Box::new(()))
+            });
+            let ctx = ctx();
+            // Within a run a hold outlives its call.
+            tool.safety.run_started(&ctx.agent_id);
+            let why = refused(&tool, &ctx, json!({ "action": "click", "x": 1, "y": 1 })).await;
+            assert!(why.contains("allow_apps"), "{why}");
+            assert_eq!(*locked(&armed) > 0, watched);
+            assert!(!home.path().join("screen.lock").exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_window_capture_goes_the_ordinary_way_when_the_driver_cannot_start() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("cua-driver");
+        let version = root.join(super::super::cua::pin::VERSION);
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(version.join("cua-driver.exe"), b"not the driver").unwrap();
+        let tool = tool(home.path(), Cua::new(root, false), &[]);
+        let ctx = ctx();
+        let input: Input = serde_json::from_value(json!({ "action": "capture", "window": 1 })).unwrap();
+        let run = Run::new(&tool.safety, &ctx);
+        // Only the routing: the ordinary way would take a picture of the real desktop.
+        let note = tool.driven(&input, &run, &ctx, None).await.unwrap_err();
+        let note = note.unwrap();
+        assert!(note.starts_with("captured without Cua Driver"), "{note}");
+    }
+
+    #[test]
+    fn a_reading_that_was_cancelled_does_not_say_something_may_have_happened() {
+        assert_eq!(said(Failure::Stopped), "cancelled");
     }
 
     #[tokio::test]

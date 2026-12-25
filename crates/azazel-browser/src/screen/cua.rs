@@ -74,7 +74,9 @@ const MAX_LOG_LINE: usize = 500;
 const MAX_FAILURES: usize = 3;
 const FAILURE_WINDOW: Duration = Duration::from_secs(600);
 /// After this long without a call the driver forgets the session, and with it every element.
-const SESSION_IDLE: Duration = Duration::from_secs(300);
+// Short of the driver's own 300 s: our clock starts when the answer arrives, its when it took
+// the call.
+const SESSION_IDLE: Duration = Duration::from_secs(240);
 
 #[derive(Debug, Clone, Copy)]
 struct Limits {
@@ -180,6 +182,19 @@ impl Cua {
         cua
     }
 
+    /// A client for a platform that has no driver.
+    #[cfg(test)]
+    pub(super) fn unsupported_for_test(root: &Path) -> Cua {
+        let mut cua = Cua::new(root.to_path_buf(), false);
+        cua.install = Install::without_pin(root.to_path_buf());
+        cua
+    }
+
+    /// Whether there is a driver for this platform.
+    pub fn supported(&self) -> bool {
+        self.install.pin().is_some()
+    }
+
     /// Whether the driver is installed. Nothing is downloaded or started.
     pub async fn installed(&self) -> Result<bool, Failure> {
         let found = self.install.verified().await.map_err(Failure::NoDriver)?;
@@ -228,7 +243,7 @@ impl Cua {
     /// Reads a window.
     pub async fn window_state(
         &self,
-        read: &WindowRead<'_>,
+        read: &WindowRead,
         cancel: &CancellationToken,
     ) -> Result<WindowState, Failure> {
         let reply = self.call(Tool::GetWindowState, read.arguments(), cancel).await?;
@@ -267,8 +282,13 @@ impl Cua {
             self.epoch();
             match self.attempt(&mut state, tool, &args, stop.as_mut()).await {
                 Err(Failure::Lost) if again => again = false,
-                result => {
-                    self.epoch.lock().unwrap_or_else(|p| p.into_inner()).1 = Instant::now();
+                mut result => {
+                    let mut epoch = self.epoch.lock().unwrap_or_else(|p| p.into_inner());
+                    epoch.1 = Instant::now();
+                    // Taken while no other call can start a driver.
+                    if let Ok(reply) = &mut result {
+                        reply.epoch = epoch.0;
+                    }
                     return result;
                 }
             }
@@ -421,7 +441,7 @@ impl Cua {
                 "Cua Driver answered with no tool result; the action may have happened".to_string()
             })),
             Some(Ok(Err(rmcp::service::ServiceError::McpError(e)))) => {
-                Err(Failure::Other(e.message.into_owned()))
+                Err(Failure::Other(calls::words(&e.message)))
             }
             _ => {
                 self.drop_connection(state, true).await;
@@ -500,7 +520,8 @@ impl Cua {
             .and_then(|info| info.server_info.as_ref().map(|server| server.version.clone()))
             .unwrap_or_default();
         if version != VERSION {
-            return Err(format!("it says it is version `{version}`, not {VERSION}"));
+            let said = calls::words(&version);
+            return Err(format!("it is not version {VERSION}. {said}"));
         }
         let tools = service
             .list_all_tools()

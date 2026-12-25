@@ -63,6 +63,14 @@ impl Install {
         self.pin
     }
 
+    /// As on a platform that has no driver.
+    #[cfg(test)]
+    pub(super) fn without_pin(root: PathBuf) -> Install {
+        let mut install = Install::new(root);
+        install.pin = None;
+        install
+    }
+
     /// The installed driver, hashed now against the compiled digest: `None` when it is not
     /// installed, an error when the file is not the pinned one or has other files beside it (a
     /// program loads libraries from its own directory). Ask before every start.

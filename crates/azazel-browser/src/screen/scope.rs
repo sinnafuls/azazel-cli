@@ -51,6 +51,10 @@ pub trait Apps: Send + Sync {
     fn is_password(&self, _id: u32, _wanted: &Wanted) -> Result<bool, String> {
         Err("this platform has no way to ask".to_string())
     }
+    /// [`Apps::is_password`] of each, asked at once.
+    fn passwords(&self, id: u32, wanted: &[Wanted]) -> Vec<Result<bool, String>> {
+        wanted.iter().map(|one| self.is_password(id, one)).collect()
+    }
     /// Whether the window `id` shows a password field.
     fn shows_password(&self, _id: u32) -> Result<bool, String> {
         Err("this platform has no way to ask".to_string())
@@ -156,7 +160,13 @@ impl Apps for Desktop {
 
     #[cfg(windows)]
     fn is_password(&self, id: u32, wanted: &Wanted) -> Result<bool, String> {
-        super::uia::is_password(id, wanted)
+        let mut answers = super::uia::passwords(id, std::slice::from_ref(wanted));
+        answers.pop().unwrap_or_else(|| Err("no answer".to_string()))
+    }
+
+    #[cfg(windows)]
+    fn passwords(&self, id: u32, wanted: &[Wanted]) -> Vec<Result<bool, String>> {
+        super::uia::passwords(id, wanted)
     }
 
     #[cfg(windows)]

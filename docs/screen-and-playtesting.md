@@ -20,7 +20,7 @@ One tool with an `action`.
 | Action | Parameters | Result |
 |---|---|---|
 | `windows` | | One line per titled window: id, title, app, position, size, and `minimised` when it is |
-| `elements` | `window`, `query?`, `image?` | The elements of the window, one per line: role, name, value and a ref such as `[ref=e12]`; needs [Cua Driver](#cua-driver). `query` keeps the rows with that text, `image` adds a picture |
+| `elements` | `window`, `query?`, `image?` | The elements of the window, one per line: role, name, value and a ref such as `[ref=e12]`; needs [Cua Driver](#cua-driver). `query` (at most 200 characters, `a\|b` for either) keeps the shown rows with that text and what they are in, `image` adds a picture |
 | `capture` | `window?`, `display?`, `region?` | An image of the window, else of the display (the primary one by default). The text names the capture id |
 | `zoom` | `region`, `window?`, `display?`, `capture_id?` | The `region` (`[x, y, width, height]` in pixels of the capture) of that capture's target as it is now, at the screen's own resolution, for reading small text. It does not change what `x` and `y` mean |
 | `cursor` | `window?`, `display?`, `capture_id?` | Where the pointer is, in pixels of the capture, or that it is off the capture, or its screen position when there is no capture |
@@ -220,7 +220,7 @@ Cua Driver is a program by Cua AI that azazel uses to work with windows without 
 
 It is downloaded the first time it is needed, without a question: by `elements`, or by the first click, drag, scroll or key press. A line says what is downloaded. If the download fails, clicks and typing use the real mouse and keyboard and say so, `elements`, `set` and `ref` fail, and no further download is tried in that session. `[screen] driver = "off"` stops azazel from downloading or using it. A download can be stopped with Esc, and the input that asked for it is then not sent.
 
-With it installed, `capture` and `zoom` of a window go through it. A change to the installed file is an error until `azazel screen install` replaces it.
+With it installed, `capture` and `zoom` of a window go through it. A change to the installed file is an error until `azazel screen install` replaces it; only `capture` of a window goes on without the driver when it cannot be started, and says so.
 
 ### Acting in the background
 
@@ -238,13 +238,13 @@ While the overlay is on, azazel's cursor is drawn only where the target window i
 - `allow`: nothing is asked.
 - `never`: refused in every mode, also when the driver is missing, off, not there for this platform or could not be downloaded.
 
-Answering the question takes the keyboard to where you answer it. Before the input is sent, azazel brings back the window the call names, else the one of its capture, else the one that was in front before the question. If that window is not in front, nothing is sent.
+Answering the question takes the keyboard to where you answer it. The question names the window and the kind of action, never the text. Before the input is sent, azazel brings back the window the call names, else the one of its capture, else the one that was in front before the question. If that window is not in front, nothing is sent.
 
 ### Passwords
 
-Password fields get no ref and show no value in `elements`; a picture of a window is not masked. In the background, text goes into a field only when it is known to be no password field: the driver says so, or else azazel asks UI Automation about that element. `type` and `key` with only a `window` are refused while the window shows a password field, or when that cannot be told. Real keyboard input (`foreground: true`, or without the driver) goes where the keyboard is, a password field included.
+Password fields get no ref and show no value in `elements`, and a value is shown only of a field known to be no password field. Where neither the driver nor UI Automation says, the field has a ref, and nothing of what is in it is shown. A picture of a window is not masked. In the background, text goes into a field only when it is known to be no password field: the driver says so, or else azazel asks UI Automation about that element. `type` and `key` with only a `window` are refused while the window shows a password field, or when that cannot be told. Real keyboard input (`foreground: true`, or without the driver) goes where the keyboard is, a password field included.
 
-`elements` lists at most 400 lines and 24,000 characters. A ref lasts until the window is read again. `[screen] allow_apps` limits input only, not reading.
+`elements` lists at most 400 lines and 24,000 characters. A ref lasts until the window is read again, or until the driver has been idle for four minutes. `[screen] allow_apps` limits input only, not reading.
 
 ```sh
 azazel screen status    # installed, not installed, or changed

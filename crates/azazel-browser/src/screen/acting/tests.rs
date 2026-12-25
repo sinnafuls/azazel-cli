@@ -95,7 +95,7 @@ fn owner(desk: &Desk, id: u32) -> Option<u32> {
 }
 
 /// The user answers "this action" in the terminal, which is then in front.
-struct InTerminal(Shared);
+struct InTerminal(Shared, Arc<Mutex<String>>);
 
 #[async_trait::async_trait]
 impl UiBridge for InTerminal {
@@ -105,7 +105,8 @@ impl UiBridge for InTerminal {
     async fn confirm(&self, _: &str) -> Result<bool, UiError> {
         Err(UiError::NoUser)
     }
-    async fn select(&self, _: &str, _: &[String]) -> Result<usize, UiError> {
+    async fn select(&self, question: &str, _: &[String]) -> Result<usize, UiError> {
+        *locked(&self.1) = question.to_string();
         locked(&self.0).front = (7, 70);
         Ok(0)
     }
@@ -138,6 +139,7 @@ async fn rig(calls: Value) -> Rig {
         json!({
             "element_index": index, "role": role, "label": format!("field {index}"),
             "element_token": format!("s0000000a:{index}"), "is_password": password,
+            "value": format!("value {index}"),
             "frame": { "x": 110, "y": 220, "w": 40, "h": 20 },
         })
     };
@@ -168,8 +170,9 @@ async fn rig(calls: Value) -> Rig {
         text: String::new(),
         image: None,
         effect: Effect::None,
+        epoch: 0,
     });
-    locked(&tool.state.refs).list(1, 10, "Game", tool.cua.epoch(), &read);
+    locked(&tool.state.refs).list(1, 10, "Game", tool.cua.epoch(), &read, None);
     // A capture of the window at half its size.
     let shown = (200, 150);
     let mapping = Mapping {
@@ -420,6 +423,24 @@ async fn text_goes_only_where_it_is_known_that_no_password_field_takes_it() {
     rig.done().await;
 }
 
+#[tokio::test]
+async fn a_listing_shows_of_an_unknown_field_only_what_ui_automation_lets_it() {
+    let rig = rig(json!({})).await;
+    let list = json!({ "action": "elements", "window": 1 });
+    for (answer, value, password) in [
+        (Ok(false), true, false),
+        (Ok(true), false, true),
+        (Err("no certain match".to_string()), false, false),
+    ] {
+        locked(&rig.desk).password = answer.clone();
+        let text = rig.sent(list.clone()).await;
+        assert_eq!(text.contains("value 1"), value, "{answer:?}: {text}");
+        assert_eq!(text.contains("(password)"), password, "{answer:?}: {text}");
+        assert!(text.contains("value 0"), "the known field: {text}");
+    }
+    rig.done().await;
+}
+
 /// What changes while the password question is out is seen by the check before sending.
 #[tokio::test]
 async fn the_window_and_its_application_are_checked_again_right_before_sending() {
@@ -498,10 +519,12 @@ async fn an_escape_or_a_missing_leave_sends_nothing() {
 #[tokio::test]
 async fn after_the_question_input_goes_only_to_the_window_it_was_meant_for() {
     let rig = rig(json!({})).await;
+    let asked: Arc<Mutex<String>> = Arc::default();
     let route = async |input: Value| {
         locked(&rig.desk).front = (9, 90);
         let services = Services::default();
-        services.insert(Arc::new(Ui(Arc::new(InTerminal(rig.desk.clone())))));
+        let ui = InTerminal(rig.desk.clone(), asked.clone());
+        services.insert(Arc::new(Ui(Arc::new(ui))));
         let ctx = ctx(services);
         let input: Input = serde_json::from_value(input).unwrap();
         let run = Run::new(&rig.tool.safety, &ctx);
@@ -514,6 +537,13 @@ async fn after_the_question_input_goes_only_to_the_window_it_was_meant_for() {
     };
     let key =
         |window: Option<u32>| json!({ "action": "key", "keys": "a", "window": window, "foreground": true });
+
+    // The question names the window and the kind of action, never what is to be typed.
+    let typed = json!({ "action": "type", "text": "hunter2", "window": 1, "foreground": true });
+    route(typed).await.0.unwrap();
+    let question = locked(&asked).clone();
+    assert!(question.contains("`type` in the window \"Game\""), "{question}");
+    assert!(!question.contains("hunter2"), "{question}");
 
     // With no window named, the one that was in front before the question comes back.
     let (routed, front, later) = route(key(None)).await;
@@ -747,7 +777,6 @@ $t.Start()
             window: u64::from(found.id),
             elements: true,
             picture: None,
-            query: None,
         };
         let state = live.tool.cua.window_state(&read, &live.ctx.cancel).await.unwrap();
         let mut answers = Vec::new();
@@ -839,7 +868,6 @@ $t.Start()
             window: u64::from(found.id),
             elements: true,
             picture: None,
-            query: None,
         };
         let state = live.tool.cua.window_state(&read, &live.ctx.cancel).await.unwrap();
         // Read again, so the capture still stands: a tree read keeps the picture's scale.
