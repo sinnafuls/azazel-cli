@@ -73,7 +73,10 @@ fn a_swarm_run_reaches_the_users_tree_as_uncommitted_changes() {
         assert!(project.join(file).is_file(), "{file}: {}", stderr(&output));
     }
     let status = git(&project, &["status", "--porcelain", "-uall"]);
-    assert!(status.contains("a/x.txt") && status.contains("b/x.txt"), "{status}");
+    assert!(
+        status.contains("a/x.txt") && status.contains("b/x.txt"),
+        "{status}"
+    );
     assert_eq!(git(&project, &["rev-list", "--count", "HEAD"]), "1");
     assert_eq!(git(&project, &["branch", "--list", "azazel/*"]), "");
 }

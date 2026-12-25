@@ -1132,11 +1132,18 @@ impl SwarmRunner {
             let Some(run) = team.swarm().run() else {
                 return;
             };
-            let working = run
-                .parts()
-                .iter()
-                .filter(|part| matches!(part.state, PartState::Queued | PartState::Working))
-                .count();
+            // A part under check keeps its place, as it may go back to its worker. A held one
+            // does not: it waits for the lead.
+            let working = {
+                let live = self.live();
+                run.parts()
+                    .iter()
+                    .filter(|part| {
+                        part.state.is_active()
+                            && live.parts.get(&part.id).is_none_or(|work| work.held.is_empty())
+                    })
+                    .count()
+            };
             if working >= self.settings.max_parallel.max(1) {
                 return;
             }
@@ -1543,9 +1550,10 @@ impl SwarmRunner {
         match integration.remove(false).await {
             Ok(Removal::Removed) => {}
             Ok(Removal::Kept(why)) | Err(why) => out.push_str(&format!(
-                "\nKept branch `{}` at {}: {why}",
+                "\nKept branch `{}` at {}: {}",
                 integration.branch(),
-                integration.path().display()
+                integration.path().display(),
+                defuse(&why)
             )),
         }
         out
@@ -1579,18 +1587,17 @@ impl SwarmRunner {
                 files(&held)
             );
         }
-        let failures = {
+        {
             let mut live = self.live();
             let work = live.parts.entry(part.to_string()).or_default();
             work.ran = Duration::ZERO;
-            std::mem::replace(&mut work.failures, 0)
-        };
+            work.failures = 0;
+        }
         if held.is_empty() {
             team.swarm().apply_part(part, status.attempt, PartEvent::Retry)?;
             self.live().parts.entry(part.to_string()).or_default().note = why;
             self.record(&team, part);
         } else {
-            self.live().parts.entry(part.to_string()).or_default().failures = failures;
             self.redo(&team, part, &why, true);
         }
         self.wake.notify_one();
@@ -1648,9 +1655,16 @@ impl SwarmRunner {
                     integration.branch()
                 ));
             }
-            Err(failed @ ApplyFailed::MayHaveChanged { .. }) => return Err(failed.to_string()),
+            Err(failed @ ApplyFailed::MayHaveChanged { .. }) => {
+                return Err(defuse(&failed.to_string()).into());
+            }
         };
         team.swarm().apply(RunEvent::Finish)?;
+        // Their worktrees are about to go: nothing may wake them again.
+        let agents = self.live().agents.clone();
+        for agent in &agents {
+            team.retire(agent);
+        }
         let mut out = format!(
             "Applied as uncommitted changes ({}): {}\nThe patch is at {}.",
             applied.files.len(),

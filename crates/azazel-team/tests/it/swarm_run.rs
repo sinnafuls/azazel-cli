@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use azazel_ai::Usage;
 use azazel_ai::testing::MockStep;
+use azazel_core::Level;
 use azazel_core::PermissionMode;
 use azazel_core::ui::{ApprovalDecision, ApprovalRequest, Question, Ui, UiBridge, UiError};
-use azazel_core::Level;
-use azazel_team::swarm::{PartState, RunState, SwarmExt, SwarmRunner, SwarmSettings};
 use azazel_team::Checker;
+use azazel_team::swarm::{PartState, RunState, SwarmExt, SwarmRunner, SwarmSettings};
 use serde_json::{Value, json};
 
 use crate::team::{Bench, tool_names, user_texts};
@@ -168,10 +168,15 @@ async fn a_run_builds_in_order_is_verified_and_reaches_the_tree_uncommitted() {
     let runner = swarm(&bench, settings());
     bench.permissions.set_mode(PermissionMode::Auto);
     let asked = Arc::new(Mutex::new(Vec::new()));
-    bench.registry.bus.ctx().services.insert(Arc::new(Ui(Arc::new(Answering {
-        answer: "yes",
-        asked: asked.clone(),
-    }))));
+    bench
+        .registry
+        .bus
+        .ctx()
+        .services
+        .insert(Arc::new(Ui(Arc::new(Answering {
+            answer: "yes",
+            asked: asked.clone(),
+        }))));
 
     builds(&bench, "pa", "a/x.txt");
     bench.mock.push("pb", write("w", "b/x.txt", "made\n"));
@@ -199,15 +204,35 @@ async fn a_run_builds_in_order_is_verified_and_reaches_the_tree_uncommitted() {
     assert!(finished[0].2.contains("uncommitted changes"), "{}", finished[0].2);
 
     let split = asked.lock().unwrap()[0].clone();
-    for wanted in ["a (pa)", "owns: b/**", "after: a", "check: test -f a/x.txt", "api.txt", "git init"] {
+    for wanted in [
+        "a (pa)",
+        "owns: b/**",
+        "after: a",
+        "check: test -f a/x.txt",
+        "api.txt",
+        "git init",
+    ] {
         assert!(split.contains(wanted), "no `{wanted}` in:\n{split}");
     }
 
     let project = bench.project();
-    assert_eq!(std::fs::read_to_string(project.join("a/x.txt")).unwrap().trim_end(), "made");
-    assert_eq!(std::fs::read_to_string(project.join("b/x.txt")).unwrap().trim_end(), "made");
+    assert_eq!(
+        std::fs::read_to_string(project.join("a/x.txt"))
+            .unwrap()
+            .trim_end(),
+        "made"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("b/x.txt"))
+            .unwrap()
+            .trim_end(),
+        "made"
+    );
     let status = git(&project, &["status", "--porcelain", "-uall"]);
-    assert!(status.contains("a/x.txt") && status.contains("api.txt"), "{status}");
+    assert!(
+        status.contains("a/x.txt") && status.contains("api.txt"),
+        "{status}"
+    );
     assert_eq!(git(&project, &["rev-list", "--count", "HEAD"]).trim(), "1");
     assert_eq!(bench.team.swarm().run().unwrap().state(), &RunState::Done);
     assert!(!runner.is_busy());
@@ -240,10 +265,15 @@ async fn a_split_nobody_approves_starts_nothing() {
     let why = start(&mut bench, two_parts(false)).await;
     assert!(why.contains("nobody can be asked"), "{why}");
 
-    bench.registry.bus.ctx().services.insert(Arc::new(Ui(Arc::new(Answering {
-        answer: "no",
-        asked: Arc::default(),
-    }))));
+    bench
+        .registry
+        .bus
+        .ctx()
+        .services
+        .insert(Arc::new(Ui(Arc::new(Answering {
+            answer: "no",
+            asked: Arc::default(),
+        }))));
     let why = start(&mut bench, two_parts(false)).await;
     assert!(why.contains("did not approve"), "{why}");
     assert_eq!(bench.team.swarm().run().unwrap().state(), &RunState::Stopped);
@@ -276,15 +306,47 @@ async fn a_part_that_breaks_the_merged_tree_goes_back_to_its_worker_then_fails()
     // The same worker was told, and asked again.
     let again = user_texts(&bench.mock.requests_for("pa")[2].messages);
     assert!(
-        again.last().unwrap().contains("failed after your part was merged"),
+        again
+            .last()
+            .unwrap()
+            .contains("failed after your part was merged"),
         "{again:?}"
     );
     assert_eq!(bench.mock.requests_for("pa").len(), 3);
     // The merge was undone: the integration branch never keeps what breaks it.
-    let branch = git(&bench.project(), &["branch", "--list", "azazel/swarm/*", "--format=%(refname:short)"]);
-    let branch = branch.lines().find(|name| !name.contains("/a") && !name.contains("/b")).unwrap();
+    let branch = git(
+        &bench.project(),
+        &["branch", "--list", "azazel/swarm/*", "--format=%(refname:short)"],
+    );
+    let branch = branch
+        .lines()
+        .find(|name| !name.contains("/a") && !name.contains("/b"))
+        .unwrap();
     let files = git(&bench.project(), &["ls-tree", "-r", "--name-only", branch]);
-    assert!(files.contains("b/x.txt") && !files.contains("a/broken"), "{branch}: {files}");
+    assert!(
+        files.contains("b/x.txt") && !files.contains("a/broken"),
+        "{branch}: {files}"
+    );
+
+    // The lead has it tried again: a new worker, in the worktree the first one left.
+    bench
+        .mock
+        .push("pa", MockStep::tools("", &[("n", "nap", json!({}))]));
+    bench.mock.push("pa", MockStep::text("still there"));
+    bench.lead_calls(
+        "r",
+        "swarm",
+        json!({ "action": "retry", "part": "a", "note": "drop a/broken" }),
+    );
+    bench.mock.push("lead", MockStep::text("retried"));
+    bench.mock.push("lead", MockStep::text("noted"));
+    bench.run("try again").await;
+    until("a new worker is asked", || {
+        bench.mock.requests_for("pa").len() >= 4
+    })
+    .await;
+    let prompt = user_texts(&bench.mock.requests_for("pa")[3].messages).join("\n");
+    assert!(prompt.contains("drop a/broken"), "{prompt}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -396,7 +458,10 @@ async fn a_closed_session_resumes_without_repeating_merged_parts() {
     bench.team.attach(bench.lead.clone(), bench.session.clone());
     assert!(!runner.is_busy());
     let status = bench.command("swarm", "").await.unwrap();
-    assert!(status.contains(": paused") && status.contains("- a: merged"), "{status}");
+    assert!(
+        status.contains(": paused") && status.contains("- a: merged"),
+        "{status}"
+    );
 
     builds(&bench, "pb", "b/x.txt");
     passes(&bench);
@@ -443,6 +508,12 @@ async fn stopping_leaves_the_users_tree_alone_and_keeps_unmerged_work() {
     let said = bench.command("swarm", "stop").await.unwrap();
     assert!(said.contains("Kept the worktree of part `b`"), "{said}");
     assert!(!said.contains("part `a`"), "{said}");
-    assert!(bench.team.list().iter().all(|member| member.id == "lead" || member.state.is_finished()));
+    assert!(
+        bench
+            .team
+            .list()
+            .iter()
+            .all(|member| member.id == "lead" || member.state.is_finished())
+    );
     assert_eq!(look(), before);
 }
