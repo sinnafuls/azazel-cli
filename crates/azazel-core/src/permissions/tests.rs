@@ -2437,7 +2437,8 @@ fn the_file_a_form_would_write_is_held_to_rules_and_protected_paths_in_bypass_to
     for bad in [
         root.join("kept.env"),
         root.join("private.env"),
-        f.paths.home.join("vars.env"),
+        // The form resolves links first; on macOS a temporary directory is behind one.
+        canonical(&f.paths.home).join("vars.env"),
         root.join(".git/vars.env"),
     ] {
         // Refused whether it is the path that is opened or where that leads.
