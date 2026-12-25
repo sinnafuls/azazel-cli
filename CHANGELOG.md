@@ -8,6 +8,12 @@ GitHub are its section here.
 ### Added
 
 - On Windows, you now see when an agent drives the desktop with the `screen` tool: a glow round the monitor it works on, a note at the top that `Esc` stops it, and its own cursor with its name, which travels to the target (150 to 250 ms) before the pointer jumps there and shows clicks, drags and typing. The overlay takes no input and does not appear in the agent's captures. `[screen] overlay = false` turns it off.
+- An agent can ask you for credentials with the new `request_secret` tool instead of having you paste them into the chat: you type them into a masked form (terminal or web page) and they are written to a dotenv file. The model learns only which names were added or updated, and a later tool result that repeats a value has it hidden.
+
+### Changed
+
+- Secret files (`.env` and the like) are no longer shown by `/diff`, which says how many it leaves out, or sent to the model that drafts a `/commit` message, and "stage everything" no longer adds them: stage them yourself to commit them. The code index leaves them out too.
+- The output of a `!command` is told to the agent with secrets hidden, as tool results are.
 
 ### Fixed
 

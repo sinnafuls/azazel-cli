@@ -383,6 +383,7 @@
               "type": "string"
             },
             "value": {
+              "$ref": "#/$defs/Answer",
               "default": null
             }
           },
@@ -1854,6 +1855,9 @@
       ],
       "description": "The answer to an `approval_request`."
     },
+    "Answer": {
+      "description": "The value of a `ui_response`. It may hold credentials, so it is never printed."
+    },
     "RewindWhat": {
       "oneOf": [
         {
@@ -2926,6 +2930,42 @@
               "properties": {
                 "kind": {
                   "type": "string",
+                  "const": "secrets"
+                },
+                "purpose": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string",
+                  "description": "The file the values are written to, resolved."
+                },
+                "fields": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/SecretFieldRow"
+                  }
+                },
+                "warnings": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "What the user should know first (the file is not ignored by git)."
+                }
+              },
+              "required": [
+                "kind",
+                "purpose",
+                "path",
+                "fields"
+              ],
+              "description": "Credentials the agent's `request_secret` tool writes to `path`. Expects a list of\nstrings, one per field in their order, or `null` to cancel. Every value is a secret: a\nclient hides it as it is typed and neither logs nor keeps it, and a client that cannot\nhide it does not ask for it."
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
                   "const": "plan"
                 },
                 "path": {
@@ -3549,6 +3589,30 @@
         "question"
       ],
       "description": "A question from an agent: an `ask` request, or one of the questions of a `form`."
+    },
+    "SecretFieldRow": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The variable the value is stored as."
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "redact": {
+          "type": "boolean",
+          "description": "Whether the value is hidden from the model in later results. When it is false, tell the\nuser that the model may see this one.",
+          "default": true
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "description": "One value a `secrets` request asks for."
     },
     "Queued": {
       "type": "object",

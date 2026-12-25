@@ -2369,7 +2369,7 @@ impl Team {
 fn terminal_label(command: &str, redactor: Option<&azazel_agent::OutputRedactor>) -> String {
     let first = command.trim().lines().next().unwrap_or("").trim();
     let clean = match redactor {
-        Some(redactor) => (redactor.0)(first),
+        Some(redactor) => redactor.redact(first),
         None => first.into(),
     };
     let mut label: String = clean.chars().take(120).collect();
@@ -2386,7 +2386,7 @@ mod tests {
 
     #[test]
     fn terminal_label_keeps_one_short_redacted_line() {
-        let redact = azazel_agent::OutputRedactor(|t| t.replace("sekret", "[redacted:x]").into());
+        let redact = azazel_agent::OutputRedactor::new(|t| t.replace("sekret", "[redacted:x]").into());
         let long = format!("run {}\nsecond", "a".repeat(200));
         let label = super::terminal_label(&long, Some(&redact));
         assert!(!label.contains('\n') && label.chars().count() <= 121);

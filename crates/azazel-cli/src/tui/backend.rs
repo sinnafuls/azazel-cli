@@ -33,7 +33,7 @@ const PREDICTION_LIMIT: Duration = Duration::from_secs(15);
 
 use super::bridge::{TuiBridge, UiRequest};
 use super::overlay::RewindPoint;
-use super::{Internal, SHELL_NOTE, btw, slash, team};
+use super::{Internal, SHELL_NOTE, btw, shared_note, slash, team};
 use crate::app::{Active, App, Open};
 use crate::retry::Again;
 use crate::side::{Btw, Exchange};
@@ -1233,6 +1233,7 @@ impl Backend for Local {
         let cwd = self.app.paths.cwd.clone();
         let lead = self.active.lead.clone();
         let checkpoints = self.active.checkpoints.clone();
+        let services = self.app.registry.services.clone();
         tokio::spawn(async move {
             // The prompt's snapshot sees the tree before the command changes it.
             checkpoints.settled().await;
@@ -1251,6 +1252,7 @@ impl Backend for Local {
             if share {
                 // The agent sees what the user ran, without being asked to respond.
                 let note = format!("{SHELL_NOTE}{command}` myself:\n{output}\n{status}");
+                let note = shared_note(&services, note);
                 lead.send(AgentCmd::Append(UserInput::text(note)));
             }
             let _ = done.send(Internal::Shell { output, status });

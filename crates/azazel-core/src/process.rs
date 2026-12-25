@@ -185,7 +185,7 @@ pub struct OutputBuffer {
     head_closed: bool,
 }
 
-const MAX_LINE_CHARS: usize = 4000;
+const MAX_LINE_CHARS: usize = azazel_agent::LIVE_LINE_CHARS;
 /// What a tool that leaves cutting to the agent keeps in memory: bytes of head and of tail, and
 /// characters of one line. The agent saves what is kept, so past this the saved copy is short too.
 pub const SPILL_KEEP_BYTES: (usize, usize) = (2 * 1024 * 1024, 6 * 1024 * 1024);

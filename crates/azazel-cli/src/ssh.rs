@@ -215,7 +215,12 @@ async fn print(client: Client, prompt: String) -> u8 {
             Frame::UiRequest { request_id, request } if !matches!(request, UiRequest::Notify { .. }) => {
                 Some(Command::UiResponse {
                     request_id: request_id.clone(),
-                    value: Value::Null,
+                    // `false` tells a form for credentials that nobody is here.
+                    value: match request {
+                        UiRequest::Secrets { .. } => Value::Bool(false),
+                        _ => Value::Null,
+                    }
+                    .into(),
                 })
             }
             _ => None,

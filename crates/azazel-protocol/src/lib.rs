@@ -177,7 +177,7 @@ pub enum Command {
     UiResponse {
         request_id: String,
         #[serde(default)]
-        value: Value,
+        value: Answer,
     },
     /// Leaves the open session and starts a new one. Answers with [`State`].
     NewSession {
@@ -909,6 +909,40 @@ impl Question {
     }
 }
 
+fn hidden_by_default() -> bool {
+    true
+}
+
+/// One value a `secrets` request asks for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SecretFieldRow {
+    /// The variable the value is stored as.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Whether the value is hidden from the model in later results. When it is false, tell the
+    /// user that the model may see this one.
+    #[serde(default = "hidden_by_default")]
+    pub redact: bool,
+}
+
+/// The value of a `ui_response`. It may hold credentials, so it is never printed.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct Answer(pub Value);
+
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Answer(..)")
+    }
+}
+
+impl From<Value> for Answer {
+    fn from(value: Value) -> Self {
+        Answer(value)
+    }
+}
+
 /// A question to the user. Answer with `ui_response` and a `value` of the kind shown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -930,6 +964,19 @@ pub enum UiRequest {
         prompt: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         secret: bool,
+    },
+    /// Credentials the agent's `request_secret` tool writes to `path`. Expects a list of
+    /// strings, one per field in their order, or `null` to cancel. Every value is a secret: a
+    /// client hides it as it is typed and neither logs nor keeps it, and a client that cannot
+    /// hide it does not ask for it.
+    Secrets {
+        purpose: String,
+        /// The file the values are written to, resolved.
+        path: String,
+        fields: Vec<SecretFieldRow>,
+        /// What the user should know first (the file is not ignored by git).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
     },
     /// Expects `true` to approve the plan, or a string of feedback to revise it.
     Plan { path: String, plan: String },

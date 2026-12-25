@@ -5,6 +5,7 @@ pub mod ast_grep;
 pub mod check;
 #[cfg(feature = "debug")]
 pub mod debug;
+mod dotenv;
 pub mod eval;
 pub mod format;
 mod fuzzy;
@@ -26,6 +27,7 @@ pub mod recall;
 pub mod scan;
 pub mod schemes;
 pub mod search;
+pub mod secret;
 pub mod shell;
 pub mod skill_write;
 pub mod util;
@@ -216,6 +218,10 @@ impl Extension for CoreToolsExt {
             r.on_stop_bounded(nudge);
         }
         routed_tool!(self, r, Arc::new(AskUserTool));
+        // It writes a file here: not offered where the file tools work on another machine.
+        if !self.routed.contains(&"write") {
+            r.tool(Arc::new(secret::RequestSecretTool));
+        }
         routed_tool!(self, r, Arc::new(SessionRecallTool));
         if let Some(program) = ast_grep::program() {
             routed_tool!(

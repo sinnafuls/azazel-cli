@@ -20,7 +20,7 @@ pub use hooks::{
 };
 pub use inspect::{Category, CategoryKind, ContextReport, RequestRecord};
 pub use tool::{
-    Access, ArtifactSink, CodeFirst, CodeFirstVisible, Deferral, Offer, OutputRedactor, ResultShaper,
-    Services, ShapeCtx, ShapeRequest, Shaper, Timeout, Tool, ToolCtx, ToolOutput, ToolPolicy, ToolSettings,
-    ToolSource, UpdateSink, tool_spec,
+    Access, ArtifactSink, CodeFirst, CodeFirstVisible, Deferral, LIVE_LINE_CHARS, Offer, OutputRedactor,
+    ResultShaper, Services, ShapeCtx, ShapeRequest, Shaper, Timeout, Tool, ToolCtx, ToolOutput, ToolPolicy,
+    ToolSettings, ToolSource, UpdateSink, tool_spec,
 };

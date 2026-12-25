@@ -56,12 +56,8 @@ pub fn install_program(program: &[u8], dir: &Path, name: &str) -> Result<PathBuf
 /// and `.`/`..` components are folded without touching the filesystem.
 pub fn resolve_path(cwd: &Path, path: &str) -> PathBuf {
     let path = path.trim();
-    let expanded = match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
-        Some(rest) => std::env::home_dir()
-            .map(|home| home.join(rest))
-            .unwrap_or_else(|| PathBuf::from(path)),
-        None => PathBuf::from(path),
-    };
+    let expanded = azazel_core::paths::expand_home(path, std::env::home_dir().as_deref())
+        .unwrap_or_else(|| PathBuf::from(path));
     let joined = if expanded.is_absolute() {
         expanded
     } else {
@@ -191,12 +187,21 @@ fn write_atomic_with(path: &Path, bytes: &[u8], private: bool) -> io::Result<()>
         if private {
             use std::io::Write;
             let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
+            // Never through a link somebody left under this name.
+            let _ = std::fs::remove_file(&tmp);
+            options.write(true).create_new(true);
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            options.open(&tmp)?.write_all(bytes)?;
+            let mut file = options.open(&tmp)?;
+            file.write_all(bytes)?;
+            // On disk before it takes the old file's place.
+            file.sync_all()?;
         } else {
-            std::fs::write(&tmp, bytes)?;
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
             if let Ok(meta) = std::fs::metadata(path) {
                 let _ = std::fs::set_permissions(&tmp, meta.permissions());
             }

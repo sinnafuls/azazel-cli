@@ -930,6 +930,7 @@ A project's config may set all of these only once the project is trusted.
 |---|---|---|
 | `todo` | `items: [{text, status}]` | Replaces the agent's task list. `status` is `pending`, `in_progress` or `done`; at most one item may be `in_progress` |
 | `ask_user` | `question`, `type?`, `context?`, `code?`, `diff?`, `options?`, `multi?`, `recommended?`, `allow_freeform?`; or `questions`; `async?` | Asks you a question, or several in one form, and waits; see below |
+| `request_secret` | `path`, `purpose`, `secrets: [{name, description?}]` | Asks you for credentials in a form and writes them to a dotenv file; the values never reach the model. See below |
 | `plan_submit` | `path` | In plan mode: submits a plan file under `.azazel/plans/` for your approval. See [permissions](permissions.md) |
 
 ### The task list
@@ -990,6 +991,63 @@ you as a message; go on with what does not depend on it.` and the question is sh
 answer, the agent that asked receives the answers between `<user-answer>` tags: as a steer message before its next
 request while it works, as a new prompt when it has stopped. Dismissing the question sends `the user declined to
 answer` the same way. Use it for a decision that is needed later, while there is other work to do first.
+
+### `request_secret`
+
+An agent that needs an API key, a token or a password asks for it here instead of having you paste it into the
+chat. You get a [form](tui.md#popups) with the purpose, the full path of the file and one hidden field per name.
+What you type is written to that file. The model is told which names were added, updated or left unchanged, or
+that you cancelled, and never a value or any part of it. Of its length it learns only whether it is too short to
+be hidden (see below).
+
+| Input | Meaning |
+|---|---|
+| `path` | The dotenv file, relative to the working directory |
+| `purpose` | What the values are for |
+| `secrets` | 1 to 10 of `{name, description?, redact?}`; a name matches `[A-Za-z_][A-Za-z0-9_]*` and is given once. `redact: false` marks a value that is no secret (a host, a URL), which the form then says |
+
+`path`, `purpose` (at most 200 characters) and `description` (at most 500) are one line each, without control or
+invisible characters. Names that change what programs run or load are refused, in any case: `PATH`,
+`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_*`, `NODE_OPTIONS`, `BASH_ENV`, `ENV`, `PYTHONSTARTUP`,
+`GIT_SSH_COMMAND`, `GIT_CONFIG*` and others like them.
+
+- **The file.** An existing assignment is replaced where it stands, keeping `export`, the comment behind it, the
+  line endings and every other line; a new one is added at the end, with `export` when every assignment of the
+  file has it. A value of letters, digits and `_-./:@%+,=` is written bare, any other in quotes, which a shell,
+  python-dotenv and Node's dotenv read back as typed. Loaders that expand `$name` inside quotes (Vite, Next.js)
+  or keep the quotes (`docker run --env-file`) may read it differently. A value with a single quote together with `"`, `$`, a backslash
+  or a backtick is refused, as no quoting carries it through all of them. Values are one line, not empty, at most
+  16 KiB. A new file is readable by you alone on Unix; an existing one keeps its mode.
+- **Refused before the form opens:** a directory, a file that is not UTF-8 or larger than 1 MiB, a file with a
+  line that is not blank, a comment or an assignment, a requested name that the file sets twice, with a value
+  over several lines or with text after the value that is no comment, a network share outside the project, a
+  `path` that starts with `pc:`, has a part ending in a dot or a space, a `:` other than a drive's or more than 1024
+  characters, and whatever would stop a write there (see [permissions](permissions.md#secret-files)). A link is followed, and
+  the form shows the file it leads to.
+- **Warnings.** The form and the result say when the file is outside the working directories, when git tracks it
+  or does not ignore it, and, on Unix, when other accounts can read it. `.gitignore` is left as it is.
+- **Afterwards.** A later tool result, or the output of your own `!command` as the agent is told it, that
+  repeats a value of 8 characters or more has it replaced by `[redacted:secret]`. The result of the form names
+  the values that are too short to be hidden. This matches the exact text only, not an encoded or cut-up form.
+- **Later sessions.** azazel remembers, per project, which files the form wrote and under which names, never a
+  value. A new or resumed session reads the values back from those files into memory and hides them again, and
+  treats the files as [secret files](permissions.md#secret-files) whatever their name, so `/diff`, the web
+  page's diffs and `/commit` leave them out. A [code index](memory.md) never holds a secret file's name.
+- **The list.** Those files are listed, one per line with the names, in
+  `~/.azazel/projects/<project>/shadow.git/info/azazel-withheld`. To take a file off it, delete its line and
+  start a new session: it is then an ordinary file again, and later checkpoints hold what is in it. When the
+  list cannot be read, a session does not start and names the file (make it readable again, or delete it), no
+  checkpoint is taken, `/rewind` fails, the form writes nothing, and the project panel of the web page does not
+  list changes, stage, commit, show a diff or draft a message.
+- **Checkpoints.** A file of the project is left out of every later [checkpoint](sessions-and-checkpoints.md),
+  and `/rewind` does not write or remove it. A checkpoint taken before the form still holds what the file held
+  then.
+- **Nobody there.** In print mode, over ACP and as an MCP server the call fails. In a background session it waits
+  for a client, shown as `waiting for you`. The line client of `azazel attach` cannot hide typing, so it does not
+  take the values.
+- A sub-agent may call it, as it may `ask_user`, when its definition offers it: a definition with no `tools:`
+  list does, one with a list has to name `request_secret` (naming `write` is not enough), and one that shuts out
+  `write` or `edit` does not. One working in a worktree of its own is refused. It is not offered when the file tools work on another machine (`--ssh`).
 
 ## Schedules
 

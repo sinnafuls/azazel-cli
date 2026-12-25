@@ -1272,10 +1272,14 @@ impl App {
                 trusted,
             )));
         }
-        // Results lose their secrets before the model and the session file get them.
-        if config.tools.redact_output {
-            services.insert(Arc::new(OutputRedactor(azazel_tui::text::redact)));
-        }
+        // Results lose their secrets before the model and the session file get them: those the
+        // detector finds when `tools.redact_output` is on, and always the values the user typed
+        // into a `request_secret` form.
+        services.insert(Arc::new(OutputRedactor::new(if config.tools.redact_output {
+            azazel_tui::text::redact
+        } else {
+            |text| std::borrow::Cow::Borrowed(text)
+        })));
         select_tools(cli, &config, &registry)?;
         // Every process a sub-agent starts inherits the push guard; the lead's do not.
         if let Some(env) = services.get::<AgentEnv>() {
@@ -1901,6 +1905,16 @@ impl App {
         chain: Vec<ModelSpec>,
         thinking: Option<ThinkingLevel>,
     ) -> Result<Active> {
+        // Read before anything is made: without it the session would neither hide the values of
+        // earlier forms nor treat their files as secret, so it does not start.
+        let credentials = Checkpoints::new(&self.paths, "", &self.config.checkpoints)
+            .credential_files()
+            .map_err(|why| {
+                anyhow::anyhow!(
+                    "{why}. Make the file readable UTF-8 text again, or delete it: the files it \
+                     named are then ordinary files, and their values are not hidden from the model."
+                )
+            })?;
         let from_file = matches!(how, Open::File(_));
         let (session, resumed) = match how {
             Open::New => (
@@ -1961,6 +1975,10 @@ impl App {
             Arc::new(Checkpoints::new(&self.paths, &session_id, &self.config.checkpoints).seeded(seed));
         // The gate waits on it before any tool runs.
         services.insert(checkpoints.clone());
+        // What earlier forms wrote stays secret in this session.
+        if let Some(redactor) = services.get::<OutputRedactor>() {
+            azazel_tools::secret::remember(&credentials, &self.permissions, &redactor);
+        }
         // The first prompt's snapshot runs while the rest of startup does. A UserPrompt handler
         // may change the tree first, so then it waits for the prompt as before.
         let early = Arc::new(Mutex::new(Early::Running));

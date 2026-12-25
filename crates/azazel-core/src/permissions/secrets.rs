@@ -24,8 +24,9 @@ const HOME_FILES: [&str; 9] = [
 const ENV_SAMPLES: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
 
 /// Whether a file of this name is a secret wherever it lies: `.env`, `.env.*` (not the sample
-/// files), `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`.
-fn secret_name(name: &str) -> bool {
+/// files), `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, and `*.azazel-tmp` (a file half written,
+/// which may be one of those).
+pub fn secret_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     if ENV_SAMPLES.contains(&name.as_str()) {
         return false;
@@ -34,6 +35,7 @@ fn secret_name(name: &str) -> bool {
         || name.starts_with(".env.")
         || name.ends_with(".pem")
         || name.ends_with(".key")
+        || name.ends_with(".azazel-tmp")
         || name.starts_with("id_rsa")
         || name.starts_with("id_ed25519")
 }
@@ -124,6 +126,7 @@ mod tests {
             "id_rsa.pub",
             "id_ed25519",
             "id_ed25519_work",
+            "..env.azazel-tmp",
         ] {
             assert!(secret_name(name), "{name}");
         }

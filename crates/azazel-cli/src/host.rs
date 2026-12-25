@@ -744,6 +744,7 @@ impl Host {
                             Ok(UiRequest::Confirm { prompt })
                             | Ok(UiRequest::Select { prompt, .. })
                             | Ok(UiRequest::Input { prompt, .. }) => prompt,
+                            Ok(UiRequest::Secrets { purpose, .. }) => format!("credentials: {purpose}"),
                             _ => "a plan is ready for review".to_string(),
                         };
                         self.asked(request_id, line.clone(), &text);

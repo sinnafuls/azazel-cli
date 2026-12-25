@@ -587,10 +587,8 @@ pub fn load(sources: &Sources) -> Loaded {
 /// stays absolute.
 pub fn project_relative(project_root: &Path, cwd: &Path, path: &str) -> String {
     let path = path.trim();
-    let full = match (path.strip_prefix("~/"), std::env::home_dir()) {
-        (Some(rest), Some(home)) => home.join(rest),
-        _ => cwd.join(path),
-    };
+    let full =
+        crate::paths::expand_home(path, std::env::home_dir().as_deref()).unwrap_or_else(|| cwd.join(path));
     let full = canonical(&full);
     let shown = full.strip_prefix(project_root).unwrap_or(&full);
     shown.to_string_lossy().replace('\\', "/")

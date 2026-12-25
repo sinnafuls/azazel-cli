@@ -36,6 +36,7 @@ mod recent;
 mod remote;
 mod resize;
 mod running;
+mod secrets;
 mod sessions;
 mod setup;
 mod share;
@@ -108,6 +109,14 @@ const COMPLETION_ROWS: usize = 8;
 const READY_BATCH: usize = 512;
 /// How the note about a `!command` the user ran starts in the agent's context.
 pub(crate) const SHELL_NOTE: &str = "I ran `";
+
+/// What the agent is told of a command the user ran, with secrets hidden as in a tool result.
+pub(crate) fn shared_note(services: &azazel_agent::Services, note: String) -> String {
+    match services.get::<azazel_agent::OutputRedactor>() {
+        Some(redactor) => redactor.redact(&note).into_owned(),
+        None => note,
+    }
+}
 
 /// Puts the terminal into raw mode and restores it when dropped, however the UI ends. It is
 /// also the one owner of the alternate screen, which popups and the full-screen viewer share:
@@ -1729,6 +1738,7 @@ impl Tui {
                 self.announce(Level::Info, prompt.clone());
                 None
             }
+            UiRequest::Secrets { form, .. } => Some(format!("credentials: {}", form.purpose)),
             UiRequest::Approval { request, .. } => Some(match &request.job {
                 Some(job) => format!(
                     "script {job} of {} needs permission to use {}",
@@ -1787,6 +1797,18 @@ impl Tui {
                     filterable,
                     Action::UiSelect { reply },
                 ));
+            }
+            UiRequest::Secrets { form, reply } => {
+                // The path first: nothing the model wrote comes before it.
+                let body = vec![
+                    format!("Written to {}", form.path.display()),
+                    "What you type goes into that file, not to the model.".to_string(),
+                    String::new(),
+                    form.purpose.clone(),
+                ];
+                let fields = secrets::SecretFields::new(form.fields);
+                let action = Action::UiSecrets { reply };
+                self.overlay = Some(Overlay::secrets(body, &form.warnings, fields, action));
             }
             UiRequest::Input {
                 prompt,
@@ -2466,6 +2488,12 @@ impl Tui {
                     other => other.cancel(),
                 };
             }
+            Outcome::Secrets(values) => {
+                return match action {
+                    Action::UiSecrets { reply } => drop(reply.send(Ok(values))),
+                    other => other.cancel(),
+                };
+            }
             // Handled where the key was pressed; the overlay stays open.
             Outcome::Hotkey { .. }
             | Outcome::ReadBody
@@ -2475,7 +2503,10 @@ impl Tui {
         };
         match action {
             // A form answers through `Outcome::Answers`; the popup of an agent only closes.
-            action @ (Action::Ask { .. } | Action::Form { .. } | Action::Migrate(_)) => action.cancel(),
+            action @ (Action::Ask { .. }
+            | Action::Form { .. }
+            | Action::UiSecrets { .. }
+            | Action::Migrate(_)) => action.cancel(),
             Action::MigrateGo(pick) => self.migrate_go(*pick, choice),
             Action::AgentPane | Action::Usage(_) | Action::Stats(_) | Action::Models { .. } => {}
             #[cfg(feature = "remote")]

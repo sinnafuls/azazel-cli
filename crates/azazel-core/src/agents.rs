@@ -109,7 +109,9 @@ impl AgentDef {
     /// `write` or `edit` removes it too.
     pub fn disallows(&self, tool: &str) -> bool {
         self.disallowed_tools.iter().any(|denied| {
-            denied == tool || (tool == "skill_write" && matches!(denied.as_str(), "write" | "edit"))
+            denied == tool
+                || (matches!(tool, "skill_write" | "request_secret")
+                    && matches!(denied.as_str(), "write" | "edit"))
         })
     }
 }

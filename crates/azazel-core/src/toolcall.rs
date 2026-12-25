@@ -382,7 +382,7 @@ mod tests {
         // The secret would straddle the cut at 400 bytes of head; it must not survive in part.
         let text = format!("{}hunter2hunter2{}", "a".repeat(396), "b".repeat(5000));
         let mut out = ToolOutput::text(text);
-        cut_output(&mut out, 1000, Some(&OutputRedactor(hide)));
+        cut_output(&mut out, 1000, Some(&OutputRedactor::new(hide)));
         let shown = out.text_content();
         assert!(!shown.contains("hunter2"), "{shown}");
         assert_eq!(out.details.unwrap()["redacted"], 1);

@@ -821,9 +821,14 @@ async fn work(
                 "this run was started by a comment and nobody can approve anything; do without".to_string(),
             ),
         }),
-        Frame::UiRequest { request_id, .. } => Some(Command::UiResponse {
+        Frame::UiRequest { request_id, request } => Some(Command::UiResponse {
             request_id: request_id.clone(),
-            value: Value::Null,
+            // `false` tells a form for credentials that nobody is here.
+            value: match request {
+                azazel_protocol::UiRequest::Secrets { .. } => Value::Bool(false),
+                _ => Value::Null,
+            }
+            .into(),
         }),
         _ => None,
     };

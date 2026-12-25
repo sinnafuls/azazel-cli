@@ -63,6 +63,62 @@ pub enum PlanDecision {
     Revise(String),
 }
 
+/// One value a [`SecretForm`] asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretField {
+    /// The variable the value is stored as.
+    pub name: String,
+    pub description: Option<String>,
+    /// Whether the value is hidden from the model in later results; not for one that is no
+    /// secret, such as a host name.
+    pub redact: bool,
+}
+
+/// A character that shows as nothing or changes how the text around it shows: controls, line
+/// breaks, bidirectional overrides and other invisible format characters.
+pub fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// The most one value of a [`SecretForm`] may hold.
+pub const SECRET_MAX_BYTES: usize = 16 * 1024;
+
+/// Why `value` cannot be stored, in words that follow "the value"; never quotes it.
+pub fn secret_value_problem(value: &str) -> Option<&'static str> {
+    if value.is_empty() {
+        Some("is empty")
+    } else if value.contains(['\n', '\r', '\0']) {
+        Some("is not a single line")
+    } else if value.len() > SECRET_MAX_BYTES {
+        Some("is longer than 16 KiB")
+    } else {
+        None
+    }
+}
+
+/// A form for credentials that go into a file and nowhere else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretForm {
+    pub purpose: String,
+    /// The resolved file the values are written to, as the user is shown it.
+    pub path: std::path::PathBuf,
+    pub fields: Vec<SecretField>,
+    pub warnings: Vec<String>,
+}
+
 /// How a [`Question`] is answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -162,6 +218,13 @@ pub trait UiBridge: Send + Sync {
     /// typed.
     async fn secret(&self, prompt: &str) -> Result<String, UiError> {
         self.input(prompt).await
+    }
+
+    /// Asks for the values of `form`, one per field in their order. They are secrets: an
+    /// implementation hides what is typed and neither logs nor keeps it. An interface that
+    /// has no such form has nobody to ask.
+    async fn secret_form(&self, _form: &SecretForm) -> Result<Vec<String>, UiError> {
+        Err(UiError::NoUser)
     }
 
     fn notify(&self, level: Level, text: &str);

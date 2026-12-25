@@ -179,6 +179,13 @@ pub fn canonical(path: &Path) -> PathBuf {
     full
 }
 
+/// The file `~/…` or `~\…` names below `home`; `None` for any other path. The file tools and the
+/// permission and rule checks expand a model's path here, so that they see one file.
+pub fn expand_home(path: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let rest = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"))?;
+    home.map(|home| home.join(rest))
+}
+
 /// `dunce::canonicalize`, which keeps `\\?\` on a path over 260 characters; that form never
 /// compares equal to the plain one a share is kept in. Rust's file functions add the prefix again
 /// when a path needs it. The prefix goes only when every component means the same in plain form:

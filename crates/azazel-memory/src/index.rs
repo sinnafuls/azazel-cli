@@ -140,7 +140,12 @@ fn chunks_of(text: &str) -> Vec<Chunk> {
 fn inspect(project: &Path, path: &Path, known: &HashMap<String, Known>) -> Found {
     let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
     let name: &str = &name;
-    if name.ends_with(".lock") || LOCK_FILES.contains(&name) {
+    // A dotenv file holds credentials; the index is a copy of what it reads.
+    if name.ends_with(".lock")
+        || name.ends_with(".env")
+        || azazel_core::permissions::secret_name(name)
+        || LOCK_FILES.contains(&name)
+    {
         return Found::Skip;
     }
     let Ok(meta) = std::fs::metadata(path) else {
@@ -550,6 +555,28 @@ mod tests {
             .map(|line| if blanks.contains(&line) { "  " } else { "code" })
             .collect();
         chunk_ranges(&lines)
+    }
+
+    #[test]
+    fn secret_files_are_not_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            ".env",
+            ".env.local",
+            "prod.env",
+            "..env.azazel-tmp",
+            "server.pem",
+            "notes.md",
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path, "text
+",
+            )
+            .unwrap();
+            let skipped = matches!(inspect(dir.path(), &path, &HashMap::new()), Found::Skip);
+            assert_eq!(skipped, name != "notes.md", "{name}");
+        }
     }
 
     #[test]

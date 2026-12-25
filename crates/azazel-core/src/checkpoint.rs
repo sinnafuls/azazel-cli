@@ -26,6 +26,22 @@ struct State {
     last_tree: Option<String>,
 }
 
+/// Replaces `file` as a whole: a crash leaves the old content or the new, never part of one.
+fn replace(file: &Path, text: &str) -> Result<(), String> {
+    let new = file.with_extension("new");
+    let written = (|| {
+        if let Some(folder) = file.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let mut out = std::fs::File::create(&new)?;
+        std::io::Write::write_all(&mut out, text.as_bytes())?;
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(&new, file)
+    })();
+    written.map_err(|e: std::io::Error| format!("{}: {e}", file.display()))
+}
+
 pub struct Checkpoints {
     root: PathBuf,
     shadow: PathBuf,
@@ -139,6 +155,151 @@ impl Checkpoints {
         (self, hold)
     }
 
+    /// Where the files that hold credentials are listed.
+    pub fn list_file(&self) -> PathBuf {
+        self.shadow.join("info").join("azazel-withheld")
+    }
+
+    /// The files credentials were written to, each with the names whose values are hidden.
+    /// Paths are from the root, or absolute for files outside it; never a value. Only a list that
+    /// is not there is empty: one that cannot be read must not let a snapshot take those files in.
+    fn listed(&self) -> Result<Vec<(String, Vec<String>)>, String> {
+        let file = self.list_file();
+        let text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(format!(
+                    "cannot read the list of files with credentials, {}: {e}",
+                    file.display()
+                ));
+            }
+        };
+        Ok(text
+            .lines()
+            .map(|line| {
+                let (file, names) = line.split_once('\t').unwrap_or((line, ""));
+                (
+                    file.to_string(),
+                    names.split_whitespace().map(str::to_string).collect(),
+                )
+            })
+            .collect())
+    }
+
+    /// The files of the project that snapshots leave out.
+    fn withheld(&self) -> Result<Vec<String>, String> {
+        Ok(self
+            .listed()?
+            .into_iter()
+            .map(|(file, _)| file)
+            .filter(|file| !Path::new(file).is_absolute())
+            .collect())
+    }
+
+    /// Every file credentials were written to, in this or an earlier session of the project,
+    /// with the names of the values to hide.
+    pub fn credential_files(&self) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
+        Ok(self
+            .listed()?
+            .into_iter()
+            .map(|(file, names)| (self.root.join(file), names))
+            .collect())
+    }
+
+    /// What `info/exclude` holds: the configured patterns and the withheld files.
+    fn exclude_text(&self) -> Result<String, String> {
+        let mut text = self.exclude.clone();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        // A file left half written by a crash may hold credentials.
+        text.push_str("*.azazel-tmp\n");
+        for file in self.withheld()? {
+            text.push('/');
+            for c in file.chars() {
+                if matches!(c, '*' | '?' | '[' | ']' | '\\' | ' ') {
+                    text.push('\\');
+                }
+                text.push(c);
+            }
+            text.push('\n');
+        }
+        Ok(text)
+    }
+
+    /// Writes the list and the exclude file that follows from it.
+    fn save_list(&self, files: &[(String, Vec<String>)]) -> Result<(), String> {
+        let text: String = files
+            .iter()
+            .map(|(file, names)| format!("{file}\t{}\n", names.join(" ")))
+            .collect();
+        replace(&self.list_file(), &text)?;
+        replace(&self.shadow.join("info").join("exclude"), &self.exclude_text()?)
+    }
+
+    /// Runs `write`, which puts credentials into `path`, and leaves `path` out of every later
+    /// snapshot, in this and later sessions, and out of what a rewind puts back. The file is on
+    /// the list before it is written, so that a kill in between leaves it there, and is taken off
+    /// again when the write fails. Snapshots taken before keep what the file held then.
+    pub async fn withhold(
+        &self,
+        path: &Path,
+        names: &[String],
+        write: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let path = crate::paths::canonical(path);
+        // One outside the project is in no snapshot, but is still remembered.
+        let inside = path
+            .strip_prefix(crate::paths::canonical(&self.root))
+            .ok()
+            .map(|relative| relative.to_string_lossy().replace('\\', "/"));
+        let entry = inside
+            .clone()
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        // Held to the end, so that no snapshot or rewind runs between the list and the file.
+        let _state = self.state.lock().await;
+        let mut files = self.listed()?;
+        let added = !files.iter().any(|(file, _)| *file == entry);
+        let entry_added = entry.clone();
+        let at = match files.iter().position(|(file, _)| *file == entry) {
+            Some(at) => at,
+            None => {
+                files.push((entry, Vec::new()));
+                files.len() - 1
+            }
+        };
+        for name in names {
+            if !files[at].1.contains(name) {
+                files[at].1.push(name.clone());
+            }
+        }
+        let done = async {
+            self.save_list(&files)
+                .map_err(|why| format!("cannot keep it out of checkpoints: {why}"))?;
+            if let Some(relative) = &inside
+                && self.shadow.join("index").exists()
+            {
+                self.git(&["update-index", "--force-remove", "--", relative])
+                    .await
+                    .map_err(|why| format!("cannot keep it out of checkpoints: {}", String::from(why)))?;
+            }
+            write()
+        }
+        .await;
+        if done.is_err() && added {
+            // Read again: another process of the project may have added a file of its own.
+            let taken_back = self.listed().and_then(|mut files| {
+                files.retain(|(file, _)| *file != entry_added);
+                self.save_list(&files)
+            });
+            if let Err(why) = taken_back {
+                tracing::warn!("checkpoints: a file that was not written stays withheld: {why}");
+            }
+        }
+        done
+    }
+
     /// Waits until every snapshot started by [`Checkpoints::begin`] has settled.
     pub async fn settled(&self) {
         if *self.pending.borrow() == 0 {
@@ -163,6 +324,11 @@ impl Checkpoints {
 
     /// [`Checkpoints::git`] with `input` on its standard input.
     async fn git_with(&self, args: &[&str], input: Option<String>) -> Result<String, GitError> {
+        self.git_on(&self.shadow.join("index"), args, input).await
+    }
+
+    /// [`Checkpoints::git_with`] on the index file `index`.
+    async fn git_on(&self, index: &Path, args: &[&str], input: Option<String>) -> Result<String, GitError> {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let mut command = Command::new(&self.program);
         command
@@ -170,7 +336,7 @@ impl Checkpoints {
             .current_dir(&self.root)
             .env("GIT_DIR", &self.shadow)
             .env("GIT_WORK_TREE", &self.root)
-            .env("GIT_INDEX_FILE", self.shadow.join("index"))
+            .env("GIT_INDEX_FILE", index)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", null)
             .env("GIT_AUTHOR_NAME", "azazel")
@@ -262,8 +428,9 @@ impl Checkpoints {
         }
         // What is left out is the configuration's to say, each time a session starts.
         let exclude = self.shadow.join("info").join("exclude");
-        if std::fs::read_to_string(&exclude).ok().as_deref() != Some(self.exclude.as_str()) {
-            std::fs::write(&exclude, &self.exclude).map_err(|e| format!("{}: {e}", exclude.display()))?;
+        let wanted = self.exclude_text()?;
+        if std::fs::read_to_string(&exclude).ok().as_deref() != Some(wanted.as_str()) {
+            replace(&exclude, &wanted)?;
         }
         // Counting is for the first snapshot only: afterwards the index says what the tree holds.
         if !self.shadow.join("index").exists() {
@@ -338,6 +505,8 @@ impl Checkpoints {
         if state.disabled.is_some() {
             return Ok(None);
         }
+        // Said before git is asked to add anything: see `listed`.
+        self.listed()?;
         if !state.ready {
             if which::which(&self.program).is_err() {
                 let reason = "git is not installed".to_string();
@@ -422,14 +591,26 @@ impl Checkpoints {
     /// What changed between two snapshots: the diffstat, then the diff itself cut at `max_bytes`.
     /// Empty when they are identical or cannot be compared.
     pub async fn diff(&self, from: &str, to: &str, max_bytes: usize) -> String {
-        let stat = self.git(&["diff", "--stat", from, to]).await.unwrap_or_default();
+        // An older snapshot may still hold a file that has since received credentials.
+        // Without the list nothing is shown.
+        let Ok(withheld) = self.withheld() else {
+            return String::new();
+        };
+        let left_out: Vec<String> = withheld
+            .iter()
+            .map(|file| format!(":(exclude,literal){file}"))
+            .collect();
+        let mut paths = vec!["--", "."];
+        paths.extend(left_out.iter().map(String::as_str));
+        let mut args = vec!["diff", "--stat", from, to];
+        args.extend(&paths);
+        let stat = self.git(&args).await.unwrap_or_default();
         if stat.trim().is_empty() {
             return String::new();
         }
-        let mut diff = self
-            .git(&["diff", "--no-color", "--no-ext-diff", from, to])
-            .await
-            .unwrap_or_default();
+        let mut args = vec!["diff", "--no-color", "--no-ext-diff", from, to];
+        args.extend(&paths);
+        let mut diff = self.git(&args).await.unwrap_or_default();
         if diff.len() > max_bytes {
             let mut cut = max_bytes;
             while !diff.is_char_boundary(cut) {
@@ -449,17 +630,49 @@ impl Checkpoints {
             .snapshot("before rewind")
             .await?
             .ok_or("checkpoints are disabled")?;
-        let Err(failed) = self.git(&["read-tree", "--reset", "-u", commit]).await else {
+        // Held from reading the list to the last file put back: a form submitted meanwhile waits.
+        let _state = self.state.lock().await;
+        // Files that hold credentials are not in the tree that is put back, so they are never
+        // written or removed, whatever an older snapshot holds.
+        let target = self.without_withheld(commit).await?;
+        let Err(failed) = self.git(&["read-tree", "--reset", "-u", &target]).await else {
             return Ok(before);
         };
         let failed = String::from(failed);
-        Err(match self.git(&["read-tree", "--reset", "-u", &before]).await {
+        // Nothing on this way out may take the place of the first error.
+        let rolled_back = async {
+            let back = self.without_withheld(&before).await?;
+            self.git(&["read-tree", "--reset", "-u", &back])
+                .await
+                .map_err(String::from)
+        };
+        Err(match rolled_back.await {
             Ok(_) => format!("{failed}; the files are as they were before the rewind"),
             Err(rollback) => format!(
                 "{failed}; putting the files back as they were failed too: {}",
-                String::from(rollback)
+                rollback
             ),
         })
+    }
+
+    /// The tree of `commit` without the withheld files, made in an index of its own.
+    async fn without_withheld(&self, commit: &str) -> Result<String, String> {
+        let withheld = self.withheld()?;
+        if withheld.is_empty() {
+            return Ok(commit.to_string());
+        }
+        let index = self.shadow.join("index.restore");
+        let _ = std::fs::remove_file(&index);
+        let mut args = vec!["update-index", "--force-remove", "--"];
+        args.extend(withheld.iter().map(String::as_str));
+        let tree = async {
+            self.git_on(&index, &["read-tree", commit], None).await?;
+            self.git_on(&index, &args, None).await?;
+            self.git_on(&index, &["write-tree"], None).await
+        }
+        .await;
+        let _ = std::fs::remove_file(&index);
+        Ok(tree.map_err(String::from)?.trim().to_string())
     }
 
     /// Whether git would pack the repository: it judges the number of loose objects by one of
@@ -557,6 +770,164 @@ mod tests {
         let commit = rx.await.unwrap().unwrap().unwrap();
         ck.restore(&commit).await.unwrap();
         assert_eq!(read(&f, "a.txt").as_deref(), Some(&b"v1"[..]));
+    }
+
+    #[tokio::test]
+    async fn a_withheld_file_is_in_no_later_snapshot_or_diff_and_a_rewind_leaves_it() {
+        let f = fixture();
+        let ck = checkpoints(&f, 100_000);
+        write(&f, "conf/vars [1].txt", b"A=before");
+        write(&f, "a.txt", b"v1");
+        let early = ck.snapshot("prompt 1").await.unwrap().unwrap();
+        ck.withhold(&f.paths.project_root.join("conf/vars [1].txt"), &[], || Ok(()))
+            .await
+            .unwrap();
+        let held = ["held", "value"].join("-");
+        write(&f, "conf/vars [1].txt", held.as_bytes());
+        write(&f, "a.txt", b"v2");
+        let late = ck.snapshot("prompt 2").await.unwrap().unwrap();
+        for (from, to) in [(&early, &late), (&late, &early)] {
+            let diff = ck.diff(from, to, 100_000).await;
+            assert!(diff.contains("a.txt") && !diff.contains(&held), "{diff}");
+            assert!(!diff.contains("vars"), "{diff}");
+        }
+        // Neither the older tree, which holds the file, nor the newer one, which does not,
+        // changes it.
+        for commit in [&early, &late] {
+            ck.restore(commit).await.unwrap();
+            assert_eq!(read(&f, "conf/vars [1].txt").as_deref(), Some(held.as_bytes()));
+        }
+        // Nor is it brought back once it is gone.
+        std::fs::remove_file(f.paths.project_root.join("conf/vars [1].txt")).unwrap();
+        ck.restore(&early).await.unwrap();
+        assert_eq!(read(&f, "conf/vars [1].txt"), None);
+        assert_eq!(ck.credential_files().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_list_that_cannot_be_read_stops_snapshots_rewinds_and_new_entries() {
+        let f = fixture();
+        let ck = checkpoints(&f, 100_000);
+        write(&f, "a.txt", b"v1");
+        let early = ck.snapshot("one").await.unwrap().unwrap();
+        write(&f, "a.txt", b"between");
+        let late = ck.snapshot("between").await.unwrap().unwrap();
+        assert!(ck.diff(&early, &late, 1000).await.contains("a.txt"));
+        // A folder in the list's place: reading it fails, and not because it is missing.
+        std::fs::create_dir_all(ck.list_file()).unwrap();
+        write(&f, "a.txt", b"v2");
+        let file = f.paths.project_root.join("vars.txt");
+        let written = ck.withhold(&file, &[], || panic!("written without being listed"));
+        assert!(written.await.unwrap_err().contains("cannot read the list"));
+        assert!(
+            ck.snapshot("two")
+                .await
+                .unwrap_err()
+                .contains("cannot read the list")
+        );
+        assert!(ck.restore(&early).await.is_err());
+        assert_eq!(ck.diff(&early, &late, 1000).await, "");
+        assert_eq!(read(&f, "a.txt").as_deref(), Some(&b"v2"[..]));
+        assert!(ck.credential_files().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_could_not_be_written_is_not_left_withheld() {
+        let f = fixture();
+        let ck = checkpoints(&f, 100_000);
+        write(&f, "vars.txt", b"A=old");
+        ck.snapshot("one").await.unwrap().unwrap();
+        let file = f.paths.project_root.join("vars.txt");
+        let failed = ck.withhold(&file, &[], || Err("disk full".to_string())).await;
+        assert_eq!(failed.unwrap_err(), "disk full");
+        assert!(ck.credential_files().unwrap().is_empty());
+        write(&f, "vars.txt", b"A=new");
+        let two = ck.snapshot("two").await.unwrap().unwrap();
+        write(&f, "vars.txt", b"A=last");
+        ck.restore(&two).await.unwrap();
+        assert_eq!(read(&f, "vars.txt").as_deref(), Some(&b"A=new"[..]));
+    }
+
+    #[tokio::test]
+    async fn taking_an_entry_back_keeps_what_was_added_meanwhile() {
+        let f = fixture();
+        let ck = checkpoints(&f, 100_000);
+        let file = f.paths.project_root.join("vars.txt");
+        let list = ck.list_file();
+        let failed = ck.withhold(&file, &[], || {
+            // As another process of the same project would.
+            let text = std::fs::read_to_string(&list).unwrap();
+            std::fs::write(&list, format!("{text}other.txt\t\n")).unwrap();
+            Err("disk full".to_string())
+        });
+        assert!(failed.await.is_err());
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), "other.txt\t\n");
+    }
+
+    /// git, held in `read-tree --reset` until `go` is there beside it.
+    fn held_git(f: &Fixture) -> PathBuf {
+        let dir = f.paths.home.join("held");
+        std::fs::create_dir_all(&dir).unwrap();
+        if cfg!(windows) {
+            let path = dir.join("git.cmd");
+            let script = "@echo off\r\nif not \"%2\"==\"--reset\" goto run\r\n\
+                          type nul > \"%~dp0started\"\r\n:wait\r\nif not exist \"%~dp0go\" goto wait\r\n\
+                          :run\r\ngit.exe %*\r\n";
+            std::fs::write(&path, script).unwrap();
+            path
+        } else {
+            let path = dir.join("git");
+            let script = "#!/bin/sh\nhere=$(dirname \"$0\")\nif [ \"$2\" = --reset ]; then\n\
+                          : > \"$here/started\"\nwhile [ ! -e \"$here/go\" ]; do sleep 0.02; done\nfi\n\
+                          exec git \"$@\"\n";
+            std::fs::write(&path, script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            // See `stuck_git`: "text file busy".
+            for _ in 0..100 {
+                match std::process::Command::new(&path).arg("--version").output() {
+                    Ok(_) => break,
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+            path
+        }
+    }
+
+    #[tokio::test]
+    async fn a_form_submitted_during_a_rewind_waits_for_it() {
+        let f = fixture();
+        write(&f, "vars.txt", b"A=old");
+        let mut ck = checkpoints(&f, 100_000);
+        let early = ck.snapshot("one").await.unwrap().unwrap();
+        write(&f, "vars.txt", b"A=between");
+        ck.snapshot("two").await.unwrap().unwrap();
+        ck.program = held_git(&f).into();
+        let ck = std::sync::Arc::new(ck);
+        let rewind = tokio::spawn({
+            let ck = ck.clone();
+            async move { ck.restore(&early).await }
+        });
+        let held = f.paths.home.join("held");
+        while !held.join("started").exists() {
+            assert!(!rewind.is_finished());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // What `withhold` needs is taken while files are being put back.
+        assert!(ck.state.try_lock().is_err());
+        std::fs::write(held.join("go"), "").unwrap();
+        rewind.await.unwrap().unwrap();
+        let file = f.paths.project_root.join("vars.txt");
+        let new = file.clone();
+        ck.withhold(&file, &[], move || {
+            std::fs::write(new, "A=typed").map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+        assert_eq!(read(&f, "vars.txt").as_deref(), Some(&b"A=typed"[..]));
     }
 
     #[tokio::test]
@@ -745,7 +1116,10 @@ mod tests {
         let ck = excluding(&["scratch/", "*.log"]);
         let start = ck.snapshot("start").await.unwrap().unwrap();
         let file = f.paths.shadow_git().join("info").join("exclude");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "scratch/\n*.log\n");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "scratch/\n*.log\n*.azazel-tmp\n"
+        );
 
         write(&f, "a.txt", b"v2");
         write(&f, "scratch/notes.txt", b"v2");
@@ -757,7 +1131,7 @@ mod tests {
 
         // The list is the configuration's each time a session starts.
         excluding(&["*.tmp"]).snapshot("next").await.unwrap().unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "*.tmp\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "*.tmp\n*.azazel-tmp\n");
     }
 
     #[tokio::test]

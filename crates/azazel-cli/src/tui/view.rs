@@ -313,7 +313,7 @@ pub fn tool_summary(name: &str, input: &Value) -> String {
     let field = |key: &str| input.get(key).and_then(Value::as_str).map(str::to_string);
     let summary = match name {
         "shell" => field("command"),
-        "read" | "write" | "edit" | "plan_submit" => field("path"),
+        "read" | "write" | "edit" | "plan_submit" | "request_secret" => field("path"),
         "glob" | "grep" => field("pattern"),
         "web_fetch" => field("url"),
         "http" => field("url").map(|url| {

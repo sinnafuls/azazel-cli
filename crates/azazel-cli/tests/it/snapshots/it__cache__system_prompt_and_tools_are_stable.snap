@@ -22,6 +22,7 @@ job
 pty
 todo
 ask_user
+request_secret
 session_recall
 lsp
 debug

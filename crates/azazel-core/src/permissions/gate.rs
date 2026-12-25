@@ -9,7 +9,7 @@ use azazel_ai::Block;
 use serde_json::Value;
 
 use super::shell::{ShellAnalysis, analyze};
-use super::{Call, PermissionState, Rule, Verdict};
+use super::{Call, PermissionState, Rule, SECRET_FORM_TOOL, Verdict};
 use crate::ext::{Event, EventBus, Outcome};
 use crate::ui::{ApprovalDecision, ApprovalRequest, Ui};
 
@@ -220,6 +220,8 @@ impl Gate for PermissionGate {
         let rule = match self.state.decide(&the_call, protected, skip_prompt) {
             // The call itself may go ahead; what it types or runs later is asked about all the same.
             Verdict::Allow if asked_beside => None,
+            // The form is the approval, but a permission hook may still refuse it.
+            Verdict::Allow if tool.name() == SECRET_FORM_TOOL => None,
             Verdict::Allow => return GateDecision::Allow { input: rewritten },
             Verdict::Deny(reason) => return deny(reason),
             Verdict::Prompt { rule } => rule.filter(|_| !asked_beside),
@@ -246,6 +248,10 @@ impl Gate for PermissionGate {
                 return deny("denied by a permission hook".to_string());
             }
             _ => {}
+        }
+        // The form that follows is what asks the user.
+        if tool.name() == SECRET_FORM_TOOL {
+            return GateDecision::Allow { input: rewritten };
         }
 
         let headless = || {

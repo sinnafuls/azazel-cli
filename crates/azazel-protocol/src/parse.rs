@@ -247,7 +247,7 @@ mod tests {
             Command::from_value(json!({ "type": "ui_response", "request_id": "r2" })),
             Ok(Command::UiResponse {
                 request_id: "r2".into(),
-                value: Value::Null
+                value: Value::Null.into()
             })
         );
     }

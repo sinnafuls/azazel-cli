@@ -88,7 +88,7 @@ struct Exchange<'a> {
 /// `text` through the session's output redactor, when there is one.
 fn redacted(ctx: &ToolCtx, text: String) -> String {
     match ctx.services.get::<azazel_agent::OutputRedactor>() {
-        Some(redactor) => (redactor.0)(&text).into_owned(),
+        Some(redactor) => redactor.redact(&text).into_owned(),
         None => text,
     }
 }
@@ -553,7 +553,7 @@ mod tests {
             Cow::Owned(text.replace("hunter2", "[redacted:test]"))
         }
         let services = Arc::new(azazel_agent::Services::new());
-        services.insert(Arc::new(azazel_agent::OutputRedactor(hide)));
+        services.insert(Arc::new(azazel_agent::OutputRedactor::new(hide)));
         let ctx = ToolCtx {
             agent: azazel_agent::AgentInfo {
                 id: "lead".into(),

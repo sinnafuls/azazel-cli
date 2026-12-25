@@ -374,10 +374,130 @@ pub trait ArtifactSink: Send + Sync {
     fn spill(&self, call_id: &str, text: &str) -> Option<String>;
 }
 
+/// The most characters a line of live output keeps; the rest of it is cut.
+pub const LIVE_LINE_CHARS: usize = 4000;
+
 /// A service: what takes secrets out of a tool's result before the model and the session file
 /// get it (`[tools] redact_output`), and out of what a summary keeps. It returns the text with
 /// each secret replaced by `[redacted:<kind>]`, or the text itself when it holds none.
-pub struct OutputRedactor(pub for<'a> fn(&'a str) -> Cow<'a, str>);
+pub struct OutputRedactor {
+    rules: for<'a> fn(&'a str) -> Cow<'a, str>,
+    /// Values the session was given as secrets, hidden wherever a result repeats one. Never
+    /// written anywhere.
+    known: std::sync::RwLock<Vec<String>>,
+}
+
+impl OutputRedactor {
+    /// Values shorter than this are not remembered: they would match ordinary text.
+    pub const MIN_KNOWN: usize = 8;
+
+    pub fn new(rules: for<'a> fn(&'a str) -> Cow<'a, str>) -> Self {
+        OutputRedactor {
+            rules,
+            known: std::sync::RwLock::default(),
+        }
+    }
+
+    /// Hides `value` in every later result of this session.
+    pub fn hide(&self, value: &str) {
+        if value.chars().count() < Self::MIN_KNOWN {
+            return;
+        }
+        let mut known = self
+            .known
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !known.iter().any(|seen| seen == value) {
+            known.push(value.to_string());
+            // Longest first, so that a value that contains another is hidden whole.
+            known.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        }
+    }
+
+    pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let known = self
+            .known
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Every place a known value stands, overlapping ones as one.
+        let mut found: Vec<(usize, usize)> = known
+            .iter()
+            .flat_map(|value| {
+                text.match_indices(value.as_str())
+                    .map(|(at, m)| (at, at + m.len()))
+            })
+            .collect();
+        if found.is_empty() {
+            return (self.rules)(text);
+        }
+        found.sort_unstable();
+        let mut clean = String::with_capacity(text.len());
+        let mut done = 0;
+        for (start, end) in found {
+            if start >= done {
+                clean.push_str(&text[done..start]);
+                clean.push_str("[redacted:secret]");
+            }
+            done = done.max(end);
+        }
+        clean.push_str(&text[done..]);
+        Cow::Owned((self.rules)(&clean).into_owned())
+    }
+
+    /// [`redact`](Self::redact) for a view of output still being written, where a line may start
+    /// or stop in the middle of a value: those pieces are hidden too.
+    pub fn redact_view<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        /// Shorter pieces would match ordinary text.
+        const PIECE: usize = 4;
+        let whole = self.redact(text);
+        let known = self
+            .known
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if known.is_empty() {
+            return whole;
+        }
+        let mut cut = false;
+        // A line can stop inside a value when it is the last one or was cut at the cap. A rule
+        // that took several lines into one leaves no telling which, so then every end is looked at.
+        let raw: Vec<&str> = text.split('\n').collect();
+        let same = raw.len() == whole.split('\n').count();
+        let ends_cut = |number: usize| !same || raw[number].chars().count() >= LIVE_LINE_CHARS;
+        let last = whole.trim_end_matches('\n').split('\n').count() - 1;
+        let lines: Vec<String> = whole
+            .split('\n')
+            .enumerate()
+            .map(|(number, line)| {
+                let mut line = line.to_string();
+                for value in known.iter() {
+                    let edges: Vec<usize> = value.char_indices().map(|(at, _)| at).collect();
+                    // The longest start of the value the line ends with.
+                    let mut starts = edges.iter().skip(PIECE).rev();
+                    if (number == last || ends_cut(number))
+                        && let Some(&at) = starts.find(|&&at| line.ends_with(&value[..at]))
+                    {
+                        line.truncate(line.len() - at);
+                        line.push_str("[redacted:secret]");
+                        cut = true;
+                    }
+                    // The longest end of the value the line starts with.
+                    let ends = edges
+                        .iter()
+                        .copied()
+                        .take(edges.len().saturating_sub(PIECE - 1))
+                        .skip(1)
+                        .find(|&at| number == 0 && line.starts_with(&value[at..]));
+                    if let Some(at) = ends {
+                        line.replace_range(..value.len() - at, "[redacted:secret]");
+                        cut = true;
+                    }
+                }
+                line
+            })
+            .collect();
+        if cut { Cow::Owned(lines.join("\n")) } else { whole }
+    }
+}
 
 /// The mark [`OutputRedactor`] leaves for each secret it hides.
 pub const REDACTED: &str = "[redacted:";
@@ -387,7 +507,7 @@ pub const REDACTED: &str = "[redacted:";
 pub fn redact_output(output: &mut ToolOutput, redactor: &OutputRedactor) {
     let mut hidden = 0;
     let mut clean = |text: &mut String| {
-        if let Cow::Owned(clean) = (redactor.0)(text) {
+        if let Cow::Owned(clean) = redactor.redact(text) {
             hidden += clean
                 .matches(REDACTED)
                 .count()
@@ -448,5 +568,47 @@ impl Services {
             .get(&TypeId::of::<T>())
             .cloned()?;
         service.downcast::<T>().ok()
+    }
+}
+
+#[cfg(test)]
+mod redactor_tests {
+    use super::OutputRedactor;
+
+    fn redactor(values: &[&str]) -> OutputRedactor {
+        let redactor = OutputRedactor::new(|text| std::borrow::Cow::Borrowed(text));
+        for value in values {
+            redactor.hide(value);
+        }
+        redactor
+    }
+
+    #[test]
+    fn overlapping_and_contained_values_leave_nothing_behind() {
+        let hidden = redactor(&["fake-AAAA-one", "AAAA-one-two-fake", "one-two-", "short"]);
+        assert_eq!(
+            hidden.redact("x fake-AAAA-one-two-fake y"),
+            "x [redacted:secret] y"
+        );
+        assert_eq!(hidden.redact("short stays"), "short stays");
+    }
+
+    #[test]
+    fn a_view_hides_a_value_cut_off_at_either_end() {
+        let hidden = redactor(&["fake-value-123456"]);
+        assert_eq!(
+            hidden.redact_view("lue-123456 tail\nA=fake-val"),
+            "[redacted:secret] tail\nA=[redacted:secret]"
+        );
+        assert_eq!(hidden.redact_view("nothing of it"), "nothing of it");
+        // A line cut at the cap ends inside a value, also when an earlier value shortened it.
+        let head = "fake-value-123456 ";
+        let pad = "x".repeat(super::LIVE_LINE_CHARS - head.len() - 8);
+        let view = format!("{head}{pad}fake-val\nnext");
+        let shown = hidden.redact_view(&view);
+        assert!(!shown.contains("fake-val"), "{}", &shown[shown.len() - 40..]);
+        // A line in between is whole, so what looks like a piece there is ordinary text.
+        let between = "first\nA=fake-val\nlue-123456 tail\nlast";
+        assert_eq!(hidden.redact_view(between), between);
     }
 }

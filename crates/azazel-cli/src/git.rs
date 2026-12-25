@@ -382,58 +382,132 @@ pub async fn file_against_head(top: &Path, relative: &str) -> Result<Option<File
 /// then untracked files as additions.
 pub async fn working_tree(top: &Path) -> Result<Vec<FileDiff>, String> {
     let base = base(top).await?;
-    tree_against(top, &base, "").await
+    tree_against(top, &base, "", &[]).await
 }
 
 /// Like [`working_tree`], for the files below `prefix` (a path from the top, empty for all, else
 /// ending in `/`); untracked files outside it do not count towards the cut.
 pub async fn working_tree_under(top: &Path, prefix: &str) -> Result<Vec<FileDiff>, String> {
     let base = base(top).await?;
-    tree_against(top, &base, prefix).await
+    tree_against(top, &base, prefix, &[]).await
+}
+
+/// The pathspecs that match everything but `skip`, after `--`; none when nothing is skipped.
+fn without(skip: &[String]) -> Vec<String> {
+    if skip.is_empty() {
+        return Vec::new();
+    }
+    let mut specs = vec![":(top)".to_string()];
+    specs.extend(skip.iter().map(|path| format!(":(top,exclude,literal){path}")));
+    specs
+}
+
+/// One change as git lists it: its paths, two for a rename or a copy.
+type Named = Vec<String>;
+
+/// The paths of the changes with a secret on either side, and how many changes those are.
+fn secret_among(changes: &[Named], top: &Path, is_secret: &dyn Fn(&Path) -> bool) -> (Vec<String>, usize) {
+    let secret: Vec<&Named> = changes
+        .iter()
+        .filter(|paths| paths.iter().any(|path| is_secret(&top.join(path))))
+        .collect();
+    let count = secret.len();
+    (secret.into_iter().flatten().cloned().collect(), count)
+}
+
+/// [`working_tree`], or [`against`] with a `reference`, without the files `is_secret` names, and
+/// how many those are.
+pub async fn diff_without(
+    top: &Path,
+    reference: Option<&str>,
+    is_secret: impl Fn(&Path) -> bool,
+) -> Result<(Vec<FileDiff>, usize), String> {
+    let base = match reference {
+        Some(reference) => checked_reference(top, reference).await?,
+        None => base(top).await?,
+    };
+    let range = base.contains("..");
+    let listed = run(top, &["diff", "--name-status", "-z", "-M", &base, "--"]).await?;
+    let mut fields = listed.split('\0').filter(|field| !field.is_empty());
+    let mut changes: Vec<Named> = Vec::new();
+    while let Some(status) = fields.next() {
+        let paths = if status.starts_with(['R', 'C']) { 2 } else { 1 };
+        changes.push(fields.by_ref().take(paths).map(str::to_string).collect());
+    }
+    if !range {
+        changes.extend(untracked(top, &[]).await?.into_iter().map(|path| vec![path]));
+    }
+    let (skip, count) = secret_among(&changes, top, &is_secret);
+    let files = if range {
+        range_diff(top, &base, &skip).await?
+    } else {
+        tree_against(top, &base, "", &skip).await?
+    };
+    Ok((files, count))
 }
 
 /// The working tree against `reference` (a commit, a branch, a tag), untracked files included as
 /// additions; or, for a range (`main..topic`, `main...topic`), what changed between its ends.
 pub async fn against(top: &Path, reference: &str) -> Result<Vec<FileDiff>, String> {
+    let reference = checked_reference(top, reference).await?;
+    if reference.contains("..") {
+        return range_diff(top, &reference, &[]).await;
+    }
+    tree_against(top, &reference, "", &[]).await
+}
+
+/// `reference` when it is safe to hand to git: a range, or something that names a commit.
+async fn checked_reference(top: &Path, reference: &str) -> Result<String, String> {
     // Never an option to git, whatever was typed.
     if reference.starts_with('-') || reference.trim().is_empty() {
         return Err(format!("`{reference}` is not a commit"));
     }
-    if reference.contains("..") {
-        let diff = run(
-            top,
-            &[
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                reference,
-                "--",
-            ],
-        )
-        .await?;
-        return Ok(split(&diff));
+    if !reference.contains("..") {
+        let commit = format!("{reference}^{{commit}}");
+        if run(top, &["rev-parse", "--verify", "--quiet", &commit])
+            .await
+            .is_err()
+        {
+            return Err(format!("no commit, branch or tag is named `{reference}`"));
+        }
     }
-    let commit = format!("{reference}^{{commit}}");
-    if run(top, &["rev-parse", "--verify", "--quiet", &commit])
-        .await
-        .is_err()
-    {
-        return Err(format!("no commit, branch or tag is named `{reference}`"));
-    }
-    tree_against(top, reference, "").await
+    Ok(reference.to_string())
 }
 
-async fn tree_against(top: &Path, base: &str, prefix: &str) -> Result<Vec<FileDiff>, String> {
-    let spec = format!(":(top,literal){prefix}");
-    let spec: &[&str] = if prefix.is_empty() { &[] } else { &[&spec] };
+async fn range_diff(top: &Path, range: &str, skip: &[String]) -> Result<Vec<FileDiff>, String> {
+    let skipped = without(skip);
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        range,
+        "--",
+    ];
+    args.extend(skipped.iter().map(String::as_str));
+    Ok(split(&run(top, &args).await?))
+}
+
+async fn tree_against(
+    top: &Path,
+    base: &str,
+    prefix: &str,
+    skip: &[String],
+) -> Result<Vec<FileDiff>, String> {
+    let skipped = without(skip);
+    let inside = format!(":(top,literal){prefix}");
+    let mut spec: Vec<&str> = skipped.iter().map(String::as_str).collect();
+    if !prefix.is_empty() {
+        // `skip` is empty here: only the web page asks for a prefix, and it filters by itself.
+        spec = vec![&inside];
+    }
     let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", base, "--"];
-    args.extend(spec);
+    args.extend(&spec);
     let tracked = run(top, &args).await?;
     let mut files = split(&tracked);
     let mut only = vec!["--"];
-    only.extend(spec);
-    let new = untracked(top, if prefix.is_empty() { &[] } else { &only }).await?;
+    only.extend(&spec);
+    let new = untracked(top, if spec.is_empty() { &[] } else { &only }).await?;
     let hidden = new.len().saturating_sub(MAX_UNTRACKED_FILES);
     // Reads the files: not on a runtime worker.
     let shown: Vec<String> = new.iter().take(MAX_UNTRACKED_FILES).cloned().collect();
@@ -462,6 +536,33 @@ async fn tree_against(top: &Path, base: &str, prefix: &str) -> Result<Vec<FileDi
     Ok(files)
 }
 
+/// A row of `git status`.
+struct Entry {
+    /// Part of it is staged.
+    staged: bool,
+    paths: Named,
+}
+
+async fn status_entries(top: &Path) -> Result<Vec<Entry>, String> {
+    let listed = run(top, &["status", "--porcelain", "-z", "--untracked-files=all"]).await?;
+    let mut fields = listed.split('\0').filter(|field| !field.is_empty());
+    let mut entries = Vec::new();
+    while let Some(field) = fields.next() {
+        let (Some(code), Some(path)) = (field.get(..2), field.get(3..)) else {
+            continue;
+        };
+        let mut paths = vec![path.to_string()];
+        if code.contains(['R', 'C']) {
+            paths.extend(fields.next().map(str::to_string));
+        }
+        entries.push(Entry {
+            staged: !code.starts_with([' ', '?']),
+            paths,
+        });
+    }
+    Ok(entries)
+}
+
 /// What a commit would be made from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Changes {
@@ -473,6 +574,8 @@ pub struct Changes {
     pub staged: bool,
     /// The subjects of the last ten commits, newest first, for their style.
     pub subjects: Vec<String>,
+    /// Secret files with changes that are not staged: staging everything leaves them out.
+    pub left_out: Vec<String>,
 }
 
 /// The changes waiting to be committed; `None` when the working tree is clean.
@@ -481,51 +584,44 @@ pub async fn changes(top: &Path) -> Result<Option<Changes>, String> {
 }
 
 /// Like [`changes`], leaving out the files `is_secret` names (their diffs and status rows), for
-/// text that goes to a model.
+/// text that goes to a model. `staged` speaks of every file, the secret ones too.
 pub async fn changes_without(
     top: &Path,
     is_secret: impl Fn(&Path) -> bool,
 ) -> Result<Option<Changes>, String> {
-    let hidden = |path: &str| {
-        path.split(" -> ")
-            .any(|p| is_secret(Path::new(p.trim_matches('"'))))
-    };
-    let status = run(top, &["status", "--short"]).await?;
-    if status.trim().is_empty() {
+    let entries = status_entries(top).await?;
+    if entries.is_empty() {
         return Ok(None);
     }
-    let status = status
-        .lines()
-        .filter(|line| !hidden(line.get(3..).unwrap_or_default()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let staged_diff = run(
-        top,
-        &["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv"],
-    )
-    .await?;
-    let staged = !staged_diff.trim().is_empty();
+    let staged = entries.iter().any(|entry| entry.staged);
+    let named: Vec<Named> = entries.iter().map(|entry| entry.paths.clone()).collect();
+    let (skip, _) = secret_among(&named, top, &is_secret);
+    let left_out = entries
+        .iter()
+        .filter(|entry| !entry.staged && entry.paths.iter().any(|p| skip.contains(p)))
+        .filter_map(|entry| entry.paths.first().cloned())
+        .collect();
+    let skipped = without(&skip);
+    let skipped: Vec<&str> = skipped.iter().map(String::as_str).collect();
+    let mut args = vec!["status", "--short", "--"];
+    args.extend(&skipped);
+    let status = run(top, &args).await?;
     let diff = if staged {
-        // One block per file, each starting at its `diff --git a/<path> b/<path>` line.
-        let mut kept = String::new();
-        let mut skipping = false;
-        for line in staged_diff.split_inclusive('\n') {
-            if let Some(head) = line.strip_prefix("diff --git ") {
-                skipping = head
-                    .trim_end()
-                    .split(" b/")
-                    .any(|p| hidden(p.trim_start_matches("a/")));
-            }
-            if !skipping {
-                kept.push_str(line);
-            }
-        }
-        kept
+        let mut args = vec![
+            "diff",
+            "--cached",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--",
+        ];
+        args.extend(&skipped);
+        run(top, &args).await?
     } else {
-        working_tree(top)
+        let base = base(top).await?;
+        tree_against(top, &base, "", &skip)
             .await?
             .iter()
-            .filter(|file| !hidden(&file.path))
             .map(|file| format!("{}\n{}", file.file, file.text))
             .collect::<Vec<_>>()
             .join("\n\n")
@@ -542,6 +638,7 @@ pub async fn changes_without(
         diff,
         staged,
         subjects,
+        left_out,
     }))
 }
 
@@ -734,17 +831,50 @@ pub struct Committed {
     pub status: String,
 }
 
-/// Commits with `message` as the user would: their identity, their hooks, their signing. With
-/// `stage_all` everything is staged first. Never amends and never pushes.
-pub async fn commit(top: &Path, message: &str, stage_all: bool) -> Committed {
-    commit_with(top, message, stage_all, false).await
+/// Commits with `message` as the user would: their identity, their hooks, their signing. Never
+/// amends and never pushes.
+/// Commits what is staged, staging every change first with `stage_all`, but never a file
+/// `is_secret` names: those are committed only when the user staged them.
+pub async fn commit(
+    top: &Path,
+    message: &str,
+    stage_all: bool,
+    is_secret: impl Fn(&Path) -> bool,
+) -> Committed {
+    let mut skip = Vec::new();
+    if stage_all {
+        match status_entries(top).await {
+            Ok(entries) => {
+                let named: Vec<Named> = entries.into_iter().map(|entry| entry.paths).collect();
+                skip = secret_among(&named, top, &is_secret).0;
+            }
+            // Without the list nothing can be left out.
+            Err(why) => {
+                return Committed {
+                    command: "git add -A".to_string(),
+                    output: why,
+                    status: "nothing was committed: the changes could not be listed".to_string(),
+                };
+            }
+        }
+    }
+    commit_from(top, message, stage_all, false, &skip).await
 }
 
 /// [`commit`], optionally replacing the last commit; only the web page's Git panel amends.
-pub(crate) async fn commit_with(top: &Path, message: &str, stage_all: bool, amend: bool) -> Committed {
+pub(crate) async fn commit_with(top: &Path, message: &str, amend: bool) -> Committed {
+    commit_from(top, message, false, amend, &[]).await
+}
+
+async fn commit_from(top: &Path, message: &str, stage_all: bool, amend: bool, skip: &[String]) -> Committed {
     let subject = message.lines().next().unwrap_or_default();
     let command = if stage_all {
-        format!("git add -A && git commit -m \"{subject}\"")
+        let left = if skip.is_empty() {
+            String::new()
+        } else {
+            format!(" (without {})", skip.join(", "))
+        };
+        format!("git add -A{left} && git commit -m \"{subject}\"")
     } else {
         format!("git commit -m \"{subject}\"")
     };
@@ -753,8 +883,13 @@ pub(crate) async fn commit_with(top: &Path, message: &str, stage_all: bool, amen
         output,
         status,
     };
-    if stage_all && let Err(why) = run(top, &["add", "-A"]).await {
-        return done(why, "nothing was committed: staging failed".to_string());
+    if stage_all {
+        let skipped = without(skip);
+        let mut args = vec!["add", "-A", "--"];
+        args.extend(skipped.iter().map(String::as_str));
+        if let Err(why) = run(top, &args).await {
+            return done(why, "nothing was committed: staging failed".to_string());
+        }
     }
     // The message goes in on standard input, so that no shell or argument quoting touches it.
     let mut child = match git(top)
@@ -823,9 +958,43 @@ mod tests {
         }
 
         async fn commit_all(&self, message: &str) {
-            let done = commit(self.path(), message, true).await;
+            let done = commit(self.path(), message, true, |_| false).await;
             assert_eq!(done.status, "exit code: 0", "{}", done.output);
         }
+    }
+
+    #[tokio::test]
+    async fn secret_files_are_not_drafted_from_shown_or_staged_for_the_user() {
+        let repo = Repo::new().await;
+        repo.write("a.txt", "one\n");
+        repo.commit_all("start").await;
+        let secret = |path: &Path| path.to_string_lossy().ends_with(".env");
+        repo.write("sub dir/my .env", "K=fake-held-value\n");
+        // Only the secret file changed: nothing to show a model, and staging all adds nothing.
+        let only = changes_without(repo.path(), secret).await.unwrap().unwrap();
+        assert_eq!((only.status.as_str(), only.diff.as_str()), ("", ""));
+        assert_eq!(only.left_out, ["sub dir/my .env"]);
+
+        repo.write("a.txt", "two\n");
+        repo.write("b.txt", "new\n");
+        let changes = changes_without(repo.path(), secret).await.unwrap().unwrap();
+        let shown = format!("{}\n{}", changes.status, changes.diff);
+        assert!(shown.contains("b.txt") && !shown.contains("fake-held"), "{shown}");
+        let (files, hidden) = diff_without(repo.path(), None, secret).await.unwrap();
+        assert_eq!(hidden, 1);
+        assert!(files.iter().all(|file| !file.path.contains(".env")), "{files:?}");
+
+        let done = commit(repo.path(), "all", true, secret).await;
+        assert_eq!(done.status, "exit code: 0", "{}", done.output);
+        let committed = run(repo.path(), &["ls-files"]).await.unwrap();
+        assert!(
+            committed.contains("b.txt") && !committed.contains(".env"),
+            "{committed}"
+        );
+        // Staged by hand, it is committed, and still not drafted from.
+        run(repo.path(), &["add", "sub dir/my .env"]).await.unwrap();
+        let staged = changes_without(repo.path(), secret).await.unwrap().unwrap();
+        assert!(staged.staged && staged.left_out.is_empty() && !staged.diff.contains("fake-held"));
     }
 
     #[tokio::test]
@@ -1080,7 +1249,7 @@ new mode 100755
         let staged = changes(&top).await.unwrap().unwrap();
         assert!(staged.staged);
         assert!(staged.diff.contains("b.txt") && !staged.diff.contains("+more"));
-        let done = commit(&top, "Add b\n\nA fixture for the tests.", false).await;
+        let done = commit(&top, "Add b\n\nA fixture for the tests.", false, |_| false).await;
         assert_eq!(done.status, "exit code: 0", "{}", done.output);
         assert_eq!(done.command, "git commit -m \"Add b\"");
         let log = run(&top, &["log", "-1", "--format=%B"]).await.unwrap();
@@ -1089,10 +1258,10 @@ new mode 100755
         assert_eq!(left.status, " M a.txt");
 
         // Committing everything stages first; an empty commit fails and says so.
-        let all = commit(&top, "Extend a", true).await;
+        let all = commit(&top, "Extend a", true, |_| false).await;
         assert_eq!(all.status, "exit code: 0", "{}", all.output);
         assert_eq!(changes(&top).await.unwrap(), None);
-        let nothing = commit(&top, "Nothing", false).await;
+        let nothing = commit(&top, "Nothing", false, |_| false).await;
         assert_eq!(nothing.status, "exit code: 1");
         let count = run(&top, &["rev-list", "--count", "HEAD"]).await.unwrap();
         assert_eq!(count.trim(), "3");
