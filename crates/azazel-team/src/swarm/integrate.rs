@@ -2567,31 +2567,14 @@ mod tests {
         write(&worker.path, "a.txt", "by the swarm\n");
         write(&worker.path, "z dir/z.txt", "by the swarm\n");
         merge(&integration, "w", &worker, &["**"], &[]).await;
-        // Readable, but not replaceable.
-        #[cfg(windows)]
-        let held = {
-            use std::os::windows::fs::OpenOptionsExt;
-            std::fs::File::options()
-                .read(true)
-                .share_mode(1)
-                .open(fixture.root.join("z dir/z.txt"))
-                .unwrap()
-        };
-        #[cfg(unix)]
-        let permit = |mode| {
-            use std::os::unix::fs::PermissionsExt;
-            let permissions = std::fs::Permissions::from_mode(mode);
-            std::fs::set_permissions(fixture.root.join("z dir"), permissions).unwrap();
-        };
-        #[cfg(unix)]
-        permit(0o555);
+        // git writes `a.txt`, then stops at the file whose filter fails. Permissions would not stop root.
+        git_ok(&fixture.root, &["config", "filter.bad.smudge", "false"]);
+        git_ok(&fixture.root, &["config", "filter.bad.clean", "cat"]);
+        git_ok(&fixture.root, &["config", "filter.bad.required", "true"]);
+        write(&fixture.root, ".git/info/attributes", "z.txt filter=bad\n");
 
         let failed = integration.apply().await.unwrap_err();
 
-        #[cfg(windows)]
-        drop(held);
-        #[cfg(unix)]
-        permit(0o755);
         let ApplyFailed::MayHaveChanged { branch, patch, .. } = &failed else {
             panic!("{failed:?}")
         };
