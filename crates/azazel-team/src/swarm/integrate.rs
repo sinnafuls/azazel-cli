@@ -1594,6 +1594,9 @@ impl Integration {
         let outcome = self
             .merge_and_check(&merge, &before, &work, &tree, &files, cancel)
             .await;
+        // Again, as the checks take their time. Nothing is restored on a change, which would run
+        // the new filters: every merge and verification starts by restoring.
+        self.unchanged().await?;
         match outcome {
             Ok(Ok(commit)) => {
                 self.note(&before, Some(&commit));
@@ -2708,6 +2711,23 @@ mod tests {
         assert!(integration.remove(false).await.is_err());
 
         assert!(!ran.exists());
+    }
+
+    #[tokio::test]
+    async fn a_setting_changed_while_the_checks_run_fails_the_merge() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "w.txt", "w\n");
+        let before = integration.head();
+
+        let why = try_merge(&integration, &worker, &["git config core.autocrlf input"])
+            .await
+            .unwrap_err();
+
+        assert!(why.contains("core.autocrlf"), "{why}");
+        assert_eq!(integration.head(), before);
+        assert_eq!(integration.tip().await.unwrap(), before);
     }
 
     #[tokio::test]
