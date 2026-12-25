@@ -59,7 +59,9 @@ impl Sandbox {
             .arg(self.path("project"))
             .args(["--set", "memory.auto_extract=false"])
             .args(["--set", "memory.auto_index=false"])
-            .args(["--set", "session.auto_name=false"]);
+            .args(["--set", "session.auto_name=false"])
+            // On a busy machine a stand-in server starts slower than the default wait.
+            .args(["--set", "mcp.startup_wait_ms=30000"]);
         command
     }
 

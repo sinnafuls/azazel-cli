@@ -1315,6 +1315,8 @@ async fn a_session_whose_process_is_gone_is_lost_and_resume_brings_it_back() {
                     .map(|s| s["state"].as_str().unwrap_or("").to_string())
             })
     };
+    // Killed before the run is over, the session would be `interrupted`, not `lost`.
+    eventually("the end of the run", || state_of(&id).as_deref() == Some("idle"));
     #[cfg(windows)]
     let killed = Command::new("taskkill")
         .args(["/F", "/PID", &pid.to_string()])
