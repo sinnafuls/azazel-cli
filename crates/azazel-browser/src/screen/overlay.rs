@@ -35,6 +35,8 @@ pub enum Cue {
     Drag(bool),
     /// Keys are going out: what to say about it.
     Keys(String),
+    /// Take the cursor away and keep the rest: the window it pointed into is covered there.
+    NoCursor,
     /// Fade everything out.
     Hide,
 }

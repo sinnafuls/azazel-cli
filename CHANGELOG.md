@@ -8,7 +8,7 @@ GitHub are its section here.
 ### Added
 
 - `azazel screen status`, `install` and `remove` (Windows): install Cua Driver 0.85.0, checked against digests built into azazel and its publisher's signature, into `~/.azazel/cua-driver` with Cua's licence and notices beside it. The `screen` tool fetches it by itself when first needed; `[screen] driver = "off"` turns that off.
-- With Cua Driver installed, `screen` asks before it takes your mouse and keyboard (`[screen] foreground`: `ask`, `allow`, `never`; bypass mode asks nothing).
+- With Cua Driver (Windows), `screen` clicks, types, sets values, presses keys, scrolls and drags in a window in the background, by `ref` or by pixels of a window capture, without moving your pointer or taking the keyboard. It asks before it uses your real mouse and keyboard (`[screen] foreground`: `ask`, `allow`, `never`; bypass mode asks nothing, `never` always holds).
 - The `screen` tool has an `elements` action (Windows): the elements of a window by role, name and ref, read through Cua Driver. With the driver installed, `capture` and `zoom` of a window go through it too.
 - On Windows, you now see when an agent drives the desktop with the `screen` tool: a glow round the monitor it works on, a note at the top that `Esc` stops it, and its own cursor with its name, which travels to the target (150 to 250 ms) before the pointer jumps there and shows clicks, drags and typing. The overlay takes no input and does not appear in the agent's captures. `[screen] overlay = false` turns it off.
 

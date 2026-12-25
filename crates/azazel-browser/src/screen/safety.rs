@@ -81,7 +81,10 @@ fn watch_keyboard(on_escape: OnEscape) -> Result<Box<dyn Send>, String> {
 /// The actions that move the mouse or press keys. `focus` is not one: it changes which window
 /// has the keyboard, and the next input action is checked against that window.
 pub fn is_input(action: &str) -> bool {
-    matches!(action, "move" | "click" | "drag" | "scroll" | "key" | "type")
+    matches!(
+        action,
+        "move" | "click" | "drag" | "scroll" | "key" | "type" | "set"
+    )
 }
 
 pub struct Safety {
@@ -535,6 +538,8 @@ pub struct Run {
     in_flight: Mutex<Option<Arc<()>>>,
     /// The window the call named, checked again before its input is sent.
     target: Mutex<Option<u32>>,
+    /// The window, with its process, that has to be in front when real input is sent.
+    front: Mutex<Option<(u32, u32)>>,
     /// The extension script that makes this call, when one does.
     pub(super) script: Option<String>,
 }
@@ -577,6 +582,7 @@ impl Run {
             agent: agent.to_string(),
             in_flight: Mutex::default(),
             target: Mutex::default(),
+            front: Mutex::default(),
             script: None,
         }
     }
@@ -621,6 +627,48 @@ impl Run {
         *locked(&self.target) = window;
         self.taken(call)?;
         focus().inspect_err(|_| self.give_back())
+    }
+
+    /// From here on real input goes only while `window` of the process `pid` is in front.
+    pub fn require_front(&self, window: u32, pid: u32) {
+        *locked(&self.front) = Some((window, pid));
+    }
+
+    fn still_in_front(&self) -> Result<(), String> {
+        match *locked(&self.front) {
+            Some(wanted) if self.safety.apps.front() != Some(wanted) => Err(format!(
+                "nothing was sent: window {} is not in front, and input would go to another one; \
+                 `focus` it and try again",
+                wanted.0
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// The last check before input the driver sends in the background: cancel, Esc, the window
+    /// still of the process `pid` and of a listed application, and the desktop still this
+    /// agent's. The application in front does not matter.
+    pub fn allow_background(&self, pid: u32) -> Result<(), String> {
+        let safety = &self.safety;
+        safety
+            .stopped(&self.cancel)
+            .and_then(|()| match *locked(&self.target) {
+                Some(window) if safety.apps.owner(window) != Some(pid) => {
+                    Err("nothing was sent: that window is gone".to_string())
+                }
+                _ => Ok(()),
+            })
+            .and_then(|()| self.target_listed())
+            .and_then(|()| {
+                let mut holders = locked(&safety.holders);
+                let call = safety.hold(&mut holders, &self.session, &self.agent, &self.cancel)?;
+                if let Some(holder) = holders.get_mut(&self.agent) {
+                    holder.delivered = true;
+                }
+                *locked(&self.in_flight) = Some(call);
+                Ok(())
+            })
+            .inspect_err(|_| self.give_back())
     }
 
     /// Takes the lock and watches for Esc ahead of the checks for input, before a wait that
@@ -681,6 +729,7 @@ impl Run {
         self.safety
             .stopped(&self.cancel)
             .and_then(|()| self.target_listed())
+            .and_then(|()| self.still_in_front())
             .and_then(|()| self.safety.receivers(points))
             .inspect_err(|_| self.give_back())
     }
@@ -689,6 +738,7 @@ impl Run {
     /// `Safety::deliver`).
     pub fn allow_delivery(&self, points: &[Option<Point>]) -> Result<(), String> {
         self.target_listed()
+            .and_then(|()| self.still_in_front())
             .and_then(|()| {
                 self.safety
                     .deliver(&self.session, &self.agent, &self.cancel, points)
@@ -732,6 +782,11 @@ impl Run {
 
     /// Input is about to happen: shows the frame on the monitor of `target` (without one, of the
     /// window in front) and the agent's cursor at the pointer.
+    /// As [`Run::showing`], for input that leaves the real pointer alone: nothing starts there.
+    pub fn showing_background(&self, target: Option<Point>) -> Showing<'_> {
+        self.show_from(None, target)
+    }
+
     pub fn showing(&self, target: Option<Point>) -> Showing<'_> {
         // Read only when something is drawn there.
         let from = if self.safety.cues.overlay.draws() {
@@ -739,6 +794,10 @@ impl Run {
         } else {
             None
         };
+        self.show_from(from, target)
+    }
+
+    fn show_from(&self, from: Option<Point>, target: Option<Point>) -> Showing<'_> {
         *locked(&self.safety.cues.gate)
             .acting
             .entry(self.agent.clone())

@@ -32,6 +32,56 @@ pub trait Apps: Send + Sync {
     /// window it is in, which both have to be listed. The answer is `None` where the platform
     /// cannot tell.
     fn at(&self, point: Option<(i32, i32)>) -> Option<Result<[Names; 2], String>>;
+
+    // What input through the driver asks. Without an answer nothing is sent or drawn.
+
+    /// The window a selector names: an id, or part of a title.
+    fn find(&self, _selector: &serde_json::Value) -> Result<Window, String> {
+        Err("the windows of this desktop cannot be asked about".to_string())
+    }
+    /// Where the window `id` is now.
+    fn place(&self, _id: u32) -> Result<super::Placement, String> {
+        Err("the windows of this desktop cannot be asked about".to_string())
+    }
+    /// Whether the window `id` is what is seen at this point of the screen.
+    fn visible_at(&self, _id: u32, _point: (i32, i32)) -> bool {
+        false
+    }
+    /// Whether the element of the window `id` that `wanted` describes is a password field.
+    fn is_password(&self, _id: u32, _wanted: &Wanted) -> Result<bool, String> {
+        Err("this platform has no way to ask".to_string())
+    }
+    /// Whether the window `id` shows a password field.
+    fn shows_password(&self, _id: u32) -> Result<bool, String> {
+        Err("this platform has no way to ask".to_string())
+    }
+    /// The window in front and its process.
+    fn front(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// Brings the window `id` to the front; `may_tap` is the check before a key is pressed for it.
+    fn bring(&self, _id: u32, _may_tap: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+        Err("windows cannot be brought to the front here".to_string())
+    }
+}
+
+/// A window, as `Apps::find` names it.
+#[derive(Debug, Clone)]
+pub struct Window {
+    pub id: u32,
+    pub pid: u32,
+    pub title: String,
+}
+
+/// An element as the driver saw it, to be found again without it.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(windows), allow(dead_code, reason = "only Windows can ask"))]
+pub struct Wanted {
+    /// The control type by its UI Automation name, such as `Document`.
+    pub control: String,
+    /// `x`, `y`, width, height on screen.
+    pub frame: Option<(i32, i32, u32, u32)>,
+    pub automation_id: String,
 }
 
 /// The real desktop.
@@ -83,6 +133,44 @@ impl Apps for Desktop {
             other::of_window(window)
         };
         identified(names, "of that window")
+    }
+
+    fn find(&self, selector: &serde_json::Value) -> Result<Window, String> {
+        let window = super::find_window(selector)?;
+        let lib = |e: xcap::XCapError| e.to_string();
+        Ok(Window {
+            id: window.id().map_err(lib)?,
+            pid: window.pid().map_err(lib)?,
+            title: window.title().unwrap_or_default(),
+        })
+    }
+
+    fn place(&self, id: u32) -> Result<super::Placement, String> {
+        super::placement(super::Target::Window(u64::from(id)))
+    }
+
+    #[cfg(windows)]
+    fn visible_at(&self, id: u32, (x, y): (i32, i32)) -> bool {
+        win::root_at(x, y) == Some(id)
+    }
+
+    #[cfg(windows)]
+    fn is_password(&self, id: u32, wanted: &Wanted) -> Result<bool, String> {
+        super::uia::is_password(id, wanted)
+    }
+
+    #[cfg(windows)]
+    fn shows_password(&self, id: u32) -> Result<bool, String> {
+        super::uia::shows_password(id)
+    }
+
+    #[cfg(windows)]
+    fn front(&self) -> Option<(u32, u32)> {
+        win::front()
+    }
+
+    fn bring(&self, id: u32, may_tap: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+        super::focus(&super::find_window(&serde_json::json!(id))?, may_tap)
     }
 
     fn owner(&self, id: u32) -> Option<u32> {
@@ -153,6 +241,19 @@ mod win {
             (Some(hit), Some(top)) => super::receiving(hit, top, hosted(root, top)).map(Some),
             _ => Ok(None),
         }
+    }
+
+    pub fn front() -> Option<(u32, u32)> {
+        // SAFETY: a plain query.
+        let hwnd = unsafe { GetForegroundWindow() };
+        Some((hwnd as usize as u32, process_of(hwnd)?))
+    }
+
+    /// The top-level window seen at the point.
+    pub fn root_at(x: i32, y: i32) -> Option<u32> {
+        // SAFETY: plain queries; a null handle gives null.
+        let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+        (!root.is_null()).then_some(root as usize as u32)
     }
 
     pub fn foreground() -> Result<super::Names, String> {

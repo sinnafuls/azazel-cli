@@ -88,6 +88,7 @@ impl Tool {
                 "window_id",
                 "element_token",
                 "text",
+                "literal",
                 "delay_ms",
                 "delivery_mode",
             ],
@@ -290,6 +291,9 @@ pub struct Element {
     pub password: Option<bool>,
     pub disabled: bool,
     pub selected: bool,
+    pub automation_id: String,
+    /// Where on screen it is: `x`, `y`, width, height.
+    pub frame: Option<(i32, i32, u32, u32)>,
 }
 
 /// Something that is shown but cannot be acted on, mostly text.
@@ -314,8 +318,18 @@ pub struct WindowState {
     pub no_picture: Option<String>,
 }
 
+fn frame(at: &Value) -> Option<(i32, i32, u32, u32)> {
+    let side = |key: &str| at[key].as_i64();
+    Some((
+        i32::try_from(side("x")?).ok()?,
+        i32::try_from(side("y")?).ok()?,
+        u32::try_from(side("w")?).ok()?,
+        u32::try_from(side("h")?).ok()?,
+    ))
+}
+
 impl WindowState {
-    pub(super) fn read(reply: Reply) -> WindowState {
+    pub(in crate::screen) fn read(reply: Reply) -> WindowState {
         let data = &reply.data;
         let text = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_string();
         let rows = |key: &str| data[key].as_array().into_iter().flatten();
@@ -331,6 +345,8 @@ impl WindowState {
                     password: row["is_password"].as_bool(),
                     disabled: row["enabled"] == false,
                     selected: row["selected"] == true,
+                    automation_id: text(row, "automation_id"),
+                    frame: frame(&row["frame"]),
                 })
             })
             .collect();

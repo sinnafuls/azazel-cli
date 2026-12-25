@@ -47,6 +47,7 @@ impl Scene {
             Cue::Frame(at) => self.frame = Some(at),
             Cue::Cursor { at, name } => self.cursor = Some((at, name)),
             Cue::Click => self.ripple = Some(now),
+            Cue::NoCursor => self.cursor = None,
             Cue::Drag(drag) => self.drag = drag,
             Cue::Keys(keys) => self.keys = Some((keys, now)),
             Cue::Hide => {}

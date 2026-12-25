@@ -25,11 +25,11 @@ static FAKE: LazyLock<PathBuf> = LazyLock::new(|| {
     profile_dir.join(format!("fake-cua-driver{}", std::env::consts::EXE_SUFFIX))
 });
 
-struct Bench {
+pub(in crate::screen) struct Bench {
     _home: tempfile::TempDir,
     state: PathBuf,
     binary: PathBuf,
-    cua: Arc<Cua>,
+    pub(in crate::screen) cua: Arc<Cua>,
 }
 
 /// A client of the stand-in installed under `root`.
@@ -52,7 +52,7 @@ fn client(root: &Path) -> Cua {
     cua
 }
 
-fn bench(script: Value) -> Bench {
+pub(in crate::screen) fn bench(script: Value) -> Bench {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join("cua-driver");
     let binary = root.join(VERSION).join(FAKE.file_name().unwrap());
@@ -91,7 +91,7 @@ impl Bench {
     }
 
     /// The messages the stand-in got with this method.
-    fn got(&self, method: &str) -> Vec<Value> {
+    pub(in crate::screen) fn got(&self, method: &str) -> Vec<Value> {
         self.lines("messages.jsonl")
             .iter()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())

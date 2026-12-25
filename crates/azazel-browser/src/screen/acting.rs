@@ -1,0 +1,525 @@
+//! Input through Cua Driver, in the background: `click`, `type`, `set`, `key`, `scroll` and
+//! `drag`, by `ref` or by pixels of a window capture. The real pointer, the keyboard focus and the
+//! window order stay the user's. Nothing is sent twice, and nothing moves to the foreground.
+
+use super::cua::{Effect, Failure, Reply, Tool, WindowRead};
+use super::driven::{blocking, locked, writes};
+use super::elements::Named;
+use super::safety::Showing;
+use super::*;
+
+/// The most wheel ticks the driver takes in one call.
+const MAX_TICKS: u32 = 50;
+
+/// One call of the driver, to be made on a window that passed the checks.
+struct Step {
+    tool: Tool,
+    args: Value,
+}
+
+/// The window input goes to.
+struct Aim {
+    window: u32,
+    pid: u32,
+    title: String,
+    element: Option<Named>,
+}
+
+/// Why an action needs the user's own mouse or keyboard.
+pub(super) fn needs_foreground(what: &str) -> String {
+    format!(
+        "{what} can only be done with your real mouse and keyboard; nothing was sent. \
+         `foreground: true` asks the user for them"
+    )
+}
+
+/// The driver's name of a key, and of the modifiers held with it.
+fn key_names(keys: &str) -> Result<(String, Vec<&'static str>), String> {
+    let parsed = page::parse_keys(keys)?;
+    let name = parsed.key.to_ascii_lowercase();
+    let name = name.strip_prefix("arrow").unwrap_or(&name).to_string();
+    // The driver finds the key of a symbol but not the Shift it needs.
+    if name.chars().count() == 1 && name != " " && !name.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(format!("`key` cannot send `{name}`; use `type` for text"));
+    }
+    let modifiers = [(CONTROL, "ctrl"), (ALT, "alt"), (SHIFT, "shift"), (META, "win")]
+        .into_iter()
+        .filter(|(bit, _)| parsed.modifiers & bit != 0)
+        .map(|(_, name)| name)
+        .collect();
+    Ok((name, modifiers))
+}
+
+fn click_step(input: &Input) -> Result<(Tool, Value), String> {
+    let button = input.button.as_deref().unwrap_or("left");
+    mouse_button(input.button.as_deref())?;
+    if input.modifiers.as_ref().is_some_and(|m| !m.is_empty()) {
+        return Err(needs_foreground("a click with modifier keys"));
+    }
+    let count = click_count(input.count, input.double)?;
+    Ok(match (button, count) {
+        ("right", 1) => (Tool::RightClick, json!({})),
+        ("right", _) => return Err("a right click is made once".to_string()),
+        ("left", 2) => (Tool::DoubleClick, json!({})),
+        _ => (Tool::Click, json!({ "button": button, "count": count })),
+    })
+}
+
+/// The driver's `direction` and `amount` for each axis of a scroll.
+fn scroll_steps(input: &Input) -> Result<Vec<(&'static str, u32)>, String> {
+    scroll_turns(input.dx, input.dy)?
+        .into_iter()
+        .map(|(axis, notches)| {
+            let direction = match (axis, notches > 0) {
+                (Axis::Vertical, true) => "down",
+                (Axis::Vertical, false) => "up",
+                (Axis::Horizontal, true) => "right",
+                (Axis::Horizontal, false) => "left",
+            };
+            let ticks = notches.unsigned_abs();
+            if ticks > MAX_TICKS {
+                return Err(format!("`dx` and `dy` are at most {MAX_TICKS}"));
+            }
+            Ok((direction, ticks))
+        })
+        .collect()
+}
+
+/// What the model is told when the driver did not say the action failed.
+fn told(action: &str, target: &str, effect: Effect) -> String {
+    let done = match action {
+        "click" => "clicked",
+        "type" => "typed into",
+        "set" => "set",
+        "key" => "pressed keys in",
+        "scroll" => "scrolled",
+        _ => "dragged in",
+    };
+    if effect == Effect::Confirmed {
+        format!("{done} {target} (background, confirmed)")
+    } else {
+        format!(
+            "`{action}` sent to {target} in the background, not confirmed: check with `elements` \
+             or `capture` before doing it again"
+        )
+    }
+}
+
+fn refused(failure: Failure) -> String {
+    let more = match failure {
+        Failure::Unavailable(_) => "; `foreground: true` raises the window and asks the user",
+        _ => "",
+    };
+    let text = failure.to_string().replace(char::is_control, " ");
+    format!("{}{more}", text.chars().take(600).collect::<String>())
+}
+
+impl ScreenTool {
+    /// Performs `input` through the driver.
+    pub(super) async fn act_in_background(&self, input: &Input, run: &Run, ctx: &ToolCtx) -> Done {
+        let done = self.perform_in_background(input, run, ctx).await;
+        if done.is_err() {
+            run.give_back();
+        }
+        done
+    }
+
+    async fn perform_in_background(&self, input: &Input, run: &Run, ctx: &ToolCtx) -> Done {
+        if run.stopped() {
+            return Err(run.why_stopped());
+        }
+        let action = input.action.as_str();
+        match action {
+            "move" => return Err(needs_foreground("`move`")),
+            "focus" => return Err(needs_foreground("`focus`")),
+            "key" if input.hold_ms.is_some_and(|ms| ms > 0) => {
+                return Err(needs_foreground("holding a key"));
+            }
+            "set" if input.reference.is_none() => {
+                return Err("`set` needs `ref`, from `elements`".to_string());
+            }
+            _ => {}
+        }
+        let aim = self.aim(input)?;
+        // The lock, Esc and `allow_apps`. The application in front does not matter: the input
+        // does not go to it.
+        run.allow_input(Some(aim.window), || Ok(()))?;
+        self.no_password(input, &aim).await?;
+        let (steps, point) = self.steps(input, &aim, ctx).await?;
+        let target = match (&aim.element, point) {
+            (Some(element), _) => {
+                format!(
+                    "{} \"{}\" in \"{}\"",
+                    input.reference.as_deref().unwrap_or(""),
+                    element.label,
+                    aim.title
+                )
+            }
+            (None, Some((x, y))) => format!("screen {x},{y} in \"{}\"", aim.title),
+            (None, None) => format!("\"{}\"", aim.title),
+        };
+        let showing = self.show(run, &aim, point, action);
+        let mut effect = Effect::Confirmed;
+        let mut injected = false;
+        let mut sent = 0;
+        let again = if action == "key" {
+            key_repeats(input.repeat, Duration::ZERO)?
+        } else {
+            1
+        };
+        for round in 0..again {
+            if round > 0 && run.pause(KEY_GAP) {
+                return Err(run.why_stopped());
+            }
+            for step in &steps {
+                // Right before the call: a cancel, an Esc, or a window that changed hands.
+                let reply = match run.allow_background(aim.pid) {
+                    Ok(()) => self.send(step, &aim, ctx).await,
+                    Err(why) => Err(why),
+                };
+                let reply = reply.map_err(|why| {
+                    if sent == 0 {
+                        return why;
+                    }
+                    format!(
+                        "{why}. Earlier parts of this `{action}` were already sent: look before \
+                         doing it again"
+                    )
+                })?;
+                sent += 1;
+                if reply.effect != Effect::Confirmed {
+                    effect = Effect::Unconfirmed;
+                }
+                injected |= step.tool == Tool::Drag && reply.text.contains("injection");
+            }
+        }
+        if point.is_some() && self.visible(&aim, point) {
+            run.cue(Cue::Click);
+        }
+        showing.done();
+        let mut text = told(action, &target, effect);
+        if injected {
+            text.push_str(
+                ". The driver dragged with injected touch or pen input, which can flick your real \
+                 pointer and put it back",
+            );
+        }
+        say(text)
+    }
+
+    async fn send(&self, step: &Step, aim: &Aim, ctx: &ToolCtx) -> Result<Reply, String> {
+        let sent = self.cua.call(step.tool, step.args.clone(), &ctx.cancel).await;
+        sent.map_err(|failure| {
+            if failure == Failure::Stale {
+                locked(&self.state.refs).retire(u64::from(aim.window));
+            }
+            refused(failure)
+        })
+    }
+
+    /// The window a `ref`, a capture or `window` names.
+    fn aim(&self, input: &Input) -> Result<Aim, String> {
+        if let Some(reference) = &input.reference {
+            let named = locked(&self.state.refs).find(reference, self.cua.epoch())?;
+            let window = u32::try_from(named.window).map_err(|e| e.to_string())?;
+            if self.safety.apps.owner(window) != Some(named.pid) {
+                locked(&self.state.refs).retire(named.window);
+                return Err("the window of that element is gone; run `elements` again".to_string());
+            }
+            if let Some(selector) = &input.window
+                && self.safety.apps.find(selector)?.id != window
+            {
+                return Err("that element is not in the window `window` names".to_string());
+            }
+            return Ok(Aim {
+                window,
+                pid: named.pid,
+                title: named.title.clone(),
+                element: Some(named),
+            });
+        }
+        let pixels = input.x.is_some() || input.y.is_some() || input.to.is_some();
+        let found = if pixels {
+            let capture = self.captured(input)?;
+            let Target::Window(window) = capture.target else {
+                return Err(needs_foreground("a pixel of a display capture"));
+            };
+            self.safety.apps.find(&json!(window))?
+        } else {
+            if matches!(input.action.as_str(), "click" | "drag") {
+                return Err(format!(
+                    "`{}` needs `ref`, or pixels of a window capture",
+                    input.action
+                ));
+            }
+            let Some(selector) = &input.window else {
+                return Err(needs_foreground("input to whatever has the focus"));
+            };
+            self.safety.apps.find(selector)?
+        };
+        Ok(Aim {
+            window: found.id,
+            pid: found.pid,
+            title: elements::clean(&found.title),
+            element: None,
+        })
+    }
+
+    /// The capture whose pixels the call names, when its target is still where it was.
+    fn captured(&self, input: &Input) -> Result<Capture, String> {
+        let apps = &self.safety.apps;
+        let target = match (&input.window, input.display) {
+            (Some(selector), _) => Some(Target::Window(u64::from(apps.find(selector)?.id))),
+            (None, display) => display.map(Target::Display),
+        };
+        let pick = Pick {
+            id: input.capture_id,
+            target,
+        };
+        self.state.current(pick, |target| match target {
+            Target::Window(window) => apps.place(u32::try_from(window).map_err(|e| e.to_string())?),
+            display => placement(display),
+        })
+    }
+
+    /// Text never goes into a field that is, or may be, a password field.
+    async fn no_password(&self, input: &Input, aim: &Aim) -> Result<(), String> {
+        const ASK_THEM: &str = "ask the user to type it (for a web login, `browser` has \
+                                `fill_login`)";
+        let safety = self.safety.clone();
+        let window = aim.window;
+        let Some(element) = &aim.element else {
+            if !matches!(input.action.as_str(), "type" | "key") {
+                return Ok(());
+            }
+            let shows = blocking(move || safety.apps.shows_password(window)).await;
+            return match shows {
+                Ok(false) => Ok(()),
+                Ok(true) => Err(format!(
+                    "nothing was sent: the window shows a password field and the focus may be in \
+                     it; name a field with `ref`, or {ASK_THEM}"
+                )),
+                Err(why) => Err(format!(
+                    "nothing was sent: whether the window shows a password field is not known \
+                     ({why}); name a field with `ref`, or {ASK_THEM}"
+                )),
+            };
+        };
+        if !writes(input)? {
+            return Ok(());
+        }
+        let password = match element.password {
+            Some(password) => Ok(password),
+            None => {
+                let wanted = element.wanted();
+                blocking(move || safety.apps.is_password(window, &wanted)).await
+            }
+        };
+        match password {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(format!("nothing was sent: that is a password field; {ASK_THEM}")),
+            Err(why) => Err(format!(
+                "nothing was sent: whether that is a password field is not known ({why}); \
+                 {ASK_THEM}"
+            )),
+        }
+    }
+
+    /// The driver's calls for `input`, and the point of the screen they act at, if any.
+    async fn steps(
+        &self,
+        input: &Input,
+        aim: &Aim,
+        ctx: &ToolCtx,
+    ) -> Result<(Vec<Step>, Option<Point>), String> {
+        let token = aim.element.as_ref().map(|element| element.token.as_str());
+        let centre = aim.element.as_ref().and_then(Named::centre);
+        let step = |tool: Tool, extra: Value| {
+            let mut args = json!({ "pid": aim.pid, "window_id": aim.window });
+            if let (Some(token), false) = (token, tool == Tool::Drag) {
+                args["element_token"] = token.into();
+            }
+            if tool != Tool::SetValue {
+                args["delivery_mode"] = "background".into();
+            }
+            if let (Some(args), Value::Object(extra)) = (args.as_object_mut(), extra) {
+                args.extend(extra);
+            }
+            Step { tool, args }
+        };
+        Ok(match input.action.as_str() {
+            "click" => {
+                let (tool, mut extra) = click_step(input)?;
+                if token.is_some() {
+                    (vec![step(tool, extra)], centre)
+                } else {
+                    let (Some(x), Some(y)) = (input.x, input.y) else {
+                        return Err("`click` needs `x` and `y`, or `ref`".to_string());
+                    };
+                    let ([(at, pixel)], _) = self.pixels(input, aim, [[x, y]], ctx).await?;
+                    extra["x"] = pixel.0.into();
+                    extra["y"] = pixel.1.into();
+                    (vec![step(tool, extra)], Some(at))
+                }
+            }
+            "type" => {
+                let text = input.text.as_deref().ok_or("`type` needs `text`")?;
+                // `literal`: the driver otherwise drops what looks like a closing tag at the end.
+                let extra = json!({ "text": text, "literal": true });
+                (vec![step(Tool::TypeText, extra)], centre)
+            }
+            "set" => {
+                let text = input.text.as_deref().ok_or("`set` needs `text`")?;
+                (vec![step(Tool::SetValue, json!({ "value": text }))], centre)
+            }
+            "key" => {
+                let keys = input.keys.as_deref().ok_or("`key` needs `keys`")?;
+                key_repeats(input.repeat, Duration::ZERO)?;
+                let (key, modifiers) = key_names(keys)?;
+                let sent = if modifiers.is_empty() {
+                    step(Tool::PressKey, json!({ "key": key }))
+                } else if token.is_some() {
+                    step(Tool::PressKey, json!({ "key": key, "modifiers": modifiers }))
+                } else {
+                    let mut all: Vec<String> = modifiers.iter().map(|m| m.to_string()).collect();
+                    all.push(key);
+                    step(Tool::Hotkey, json!({ "keys": all }))
+                };
+                (vec![sent], centre)
+            }
+            "scroll" => {
+                let mut at = centre;
+                let mut pixel = None;
+                if token.is_none() && (input.x.is_some() || input.y.is_some()) {
+                    let (Some(x), Some(y)) = (input.x, input.y) else {
+                        return Err("`scroll` needs both `x` and `y`, or neither".to_string());
+                    };
+                    let ([(screen, window)], _) = self.pixels(input, aim, [[x, y]], ctx).await?;
+                    at = Some(screen);
+                    pixel = Some(window);
+                }
+                let steps = scroll_steps(input)?
+                    .into_iter()
+                    .map(|(direction, amount)| {
+                        let mut extra = json!({ "direction": direction, "amount": amount });
+                        if let Some((x, y)) = pixel {
+                            extra["x"] = x.into();
+                            extra["y"] = y.into();
+                        }
+                        step(Tool::Scroll, extra)
+                    })
+                    .collect();
+                (steps, at)
+            }
+            _ => {
+                let to = input.to.ok_or("`drag` needs `to`, `[x, y]`")?;
+                let (start, from, end) = if token.is_some() {
+                    let start = centre.ok_or("that element has no place to drag from")?;
+                    // One reading maps both ends.
+                    let ([(_, to)], covers) = self.pixels(input, aim, [to], ctx).await?;
+                    (start, within(start, covers)?, to)
+                } else {
+                    let from = input.from.ok_or("`drag` needs `from` and `to`")?;
+                    let ([(start, from), (_, to)], _) = self.pixels(input, aim, [from, to], ctx).await?;
+                    (start, from, to)
+                };
+                let mut extra = json!({
+                    "from_x": from.0, "from_y": from.1, "to_x": end.0, "to_y": end.1,
+                });
+                if let Some(ms) = input.duration_ms {
+                    extra["duration_ms"] = (ms.min(MAX_DRAG.as_millis() as u64)).into();
+                }
+                (vec![step(Tool::Drag, extra)], Some(start))
+            }
+        })
+    }
+
+    /// Where on screen the driver's picture of the window is now. A picture at the window's own
+    /// size also makes its pixel coordinates those of the window; element tokens stay valid.
+    async fn covers(&self, aim: &Aim, ctx: &ToolCtx) -> Result<Placement, String> {
+        let read = WindowRead {
+            pid: aim.pid,
+            window: u64::from(aim.window),
+            elements: false,
+            picture: Some(0),
+            query: None,
+        };
+        let _hidden = self.safety.conceal();
+        let state = self.cua.window_state(&read, &ctx.cancel).await.map_err(refused)?;
+        let (x, y, width, height) = state
+            .bounds
+            .ok_or("Cua Driver does not say where its picture of the window is")?;
+        Ok(Placement {
+            origin: (x, y),
+            extent: (width, height),
+        })
+    }
+
+    /// Pixels of the capture as points of the screen and as pixels of the driver's picture.
+    async fn pixels<const N: usize>(
+        &self,
+        input: &Input,
+        aim: &Aim,
+        of: [[f64; 2]; N],
+        ctx: &ToolCtx,
+    ) -> Result<([(Point, Point); N], Placement), String> {
+        let capture = self.captured(input)?;
+        if capture.target != Target::Window(u64::from(aim.window)) {
+            return Err("that capture is not of the window of the element".to_string());
+        }
+        let covers = self.covers(aim, ctx).await?;
+        let mut out = [((0, 0), (0, 0)); N];
+        for (slot, [x, y]) in out.iter_mut().zip(of) {
+            let screen = capture.mapping.to_screen(x, y)?;
+            *slot = (screen, within(screen, covers)?);
+        }
+        Ok((out, covers))
+    }
+
+    fn visible(&self, aim: &Aim, point: Option<Point>) -> bool {
+        point.is_some_and(|at| self.safety.apps.visible_at(aim.window, at))
+    }
+
+    /// Our cursor, where the window can be seen at the point; a note of what is done, never of
+    /// the text.
+    fn show<'a>(&self, run: &'a Run, aim: &Aim, point: Option<Point>, action: &str) -> Showing<'a> {
+        let doing = match action {
+            "click" => "Clicking",
+            "type" | "set" => "Typing",
+            "key" => "Pressing keys",
+            "scroll" => "Scrolling",
+            _ => "Dragging",
+        };
+        let showing = run.showing_background(point);
+        match point {
+            Some(at) if self.visible(aim, point) => run.cursor(at),
+            _ => run.cue(Cue::NoCursor),
+        }
+        let what = aim
+            .element
+            .as_ref()
+            .map(|e| e.label.as_str())
+            .filter(|l| !l.is_empty());
+        let what = what.map(|label| format!(" \"{label}\"")).unwrap_or_default();
+        run.cue(Cue::Keys(format!("{doing}{what} in \"{}\"", aim.title)));
+        showing
+    }
+}
+
+/// `screen`, a point of the screen, as a pixel of the picture that covers `covers`.
+fn within(screen: Point, covers: Placement) -> Result<Point, String> {
+    let along = |at: i32, origin: i32, extent: u32| {
+        let at = i64::from(at) - i64::from(origin);
+        (0..i64::from(extent)).contains(&at).then_some(at as i32)
+    };
+    match (
+        along(screen.0, covers.origin.0, covers.extent.0),
+        along(screen.1, covers.origin.1, covers.extent.1),
+    ) {
+        (Some(x), Some(y)) => Ok((x, y)),
+        _ => Err("that point is outside the window as it is now; capture it again".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

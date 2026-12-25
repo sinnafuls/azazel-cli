@@ -7,6 +7,14 @@ use azazel_core::Ui;
 use azazel_core::config::PermissionMode;
 use azazel_core::permissions::PermissionState;
 
+/// How a call is carried out.
+#[derive(Debug, PartialEq)]
+pub(super) enum Route {
+    Background,
+    /// The ordinary way, with what to tell the model about why.
+    Real(Option<String>),
+}
+
 /// The window a selector names, as it is now.
 struct Found {
     id: u64,
@@ -15,7 +23,7 @@ struct Found {
     at: Placement,
 }
 
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     tokio::task::spawn_blocking(work)
@@ -155,51 +163,111 @@ impl ScreenTool {
         self.cua.window_state(&read, &ctx.cancel).await.map_err(said)
     }
 
-    /// What comes before input or `focus` while the driver is wanted: it is fetched, and the user
-    /// is asked for their mouse and keyboard. `Some` says why this call goes on without it; an
-    /// error stops the call, which includes a cancelled download.
-    pub(super) async fn before_input(
-        &self,
-        input: &Input,
-        run: &Run,
-        ctx: &ToolCtx,
-    ) -> Result<Option<String>, String> {
+    /// How `input` is sent: through the driver in the background, or with the real mouse and
+    /// keyboard after `[screen] foreground` let it. An error stops the call, which includes a
+    /// cancelled download.
+    pub(super) async fn route(&self, input: &Input, run: &Run, ctx: &ToolCtx) -> Result<Route, String> {
         let action = input.action.as_str();
-        if !(self.driver && (safety::is_input(action) || action == "focus")) {
-            return Ok(None);
+        if !(safety::is_input(action) || action == "focus") {
+            return Ok(Route::Real(None));
         }
         if run.stopped() {
             return Err(run.why_stopped());
         }
-        let there = match action {
+        let what = format!("`{action}`");
+        let needs_driver = input.reference.is_some() || action == "set";
+        if needs_driver && input.foreground {
+            return Err("`ref` and `set` work in the background only; leave `foreground` out".to_string());
+        }
+        if !self.driver {
+            if needs_driver {
+                return Err("`ref` and `set` need Cua Driver, and `[screen] driver` is \"off\"".to_string());
+            }
+            self.foreground.forbid(&what)?;
+            return Ok(Route::Real(None));
+        }
+        let (there, why) = match action {
             // Neither is a reason to download it.
-            "move" | "focus" => self.cua.installed().await.map_err(said)?,
+            "move" | "focus" => (self.cua.installed().await.map_err(said)?, None),
             _ => match self.fetch(run, ctx, true).await? {
-                Fetch::Ready => true,
-                Fetch::NoPlatform => false,
-                Fetch::Failed(why) => {
-                    return Ok(Some(format!("used the real mouse and keyboard: {why}")));
-                }
+                Fetch::Ready => (true, None),
+                Fetch::NoPlatform => (false, None),
+                Fetch::Failed(why) => (false, Some(why)),
             },
         };
-        if there {
-            let ui = ctx.services.get::<Ui>();
-            let bypass = ctx
-                .services
-                .get::<PermissionState>()
-                .is_some_and(|p| p.mode_for(&ctx.agent) == PermissionMode::Bypass);
-            let what = format!("`{action}`");
-            self.foreground
-                .permit(
-                    ui.as_ref().map(|ui| &*ui.0),
-                    bypass,
-                    &ctx.session_id,
-                    &what,
-                    &ctx.cancel,
-                )
-                .await?;
+        if !there {
+            if needs_driver {
+                return Err(why.unwrap_or_else(|| {
+                    "`ref` and `set` need Cua Driver; `azazel screen install` installs it".to_string()
+                }));
+            }
+            self.foreground.forbid(&what)?;
+            let note = why.map(|why| format!("used the real mouse and keyboard: {why}"));
+            return Ok(Route::Real(note));
         }
-        Ok(None)
+        if !input.foreground {
+            return Ok(Route::Background);
+        }
+        let front = self.safety.apps.front();
+        let ui = ctx.services.get::<Ui>();
+        let bypass = ctx
+            .services
+            .get::<PermissionState>()
+            .is_some_and(|p| p.mode_for(&ctx.agent) == PermissionMode::Bypass);
+        let asked = self
+            .foreground
+            .permit(
+                ui.as_ref().map(|ui| &*ui.0),
+                bypass,
+                &ctx.session_id,
+                &what,
+                &ctx.cancel,
+            )
+            .await?;
+        // `focus` brings its own window; the others must get back the one the question left.
+        if asked && action != "focus" {
+            self.restore(input, front, run).await?;
+        }
+        Ok(Route::Real(None))
+    }
+
+    /// Answering a question takes the keyboard to wherever it was answered. Brings back the window
+    /// the call names, else the one that was in front before the question, and requires it to be
+    /// there when the input is sent.
+    async fn restore(&self, input: &Input, front: Option<(u32, u32)>, run: &Run) -> Result<(), String> {
+        const UNSENT: &str = "nothing was sent: the question took the keyboard, and";
+        let apps = &self.safety.apps;
+        let (window, pid) = if let Some(selector) = &input.window {
+            let found = apps.find(selector)?;
+            (found.id, found.pid)
+        } else if let Some(Target::Window(id)) =
+            // Pixels are of the capture named, else of the latest.
+            (input.capture_id.is_some()
+                || input.x.is_some()
+                || input.from.is_some()
+                || input.to.is_some())
+            .then(|| self.state.captures().find(input.capture_id, None).ok())
+            .flatten()
+            .map(|capture| capture.target)
+        {
+            let id = u32::try_from(id).map_err(|e| e.to_string())?;
+            let pid = apps.owner(id).ok_or(format!("{UNSENT} window {id} is gone"))?;
+            (id, pid)
+        } else {
+            front.ok_or(format!("{UNSENT} which window had it before is not known"))?
+        };
+        if apps.owner(window) != Some(pid) {
+            return Err(format!("{UNSENT} window {window} is gone"));
+        }
+        run.allow_input(Some(window), || apps.bring(window, &mut || run.may_deliver(&[])))?;
+        if apps.front() != Some((window, pid)) {
+            run.give_back();
+            return Err(format!(
+                "{UNSENT} window {window} could not be brought back to the front"
+            ));
+        }
+        run.require_front(window, pid);
+        Ok(())
     }
 
     /// Downloads the driver if it is missing, watching for Esc meanwhile. `input`: the call sends
@@ -223,39 +291,6 @@ impl ScreenTool {
             return Err(run.why_stopped());
         }
         fetched.map_err(said)
-    }
-
-    /// Why nothing is done with `reference`: all that has to hold before an element is acted on
-    /// is checked, and acting itself is not there yet.
-    pub(super) fn refuse_ref(&self, input: &Input, reference: &str, run: &Run) -> String {
-        match self.check_ref(input, reference, run) {
-            Ok(()) => {
-                run.give_back();
-                "acting on a `ref` is not available yet; use `x` and `y` of a capture".to_string()
-            }
-            Err(why) => why,
-        }
-    }
-
-    fn check_ref(&self, input: &Input, reference: &str, run: &Run) -> Result<(), String> {
-        if run.stopped() {
-            return Err(run.why_stopped());
-        }
-        let named = locked(&self.state.refs).find(reference, self.cua.epoch())?;
-        let window = u32::try_from(named.window).map_err(|e| e.to_string())?;
-        if self.safety.apps.owner(window) != Some(named.pid) {
-            locked(&self.state.refs).retire(named.window);
-            return Err("the window of that element is gone; run `elements` again".to_string());
-        }
-        if writes(input)? {
-            named.may_be_written()?;
-        }
-        if safety::is_input(&input.action) {
-            // Background input: the desktop is taken and Esc watched, the application is that of
-            // the window it goes to, and the one in front does not matter.
-            run.allow_input(Some(window), || Ok(()))?;
-        }
-        Ok(())
     }
 
     async fn elements(&self, input: &Input, run: &Run, ctx: &ToolCtx, store: Option<&ArtifactStore>) -> Done {
@@ -377,7 +412,7 @@ impl ScreenTool {
 }
 
 /// Whether the call would write into what it names: text, or a key that types or pastes.
-fn writes(input: &Input) -> Result<bool, String> {
+pub(super) fn writes(input: &Input) -> Result<bool, String> {
     Ok(match input.action.as_str() {
         "type" | "set" => true,
         "key" => {
@@ -389,7 +424,7 @@ fn writes(input: &Input) -> Result<bool, String> {
     })
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -407,7 +442,7 @@ mod tests {
     use azazel_agent::{AgentInfo, Services, UpdateSink};
     use azazel_core::config::ScreenForeground;
 
-    use super::super::cua::{Cua, Element};
+    use super::super::cua::Cua;
 
     /// Nothing here can send input: a unit test has no hands, and no keyboard hook.
     fn tool(home: &std::path::Path, cua: Cua, allow: &[&str]) -> ScreenTool {
@@ -480,18 +515,17 @@ mod tests {
         let ctx = ctx();
 
         let click = json!({ "action": "click", "x": 1, "y": 1 });
-        for input in [click.clone(), json!({ "action": "move", "x": 1, "y": 1 })] {
+        let moved = json!({ "action": "move", "x": 1, "y": 1 });
+        let by_ref = json!({ "action": "click", "ref": "e1" });
+        for input in [click.clone(), moved, by_ref] {
             let why = refused(&tool, &ctx, input).await;
             assert!(why.contains("is not the file azazel installed"), "{why}");
         }
-        let gone = refused(&tool, &ctx, json!({ "action": "click", "ref": "e1" })).await;
-        assert!(gone.contains("there is no element"), "{gone}");
-
         // Switched off, the driver is not looked at.
         tool.driver = false;
         let input: Input = serde_json::from_value(click.clone()).unwrap();
         let run = Run::new(&tool.safety, &ctx);
-        assert_eq!(tool.before_input(&input, &run, &ctx).await, Ok(None));
+        assert_eq!(tool.route(&input, &run, &ctx).await, Ok(Route::Real(None)));
         let off = refused(&tool, &ctx, json!({ "action": "elements", "window": "x" })).await;
         assert!(off.contains("`[screen] driver` is"), "{off}");
         tool.driver = true;
@@ -499,82 +533,6 @@ mod tests {
         ctx.cancel.cancel();
         let stopped = refused(&tool, &ctx, click).await;
         assert!(stopped.contains(ABORTED_TEXT), "{stopped}");
-    }
-
-    #[tokio::test]
-    async fn with_the_driver_there_the_real_pointer_needs_leave() {
-        let home = tempfile::tempdir().unwrap();
-        let cua = Cua::installed_for_test(&home.path().join("cua-driver"));
-        let mut tool = tool(home.path(), cua, &[]);
-        let ctx = ctx();
-        for action in ["click", "move", "focus"] {
-            let input = json!({ "action": action, "x": 1, "y": 1 });
-            let why = refused(&tool, &ctx, input).await;
-            assert!(why.contains("nobody is here to allow that"), "{action}: {why}");
-        }
-        tool.foreground = foreground::Gate::new(ScreenForeground::Never);
-        let why = refused(&tool, &ctx, json!({ "action": "key", "keys": "a" })).await;
-        assert!(why.contains("forbids"), "{why}");
-        assert!(!home.path().join("screen.lock").exists());
-    }
-
-    #[tokio::test]
-    async fn a_ref_is_checked_against_its_window_its_application_and_its_field() {
-        let home = tempfile::tempdir().unwrap();
-        let cua = Cua::installed_for_test(&home.path().join("cua-driver"));
-        let tool = tool(home.path(), cua, &["game"]);
-        let ctx = ctx();
-        let field = |index, password| Element {
-            index,
-            role: "Edit".to_string(),
-            token: format!("s1:{index}"),
-            password,
-            ..Element::default()
-        };
-        let state = WindowState {
-            elements: vec![field(0, Some(false)), field(1, None)],
-            ..WindowState::default()
-        };
-        let epoch = tool.cua.epoch();
-        // Reads the window, and returns the refs of the known and the unknown field.
-        let mut next = 0;
-        let mut read = |window: u64, pid: u32| {
-            locked(&tool.state.refs).list(window, pid, "w", epoch, &state);
-            next += 2;
-            [format!("e{}", next - 1), format!("e{next}")]
-        };
-        let ask = |input: Value| refused(&tool, &ctx, input);
-        let click = |of: &str| json!({ "action": "click", "ref": of });
-
-        let [plain, unknown] = read(1, 10);
-        let typed = |of: &str| json!({ "action": "type", "text": "a", "ref": of });
-        let ready = ask(typed(&plain)).await;
-        assert!(ready.contains("not available yet"), "{ready}");
-        let secret = ask(typed(&unknown)).await;
-        assert!(secret.contains("password field"), "{secret}");
-        let pasted = json!({ "action": "key", "keys": "Control+V", "ref": unknown });
-        assert!(ask(pasted).await.contains("password field"));
-        let enter = json!({ "action": "key", "keys": "Enter", "ref": unknown });
-        assert!(ask(enter).await.contains("not available yet"));
-        assert!(ask(click(&unknown)).await.contains("not available yet"));
-        // Nothing stays taken by a call that does nothing.
-        assert!(!home.path().join("screen.lock").exists());
-
-        let [mail, _] = read(2, 20);
-        let unlisted = ask(click(&mail)).await;
-        assert!(unlisted.contains("allow_apps"), "{unlisted}");
-
-        // A window that is gone, and a handle that now belongs to another process.
-        for (window, pid) in [(3, 30), (1, 11)] {
-            let [left, _] = read(window, pid);
-            let gone = ask(click(&left)).await;
-            assert!(gone.contains("is gone"), "{gone}");
-        }
-
-        let [again, _] = read(1, 10);
-        assert!(tool.safety.escape_for_test());
-        let stopped = ask(click(&again)).await;
-        assert!(stopped.contains("pressed Esc"), "{stopped}");
     }
 
     #[tokio::test]

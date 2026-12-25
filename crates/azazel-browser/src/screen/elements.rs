@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::cua::{Element, Note, WindowState};
+use super::scope::Wanted;
 use crate::page;
 
 /// Characters a listing may have, besides [`page::MAX_SNAPSHOT_LINES`].
@@ -50,25 +51,33 @@ fn role_name(role: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Named {
     pub window: u64,
-    /// The process the window was of when it was read.
+    /// The process and title the window had when it was read.
     pub pid: u32,
+    pub title: String,
     pub token: String,
-    /// The driver says it is no password field.
-    plain: bool,
+    pub label: String,
+    /// The control type as the driver names it.
+    control: String,
+    automation_id: String,
+    frame: Option<(i32, i32, u32, u32)>,
+    /// What the driver says of it being a password field; `None` when it does not.
+    pub password: Option<bool>,
 }
 
 impl Named {
-    /// Refuses unless the element is known to be no password field: what the driver does not
-    /// say is not known.
-    pub fn may_be_written(&self) -> Result<(), String> {
-        if self.plain {
-            return Ok(());
+    /// The middle of the element on screen.
+    pub fn centre(&self) -> Option<(i32, i32)> {
+        let (x, y, width, height) = self.frame.filter(|f| f.2 > 0 && f.3 > 0)?;
+        Some((x + (width / 2) as i32, y + (height / 2) as i32))
+    }
+
+    /// What to find it by without the driver.
+    pub fn wanted(&self) -> Wanted {
+        Wanted {
+            control: self.control.clone(),
+            frame: self.frame,
+            automation_id: self.automation_id.clone(),
         }
-        Err(
-            "azazel does not type into a field that may be a password field; ask the user to \
-             type it (for a web login, `browser` has `fill_login`)"
-                .to_string(),
-        )
     }
 }
 
@@ -77,12 +86,10 @@ struct Reading {
     /// The first and last number it gave out.
     numbers: (u32, u32),
     window: u64,
-    pid: u32,
     title: String,
     epoch: u64,
-    /// Number to token and whether it may be written into; emptied when a later reading of the
-    /// window replaces this one.
-    tokens: HashMap<u32, (String, bool)>,
+    /// The element of each number; emptied when a later reading of the window replaces this one.
+    elements: HashMap<u32, Named>,
 }
 
 /// The refs given out. Numbers rise for as long as this lives and are never used again, so an old
@@ -97,7 +104,7 @@ impl Refs {
     /// Ends the refs of `window`.
     pub fn retire(&mut self, window: u64) {
         for reading in self.readings.iter_mut().filter(|r| r.window == window) {
-            reading.tokens = HashMap::new();
+            reading.elements = HashMap::new();
         }
     }
 
@@ -116,13 +123,8 @@ impl Refs {
                 clean(reference)
             ));
         };
-        match reading.tokens.get(&number) {
-            Some((token, plain)) if reading.epoch == epoch => Ok(Named {
-                window: reading.window,
-                pid: reading.pid,
-                token: token.clone(),
-                plain: *plain,
-            }),
+        match reading.elements.get(&number) {
+            Some(named) if reading.epoch == epoch => Ok(named.clone()),
             _ => Err(format!(
                 "e{number} is from an earlier reading of \"{}\"; run `elements` again",
                 reading.title
@@ -136,7 +138,7 @@ impl Refs {
         let title = clean(title);
         let first = self.last + 1;
         let mut out = Listing::default();
-        let mut tokens = HashMap::new();
+        let mut named = HashMap::new();
         // How deep each listed element is, and the elements whose inside is not shown.
         let mut depths: HashMap<u64, usize> = HashMap::new();
         let mut secret: HashSet<u64> = HashSet::new();
@@ -192,8 +194,20 @@ impl Refs {
                     depths.insert(element.index, depth);
                     if let Some(number) = number {
                         self.last = number;
-                        let plain = element.password == Some(false);
-                        tokens.insert(number, (element.token.clone(), plain));
+                        named.insert(
+                            number,
+                            Named {
+                                window,
+                                pid,
+                                title: title.clone(),
+                                token: element.token.clone(),
+                                label: label.clone(),
+                                control: element.role.clone(),
+                                automation_id: element.automation_id.clone(),
+                                frame: element.frame,
+                                password: element.password,
+                            },
+                        );
                     }
                 }
             }
@@ -214,10 +228,9 @@ impl Refs {
             self.readings.push(Reading {
                 numbers: (first, self.last),
                 window,
-                pid,
                 title: title.clone(),
                 epoch,
-                tokens,
+                elements: named,
             });
         }
         let mut text = format!("elements of \"{title}\" (window {window}):\n{}", out.text);
@@ -372,20 +385,18 @@ mod tests {
     }
 
     #[test]
-    fn only_a_field_known_to_be_no_password_field_is_written_into() {
+    fn a_ref_keeps_what_the_driver_says_of_passwords_and_where_the_element_is() {
         let mut unknown = element(1, "Edit", "B");
         unknown.password = None;
+        unknown.frame = Some((10, 20, 30, 40));
         let mut refs = Refs::default();
-        refs.list(7, 4, "App", 1, &state(vec![element(0, "Edit", "A")]));
-        assert!(refs.find("e1", 1).unwrap().may_be_written().is_ok());
-
-        let rows = vec![element(0, "Edit", "A"), unknown, element(2, "Button", "C")];
+        let rows = vec![element(0, "Edit", "A"), unknown];
         refs.list(7, 4, "App", 1, &state(rows));
-        let written = |r: &str| refs.find(r, 1).unwrap().may_be_written().is_ok();
-        assert_eq!(
-            [written("e2"), written("e3"), written("e4")],
-            [true, false, false]
-        );
+        let named = |r: &str| refs.find(r, 1).unwrap();
+        assert_eq!(named("e1").password, Some(false));
+        assert_eq!(named("e2").password, None);
+        assert_eq!(named("e2").centre(), Some((25, 40)));
+        assert_eq!(named("e1").centre(), None);
     }
 
     #[test]

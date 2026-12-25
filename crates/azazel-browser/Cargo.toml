@@ -24,6 +24,7 @@ screen = [
     "dep:sha2",
     "dep:tempfile",
     "dep:winsafe",
+    "dep:windows",
     "dep:xcap",
     "dep:windows-sys",
     "dep:zip",
@@ -56,6 +57,13 @@ xcap = { workspace = true, optional = true }
 zip = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
+# UI Automation is COM, which `windows-sys` has no interfaces for.
+windows = { version = "0.62", default-features = false, features = [
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+], optional = true }
 windows-sys = { workspace = true, optional = true }
 winsafe = { workspace = true, optional = true }
 

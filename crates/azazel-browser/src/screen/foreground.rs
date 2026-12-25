@@ -25,8 +25,20 @@ impl Gate {
         }
     }
 
-    /// Lets `what` through, asking the user if the setting says so. With `bypass` nothing is
-    /// asked; `never` holds there too.
+    /// `never` holds everywhere, also where nothing is asked: without a driver there is no other
+    /// way to send input, and then none is sent.
+    pub fn forbid(&self, what: &str) -> Result<(), String> {
+        if self.setting == ScreenForeground::Never {
+            return Err(format!(
+                "nothing was sent: {what} would take the user's mouse and keyboard, which \
+                 `[screen] foreground = \"never\"` forbids"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Lets `what` through, asking the user if the setting says so; true when a question was put.
+    /// With `bypass` nothing is asked.
     pub async fn permit(
         &self,
         ui: Option<&dyn UiBridge>,
@@ -34,17 +46,10 @@ impl Gate {
         session: &str,
         what: &str,
         cancel: &CancellationToken,
-    ) -> Result<(), String> {
-        match self.setting {
-            ScreenForeground::Never => {
-                return Err(format!(
-                    "{what} would take the user's mouse and keyboard, which `[screen] foreground \
-                     = \"never\"` forbids"
-                ));
-            }
-            ScreenForeground::Allow => return Ok(()),
-            ScreenForeground::Ask if bypass => return Ok(()),
-            ScreenForeground::Ask => {}
+    ) -> Result<bool, String> {
+        self.forbid(what)?;
+        if self.setting == ScreenForeground::Allow || bypass {
+            return Ok(false);
         }
         let stopped = || "cancelled; no input was sent".to_string();
         let mut granted = tokio::select! {
@@ -53,7 +58,7 @@ impl Gate {
             granted = self.granted.lock() => granted,
         };
         if granted.contains(session) {
-            return Ok(());
+            return Ok(false);
         }
         let refused = |why: &str| Err(format!("{what} was not sent: {why}"));
         let Some(ui) = ui.filter(|ui| ui.present()) else {
@@ -70,10 +75,10 @@ impl Gate {
             answer = ui.select(&prompt, &options) => answer,
         };
         match answer {
-            Ok(0) => Ok(()),
+            Ok(0) => Ok(true),
             Ok(1) => {
                 granted.insert(session.to_string());
-                Ok(())
+                Ok(true)
             }
             _ => refused("the user did not allow it"),
         }

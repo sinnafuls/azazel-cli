@@ -32,8 +32,13 @@ One tool with an `action`.
 | `scroll` | `dy?`, `dx?`, `x?`, `y?` | `dy` wheel notches (positive scrolls down) and `dx` notches (positive scrolls right) at that point, or at the pointer when `x` and `y` are omitted |
 | `key` | `keys`, `repeat?` (1 to 100), `hold_ms?` (at most 10000) | One key with optional modifiers, `repeat` times 8 ms apart; `hold_ms` keeps each press down (movement in games). `hold_ms` times `repeat` must stay under 30 s |
 | `type` | `text` | Types the text into the focused window. Text longer than 200 characters, or with a non-ASCII character, is pasted through the clipboard, which is put back afterwards |
+| `set` | `ref`, `text` | Replaces the value of an element, or picks a choice; needs [Cua Driver](#cua-driver) |
 | `wait` | `ms` (at most 10000) | Pauses |
 | `record` | `seconds`, `fps?`, `window?`, `display?`, `region?` | Saves a sequence of frames and returns a contact sheet |
+
+With [Cua Driver](#cua-driver), `click`, `type`, `key`, `scroll` and `drag` also take `ref` (from `elements`) and
+work [in the background](#acting-in-the-background); `foreground: true` asks for your real mouse and keyboard
+instead.
 
 `window` is a window id from `windows`, or part of a title (case is ignored; a visible window is preferred to a
 minimised one). `display` is an index starting at 0. `region` is `[x, y, width, height]` inside the window or
@@ -211,15 +216,35 @@ macOS and Linux have no overlay yet.
 
 ## Cua Driver
 
-Cua Driver is a program by Cua AI that azazel uses to work with windows without your mouse and keyboard. For now it only reads them: `elements`, and `capture` and `zoom` of a window. Clicks and typing still use the real pointer. Windows only.
+Cua Driver is a program by Cua AI that azazel uses to work with windows without your mouse and keyboard: it reads them (`elements`, and `capture` and `zoom` of a window) and [acts on them in the background](#acting-in-the-background). Windows only.
 
-It is downloaded the first time it is needed, without a question: by `elements`, or by the first click, drag, scroll or key press. A line says what is downloaded. If the download fails, clicks and typing work as before and say so, `elements` fails, and no further download is tried in that session. `[screen] driver = "off"` stops azazel from downloading or using it.
+It is downloaded the first time it is needed, without a question: by `elements`, or by the first click, drag, scroll or key press. A line says what is downloaded. If the download fails, clicks and typing use the real mouse and keyboard and say so, `elements`, `set` and `ref` fail, and no further download is tried in that session. `[screen] driver = "off"` stops azazel from downloading or using it. A download can be stopped with Esc, and the input that asked for it is then not sent.
 
 With it installed, `capture` and `zoom` of a window go through it. A change to the installed file is an error until `azazel screen install` replaces it.
 
-Clicks, typing and `focus` use your real mouse and keyboard. With the driver installed, `[screen] foreground` decides whether they may: `ask` (the default) asks for one action or for the session and refuses when nobody can answer, `allow` lets them through, `never` refuses them. In bypass mode `ask` asks nothing; `never` still holds. A first download can be stopped with Esc, and the input that asked for it is then not sent.
+### Acting in the background
 
-`elements` lists at most 400 lines and 24,000 characters. A ref lasts until the window is read again. Password fields get no ref and show no value; a picture of the window is not masked. Keys and text sent without a `ref` go where the keyboard is, a password field included. `[screen] allow_apps` limits input only, not reading.
+With the driver there, `click`, `type`, `set`, `key`, `scroll` and `drag` go to one window without moving your pointer, taking the keyboard or raising the window. Name the target by a `ref`, or by pixels of a window capture; `type` and `key` also take just `window`. The `[screen] allow_apps` list, the one-session lock and Esc hold as for real input, and are checked again right before each call to the driver.
+
+The result says whether the driver confirmed the action. If it did not, the agent is told to look before doing it again. azazel never sends an action twice and never goes from background to foreground by itself. A background left `drag` can be done by the driver with injected touch or pen input, which can flick your real pointer and put it back; the result says so when the driver reports it.
+
+While the overlay is on, azazel's cursor is drawn only where the target window is what you see at that point. The driver's own cursor is off.
+
+### Real mouse and keyboard
+
+`move`, `focus`, a held key, pixels of a display capture, a click with modifiers and input with no window can only be done with your real mouse and keyboard. They, and anything else the agent sends with `foreground: true`, are governed by `[screen] foreground`:
+
+- `ask` (the default): with the driver there, you are asked, for one action or for the session, and the action is refused when nobody can answer. Bypass mode asks nothing. Without the driver nothing is asked.
+- `allow`: nothing is asked.
+- `never`: refused in every mode, also when the driver is missing, off, not there for this platform or could not be downloaded.
+
+Answering the question takes the keyboard to where you answer it. Before the input is sent, azazel brings back the window the call names, else the one of its capture, else the one that was in front before the question. If that window is not in front, nothing is sent.
+
+### Passwords
+
+Password fields get no ref and show no value in `elements`; a picture of a window is not masked. In the background, text goes into a field only when it is known to be no password field: the driver says so, or else azazel asks UI Automation about that element. `type` and `key` with only a `window` are refused while the window shows a password field, or when that cannot be told. Real keyboard input (`foreground: true`, or without the driver) goes where the keyboard is, a password field included.
+
+`elements` lists at most 400 lines and 24,000 characters. A ref lasts until the window is read again. `[screen] allow_apps` limits input only, not reading.
 
 ```sh
 azazel screen status    # installed, not installed, or changed
