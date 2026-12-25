@@ -91,8 +91,6 @@ struct Work {
     repairs: u32,
     /// Agents the worker started that were stopped because it ended before they did.
     cut: Vec<String>,
-    /// How long the end of what the worker started has been waited for.
-    settling: Duration,
     /// Why the driver stopped the worker, and whether another takes over.
     stopping: Option<(String, bool)>,
     /// Runs the worker had ended when it was last given work.
@@ -109,6 +107,8 @@ struct Watch {
     beat: u64,
     quiet: Duration,
     nudged: bool,
+    /// How long the end of what the worker started has been waited for, once it has been.
+    settling: Option<Duration>,
 }
 
 enum Over {
@@ -139,6 +139,14 @@ impl Watch {
         } else {
             Some(Over::Nudge)
         }
+    }
+
+    /// One more look at a finished worker whose agents have not ended. Whether they have been
+    /// waited for long enough; the wait begins at the first such look, whatever passed before it.
+    fn settle(&mut self, passed: Duration) -> bool {
+        let waited = self.settling.map_or(Duration::ZERO, |waited| waited + passed);
+        self.settling = Some(waited);
+        waited >= SETTLE
     }
 
     /// Given work again: what it has run stays.
@@ -1089,15 +1097,17 @@ impl SwarmRunner {
             }
             team.retire_children(agent);
             if !team.quiet(agent) {
-                let settling = work.settling + passed;
-                change(&|work| work.settling = settling);
-                if settling >= SETTLE {
+                let mut watch = work.watch;
+                let long = watch.settle(passed);
+                change(&|work| work.watch = watch);
+                if long {
+                    change(&|work| work.watch.settling = None);
                     team.retire(agent);
                     self.fail(team, part, "its worker, or an agent it started, did not end");
                 }
                 return;
             }
-            change(&|work| work.settling = Duration::ZERO);
+            change(&|work| work.watch.settling = None);
             let report = team.result(agent).map(|done| done.report).unwrap_or_default();
             change(&|work| work.report = short(&report, REPORT_CHARS));
             if let Some((why, again)) = work.stopping {
@@ -2639,6 +2649,17 @@ mod tests {
             watch.look(&view(0), Duration::from_secs(50), &settings),
             Some(Over::Time)
         ));
+    }
+
+    #[test]
+    fn the_wait_for_a_workers_agents_starts_when_it_is_first_seen() {
+        let long = SETTLE * 10;
+        let mut watch = Watch::default();
+        assert!(!watch.settle(long));
+        assert!(!watch.settle(SETTLE / 2));
+        assert!(watch.settle(SETTLE / 2));
+        watch.restart();
+        assert!(!watch.settle(long));
     }
 
     #[test]
