@@ -71,7 +71,7 @@ mod tests {
             }
             assert!(def.model.is_some(), "{} names no model role", def.name);
             assert!(def.max_turns.is_some(), "{} has no turn limit", def.name);
-            // Every built-in needs shell, web or write tools, which plan mode denies.
+            // Every built-in needs shell or write tools, or the web unasked, which plan mode denies.
             assert!(!def.plan_mode, "{} is pinned to plan mode", def.name);
         }
     }

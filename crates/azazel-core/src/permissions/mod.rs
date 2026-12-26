@@ -1284,7 +1284,10 @@ impl PermissionState {
         let mode = self.mode_for(call.agent);
         // The session's scratch files are not the project: notes and drafts go there in every mode.
         let local = all_local(call);
-        if mode == PermissionMode::Plan && call.access != Access::Read {
+        // Reading the web changes nothing here, so a plan may rest on it; it is still asked about
+        // or allowed as outside plan mode.
+        let web = call.access == Access::Net && matches!(call.tool, "web_search" | "web_fetch" | "web_grep");
+        if mode == PermissionMode::Plan && call.access != Access::Read && !web {
             let plan_file = matches!(call.tool, "write" | "edit" | "patch")
                 && !call.subjects.is_empty()
                 && call
@@ -1328,6 +1331,8 @@ impl PermissionState {
         let by_mode = match (mode, call.access) {
             _ if local => true,
             (PermissionMode::Auto, _) => true,
+            // An agent kept in plan mode reads the web as the session around it does.
+            (PermissionMode::Plan, Access::Net) => self.mode() == PermissionMode::Auto,
             (_, Access::Read) => paths_inside(),
             (PermissionMode::AcceptEdits, Access::Write) => kind == SubjectKind::Path && paths_inside(),
             _ => false,
@@ -1412,7 +1417,8 @@ impl PermissionState {
                     false => normal(&self.plans_dir),
                 };
                 Some(format!(
-                    "# Plan mode\nYou are planning, not changing anything. Investigate with read-only tools. \
+                    "# Plan mode\nYou are planning, not changing anything. Investigate with read-only tools, \
+                     and look up on the web what the project cannot tell you. \
                      When the approach is clear, write the plan to `{plans}/<short-name>.md`: what will \
                      change, in which files, in what order, and how it will be verified. Then call `plan_submit` \
                      with that path and wait for the user's decision. Every other write and every command is \

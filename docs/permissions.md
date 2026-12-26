@@ -17,7 +17,7 @@ There are five modes. One mode governs the whole session: the lead, every sub-ag
 
 | Mode | What it is for | Runs without asking | Asks | Refuses |
 |---|---|---|---|---|
-| `plan` | Investigating and writing a plan | Read-only tools; `write`/`edit` under `.azazel/plans/`; `plan_submit` | Reads of secret files | Every other write, command and network call |
+| `plan` | Investigating and writing a plan | Read-only tools; `write`/`edit` under `.azazel/plans/`; `plan_submit` | Reads of secret files; reading the web (`web_search`, `web_fetch`, `web_grep`, `read` of an address) unless an `allow` rule covers it | Every other write, command and network call |
 | `manual` (default) | You approve each action | Read-only tools on paths inside the project | Everything else | |
 | `accept-edits` | Edits flow, commands are yours | As `manual`, plus file writes inside the project | Commands, network, writes outside the project | |
 | `auto` | No approvals, every guard on | Everything | Only what a guard forces: an `ask` rule, a protected path, a secret file, a destructive command | |
@@ -473,7 +473,7 @@ this command runs more than 1 MiB of script text (files it names, read once per 
 
 ## Plan mode
 
-In `plan` mode the agent is told to investigate with read-only tools, write a plan to `.azazel/plans/<short-name>.md` (what changes, in which files, in what order, how it is verified), and call the `plan_submit` tool with that path. Anything else that is not a read returns:
+In `plan` mode the agent is told to investigate with read-only tools and the web, write a plan to `.azazel/plans/<short-name>.md` (what changes, in which files, in what order, how it is verified), and call the `plan_submit` tool with that path. A sub-agent held to plan mode reads the web without asking when the session is in `auto` or `bypass` mode. Anything else that is not a read returns:
 
 ```text
 plan mode: only read-only tools are available. Write the plan to a file under .azazel/plans/ and call plan_submit.

@@ -1608,7 +1608,10 @@ fn every_mode_against_rules_protected_paths_secrets_destructive_commands_and_pus
         ("write", Write, "src/main.rs", "dpaaa"),
         ("write", Write, ".azazel/plans/next.md", "apaaa"),
         ("shell", Exec, "make all", "dppaa"),
-        ("web_search", Net, "", "dppaa"),
+        ("web_search", Net, "", "pppaa"),
+        ("web_fetch", Net, "domain:other.example", "pppaa"),
+        ("generate_image", Net, "", "dppaa"),
+        ("http", Net, "domain:other.example", "dppaa"),
         ("mcp__github__create_issue", Exec, "", "dppaa"),
     ];
     for (tool, access, subject, expected) in table {
@@ -1977,7 +1980,7 @@ fn sub_agents_follow_the_session_mode_as_it_changes_and_a_definition_only_narrow
         .on_mode_change(Arc::new(move |mode| watching.lock().unwrap().push(mode)));
 
     // One letter per call: the lead's write, the running sub-agent's write and command, the
-    // planner's write and read.
+    // planner's write, read and web search.
     let outcome = |f: &Fixture| -> String {
         [
             verdict(f, "write", Access::Write, "src/a.rs"),
@@ -1985,6 +1988,7 @@ fn sub_agents_follow_the_session_mode_as_it_changes_and_a_definition_only_narrow
             verdict_as(f, &coder, "shell", Access::Exec, "make"),
             verdict_as(f, &planner, "write", Access::Write, "src/a.rs"),
             verdict_as(f, &planner, "read", Access::Read, "src/a.rs"),
+            verdict_as(f, &planner, "web_search", Access::Net, ""),
         ]
         .iter()
         .map(|v| match v {
@@ -1994,13 +1998,13 @@ fn sub_agents_follow_the_session_mode_as_it_changes_and_a_definition_only_narrow
         })
         .collect()
     };
-    assert_eq!(outcome(&f), "pppda");
+    assert_eq!(outcome(&f), "pppdap");
     for (mode, expected) in [
-        (PermissionMode::AcceptEdits, "aapda"),
-        (PermissionMode::Auto, "aaada"),
-        (PermissionMode::Bypass, "aaada"),
-        (PermissionMode::Plan, "dddda"),
-        (PermissionMode::Manual, "pppda"),
+        (PermissionMode::AcceptEdits, "aapdap"),
+        (PermissionMode::Auto, "aaadaa"),
+        (PermissionMode::Bypass, "aaadaa"),
+        (PermissionMode::Plan, "ddddap"),
+        (PermissionMode::Manual, "pppdap"),
     ] {
         f.state.set_mode(mode);
         assert_eq!(f.state.mode_for(&coder), mode);
