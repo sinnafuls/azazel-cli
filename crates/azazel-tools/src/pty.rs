@@ -1578,6 +1578,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_terminal_runs_the_command_with_its_backslashes_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = Shell::resolve("");
+        if !shell.is_posix() {
+            return;
+        }
+        let terminals = Arc::new(Terminals::new(dir.path().to_path_buf()));
+        let terminal = terminals
+            .start(
+                &shell,
+                r#"printf '%s\n' '1\a 2\\b 3\\\c q\\"' end"#,
+                dir.path(),
+                &[],
+                &[],
+                "lead",
+                ProcessPriority::Normal,
+            )
+            .unwrap();
+        wait_for(&terminal, "end").await;
+        let text = terminal.snapshot().text();
+        assert!(text.contains(r#"1\a 2\\b 3\\\c q\\""#), "{text}");
+    }
+
+    #[tokio::test]
     async fn a_read_waits_for_text_and_a_stopped_program_keeps_its_screen() {
         let dir = tempfile::tempdir().unwrap();
         let shell = Shell::resolve("");
