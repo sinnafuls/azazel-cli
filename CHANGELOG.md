@@ -9,6 +9,7 @@ GitHub are its section here.
 
 - A git repository without a commit inside the project, such as one a build leaves in `target/`, no longer stops checkpoints (`checkpoints are off: git add --all: … does not have a commit checked out`). That folder is left out and everything else is saved.
 - A DeepSeek model served without a tool-call parser now runs its tools: calls that arrive as `<｜DSML｜ …>` text at the end of a reply on an OpenAI-compatible provider are read as tool calls instead of being shown as markup (#35).
+- Agents are now told to reply in the language you write in. Some models, DeepSeek among them, could switch to Chinese in the middle of an English session.
 
 ## [0.51.0] - 2026-12-25
 
