@@ -783,7 +783,14 @@ mod tests {
         assert_eq!(out.text_content(), "on\nexit code: 7");
         assert!(!out.is_error);
         assert_eq!(out.details.unwrap()["exit_code"], 7);
-        assert_eq!(*seen.lock().unwrap(), ["on"]);
+        // The card ends on the whole output. How many views led to it depends on how the output
+        // arrived: a line ending read apart from its text sends the same view again.
+        let views = seen.lock().unwrap().clone();
+        assert_eq!(views.last().map(String::as_str), Some("on"), "{views:?}");
+        assert!(
+            views.iter().all(|view| "on".starts_with(view.as_str())),
+            "{views:?}"
+        );
         assert!(shell.description().contains(shell.shell.name()));
     }
 

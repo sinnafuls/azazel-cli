@@ -169,13 +169,13 @@ async fn chatgpt_without_a_browser_exchanges_the_code_the_device_page_approves()
         &issuer,
     );
     let (person, mut seen) = person(&[]);
-    let credential = login_with(
+    let credential = crate::hurried(login_with(
         &http_client(),
         &settings,
         &BTreeMap::new(),
         &person,
         &CancellationToken::new(),
-    )
+    ))
     .await
     .unwrap();
 
@@ -244,13 +244,13 @@ async fn copilot_enterprise_signs_in_at_the_company_host_and_keeps_its_api_addre
     let (person, _seen) = person(&[]);
     // The domain is given as a user would paste it.
     let given = BTreeMap::from([("domain".to_string(), "https://ghe.example.com/".to_string())]);
-    let credential = login_with(
+    let credential = crate::hurried(login_with(
         &http_client(),
         &settings,
         &given,
         &person,
         &CancellationToken::new(),
-    )
+    ))
     .await
     .unwrap();
     let extra = fields(&credential);

@@ -517,8 +517,14 @@ fn the_agent_is_told_what_happened_on_a_branch_that_is_left() {
     };
 
     // Back to the first reply: the second exchange is written up, and the user is told.
-    client.state(json!({ "type": "set_leaf", "entry_id": entry("one") }));
-    let (_, told) = client.until(|line| line["type"] == "ui_request" && line["kind"] == "notify");
+    // The write-up runs beside the response, so the notice can be on either side of it.
+    let (before, response) = client.ask(json!({ "type": "set_leaf", "entry_id": entry("one") }));
+    assert_eq!(response["success"], true, "{response}");
+    let notice = |line: &Value| line["type"] == "ui_request" && line["kind"] == "notify";
+    let told = match before.into_iter().find(|line| notice(line)) {
+        Some(told) => told,
+        None => client.until(notice).1,
+    };
     assert_eq!(
         told["text"],
         "the agent was told what happened on the branch you left:\nA second thing was asked for.\nThe agent \
@@ -1518,17 +1524,19 @@ async fn a_sign_in_is_begun_over_rpc_and_ended_with_the_address_the_browser_ende
 #[tokio::test(flavor = "multi_thread")]
 async fn the_session_goes_on_while_a_sign_in_waits_for_a_slow_token_server() {
     let server = wiremock::MockServer::start().await;
+    // The token server holds its answer until the test lets it go (or ends).
+    let (release, held) = channel::<()>();
+    let held = std::sync::Mutex::new(held);
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/token"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_json(json!({
-                    "access_token": "at-1",
-                    "refresh_token": "rt-1",
-                    "expires_in": 3600
-                }))
-                .set_delay(Duration::from_secs(3)),
-        )
+        .respond_with(move |_: &wiremock::Request| {
+            let _ = held.lock().unwrap().recv();
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "at-1",
+                "refresh_token": "rt-1",
+                "expires_in": 3600
+            }))
+        })
         .mount(&server)
         .await;
     let uri = server.uri();
@@ -1550,7 +1558,7 @@ async fn the_session_goes_on_while_a_sign_in_waits_for_a_slow_token_server() {
             "login_id": id,
             "code_or_url": "c1",
         }));
-        // The token server holds its answer for three seconds; the session answers meanwhile.
+        // The token server has not answered; the session does meanwhile.
         let (before, state) = client.ask(json!({ "type": "get_state" }));
         assert_eq!(state["success"], true, "{state}");
         assert!(
@@ -1561,6 +1569,7 @@ async fn the_session_goes_on_while_a_sign_in_waits_for_a_slow_token_server() {
         assert_eq!(aborted["success"], true, "{aborted}");
         assert!(before.iter().all(|line| line["id"] != finishing), "{before:?}");
 
+        drop(release);
         let row = client.response(finishing);
         assert_eq!(row["success"], true, "{row}");
         assert_eq!(row["data"]["provider"], "gateway");

@@ -47,9 +47,9 @@ impl Default for Setup {
 /// A project where the fixture checks four kinds of file:
 ///
 /// - `.chk`: prints what `findings.txt` holds, and exits with 1 when that is anything;
-/// - `.slow`: takes three seconds (long enough for the writes behind it on a loaded machine), then prints what `findings.txt` holds and adds a line
+/// - `.slow`: takes two seconds (long enough for the writes behind it on a loaded machine), then prints what `findings.txt` holds and adds a line
 ///   to `finished.log`;
-/// - `.stuck`: takes two and a half seconds, then adds a line to `finished.log`;
+/// - `.stuck`: takes two seconds, then adds a line to `finished.log`;
 /// - `.bad`: fails without a finding;
 /// - `.gone`: a program that is not installed.
 ///
@@ -84,13 +84,13 @@ fn bench(setup: Setup) -> Bench {
         (
             "slow".to_string(),
             format!(
-                "{fixture} --log {log} --sleep-ms 3000 --from {findings} --log {}",
+                "{fixture} --log {log} --sleep-ms 2000 --from {findings} --log {}",
                 in_root("finished.log")
             ),
         ),
         (
             "stuck".to_string(),
-            format!("{fixture} --sleep-ms 2500 --log {}", in_root("finished.log")),
+            format!("{fixture} --sleep-ms 2000 --log {}", in_root("finished.log")),
         ),
         (
             "bad".to_string(),
@@ -453,7 +453,7 @@ async fn a_checker_is_ended_at_its_limit_and_by_the_next_prompt() {
         "{report}"
     );
     // Neither run was left to finish behind the agent's back.
-    tokio::time::sleep(Duration::from_millis(3000)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(!bench.path("finished.log").exists());
 
     // Without the report nothing would show what a run in the background finds, so a checker

@@ -36,8 +36,8 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 impl Copy {
-    /// The files at the root of the repository, `docs/` and `skills/`: every page, and what
-    /// the pages link to.
+    /// The files at the root of the repository, `.github/`, `docs/` and `skills/`: every page,
+    /// and what the pages link to.
     fn new() -> Copy {
         let dir = tempfile::tempdir().unwrap();
         let root = root();
@@ -47,7 +47,7 @@ impl Copy {
                 std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
             }
         }
-        for folder in ["docs", "skills"] {
+        for folder in [".github", "docs", "skills"] {
             copy_dir(&root.join(folder), &dir.path().join(folder));
         }
         Copy { dir }

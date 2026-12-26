@@ -25,6 +25,7 @@ export default ts.config(
 		files: ['**/*.svelte', '**/*.svelte.ts', '**/*.svelte.js'],
 		languageOptions: {
 			parserOptions: {
+				// svelte/no-unused-props reports nothing without type information.
 				projectService: true,
 				extraFileExtensions: ['.svelte'],
 				parser: ts.parser,

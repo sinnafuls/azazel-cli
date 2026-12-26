@@ -23,7 +23,12 @@ const request = {
 const typed = ['value', Date.now().toString(36)].join('-');
 
 afterEach(() => {
+	// Closing a sheet that was sent starts a timer that reads `document`: run it now, not after the
+	// environment is gone.
+	vi.useFakeTimers();
 	cleanup();
+	vi.runAllTimers();
+	vi.useRealTimers();
 	localStorage.clear();
 	sessionStorage.clear();
 });

@@ -334,7 +334,7 @@ async fn the_device_flow_waits_longer_after_slow_down_and_stops_when_told() {
 
     // The whole login shows where to go and what to enter.
     let (person, mut seen) = person(None);
-    let credential = login(&http, &settings, &person, &CancellationToken::new())
+    let credential = crate::hurried(login(&http, &settings, &person, &CancellationToken::new()))
         .await
         .unwrap();
     assert!(matches!(credential, Credential::OAuth { access, .. } if access == "at-d"));

@@ -13,3 +13,11 @@ web/build
 web/.svelte-kit
 web/test-results
 web/playwright-report
+# Nothing in the image is built from these (only tests include a file of docs/), so a change there
+# keeps the cached layers.
+.github/
+deploy/
+docs/
+tests/docker/
+install/
+web/tests/

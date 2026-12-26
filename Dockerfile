@@ -5,6 +5,13 @@
 #   docker build -t azazel .                          # the slim image
 #   docker build --build-arg VARIANT=full -t azazel . # adds chromium, python, node and a C toolchain
 #
+# VARIANT only changes the runtime stage, so a second variant built on the same machine reuses the web
+# page and the binary. CARGO_PROFILE is the cargo profile of the `build` stage: `dist` (the default,
+# what ships) or `dev`, which compiles much faster and runs slower. CI uses `dev` to check that the
+# image builds, starts and signs in:
+#
+#   docker build --build-arg CARGO_PROFILE=dev -t azazel .
+#
 # The release workflow does not compile: it takes the binary from the release's own Linux archives
 # (`cargo xtask dist` output, dist/azazel-linux-<x86_64|aarch64>.tar.gz) so the image holds the very
 # binary the archive ships. The same works by hand:
@@ -38,6 +45,7 @@ ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
 # What a server needs: no screen capture, voice or desktop notifications, whose system libraries
 # would only grow the image. `remote` and `serve` embed web/build and run the server.
 ARG FEATURES=lua,mcp,acp,memory,browser,media,lsp,debug,pdf,office,bedrock,vertex,detach,repomap,remote,serve
+ARG CARGO_PROFILE=dist
 WORKDIR /src
 COPY . .
 COPY --from=web /web/build web/build
@@ -46,8 +54,13 @@ COPY --from=web /web/build web/build
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
-    cargo build --locked --profile dist -p azazel-cli --no-default-features --features "$FEATURES" \
-    && install -D target/dist/azazel /out/azazel
+    case "$CARGO_PROFILE" in \
+        dist) dir=dist ;; \
+        dev) dir=debug; export CARGO_PROFILE_DEV_DEBUG=0 ;; \
+        *) echo "CARGO_PROFILE must be dist or dev, not '$CARGO_PROFILE'" >&2; exit 1 ;; \
+    esac \
+    && cargo build --locked --profile "$CARGO_PROFILE" -p azazel-cli --no-default-features --features "$FEATURES" \
+    && install -D "target/$dir/azazel" /out/azazel
 
 FROM debian:bookworm-slim AS prebuilt
 ARG TARGETARCH

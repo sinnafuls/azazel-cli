@@ -2,6 +2,7 @@
 
 mod check;
 mod prune;
+mod release;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -43,6 +44,7 @@ fn main() -> ExitCode {
         Some("docs-check") => docs_check(),
         Some("check") => check::run(&workspace_root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         Some("prune") => prune::run(&workspace_root(), &std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("release") => release::run(&workspace_root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         Some(other) => Err(anyhow::anyhow!(
             "unknown task `{other}`; tasks: {}",
             TASKS.join(", ")

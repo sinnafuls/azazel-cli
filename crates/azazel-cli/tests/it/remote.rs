@@ -205,14 +205,22 @@ fn a_prompt_runs_on_the_other_machine_and_its_reply_is_printed_here() {
 #[test]
 fn a_background_session_there_outlives_the_connection_and_is_come_back_to() {
     for through in ways() {
+        // The run waits for the file `gate.flag`, so that it cannot end before the first
+        // client has been cut off.
         let script = json!({ "lead": [
-            { "reply": { "text": "Starting.", "tool_calls": [{ "id": "c1", "name": "read",
-                                                               "input": { "path": "notes.txt" } }] } },
-            { "delay_ms": 4000, "reply": { "text": "Finished after the connection broke." } },
+            { "reply": { "text": "Starting.", "tool_calls": [
+                { "id": "c1", "name": "read", "input": { "path": "notes.txt" } },
+                { "id": "c2", "name": "shell",
+                  "input": { "command": "until [ -f gate.flag ]; do sleep 0.1; done" } }
+            ] } },
+            { "reply": { "text": "Finished after the connection broke." } },
         ] });
         let sandbox = Sandbox::new(&script, through);
         std::fs::write(sandbox.project().join("notes.txt"), "a note\n").unwrap();
-        let id = sandbox.ok(&["--detach", "read the notes"]).trim().to_string();
+        let id = sandbox
+            .ok(&["--mode", "auto", "--detach", "read the notes"])
+            .trim()
+            .to_string();
         assert!(
             id.len() == 8 && id.chars().all(|c| c.is_ascii_hexdigit()),
             "an id: {id:?}"
@@ -232,6 +240,7 @@ fn a_background_session_there_outlives_the_connection_and_is_come_back_to() {
         assert!(before.contains(&"❯ read the notes".to_string()), "{before:?}");
         first.kill().unwrap();
         first.wait().unwrap();
+        std::fs::write(sandbox.project().join("gate.flag"), "").unwrap();
 
         // The session went on meanwhile; whoever attaches next is told what was missed.
         sandbox.wait_for_state(&id, "idle");

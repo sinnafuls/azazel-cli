@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execSync } from 'node:child_process';
-import type { WebSocketRoute } from '@playwright/test';
+import type { Locator, WebSocketRoute } from '@playwright/test';
 import {
 	test,
 	expect,
@@ -1030,6 +1030,7 @@ test('a declined reload leaves the failed import to reject', async ({ page, auto
 	const prevented = await page.evaluate(async () => {
 		const e = new Event('vite:preloadError', { cancelable: true });
 		dispatchEvent(e);
+		// A fixed time, as what it shows does not happen: a reload would end this evaluation.
 		await new Promise((r) => setTimeout(r, 200));
 		return e.defaultPrevented;
 	});
@@ -1578,10 +1579,9 @@ test.describe('the reader moves on a long session', () => {
 		const stack = new Stack();
 		try {
 			await open(page, stack);
-			await page.locator('[data-transcript]').click({ position: { x: 400, y: 300 } });
+			// Focus without a pointer: a click would itself count as the reader's move for a while.
+			await page.locator('[data-transcript]').focus();
 			await expect(latest(page)).toHaveCount(0);
-			// Past the 350 ms in which the click itself counts as the reader's move.
-			await page.waitForTimeout(500);
 			await page.keyboard.press('PageUp');
 			await expect(latest(page)).toBeVisible();
 		} finally {
@@ -1618,6 +1618,7 @@ test('Escape on a find button closes the bar and does not stop the agent', async
 		await page.getByRole('button', { name: 'Next match', exact: true }).click();
 		await page.keyboard.press('Escape');
 		await expect(page.locator('[data-find]')).toHaveCount(0);
+		// Nothing to wait for: this gives a stop that should not have been sent time to show.
 		await page.waitForTimeout(500);
 		await expect(stop).toBeVisible();
 	} finally {
@@ -2063,6 +2064,15 @@ test('a failed run offers recovery for its kind and Retry runs it again', async 
 const TERMINAL = '[data-terminal-screen]';
 const FULL = '[remote]\nfull_access = true\n';
 
+/**
+ * Focuses the shell on the screen once it takes input: keys typed while its replay is being drawn
+ * are dropped, and something is on the screen only after that.
+ */
+async function focusShell(screen: Locator) {
+	await expect(screen.locator('.xterm-rows')).toHaveText(/\S/);
+	await screen.locator('.xterm-helper-textarea').focus();
+}
+
 test('the providers are asked for only with full access, and a refused key is not kept', async ({
 	browser,
 	page
@@ -2168,7 +2178,7 @@ test('a control link with full access runs a command in the Terminal tab and see
 		const screen = page.locator(TERMINAL);
 		await expect(screen.locator('.xterm-helper-textarea')).toBeAttached();
 		await expect(page.locator('[data-terminal-state]')).toHaveCount(0);
-		await screen.locator('.xterm-helper-textarea').focus();
+		await focusShell(screen);
 		await page.keyboard.type('echo hi');
 		await page.keyboard.press('Enter');
 		// The typed line is "... echo hi"; the answer is a line of its own.
@@ -2197,7 +2207,7 @@ test('two shells in the Terminal pane have separate output', async ({ page }) =>
 			screen.locator('.xterm-rows > div').filter({ hasText: new RegExp(`^${word}$`) });
 		await expect(page.getByRole('tab', { name: 'Shell 1' })).toBeVisible();
 		await expect(page.locator('[data-terminal-state]:visible')).toHaveCount(0);
-		await screen.locator('.xterm-helper-textarea').focus();
+		await focusShell(screen);
 		await page.keyboard.type('echo one');
 		await page.keyboard.press('Enter');
 		await expect(answer('one')).toHaveCount(1);
@@ -2207,7 +2217,7 @@ test('two shells in the Terminal pane have separate output', async ({ page }) =>
 			'true'
 		);
 		await expect(page.locator('[data-terminal-state]:visible')).toHaveCount(0);
-		await screen.locator('.xterm-helper-textarea').focus();
+		await focusShell(screen);
 		await page.keyboard.type('echo two');
 		await page.keyboard.press('Enter');
 		await expect(answer('two')).toHaveCount(1);
@@ -2243,7 +2253,7 @@ test('three shell tabs each show their own output and the session page keeps wor
 				'true'
 			);
 			await expect(page.locator('[data-terminal-state]:visible')).toHaveCount(0);
-			await screen.locator('.xterm-helper-textarea').focus();
+			await focusShell(screen);
 			await page.keyboard.type(`echo ${word}`);
 			await page.keyboard.press('Enter');
 			await expect(answer(word)).toHaveCount(1);
@@ -2647,7 +2657,7 @@ test('on azazel serve, a project opens a terminal and a file read-only', async (
 	const screen = page.locator(`[data-project-tools="terminal"] ${TERMINAL}`);
 	await expect(screen.locator('.xterm-helper-textarea')).toBeAttached();
 	await expect(page.locator('[data-terminal-state]')).toHaveCount(0, { timeout: 30_000 });
-	await screen.locator('.xterm-helper-textarea').focus();
+	await focusShell(screen);
 	await page.keyboard.type('echo h$((0+1))i');
 	await page.keyboard.press('Enter');
 	await expect(screen.locator('.xterm-rows > div').filter({ hasText: /^h1i$/ })).toHaveCount(1);
@@ -2694,7 +2704,7 @@ test('on azazel serve, a project on a PC with full access opens a terminal and a
 		const screen = page.locator(`[data-project-tools="terminal"] ${TERMINAL}`);
 		await expect(screen.locator('.xterm-helper-textarea')).toBeAttached();
 		await expect(page.locator('[data-terminal-state]')).toHaveCount(0, { timeout: 30_000 });
-		await screen.locator('.xterm-helper-textarea').focus();
+		await focusShell(screen);
 		await page.keyboard.type('echo h$((0+1))i');
 		await page.keyboard.press('Enter');
 		await expect(screen.locator('.xterm-rows > div').filter({ hasText: /^h1i$/ })).toHaveCount(1);

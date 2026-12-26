@@ -45,20 +45,23 @@ Before a change is handed over, run these from the repository root; they must pa
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p <each crate the change touches>
-cargo build --no-default-features -p azazel-cli
+cargo check --no-default-features -p azazel-cli
 cargo xtask docs-check
 ```
 
 Or in one go: `cargo xtask check [--base main] [--all]` runs the same gates, limited to the packages changed
 since the merge-base with `main`, and prints a PASS/FAIL summary.
 
-The whole suite runs in CI (`.github/workflows/ci.yml`) on Linux, with `cargo nextest`, on every push,
-pull request and release tag; the docs check runs there as one of the tests. Windows and macOS run it
-when CI is started by hand (`gh workflow run ci`); do that before a release that touches
+How CI, these checks and releases fit together: [.github/CI.md](.github/CI.md).
+
+The whole suite runs in CI (`.github/workflows/ci.yml`) on Linux, with `cargo nextest`, on pushes to
+`main`, on pull requests and by hand (not on tags: see [Releasing](#releasing)); the docs
+check runs there as one of the tests. Windows and macOS run it when CI is started by hand (`gh workflow run ci`); do that before a release that touches
 platform-specific code.
 
-- `cargo build --no-default-features -p azazel-cli` builds without any optional feature; code behind a
-  feature (`mcp`, `lua`, `memory`, `browser`, `media`, `voice`, `detach`, …) must not be needed without it.
+- `cargo check --no-default-features -p azazel-cli` checks the build without any optional feature; code
+  behind a feature (`mcp`, `lua`, `memory`, `browser`, `media`, `voice`, `detach`, …) must not be needed
+  without it.
 - Each crate has one integration-test program, `tests/it/main.rs`, with a module per area
   (`tests/it/rpc.rs`) and the helpers they share in `tests/it/common.rs`. Add a test to the module of
   its area, or a unit test beside the code; do not add files directly under `tests/`, as each would be
@@ -70,7 +73,8 @@ Other tasks:
 
 | Command | Does |
 |---|---|
-| `cargo xtask check [--base <ref>] [--all]` | Fast pre-handover check: fmt, clippy and tests of the packages changed since the merge-base with `--base` (default `main`; `--all` for the workspace), the no-default-features build and docs-check. Runs every step, prints PASS/FAIL with durations and the last 60 lines of failed steps; exit 1 on any failure |
+| `cargo xtask check [--base <ref>] [--all]` | Fast pre-handover check: fmt, clippy and tests of the packages changed since the merge-base with `--base` (default `main`; `--all` for the workspace), the no-default-features check and docs-check. Runs every step and every test, names the packages that depend on the changed ones and were not tested, prints PASS/FAIL with durations and the last 60 lines of failed steps; exit 1 on any failure |
+| `cargo xtask release <x.y.z>` | Prepares a release: sets the version in `Cargo.toml` and `Cargo.lock` and dates the changelog's `[Unreleased]` section. Never commits, tags or pushes; see [Releasing](#releasing) |
 | `cargo xtask docs-check` | Compares the docs with the code; see [Docs](#docs) |
 | `cargo xtask bench-startup` | Builds the `dist` profile binary (the one that ships) and fails when it is larger than 72 MB, or `azazel --version` takes more than 30 ms, or a scripted `azazel -p hi` more than 150 ms. Prints the size and what it gained since the last run |
 | `cargo xtask rpc-schema` | Writes `docs/rpc.schema.json` from `azazel-protocol`; run it after changing the protocol |
@@ -108,8 +112,9 @@ bun run test:e2e    # Playwright against a real `azazel remote`; see below
   The tests of `azazel serve` need `serve` in the features and `fake-gh` beside the binary (`-p fake-gh` in the same build) or at `AZAZEL_FAKE_GH`.
 - **CI** starts every job at once: the `web` job checks the page; clippy and the tests run on Linux runners
   of their own (the tests embed the placeholder page, which is all they need); the `e2e-binary` job builds
-  the page and the binary the browser tests drive, and the `e2e` job runs those tests on seven runners, split
-  by screen size with `--grep` (the last group takes every test the others do not name). The release
+  the page and the binary the browser tests drive, and the `e2e` job runs those tests in eight groups with
+  `bun run test:e2e:group <name>` (six screen sizes, and `rest-1` and `rest-2` for all other tests;
+  `web/scripts/e2e-group.ts` defines them, see [.github/CI.md](.github/CI.md)). The release
   workflow builds the page once and every platform downloads it before `cargo xtask dist`.
 
 ### Keeping `target/` small
@@ -261,11 +266,10 @@ further work; a tool that is registered only under a condition is listed in
 ## Releasing
 
 1. Every gate passes on `main`, and `cargo xtask bench-startup` is within its limits.
-2. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [x.y.z] - <date>` and put a new, empty
-   `## [Unreleased]` above it.
-3. Set `version` under `[workspace.package]` in `Cargo.toml` to `x.y.z` and build once, so that
-   `Cargo.lock` follows.
-4. Commit, tag `vx.y.z` and push the tag. `.github/workflows/release.yml` checks that the tag matches the
+2. `cargo xtask release x.y.z`: it dates the `## [Unreleased]` section of `CHANGELOG.md`, leaving a new
+   empty one above it, and sets `version` under `[workspace.package]` in `Cargo.toml` and in `Cargo.lock`.
+3. Review the diff and run the gates on it.
+4. Commit and push to `main`. Once the `ci` and `release` runs of that commit are green, tag it `vx.y.z` and push the tag. `.github/workflows/release.yml` checks that the tag matches the
    version, takes the release notes from the version's section of `CHANGELOG.md`, builds every platform
    with `cargo xtask dist` and publishes the archives with their checksums. The installers and
    `azazel update` download the latest release by those names.

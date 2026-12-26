@@ -46,7 +46,7 @@ tool does it well, say which and how.
    cargo fmt --all
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test -p <each crate the change touches>
-   cargo build --no-default-features -p azazel-cli
+   cargo check --no-default-features -p azazel-cli
    cargo xtask docs-check
    ```
 

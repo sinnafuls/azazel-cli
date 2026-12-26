@@ -36,6 +36,8 @@ impl Sandbox {
         let mut command = Command::cargo_bin("azazel").unwrap();
         command
             .env("AZAZEL_HOME", self.home())
+            // A device sign-in waits five seconds between polls; no test here is about that.
+            .env("AZAZEL_TEST_OAUTH_MIN_INTERVAL", "0")
             .env_remove("AZAZEL_MOCK_SCRIPT")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("OPENAI_API_KEY")

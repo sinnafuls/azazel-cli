@@ -29,6 +29,8 @@ impl Sandbox {
         let mut command = Command::cargo_bin("azazel").unwrap();
         command
             .env("AZAZEL_HOME", self.home())
+            // A device sign-in waits five seconds between polls; no test here is about that.
+            .env("AZAZEL_TEST_OAUTH_MIN_INTERVAL", "0")
             .env_remove("AZAZEL_MOCK_SCRIPT")
             .args(args)
             .arg("--cwd")
@@ -176,6 +178,7 @@ async fn a_sign_in_asks_its_inputs_and_its_login_keeps_the_address_requests_go_t
     login
         .env("AZAZEL_HOME", sandbox.home())
         .env("P2_TEST_TENANT", "acme")
+        .env("AZAZEL_TEST_OAUTH_MIN_INTERVAL", "0")
         .args(["login", "tenant"]);
     let login = tokio::task::spawn_blocking(move || login.output().unwrap())
         .await

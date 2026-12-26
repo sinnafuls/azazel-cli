@@ -10,10 +10,12 @@
 		"build": "vite build && bun scripts/externalize-boot.ts && bun scripts/bundle-budget.ts",
 		"preview": "vite preview",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
-		"lint": "eslint . && prettier --check .",
+		"lint": "eslint . --concurrency=auto && prettier --check .",
 		"format": "prettier --write .",
 		"test": "vitest run",
 		"test:e2e": "playwright test",
+		"test:e2e:group": "bun scripts/e2e-group.ts",
+		"test:e2e:groups": "bun scripts/e2e-group.ts --check",
 		"gen:types": "bun scripts/gen-types.ts"
 	},
 	"devDependencies": {

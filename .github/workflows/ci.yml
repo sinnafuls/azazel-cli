@@ -1,12 +1,15 @@
 name: ci
 
-# Every push to main, every pull request and every release tag is checked on Linux. Runs started by
-# hand (Actions tab, or `gh workflow run ci`) check Windows and macOS as well; the release workflow
-# builds every platform anyway.
+# Every push to main and every pull request is checked on Linux (a release tag names a commit of
+# main, so tags start no run). Runs started by hand (Actions tab, or `gh workflow run ci`) check
+# Windows and macOS as well; the release workflow builds every platform anyway.
+#
+# The Actions cache holds 10 GB per repository and evicts what was used longest ago, which the
+# release builds' dependency caches share. So the Rust caches are saved by runs on main only; pull
+# requests restore those.
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -47,6 +50,8 @@ jobs:
       - run: bun run gen:types
       - run: git diff --exit-code -- .
       - run: bun run check
+      # Every browser test is in exactly one of the groups the `e2e` jobs run.
+      - run: bun run test:e2e:groups
       - run: bun run lint
       - run: bun run test
       - run: bun run build
@@ -89,28 +94,30 @@ jobs:
             (sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
              touch "$RUNNER_TEMP/disk-freed") > /dev/null 2>&1 &
           fi
+          read -ra packages <<< "$LINUX_PACKAGES"
           (echo 'set man-db/auto-update false' | sudo debconf-communicate
            sudo dpkg-reconfigure man-db
-           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends $LINUX_PACKAGES
+           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends "${packages[@]}"
            echo $? > "$RUNNER_TEMP/apt-done") > "$RUNNER_TEMP/apt.log" 2>&1 &
       # Installs the toolchain and components pinned in rust-toolchain.toml.
       - run: rustup show
       # mold links the many test binaries in a fraction of the time ld takes.
       - if: runner.os == 'Linux'
         uses: rui314/setup-mold@v1
-      # The workspace's own crates are cached too: a change rebuilds only the crates it touches and
-      # those above them, not all of them (about two minutes of the test job before).
+      # The dependencies only: a fresh checkout is newer than any cached build of the workspace's
+      # own crates, so cargo rebuilds those whatever the cache holds. Only Linux caches are saved:
+      # the runs by hand are too rare to keep Windows and macOS ones.
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.task }}
           cache-on-failure: true
-          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' && runner.os == 'Linux' }}
       - if: matrix.task != 'test'
         run: cargo fmt --check
       - if: runner.os == 'Linux'
         run: |
           while [ ! -f "$RUNNER_TEMP/apt-done" ]; do sleep 2; done
-          cat "$RUNNER_TEMP/apt.log" | tail -5
+          tail -5 "$RUNNER_TEMP/apt.log"
           exit "$(cat "$RUNNER_TEMP/apt-done")"
       - if: matrix.task != 'test'
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -142,7 +149,7 @@ jobs:
       - if: matrix.task == 'all'
         run: cargo test --workspace --no-fail-fast
 
-  # Builds without any optional feature, beside the other jobs.
+  # Type-checks the build without any optional feature, beside the other jobs.
   no-default-features:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -152,15 +159,18 @@ jobs:
       - uses: rui314/setup-mold@v1
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: no-default-features
+          shared-key: check-no-default-features
           cache-on-failure: true
-      - run: cargo build --no-default-features -p azazel-cli
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo check --no-default-features -p azazel-cli
 
   # The container image of `azazel serve` (docs/hosted.md): built as the Dockerfile says, without
   # pushing, then started with a throwaway account that signs in over HTTP (tests/docker/smoke.sh).
-  # It builds the page and the binary inside the image, so it waits for no other job. Layers go to
-  # the Actions cache; the cargo cache mounts of the build step are not saved, so each run compiles
-  # the dependencies again. The compose files under deploy/ are checked for syntax with a throwaway .env.
+  # It builds the page and the binary inside the image, so it waits for no other job, with the quick
+  # `dev` profile (the release workflow builds the binary that ships). No layers go to the Actions
+  # cache: the compile, nearly all of the time, is redone after any change, and the layers would
+  # crowd out the Rust caches. The full variant reuses the builder's layers of the first build.
+  # The compose files under deploy/ are checked for syntax with a throwaway .env.
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -172,18 +182,18 @@ jobs:
           context: .
           push: false
           load: true
+          build-args: CARGO_PROFILE=dev
           tags: azazel:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
       - run: bash tests/docker/smoke.sh azazel:ci
       - name: Build the full variant
         uses: docker/build-push-action@v7
         with:
           context: .
           push: false
-          build-args: VARIANT=full
+          build-args: |
+            VARIANT=full
+            CARGO_PROFILE=dev
           tags: azazel:ci-full
-          cache-from: type=gha
       - name: Caddy stack
         # Caddy issues a certificate of its own CA for localhost, so curl -k; the image is the one just built.
         run: |
@@ -227,10 +237,12 @@ jobs:
         with:
           shared-key: e2e-binary
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: |
           echo 'set man-db/auto-update false' | sudo debconf-communicate > /dev/null
           sudo dpkg-reconfigure man-db
-          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends $LINUX_PACKAGES
+          read -ra packages <<< "$LINUX_PACKAGES"
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends "${packages[@]}"
       # `fake-gh` plays GitHub's `gh` for the Projects tests of `azazel serve`.
       - run: cargo build -p azazel-cli --features test-support,remote,serve -p fake-gh
       - uses: actions/upload-artifact@v4
@@ -250,32 +262,17 @@ jobs:
           retention-days: 1
 
   # The browser tests: Chromium on Linux against a real `azazel remote` in front of a scripted
-  # background session (tests/fixtures/scripts/web_session.json), split over four runners.
+  # background session (tests/fixtures/scripts/web_session.json), split over eight runners.
   e2e:
     needs: e2e-binary
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Split by screen size: each size of the layout tests takes about as long as all the other
-    # tests together, and `--shard` split by count in file order, which gave one runner all of them.
-    # The last group takes every test the others do not name, so a new test always runs somewhere.
+    # One group of web/scripts/e2e-group.ts each, which says which tests a group holds: a screen
+    # size of the layout tests, or half of all the other tests.
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - group: 1920x1080
-            grep: 'at 1920x1080,'
-          - group: 1440x900-zoom200
-            grep: 'at 1440x900-zoom200,'
-          - group: 1440x900
-            grep: 'at 1440x900,'
-          - group: 390x844
-            grep: 'at 390x844,'
-          - group: 768x1024
-            grep: 'at 768x1024,'
-          - group: 1024x768
-            grep: 'at 1024x768,'
-          - group: rest
-            grep-invert: 'at (1920x1080|1440x900-zoom200|1440x900|390x844|768x1024|1024x768),'
+        group: [1920x1080, 1440x900-zoom200, 1440x900, 390x844, 768x1024, 1024x768, rest-1, rest-2]
     name: e2e (${{ matrix.group }})
     defaults:
       run:
@@ -302,14 +299,11 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
       - run: bunx playwright install --with-deps chromium
-      - run: |
-          if [ -n "$GREP" ]; then bun run test:e2e --grep "$GREP"
-          else bun run test:e2e --grep-invert "$GREP_INVERT"; fi
+      - run: bun run test:e2e:group "$GROUP"
         env:
           AZAZEL_BIN: ${{ runner.temp }}/azazel-bin/azazel
           AZAZEL_FAKE_GH: ${{ runner.temp }}/azazel-bin/fake-gh
-          GREP: ${{ matrix.grep }}
-          GREP_INVERT: ${{ matrix.grep-invert }}
+          GROUP: ${{ matrix.group }}
       - if: failure()
         uses: actions/upload-artifact@v4
         with:

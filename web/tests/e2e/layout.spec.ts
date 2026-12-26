@@ -3177,9 +3177,16 @@ test.describe('a long transcript', () => {
 				turns.nth(i).evaluate((el) => getComputedStyle(el).contentVisibility);
 			// The settled turns up front are skipped; the last ones never. Reaching the top loads
 			// the next page of older turns by itself, so the turns are counted once it has landed.
-			await page.locator('[data-transcript]').evaluate((el) => (el.scrollTop = 0));
-			// Another page may or may not load at the top; wait until the count stops changing.
-			await page.waitForTimeout(1500);
+			await page.locator('[data-transcript]').evaluate(
+				(el) =>
+					new Promise((done) => {
+						el.scrollTop = 0;
+						// The scroll event is heard before the second frame.
+						requestAnimationFrame(() => requestAnimationFrame(done));
+					})
+			);
+			// Another page may or may not load at the top; one that does says so until its turns are in.
+			await expect(page.getByRole('button', { name: /Loading/ })).toHaveCount(0);
 			const count = await turns.count();
 			expect(count).toBeGreaterThanOrEqual(15);
 			expect(await visibility(0)).toBe('auto');

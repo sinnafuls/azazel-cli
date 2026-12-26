@@ -567,8 +567,9 @@ async fn a_server_nobody_touches_is_stopped_and_starts_again_on_the_next_touch()
         "{second}"
     );
 
-    // However often it is stopped for idleness, it starts again: that is no failure.
-    for round in 2..=4 {
+    // However often it is stopped for idleness, it starts again: that is no failure. With the
+    // two starts above, two more are past the three that a failing server gets.
+    for round in 2..=3 {
         bench.until("stopped, idle").await;
         bench.ok("read", json!({ "path": "a.fk" })).await;
         bench.until("running, 1 files open").await;

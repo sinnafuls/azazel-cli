@@ -1,7 +1,7 @@
 //! What `cargo xtask` can be asked to do, by name.
 
 /// The tasks, in the order the usage lists them.
-pub const TASKS: [&str; 7] = [
+pub const TASKS: [&str; 8] = [
     "catalog",
     "bench-startup",
     "dist",
@@ -9,6 +9,7 @@ pub const TASKS: [&str; 7] = [
     "docs-check",
     "prune",
     "check",
+    "release",
 ];
 
 /// The directory above `start` (or `start` itself) whose `Cargo.toml` declares the workspace.

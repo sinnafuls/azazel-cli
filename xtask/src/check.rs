@@ -5,6 +5,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use serde_json::Value;
 
 /// The directory of the package a changed file belongs to, `None` for a file outside any.
 fn package_dir(file: &str) -> Option<String> {
@@ -49,6 +50,51 @@ fn package_name(root: &Path, dir: &str) -> Option<String> {
         let value = line.trim().strip_prefix("name")?.trim_start().strip_prefix('=')?;
         Some(value.trim().trim_matches('"').to_string())
     })
+}
+
+/// The workspace packages that depend on one of `changed` and are not among them, sorted.
+/// `metadata` is what `cargo metadata --no-deps` prints. A dev-dependency reaches the package
+/// that has it and no further: its dependents do not build its tests.
+fn dependents(metadata: &Value, changed: &[String]) -> Vec<String> {
+    let packages = metadata["packages"].as_array().map_or(&[][..], Vec::as_slice);
+    let depends_on = |package: &Value, names: &[String], dev: bool| {
+        package["dependencies"].as_array().into_iter().flatten().any(|d| {
+            (dev || d["kind"] != "dev") && d["name"].as_str().is_some_and(|n| names.iter().any(|m| m == n))
+        })
+    };
+    let name = |package: &Value| package["name"].as_str().map(str::to_string);
+    // What the changed packages are built into, however far up.
+    let mut built = changed.to_vec();
+    loop {
+        let next: Vec<String> = packages
+            .iter()
+            .filter(|p| depends_on(p, &built, false))
+            .filter_map(name)
+            .filter(|n| !built.contains(n))
+            .collect();
+        if next.is_empty() {
+            break;
+        }
+        built.extend(next);
+    }
+    let mut found: Vec<String> = packages
+        .iter()
+        .filter(|p| name(p).is_some_and(|n| built.contains(&n)) || depends_on(p, &built, true))
+        .filter_map(name)
+        .filter(|n| !changed.contains(n))
+        .collect();
+    found.sort();
+    found
+}
+
+/// The lines of the test output that name a failed test, from before the last `shown` lines.
+fn failures_above_the_tail(output: &str, shown: usize) -> Vec<&str> {
+    let lines: Vec<&str> = output.lines().collect();
+    lines[..lines.len().saturating_sub(shown)]
+        .iter()
+        .filter(|line| line.starts_with("test ") && line.ends_with("FAILED"))
+        .copied()
+        .collect()
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
@@ -180,14 +226,14 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
             "clippy",
             &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
         ));
-        let mut test = vec!["test"];
+        let mut test = vec!["test", "--no-fail-fast"];
         test.extend(&scope);
         steps.push(step(root, "test", &test));
     }
     steps.push(step(
         root,
-        "build --no-default-features",
-        &["build", "--no-default-features", "-p", "azazel-cli"],
+        "check --no-default-features",
+        &["check", "--no-default-features", "-p", "azazel-cli"],
     ));
     steps.push(step(
         root,
@@ -196,6 +242,16 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
     ));
 
     println!();
+    if let Some(changed) = packages.as_ref().filter(|names| !names.is_empty()) {
+        match crate::workspace_metadata(root).map(|metadata| dependents(&metadata, changed)) {
+            Ok(untested) if untested.is_empty() => {}
+            Ok(untested) => println!(
+                "not tested, though they depend on what changed: {}",
+                untested.join(", ")
+            ),
+            Err(e) => println!("could not list the packages that depend on what changed: {e:#}"),
+        }
+    }
     for s in &steps {
         let verdict = match (s.skipped, s.passed) {
             (true, _) => "SKIP",
@@ -206,6 +262,11 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
     }
     for s in steps.iter().filter(|s| !s.passed) {
         let lines: Vec<&str> = s.output.lines().collect();
+        let earlier = failures_above_the_tail(&s.output, 60);
+        if !earlier.is_empty() {
+            println!("\n--- {}: failed tests above the last 60 lines ---", s.name);
+            println!("{}", earlier.join("\n"));
+        }
         println!("\n--- {}: last {} lines ---", s.name, lines.len().min(60));
         println!("{}", lines[lines.len().saturating_sub(60)..].join("\n"));
     }
@@ -241,6 +302,33 @@ mod tests {
             dirs,
             Some(files(&["crates/azazel-core", "xtask", "xtask/docs-check"]))
         );
+    }
+
+    #[test]
+    fn dependents_follow_build_dependencies_and_stop_after_a_dev_dependency() {
+        let dep = |name: &str, kind: Option<&str>| serde_json::json!({ "name": name, "kind": kind });
+        let package =
+            |name: &str, deps: Vec<Value>| serde_json::json!({ "name": name, "dependencies": deps });
+        let metadata = serde_json::json!({ "packages": [
+            package("base", vec![]),
+            package("mid", vec![dep("base", None)]),
+            package("top", vec![dep("mid", Some("build"))]),
+            package("tester", vec![dep("mid", Some("dev"))]),
+            package("above-tester", vec![dep("tester", None)]),
+            package("other", vec![dep("serde", None)]),
+        ] });
+        assert_eq!(
+            dependents(&metadata, &files(&["base"])),
+            files(&["mid", "tester", "top"])
+        );
+        assert_eq!(dependents(&metadata, &files(&["top"])), files(&[]));
+    }
+
+    #[test]
+    fn failed_tests_that_the_tail_cuts_off_are_listed() {
+        let output = "test a::early ... FAILED\ntest a::fine ... ok\nnoise\ntest b::late ... FAILED\n";
+        assert_eq!(failures_above_the_tail(output, 1), ["test a::early ... FAILED"]);
+        assert!(failures_above_the_tail(output, 60).is_empty());
     }
 
     #[test]
