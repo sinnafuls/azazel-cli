@@ -9,6 +9,10 @@ GitHub are its section here.
 
 - Planning can use the web: `web_search`, `web_fetch` and `web_grep` are no longer refused in plan mode, but asked about as in `manual` mode unless an `allow` rule covers them. The `planner` agent is told to look up what the repository cannot answer and to name its sources in the plan.
 
+### Fixed
+
+- On Windows, commands reach Git Bash exactly as the agent wrote them. Two backslashes in a row arrived as one, which broke scripts, regular expressions and network paths in commands.
+
 ## [0.51.1] - 2026-12-26
 
 ### Fixed

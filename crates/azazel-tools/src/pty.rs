@@ -900,7 +900,7 @@ impl Terminals {
             .map_err(|e| failed(&e))?;
 
         let arguments: Vec<String> = if shell.is_posix() {
-            vec!["-c".to_string(), command.to_string()]
+            vec!["-c".to_string(), shell.script_arg(command)]
         } else {
             vec![
                 "-NoProfile".to_string(),

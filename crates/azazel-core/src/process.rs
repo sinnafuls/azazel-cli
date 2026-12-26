@@ -121,10 +121,19 @@ impl Shell {
         }
     }
 
+    /// `script` as the argument after `-c` that makes this shell receive it unchanged.
+    pub fn script_arg(&self, script: &str) -> String {
+        if cfg!(windows) && self.is_posix() && splits_like_cygwin(&self.program) {
+            for_cygwin(script)
+        } else {
+            script.to_string()
+        }
+    }
+
     /// Arguments that make the shell run `script`.
     fn args(&self, script: &str) -> Vec<String> {
         if self.is_posix() {
-            vec!["-c".to_string(), script.to_string()]
+            vec!["-c".to_string(), self.script_arg(script)]
         } else {
             vec![
                 "-NoProfile".into(),
@@ -134,6 +143,42 @@ impl Shell {
             ]
         }
     }
+}
+
+/// Whether `program` is built on the MSYS2 or Cygwin runtime, as Git's bash is. Git's `bin/bash.exe`
+/// only starts the one in `usr/bin`, where the runtime is.
+fn splits_like_cygwin(program: &Path) -> bool {
+    let Some(dir) = program.parent() else {
+        return false;
+    };
+    [dir.to_path_buf(), dir.join("..").join("usr").join("bin")]
+        .iter()
+        .any(|dir| dir.join("msys-2.0.dll").is_file() || dir.join("cygwin1.dll").is_file())
+}
+
+/// Windows hands a program one command line, and these runtimes split it by rules of their own: in a
+/// quoted argument two backslashes are one wherever they stand, while the caller's quoting doubles
+/// them only before a quote and at the end. So the other runs are doubled here. An argument without
+/// a space or a tab may be passed unquoted, and an unquoted one is expanded as a file pattern, so
+/// such a script gets a leading space, which means nothing to the shell.
+fn for_cygwin(script: &str) -> String {
+    let mut out = String::with_capacity(script.len() + 1);
+    if !script.contains([' ', '\t']) {
+        out.push(' ');
+    }
+    let mut run = 0;
+    for c in script.chars() {
+        if c == '\\' {
+            run += 1;
+        } else {
+            if c != '"' {
+                out.extend(std::iter::repeat_n('\\', run));
+            }
+            run = 0;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// `$SHELL` when it is an absolute path to an executable file.
@@ -1205,6 +1250,32 @@ mod tests {
             buffer.push(&format!("l{i}"));
         }
         assert_eq!(buffer.omitted(), 3);
+    }
+
+    #[tokio::test]
+    async fn bash_receives_the_script_as_it_was_written() {
+        let shell = Shell::resolve("");
+        if shell.kind != ShellKind::Bash {
+            return;
+        }
+        let printed = async |script: &str| {
+            let options = RunOptions::new(std::env::temp_dir());
+            run(&shell, script, options).await.unwrap().output.render()
+        };
+        for text in [
+            r"one \n two \\n three \\\n four \\\\n",
+            r#"before a quote \" \\" \\\" and "plain""#,
+            r"\\server\share",
+            r"at the end \\",
+            r"nospace\\n",
+            r"*.[a-z]?\\*",
+        ] {
+            assert_eq!(printed(&format!("printf %s '{text}'")).await, text);
+            // The same command without a space of its own, which is quoted differently.
+            assert_eq!(printed(&format!("{{printf,%s,'{text}'}}")).await, text);
+        }
+        // Backslashes that end the script: an escaped one.
+        assert_eq!(printed("printf %s end\\\\").await, "end\\");
     }
 
     #[tokio::test]
