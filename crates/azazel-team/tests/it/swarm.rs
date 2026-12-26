@@ -213,7 +213,14 @@ async fn workers_of_a_swarm_tell_each_other_things_within_limits_and_wake_nobody
     for n in 3..19 {
         bench.team.send(&a, "c", &format!("{n}")).unwrap();
     }
-    bench.team.send(&a, "parent", "nearly done").unwrap();
+    // The message wakes the idle lead, so its reply is queued first and its turn is over before the
+    // next one is scripted.
+    bench.mock.push("lead", MockStep::text("noted"));
+    assert_eq!(
+        bench.team.send(&a, "parent", "nearly done").unwrap(),
+        [("lead".to_string(), Delivery::Woke)]
+    );
+    bench.until_idle().await;
     for to in ["c", "parent"] {
         let why = bench.team.send(&a, to, "again").unwrap_err();
         assert!(why.contains("20 messages") && why.contains("board"), "{why}");
