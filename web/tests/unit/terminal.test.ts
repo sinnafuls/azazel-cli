@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { KEYS, applyCtrl, onClose } from '$lib/terminal';
+import { KEYS, applyCtrl, isAnswer, onClose } from '$lib/terminal';
 
 describe('the terminal key row', () => {
 	it('sends the escape sequences a phone keyboard lacks', () => {
@@ -14,6 +14,34 @@ describe('the terminal key row', () => {
 		expect(applyCtrl(false, 'c')).toEqual({ data: 'c', armed: false });
 		expect(applyCtrl(true, '1')).toEqual({ data: '1', armed: false });
 		expect(applyCtrl(true, '\x1b[A')).toEqual({ data: '\x1b[A', armed: true });
+	});
+});
+
+describe('what is typed while the screen is drawn again', () => {
+	it('is told from what xterm answers a program by itself', () => {
+		for (const answer of [
+			'\x1b[?1;2c',
+			'\x1b[>0;276;0c',
+			'\x1b[0n',
+			'\x1b[12;40R',
+			'\x1b[?2004;1$y',
+			'\x1b]11;rgb:0000/0000/0000\x1b\\',
+			'\x1bP1$r0m\x1b\\',
+			'\x1b[I'
+		])
+			expect(isAnswer(answer), JSON.stringify(answer)).toBe(true);
+		for (const typed of [
+			'l',
+			'echo hi\r',
+			'\x1b',
+			'\x1bb',
+			'\x1b[A',
+			'\x1b[1;5C',
+			'\x1b[3~',
+			'\x1bOP',
+			'\x1b[200~cd /tmp\x1b[201~'
+		])
+			expect(isAnswer(typed), JSON.stringify(typed)).toBe(false);
 	});
 });
 

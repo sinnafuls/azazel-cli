@@ -18,6 +18,16 @@ export function applyCtrl(armed: boolean, data: string): { data: string; armed: 
 }
 
 /**
+ * Whether xterm wrote `data` itself to answer a program (what it is, where the cursor is, a mode, a
+ * colour, a setting, the focus), as opposed to a key or a paste. Shift+F3 and the like look the same
+ * as a cursor position and count as one.
+ */
+export function isAnswer(data: string): boolean {
+	// eslint-disable-next-line no-control-regex
+	return /^\x1b(\[[?>]?[\d;]*(c|n|R|\$y)|\[[IO]|\[\d+(;\d+)*t|\][\d;]+;rgb:|P)/.test(data);
+}
+
+/**
  * What the panel does when the socket closes: show the end, show why it failed, send the user to
  * sign in again (4401), say a limit is reached (4409 connections, 4429 with "shells"), or try again.
  */

@@ -6,7 +6,7 @@
 	import { onDestroy, onMount } from 'svelte';
 	import { termUrl } from '$lib/api';
 	import { app } from '$lib/app.svelte';
-	import { KEYS, applyCtrl, onClose } from '$lib/terminal';
+	import { KEYS, applyCtrl, isAnswer, onClose } from '$lib/terminal';
 	import { Button } from '$lib/components/ui/button';
 	import { viewport } from '$lib/media.svelte';
 	import type { Terminal } from '@xterm/xterm';
@@ -40,8 +40,10 @@
 	let gone = false;
 	let parked = false;
 	// True from `ready` or `reset` until the replay is drawn: what the shell asked in it was answered
-	// long ago, and an answer typed now would reach the shell as input.
+	// long ago, and an answer typed now would reach the shell as input. What the reader types
+	// meanwhile is held, and sent once the replay is drawn.
 	let replaying = false;
+	let held = '';
 	const encoder = new TextEncoder();
 
 	const css = (name: string, fallback: string) =>
@@ -65,11 +67,15 @@
 	}
 
 	function send(data: string) {
-		if (socket?.readyState === WebSocket.OPEN) socket.send(encoder.encode(data));
+		if (data && socket?.readyState === WebSocket.OPEN) socket.send(encoder.encode(data));
+	}
+	function type(data: string) {
+		if (replaying) held += data;
+		else send(data);
 	}
 	function press(data: string) {
 		term?.focus();
-		send(data);
+		type(data);
 	}
 	/** Ctrl and a letter is the control character; a key row button for Ctrl arms it for one key. */
 	function withCtrl(data: string) {
@@ -108,6 +114,7 @@
 		};
 		ws.onopen = () => {
 			replaying = false;
+			held = '';
 			status = 'open';
 			sendSize();
 		};
@@ -138,6 +145,8 @@
 		if (!replaying) return;
 		replaying = false;
 		refit();
+		send(held);
+		held = '';
 	}
 	function sendSize() {
 		if (term && socket?.readyState === WebSocket.OPEN)
@@ -169,7 +178,7 @@
 		term.open(host);
 		fit.fit();
 		term.onData((d) => {
-			if (!replaying) send(withCtrl(d));
+			if (!replaying || !isAnswer(d)) type(withCtrl(d));
 		});
 		// Copy is the selection; paste goes in as typed (xterm marks it when the shell asked).
 		term.attachCustomKeyEventHandler((e) => {
