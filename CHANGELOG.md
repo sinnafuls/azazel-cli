@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.51.2] - 2026-12-26
+
 ### Changed
 
 - Planning can use the web: `web_search`, `web_fetch` and `web_grep` are no longer refused in plan mode, but asked about as in `manual` mode unless an `allow` rule covers them. The `planner` agent is told to look up what the repository cannot answer and to name its sources in the plan.
