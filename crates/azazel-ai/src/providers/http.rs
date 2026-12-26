@@ -650,7 +650,8 @@ impl Provider for HttpProvider {
             sent = self.send_as(&wire, request, &cancel, account.as_deref().map(|account| (account, model.id.as_str()))) => sent?,
             stalled = watchdog.expired() => return Err(stalled),
         };
-        let decoder = (wire.decoder)(&config, model);
+        let mut decoder = (wire.decoder)(&config, model);
+        decoder.offer_tools(&prepared.tools);
         Ok(framed_stream(
             response,
             wire.framing,

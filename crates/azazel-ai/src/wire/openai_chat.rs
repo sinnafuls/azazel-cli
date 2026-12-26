@@ -17,9 +17,10 @@ use crate::error::AiError;
 use crate::providers::presets::ProviderConfig;
 use crate::stream::StreamEvent;
 use crate::types::{
-    AssistantMeta, Block, INVALID_JSON_KEY, Message, Request, Role, StopReason, ThinkingLevel, Tier, Usage,
-    WireApi,
+    AssistantMeta, Block, INVALID_JSON_KEY, Message, Request, Role, StopReason, ThinkingLevel, Tier,
+    ToolSpec, Usage, WireApi,
 };
+use crate::wire::dsml::Dsml;
 use crate::wire::thinking::{ThinkingParam, thinking_param};
 use crate::wire::{Decoder, KeyHeader, add_headers, apply_extra_body};
 
@@ -200,6 +201,7 @@ pub fn decoder(provider: &ProviderConfig, model: &ModelInfo) -> Box<dyn Decoder>
         finish_reason: None,
         entries: Vec::new(),
         open: None,
+        dsml: Dsml::new(&model.id),
     })
 }
 
@@ -873,6 +875,8 @@ struct ChatDecoder {
     /// The text or thinking block still receiving deltas. The format has no block boundaries, so
     /// such a block ends when content of another kind arrives.
     open: Option<usize>,
+    /// Holds back reply text that may be a tool call written as markup.
+    dsml: Dsml,
 }
 
 fn announce(index: usize, call: &mut PendingCall, out: &mut Vec<StreamEvent>) {
@@ -1036,6 +1040,16 @@ impl ChatDecoder {
     }
 
     fn text(&mut self, thinking: bool, delta: &str, out: &mut Vec<StreamEvent>) {
+        if thinking {
+            self.append(true, delta, out);
+        } else {
+            let shown = self.dsml.push(delta);
+            self.append(false, &shown, out);
+        }
+    }
+
+    /// Adds `delta` to the open block of its kind, opening one when there is none.
+    fn append(&mut self, thinking: bool, delta: &str, out: &mut Vec<StreamEvent>) {
         if delta.is_empty() {
             return;
         }
@@ -1082,6 +1096,9 @@ impl ChatDecoder {
             _ => Cow::Borrowed(""),
         };
 
+        // A reply with a structured call has no calls in its text.
+        let held = self.dsml.stop();
+        self.append(false, &held, out);
         self.close_open(out);
         let index = self.call_entry(wire_index, wire_id, name.is_some());
         let Slot::Call(pending) = &mut self.entries[index].slot else {
@@ -1153,7 +1170,29 @@ impl ChatDecoder {
     }
 
     fn complete(&mut self, out: &mut Vec<StreamEvent>) {
+        // At the output limit the calls that arrived whole may be only some of them.
+        if self.finish_reason.as_deref() == Some("length") {
+            let held = self.dsml.stop();
+            self.append(false, &held, out);
+        }
+        let (text, calls) = self.dsml.finish();
+        self.append(false, &text, out);
         self.close_open(out);
+        for (name, arguments) in calls {
+            let mut call = PendingCall {
+                wire_index: None,
+                wire_id: None,
+                id: String::new(),
+                name,
+                arguments,
+                announced: false,
+            };
+            announce(self.entries.len(), &mut call, out);
+            self.entries.push(Entry {
+                slot: Slot::Call(call),
+                block: None,
+            });
+        }
         // Tool calls stay open until the end because their fragments may interleave.
         for index in 0..self.entries.len() {
             if self.entries[index].block.is_some() {
@@ -1186,6 +1225,8 @@ impl ChatDecoder {
     /// `partial` keeps the finished blocks and the text streamed so far; a tool call whose
     /// arguments were cut short is left out.
     fn fail(&mut self, error: AiError, out: &mut Vec<StreamEvent>) {
+        let held = self.dsml.stop();
+        self.append(false, &held, out);
         let content: Vec<Block> = self
             .entries
             .drain(..)
@@ -1204,6 +1245,10 @@ impl ChatDecoder {
 }
 
 impl Decoder for ChatDecoder {
+    fn offer_tools(&mut self, tools: &[ToolSpec]) {
+        self.dsml.offer(tools);
+    }
+
     fn feed(&mut self, _event: Option<&str>, data: &str) -> Vec<StreamEvent> {
         let mut out = Vec::new();
         if self.finished {

@@ -20,6 +20,7 @@
 
 pub mod anthropic;
 pub mod azure;
+mod dsml;
 pub mod gemini_cli;
 pub mod google;
 pub mod normalize;
@@ -35,7 +36,7 @@ use crate::credentials::Auth;
 use crate::providers::presets::{AuthStyle, ProviderConfig};
 use crate::sse::{JsonLines, SseParser};
 use crate::stream::StreamEvent;
-use crate::types::{WebSource, WireApi};
+use crate::types::{ToolSpec, WebSource, WireApi};
 
 /// The header a wire API takes an API key in when the provider does not say otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,6 +270,9 @@ pub(crate) fn apply_extra_body(body: &mut Value, provider: &ProviderConfig) {
 ///   completed so far (`None` when there are none);
 /// - nothing is returned after a terminal event.
 pub trait Decoder: Send {
+    /// The tools the request offered, for a decoder that reads calls out of the reply text.
+    fn offer_tools(&mut self, _tools: &[ToolSpec]) {}
+
     fn feed(&mut self, event: Option<&str>, data: &str) -> Vec<StreamEvent>;
 
     /// The byte stream ended. Returns the terminal event if `feed` has not produced one: `Done` when

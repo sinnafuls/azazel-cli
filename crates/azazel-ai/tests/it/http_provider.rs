@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use azazel_ai::providers::http::{HttpProvider, http_client};
 use azazel_ai::{
-    AiError, Cost, Credentials, Message, ModelInfo, Provider, ProviderConfig, Request, StreamEvent, WireApi,
+    AiError, Cost, Credentials, Message, ModelInfo, Provider, ProviderConfig, Request, StreamEvent, ToolSpec,
+    WireApi,
 };
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -639,4 +640,39 @@ async fn opencode_requests_name_the_conversation_they_belong_to() {
         session.len() == 32 && session.chars().all(|c| c.is_ascii_hexdigit()),
         "{session}"
     );
+}
+
+#[tokio::test]
+async fn a_call_written_as_text_runs_only_for_the_tools_the_request_offered() {
+    let server = MockServer::start().await;
+    let markup = r#"<｜DSML｜ invoke name="read"></｜DSML｜ invoke>"#;
+    let chunk = serde_json::json!({"choices": [{"delta": {"content": markup}, "finish_reason": "stop"}]});
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(format!("data: {chunk}\n\n"), "text/event-stream"),
+        )
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let provider = provider(&server, dir.path(), Some("sk-test"));
+    let model = ModelInfo::unknown("acme", "deepseek-v4");
+    let read = ToolSpec {
+        name: "read".into(),
+        description: String::new(),
+        schema: serde_json::json!({"type": "object"}),
+        defer: false,
+    };
+
+    for (tools, calls) in [(vec![read], 1), (Vec::new(), 0)] {
+        let request = Request { tools, ..request() };
+        let stream = provider
+            .stream(&model, &request, CancellationToken::new())
+            .await
+            .unwrap();
+        let events: Vec<StreamEvent> = stream.collect().await;
+        let Some(StreamEvent::Done { message }) = events.last() else {
+            panic!("{events:?}")
+        };
+        assert_eq!(message.tool_calls().count(), calls);
+    }
 }

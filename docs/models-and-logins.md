@@ -632,6 +632,10 @@ A provider speaks one wire API. `api` in a provider's settings is one of:
 | `azure-openai-chat` | `{resource}/openai/deployments/{deployment}/chat/completions?api-version=…` | Azure OpenAI, deployment-scoped |
 | `bedrock-converse` | the AWS SDK | The `bedrock` provider only |
 
+Some `openai-chat` servers run DeepSeek models without a tool-call parser, so a call arrives as `<｜DSML｜ …>` text.
+azazel runs it as a tool call when the model id contains `deepseek`, the reply ends with the markup outside a fenced
+code block, every tool it names was offered and the reply has no ordinary tool call. Otherwise it stays text.
+
 Wire APIs that other harnesses ship and azazel does not: Cursor, Factory Droid, GitLab Duo (agent and proxy), Devin
 and Google Antigravity are proprietary agent protocols tied to their own clients; Apple Foundation Models is an
 in-process macOS bridge, not an HTTP API; ChatGPT's Codex transport extras (WebSocket, server-side conversation
