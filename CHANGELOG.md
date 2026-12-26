@@ -5,6 +5,10 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Fixed
+
+- A git repository without a commit inside the project, such as one a build leaves in `target/`, no longer stops checkpoints (`checkpoints are off: git add --all: … does not have a commit checked out`). That folder is left out and everything else is saved.
+
 ## [0.51.0] - 2026-12-25
 
 ### Added

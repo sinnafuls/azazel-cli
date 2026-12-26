@@ -558,6 +558,8 @@ and `edit`.
   `.azazel/worktrees/` (sub-agent worktrees) and `.azazel/uploads/` (files uploaded from the web page, which
   are not checkpointed, so a rewind keeps them); a list of your own replaces it. The list is applied each time a
   session starts; a file a snapshot already holds stays in the snapshots after it is excluded.
+- A git repository inside the project that has no commit yet, such as one a build leaves in `target/`, is neither
+  saved nor restored.
 - Only files under the project root are covered; effects outside it cannot be undone.
 - A prompt that changed no file since the last snapshot takes none of its own: its checkpoint is the snapshot that
   is already there.

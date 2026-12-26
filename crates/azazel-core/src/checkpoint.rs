@@ -78,6 +78,15 @@ impl From<GitError> for String {
     }
 }
 
+/// The repositories without a commit that `git add` names in `errors`.
+fn without_commit(errors: &str) -> impl Iterator<Item = &str> {
+    errors.lines().filter_map(|line| {
+        let (_, quoted) = line.split_once("error: '")?;
+        let dir = quoted.strip_suffix("' does not have a commit checked out")?;
+        Some(dir.trim_end_matches('/'))
+    })
+}
+
 /// Why `root` must not be snapshotted wholesale, if so.
 fn unsafe_root(root: &Path, user_home: Option<&Path>) -> Option<&'static str> {
     if root.parent().is_none() {
@@ -338,6 +347,8 @@ impl Checkpoints {
             .env("GIT_WORK_TREE", &self.root)
             .env("GIT_INDEX_FILE", index)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            // `without_commit` reads what git says.
+            .env("LC_ALL", "C")
             .env("GIT_CONFIG_GLOBAL", null)
             .env("GIT_AUTHOR_NAME", "azazel")
             .env("GIT_AUTHOR_EMAIL", "azazel@localhost")
@@ -531,10 +542,30 @@ impl Checkpoints {
         }
     }
 
+    /// Brings the index up to the tree. Git cannot add a repository that has no commit yet, such as
+    /// one a build made below `target/`, and gives up on everything because of it: those are left out.
+    async fn add_all(&self) -> Result<(), GitError> {
+        // With `--ignore-errors` one run names all of them.
+        let failed = match self.git(&["add", "--all", "--ignore-errors"]).await {
+            Err(GitError::Failed(reason)) => reason,
+            other => return other.map(drop),
+        };
+        let left_out: Vec<String> = without_commit(&failed)
+            .map(|dir| format!(":(exclude,literal){dir}"))
+            .collect();
+        if left_out.is_empty() {
+            return Err(GitError::Failed(failed));
+        }
+        // Any other error still fails the snapshot.
+        let mut args = vec!["add", "--all", "--", "."];
+        args.extend(left_out.iter().map(String::as_str));
+        self.git(&args).await.map(drop)
+    }
+
     /// Commits the tree as it is now on top of the session's last snapshot. A tree that has not
     /// changed since then gets no commit of its own: the last snapshot stands for it.
     async fn commit(&self, state: &mut State, label: &str) -> Result<String, GitError> {
-        self.git(&["add", "--all"]).await?;
+        self.add_all().await?;
         let tree = self.git(&["write-tree"]).await?;
         if let Some(last) = state.last.clone() {
             if state.last_tree.is_none() {
@@ -1096,6 +1127,41 @@ mod tests {
         let before = resumed.restore(&first).await.unwrap();
         assert_eq!(before, second);
         assert_eq!(read(&f, "a.txt").as_deref(), Some(&b"v1"[..]));
+    }
+
+    #[tokio::test]
+    async fn repositories_without_a_commit_are_left_out_and_the_rest_is_kept_and_put_back() {
+        let f = fixture();
+        write(&f, "a.txt", b"v1");
+        for dir in ["target/out/boring ssl", "vendor/[new]"] {
+            write(&f, &format!("{dir}/x.c"), b"v1");
+            let init = std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(f.paths.project_root.join(dir))
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .status()
+                .unwrap();
+            assert!(init.success());
+        }
+        write(&f, "z.txt", b"v1");
+        let ck = checkpoints(&f, 100_000);
+        let start = ck.snapshot("start").await.unwrap().unwrap();
+
+        for name in ["a.txt", "z.txt", "target/out/boring ssl/x.c"] {
+            write(&f, name, b"v2");
+        }
+        ck.restore(&start).await.unwrap();
+        assert_eq!(read(&f, "a.txt").as_deref(), Some(&b"v1"[..]));
+        assert_eq!(read(&f, "z.txt").as_deref(), Some(&b"v1"[..]));
+        assert_eq!(read(&f, "target/out/boring ssl/x.c").as_deref(), Some(&b"v2"[..]));
+
+        // Once it is an ordinary folder, its files are kept like any other.
+        std::fs::remove_dir_all(f.paths.project_root.join("target/out/boring ssl/.git")).unwrap();
+        let plain = ck.snapshot("plain").await.unwrap().unwrap();
+        write(&f, "target/out/boring ssl/x.c", b"v3");
+        ck.restore(&plain).await.unwrap();
+        assert_eq!(read(&f, "target/out/boring ssl/x.c").as_deref(), Some(&b"v2"[..]));
     }
 
     #[tokio::test]
