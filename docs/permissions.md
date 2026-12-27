@@ -1,6 +1,6 @@
 # Permissions
 
-Every tool call an agent makes passes one gate before it runs. The gate combines the session's permission mode, allow/ask/deny rules from config, and six safety guards: deny rules, protected paths, secret files, destructive commands, a guard that stops agents from pushing and a guard that stops them killing azazel by name. When it has to ask, your answer decides.
+Every tool call an agent makes passes one gate before it runs. The gate combines the session's permission mode, allow/ask/deny rules from config, and seven safety guards: deny rules, protected paths, secret files, destructive commands, a floor under recursive deletes, a guard that stops agents from pushing and a guard that stops them killing azazel by name. When it has to ask, your answer decides.
 
 There is no OS-level sandbox: containment is this gate, [checkpoints](sessions-and-checkpoints.md) and [worktree isolation](team.md#worktree-isolation).
 
@@ -21,7 +21,7 @@ There are five modes. One mode governs the whole session: the lead, every sub-ag
 | `manual` (default) | You approve each action | Read-only tools on paths inside the project | Everything else | |
 | `accept-edits` | Edits flow, commands are yours | As `manual`, plus file writes inside the project | Commands, network, writes outside the project | |
 | `auto` | No approvals, every guard on | Everything | Only what a guard forces: an `ask` rule, a protected path, a secret file, a destructive command | |
-| `bypass` | No approvals, no guards | Everything, including protected paths, secret files, destructive commands and what `ask` rules name | Nothing | Only what a `deny` rule, the push guard or the kill guard refuses |
+| `bypass` | No approvals, no guards | Everything, including protected paths, secret files, destructive commands and what `ask` rules name | Nothing | Only what a `deny` rule, the push guard, the kill guard or the [delete floor](#folders-that-are-never-deleted) refuses |
 
 "Inside the project" means under the folder azazel was started in (the working directory, `--cwd`) or one of
 `permissions.additional_dirs`, plus directories added with `--add-dir <DIR>` or, for the rest of the run,
@@ -43,6 +43,7 @@ A file tool's call on `local://` files, the session's [scratch directory](tools.
 | `deny` rule | refused | refused | refused | refused | refused |
 | [Push guard](#sub-agents-never-push) | refused | refused | refused | refused | refused |
 | [Kill guard](#no-killing-azazel-by-name) | refused | refused | refused | refused | refused |
+| [Delete floor](#folders-that-are-never-deleted) | refused | refused | refused | refused | refused |
 | `ask` rule | refused unless it is a read, which asks | asks | asks | asks | runs |
 | Write to a [protected path](#protected-paths) | refused | asks | asks | asks | runs |
 | [Secret file](#secret-files) | a read asks; a write or a command is refused | asks | asks | asks | runs |
@@ -50,7 +51,7 @@ A file tool's call on `local://` files, the session's [scratch directory](tools.
 
 ### Bypass
 
-`bypass` is for a machine or a checkout you are willing to lose: a container, a throwaway VM, a scratch clone. Nothing is asked and nothing is guarded except by your own `deny` rules, the push guard and the [kill guard](#no-killing-azazel-by-name). [Hooks](hooks.md) still run and may still block a call; a hook's answer `ask` has nothing left to ask for. `[permissions] destructive = "deny"` is your refusal, like a deny rule, and holds in bypass too.
+`bypass` is for a machine or a checkout you are willing to lose: a container, a throwaway VM, a scratch clone. Nothing is asked and nothing is guarded except by your own `deny` rules, the push guard, the [kill guard](#no-killing-azazel-by-name) and the [delete floor](#folders-that-are-never-deleted). [Hooks](hooks.md) still run and may still block a call; a hook's answer `ask` has nothing left to ask for. `[permissions] destructive = "deny"` is your refusal, like a deny rule, and holds in bypass too.
 
 Entering it always takes a deliberate step:
 
@@ -145,7 +146,8 @@ In this order; the first step that settles the call wins.
    outside them: refused.
 3. The push guard matches: refused.
 4. The kill guard matches (a command that ends processes by a name that can match azazel, or every process): refused.
-5. `[permissions] destructive = "deny"` and the call is a destructive command: refused.
+5. The call deletes one of the [folders that are never deleted](#folders-that-are-never-deleted), or
+   `[permissions] destructive = "deny"` and it is a destructive command: refused.
 6. [Hooks](hooks.md) and [extensions](extensions.md) see the call. They can block it, rewrite its input (the
    rewritten call goes through steps 1–5 again), or waive the prompt.
 7. The agent is in `plan` mode and the call is not a read: refused, unless it writes a plan file or is
@@ -266,6 +268,17 @@ The check looks at the parsed command words, so it finds these inside pipelines,
 
 `rm -r` inside the project, for example `rm -r target/tmp`, is ordinary work. A download that is saved (`curl -o install.sh …`) or read as data (`curl … | jq .`, `curl … | python -m json.tool`, `curl … | bash process.sh`) is ordinary too: only an interpreter that takes its program from the pipe counts. A command line that cannot be parsed is split roughly and checked the same way.
 
+### Folders that are never deleted
+
+A recursive delete (any of the `rm -r` and Windows forms above) is refused in every mode, `bypass` and `destructive = "allow"` included, when its target is:
+
+- a drive or file system root;
+- your home folder, everything directly in it (`~/*`), or a folder that holds it;
+- a system folder (`/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/boot`, `/var`, `/System`, `/Library`, the Windows folder, Program Files) or everything directly in it (`/etc/*`); a single folder further down, such as `/var/tmp/x`, is not refused;
+- `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, or anything inside them.
+
+The message names the path. If it really has to go, run the command yourself, outside azazel. No rule or hook lifts this. It guards against mistakes, not against someone who hides a command: a path built at run time, or one reached by a `cd` earlier in the same line, is not seen.
+
 ```toml
 [permissions]
 destructive = "ask"     # ask (default), allow or deny
@@ -273,7 +286,7 @@ destructive = "ask"     # ask (default), allow or deny
 
 | Value | Effect |
 |---|---|
-| `ask` | You are asked, whatever the mode and the allow rules say; `bypass` mode runs the command |
+| `ask` | You are asked, whatever the mode and the allow rules say; `bypass` mode runs the command, except where the delete floor refuses it |
 | `allow` | No extra question: the mode and rules decide as for any other command |
 | `deny` | The call is refused and the model is told why, in `bypass` mode too |
 

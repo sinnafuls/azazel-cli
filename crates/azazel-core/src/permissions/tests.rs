@@ -1407,8 +1407,8 @@ async fn what_a_call_runs_later_is_decided_as_the_shell_command_it_is() {
 // ---------------------------------------------------------------- destructive commands
 
 const DESTRUCTIVE: [&str; 17] = [
-    "rm -rf /",
-    "rm -rf ~",
+    "rm -rf /srv/app",
+    "rm -rf ~/projects",
     "rm -rf ..",
     "rm -rf ../elsewhere",
     "git reset --hard",
@@ -1491,6 +1491,95 @@ fn the_destructive_setting_can_refuse_or_wave_such_commands_through() {
         verdict(&ask_mode, "shell", Access::Exec, "git reset --hard"),
         Verdict::Prompt { rule: Some(_) }
     ));
+}
+
+/// What the hard limits say about a command line, run as a `shell` call and typed into a terminal.
+fn floor_of(f: &Fixture, command: &str, posix: bool) -> Option<String> {
+    let analysis = analyze(command, posix);
+    let subjects = analysis.subjects();
+    let call = Call {
+        agent: &agent(),
+        tool: "shell",
+        access: Access::Exec,
+        subjects: &subjects,
+        shell: Some(&analysis),
+        command: Some(command),
+    };
+    let run = f.state.precheck(&call).err();
+    assert_eq!(run, f.state.precheck_typed(&call).err(), "{command}");
+    run
+}
+
+#[test]
+fn the_floor_holds_in_bypass_and_when_destructive_is_allowed() {
+    let bypass = fixture("");
+    bypass.state.set_mode(PermissionMode::Bypass);
+    let allow = fixture("[permissions]\nmode = \"auto\"\ndestructive = \"allow\"\n");
+    for f in [&bypass, &allow] {
+        for command in [
+            "rm -rf /",
+            "echo hi && sudo rm -rf /*",
+            "rm -rf /tmp/..",
+            "rm -rf ~",
+            "rm -rf ~/*",
+            "rm -rf \"$HOME\"/",
+            "rm -rf /etc",
+            "rm -r /usr/*",
+            "rm -rf build ~/.ssh",
+            "rm -rf ~/.aws/sso",
+            "rm -rf ${HOME}/.gnupg",
+            "bash -c 'rm -rf ~/.docker'",
+            "cmd //c 'rd /s /q C:/Windows'",
+        ] {
+            assert!(floor_of(f, command, true).is_some(), "{command}");
+        }
+        for command in [
+            r"Remove-Item -Recurse -Force C:\",
+            r"rd /s /q D:\*",
+            r"ri -r $env:USERPROFILE\.kube",
+            r"rmdir /s /q %USERPROFILE%",
+            r#"Remove-Item -Recurse "C:\Program Files""#,
+            r#"powershell -Command "Remove-Item -Recurse c:\windows""#,
+        ] {
+            assert!(floor_of(f, command, false).is_some(), "{command}");
+        }
+        for command in [
+            "rm -rf target",
+            "rm -rf ./*",
+            "rm -rf /var/tmp/x",
+            "rm -rf /var/tmp/*",
+            "rm -rf /etc/app",
+            "rm -rf ~/projects/old",
+            "rm -rf $BUILD/..",
+            "rm -f /etc",
+            "echo 'rm -rf /'",
+        ] {
+            assert_eq!(floor_of(f, command, true), None, "{command}");
+        }
+        for command in [
+            "rd /s /q build",
+            "Remove-Item -Recurse build # not /",
+            "Remove-Item -Recurse .\\dist\\\nGet-ChildItem ~",
+        ] {
+            assert_eq!(floor_of(f, command, false), None, "{command}");
+        }
+    }
+    // Where the command runs decides what `*` is.
+    let home = canonical(&std::env::home_dir().unwrap());
+    bypass.state.set_agent_cwd("lead", home);
+    assert!(floor_of(&bypass, "rm -rf *", true).is_some());
+    assert_eq!(floor_of(&bypass, "rm -rf build", true), None);
+}
+
+#[test]
+fn the_floor_names_the_path_it_protects() {
+    let f = fixture("");
+    f.state.set_mode(PermissionMode::Bypass);
+    let home = canonical(&std::env::home_dir().unwrap());
+    let ssh = home.join(".ssh").to_string_lossy().replace('\\', "/");
+    let reason = floor_of(&f, "rm -rf ~/.ssh", true).unwrap();
+    assert!(reason.contains("`~/.ssh`") && reason.contains(&ssh), "{reason}");
+    assert!(reason.contains("run the command themselves"), "{reason}");
 }
 
 #[tokio::test]

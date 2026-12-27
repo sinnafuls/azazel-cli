@@ -2320,14 +2320,21 @@ fn invocations(command: &str, analysis: &ShellAnalysis) -> Vec<Vec<String>> {
             add_invocation(simple.words.clone(), 0, &mut out);
         }
     } else {
-        add_statements(&parse_statements(command), 0, &mut out);
+        // A `\` ends a Windows path far more often than it continues a line there.
+        let command = command.replace("\\\r\n", "/\n").replace("\\\n", "/\n");
+        add_statements(&parse_statements(&command), 0, &mut out);
     }
     out
 }
 
 fn add_statements(statements: &[Statement], depth: usize, out: &mut Vec<Vec<String>>) {
     for stage in statements.iter().flatten() {
-        add_invocation(strip_wrappers(stage_words(stage), false), depth, out);
+        let mut words = stage_words(stage);
+        // What follows a `#` is a comment, not something a command acts on.
+        if let Some(at) = words.iter().position(|word| word.starts_with('#')) {
+            words.truncate(at);
+        }
+        add_invocation(strip_wrappers(words, false), depth, out);
         for item in stage {
             if let Item::Sub(sub) = item {
                 add_statements(&sub.statements, depth, out);
@@ -2393,13 +2400,14 @@ fn recursive_delete(words: &[String]) -> Option<Vec<String>> {
         })
     };
     // A cluster of `rm`'s own letters: `-Force` has an `r` in it and is not one.
-    let posix = |arg: &String| {
+    let cluster = |arg: &str| {
         name == "rm"
-            && (arg == "--recursive"
-                || arg.strip_prefix('-').is_some_and(|letters| {
-                    letters.contains(['r', 'R']) && letters.chars().all(|c| "dfiIrRv".contains(c))
-                }))
+            && arg
+                .strip_prefix('-')
+                .is_some_and(|letters| letters.chars().all(|c| "dfiIPrRvWx".contains(c)))
     };
+    let posix =
+        |arg: &String| name == "rm" && (arg == "--recursive" || (cluster(arg) && arg.contains(['r', 'R'])));
     if !cmd && !args.iter().any(|arg| powershell(arg) || posix(arg)) {
         return None;
     }
@@ -2421,6 +2429,7 @@ fn recursive_delete(words: &[String]) -> Option<Vec<String>> {
             let begins = |full: &str| parameter.len() > 1 && full.starts_with(&parameter);
             // The values of these are patterns and settings, not what is deleted.
             skip = value.is_none()
+                && !cluster(arg)
                 && (matches!(parameter.as_str(), "ea" | "ev")
                     || ["filter", "include", "exclude", "erroraction", "errorvariable"]
                         .iter()
@@ -2435,13 +2444,28 @@ fn recursive_delete(words: &[String]) -> Option<Vec<String>> {
             arg.as_str()
         };
         // PowerShell takes a list: `Remove-Item -Recurse a, b`.
-        targets.extend(target.split(',').filter(|t| !t.is_empty()).map(str::to_string));
+        // Quotes around a part of a word (`"$HOME"/x`) are not part of the path.
+        targets.extend(
+            target
+                .split(',')
+                .map(|t| t.replace('"', ""))
+                .filter(|t| !t.is_empty()),
+        );
     }
     Some(targets)
 }
 
+/// The targets, as written, of every recursive delete in `command`.
+pub fn recursive_delete_targets(command: &str, analysis: &ShellAnalysis) -> Vec<String> {
+    invocations(command, analysis)
+        .iter()
+        .filter_map(|words| recursive_delete(words))
+        .flatten()
+        .collect()
+}
+
 /// `target` with a variable that names the home folder written as `~`.
-fn home_as_tilde(target: &str) -> String {
+pub(super) fn home_as_tilde(target: &str) -> String {
     const HOMES: [&str; 5] = [
         "$HOME",
         "${HOME}",
@@ -4063,6 +4087,13 @@ pkill azazel",
             "bcdedit /enum all",
         ] {
             assert_eq!(risk(command, false), None, "should be ordinary: {command}");
+        }
+    }
+
+    #[test]
+    fn every_cluster_of_rm_flags_counts_and_takes_no_value() {
+        for command in ["rm -rfx /", "rm -r -fi /", "rm -Rv -P /"] {
+            assert!(risk(command).is_some(), "{command}");
         }
     }
 

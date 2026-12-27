@@ -143,6 +143,93 @@ fn normal(path: &Path) -> String {
         .to_string()
 }
 
+/// `path` with `/` as separator and `.` and `..` folded; a root or a drive is never left.
+fn fold(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| !last.ends_with(':')) {
+                    parts.pop();
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    // `dir/*` empties `dir`.
+    while parts
+        .last()
+        .is_some_and(|last| matches!(*last, "*" | "**" | ".*" | "*.*"))
+    {
+        parts.pop();
+    }
+    let joined = parts.join("/");
+    if path.starts_with('/') {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
+fn starts_with_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
+}
+
+/// What makes `path` (folded) one that is never deleted as a tree.
+fn off_limits(path: &str, home: Option<&Path>) -> Option<&'static str> {
+    let drive = starts_with_drive(path);
+    let fold_case = drive || cfg!(windows);
+    let key = |text: &str| {
+        if fold_case {
+            text.to_ascii_lowercase()
+        } else {
+            text.to_string()
+        }
+    };
+    let path = key(path);
+    if path == "/" || (drive && path.len() == 2) {
+        return Some("a drive or file system root");
+    }
+    if let Some(home) = home {
+        let home = key(&normal(home));
+        let below = |path: &str, dir: &str| path.strip_prefix(dir).is_some_and(|r| r.starts_with('/'));
+        if path == home {
+            return Some("your home folder");
+        }
+        if below(&home, &path) {
+            return Some("a folder that holds your home folder");
+        }
+        if [".ssh", ".gnupg", ".aws", ".kube", ".docker"].iter().any(|name| {
+            let dir = format!("{home}/{name}");
+            path == dir || below(&path, &dir)
+        }) {
+            return Some("a credentials folder");
+        }
+    }
+    // `/private/…` is where macOS keeps `/etc` and `/var`.
+    const SYSTEM: [&str; 11] = [
+        "/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/boot",
+        "/var",
+        "/System",
+        "/Library",
+        "/private/etc",
+        "/private/var",
+    ];
+    const WINDOWS: [&str; 3] = ["/windows", "/program files", "/program files (x86)"];
+    let system = if drive {
+        WINDOWS.contains(&&path[2..])
+    } else {
+        SYSTEM.iter().any(|dir| key(dir) == path)
+    };
+    system.then_some("a system folder")
+}
+
 /// Where relative paths and patterns are anchored.
 /// Whether `path` (absolute) is on the built-in list of files that hold credentials. For code
 /// that reads a file on its own account, such as an `@path` include, where no agent asked and
@@ -1064,8 +1151,55 @@ impl PermissionState {
         Ok(())
     }
 
+    /// The floor under every mode, `bypass` and `destructive = "allow"` included: no agent
+    /// deletes a root, the home folder, a system folder or a credentials folder as a tree. The
+    /// refusal names the path. It is a guard against mistakes: a path built at run time, or one
+    /// reached by a `cd` earlier in the line, is not seen.
+    fn floor_refusal(&self, call: &Call<'_>, ctx: &MatchCtx<'_>) -> Option<String> {
+        let (analysis, command) = (call.shell?, call.command?);
+        shell::recursive_delete_targets(command, analysis)
+            .iter()
+            .find_map(|target| {
+                let mut path = shell::home_as_tilde(target).replace('\\', "/");
+                // What a variable holds is unknown.
+                if path.starts_with(['$', '%']) {
+                    return None;
+                }
+                if path == "~" || path.starts_with("~/") {
+                    path = format!("{}{}", normal(ctx.home?), &path[1..]);
+                }
+                // Git Bash names the drive `C:` as `/c`.
+                if cfg!(windows)
+                    && let [b'/', drive, rest @ ..] = path.as_bytes()
+                    && drive.is_ascii_alphabetic()
+                    && matches!(rest.first(), None | Some(b'/'))
+                {
+                    path = format!("{}:{}", char::from(*drive), &path[2..]);
+                }
+                if !path.starts_with('/') && !starts_with_drive(&path) {
+                    path = format!("{}/{path}", normal(ctx.cwd));
+                }
+                let written = fold(&path);
+                let (path, what) = match off_limits(&written, ctx.home) {
+                    Some(what) => (written, what),
+                    // A share is not looked at: that would talk to its server.
+                    None if written.starts_with("//") => return None,
+                    None => {
+                        let real = normal(&canonical(Path::new(&written)));
+                        let what = off_limits(&real, ctx.home)?;
+                        (real, what)
+                    }
+                };
+                Some(format!(
+                    "this command deletes `{target}`, which is {what} ({path}). That is refused in every \
+                     mode; if it really has to be deleted, the user can run the command themselves \
+                     outside the agent."
+                ))
+            })
+    }
+
     /// Steps that no mode, hook or rule can override: deny rules, what the agent's definition
-    /// grants, the push guard (sub-agents, and the lead of a run a trigger started), the guard against killing azazel by name (every agent), and `destructive = "deny"`. Also reports whether the call writes
+    /// grants, the push guard (sub-agents, and the lead of a run a trigger started), the guard against killing azazel by name (every agent), the floor under recursive deletes, and `destructive = "deny"`. Also reports whether the call writes
     /// to a protected path, which forces a prompt in every mode but `bypass`.
     pub fn precheck(&self, call: &Call<'_>) -> Result<bool, String> {
         let cwd = self.cwd_of(call.agent);
@@ -1093,6 +1227,9 @@ impl PermissionState {
         if let Some(refused) = self.kill_refusal(call) {
             return Err(refused);
         }
+        if let Some(refused) = self.floor_refusal(call, &ctx) {
+            return Err(refused);
+        }
         if self.destructive == DestructivePolicy::Deny
             && let Some(risk) = self.risk(call, &ctx)
         {
@@ -1116,8 +1253,8 @@ impl PermissionState {
     }
 
     /// The limits of [`PermissionState::precheck`] for text an agent types into a program in a
-    /// terminal, taken as a command line: deny rules, the push guard, the kill guard, and `destructive =
-    /// "deny"`. What the agent's definition grants was settled by the program it types into.
+    /// terminal, taken as a command line: deny rules, the push guard, the kill guard, the floor under
+    /// recursive deletes, and `destructive = "deny"`. What the agent's definition grants was settled by the program it types into.
     pub fn precheck_typed(&self, call: &Call<'_>) -> Result<(), String> {
         let cwd = self.cwd_of(call.agent);
         let ctx = self.ctx(&cwd);
@@ -1132,6 +1269,9 @@ impl PermissionState {
             return Err(refused.to_string());
         }
         if let Some(refused) = self.kill_refusal(call) {
+            return Err(refused);
+        }
+        if let Some(refused) = self.floor_refusal(call, &ctx) {
             return Err(refused);
         }
         if self.destructive == DestructivePolicy::Deny

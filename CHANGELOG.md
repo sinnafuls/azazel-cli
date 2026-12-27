@@ -14,6 +14,7 @@ GitHub are its section here.
 ### Changed
 
 - Sign-ins for Claude, Codex, Copilot and the Gemini CLI name current client versions; for Codex this keeps newly released models in the list.
+- Deleting a drive root, your home folder, a system folder or a credentials folder is refused in every mode, `bypass` included.
 
 ### Fixed
 
