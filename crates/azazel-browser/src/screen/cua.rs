@@ -30,7 +30,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, ReadBuf};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
-pub use calls::{Effect, Element, Failure, Note, Reply, Tool, WindowRead, WindowState};
+pub use calls::{Effect, Element, Failure, Next, Note, Reply, Rung, Tool, WindowRead, WindowState};
 use install::Install;
 use pin::VERSION;
 

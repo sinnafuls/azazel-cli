@@ -515,6 +515,30 @@ async fn a_control_character_in_a_title_does_not_break_the_answer() {
 }
 
 #[tokio::test]
+async fn a_suspected_noop_and_a_partial_action_are_told_apart() {
+    for (said, effect) in [
+        ("suspected_noop", Effect::SuspectedNoop),
+        ("partial", Effect::Partial),
+        ("unverifiable", Effect::Unconfirmed),
+        ("something_new", Effect::Unconfirmed),
+    ] {
+        let bench = bench(json!({ "calls": { "click": format!("effect:{said}:elsewhere") } }));
+        let reply = bench.call(Tool::Click).await.unwrap();
+        // A recommendation that is not known is not passed on.
+        assert_eq!((reply.effect, reply.next), (effect, None), "{said}");
+        bench.cua.shutdown().await;
+    }
+    let bench = bench(json!({ "calls": { "click": "effect:refused:px" } }));
+    let failure = bench.call(Tool::Click).await.unwrap_err();
+    assert!(
+        matches!(&failure, Failure::Refused(_, Some(next)) if next.rung == Rung::Pixels),
+        "{failure:?}"
+    );
+    assert!(failure.to_string().starts_with("nothing was sent"));
+    bench.cua.shutdown().await;
+}
+
+#[tokio::test]
 async fn shutdown_ends_a_call_under_way() {
     let bench = bench(json!({ "calls": { "click": "hang" } }));
     let cancel = CancellationToken::new();
@@ -626,7 +650,7 @@ async fn the_drivers_refusals_have_names() {
     let said = "Cua Driver says: \"done\"".to_string();
     for (code, expected) in [
         ("stale_element_token", Failure::Stale),
-        ("background_unavailable", Failure::Unavailable(said.clone())),
+        ("background_unavailable", Failure::Unavailable(said.clone(), None)),
         ("background_uipi_blocked", Failure::Elevated),
         ("user_busy", Failure::UserBusy),
         ("something_else", Failure::Other(said.clone())),

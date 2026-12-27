@@ -3,7 +3,8 @@
 //! It reads `fake.json` in its home, `CUA_DRIVER_RS_HOME`: `version`, `start` (`"hang"`), `linger` (stay
 //! after stdin closes) and `calls`, which gives a tool one of `die`, `die_once`, `hang`,
 //! `ignore`, `cancellable`, `garbage`, `big`, `huge`, `unsure` (an unconfirmed effect), `once` (the first call works, later ones find the user busy), `raw` (BEL and ESC in the answer's
-//! strings are written unescaped) or `refuse:<code>`. `state` is what `get_window_state` answers. What it was started with goes to
+//! strings are written unescaped), `effect:<effect>:<rung>` (that effect, with that recommended next)
+//! or `refuse:<code>`. `state` is what `get_window_state` answers. What it was started with goes to
 //! `start.json` and every message it gets to `messages.jsonl`.
 
 use std::io::{BufRead, Write};
@@ -148,6 +149,12 @@ fn call(script: &Value, id: &Value, params: &Value) -> bool {
             }
             if what == "unsure" {
                 structured = json!({ "effect": "unverifiable" });
+            }
+            if let Some((effect, rung)) = what.strip_prefix("effect:").and_then(|w| w.split_once(':')) {
+                structured = json!({
+                    "effect": effect,
+                    "escalation": { "recommended": rung, "reason": "not \"here\"\n- e9" },
+                });
             }
             if let Some(code) = what.strip_prefix("refuse:") {
                 structured = json!({ "code": code });

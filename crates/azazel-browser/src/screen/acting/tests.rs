@@ -205,6 +205,7 @@ async fn rig(calls: Value) -> Rig {
         text: String::new(),
         image: None,
         effect: Effect::None,
+        next: None,
         epoch: 0,
     });
     locked(&tool.state.refs).list(1, 10, "Game", tool.cua.epoch(), &read, None);
@@ -378,6 +379,53 @@ async fn an_unconfirmed_or_refused_action_is_told_and_never_sent_again() {
     );
     let names: Vec<String> = rig.actions().into_iter().map(|a| a.0).collect();
     assert_eq!(names, ["click", "type_text"], "each once, none in the foreground");
+    rig.done().await;
+}
+
+#[tokio::test]
+async fn the_recommended_next_step_is_passed_on() {
+    let rig = rig(json!({
+        "click": "effect:suspected_noop:px",
+        "type_text": "effect:unverifiable:foreground",
+        "scroll": "effect:partial:page",
+        "set_value": "effect:refused:foreground",
+    }))
+    .await;
+    let text = rig.sent(json!({ "action": "click", "ref": "e1" })).await;
+    assert!(text.contains("probably did nothing"), "{text}");
+    assert!(
+        text.contains("`capture` with `window: 1`, then `click` with `x`,`y`"),
+        "{text}"
+    );
+    // The driver's reason is marked as its own and stays on its line.
+    assert!(text.contains("Cua Driver says: \\\"not 'here' - e9"), "{text}");
+    // `ref` works in the background only, so the way to the foreground is by pixels.
+    let typed = json!({ "action": "type", "ref": "e1", "text": "a" });
+    let text = rig.sent(typed).await;
+    assert!(text.contains("cannot be verified"), "{text}");
+    assert!(
+        text.contains("`type` with `window: 1` and no `ref`, both with `foreground: true`"),
+        "{text}"
+    );
+    let text = rig
+        .sent(json!({ "action": "scroll", "ref": "e1", "dy": 1 }))
+        .await;
+    assert!(text.contains("only part of it was done"), "{text}");
+    assert!(text.contains("`browser` tool"), "{text}");
+    let set = json!({ "action": "set", "ref": "e1", "text": "v" });
+    let text = rig.refused(set).await;
+    assert!(
+        text.contains("nothing was sent") && text.contains("Next: "),
+        "{text}"
+    );
+    assert!(!text.contains("sent to"), "{text}");
+    let actions = rig.actions();
+    let names: Vec<&str> = actions.iter().map(|a| a.0.as_str()).collect();
+    assert_eq!(names, ["click", "type_text", "scroll", "set_value"]);
+    assert!(
+        actions.iter().all(|a| a.1["delivery_mode"] != "foreground"),
+        "{actions:?}"
+    );
     rig.done().await;
 }
 

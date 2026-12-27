@@ -141,6 +141,53 @@ pub enum Effect {
     Confirmed,
     /// Sent, but the driver cannot tell that it did anything.
     Unconfirmed,
+    /// Sent, and the driver saw nothing come of it.
+    SuspectedNoop,
+    /// Only some of it was done.
+    Partial,
+}
+
+impl Effect {
+    /// What became of an action made of two calls.
+    pub fn and(self, other: Effect) -> Effect {
+        use Effect::{Confirmed, Partial, SuspectedNoop, Unconfirmed};
+        match (self, other) {
+            (a, b) if a == b => a,
+            (Partial, _) | (_, Partial) => Partial,
+            (Confirmed, SuspectedNoop) | (SuspectedNoop, Confirmed) => Partial,
+            _ => Unconfirmed,
+        }
+    }
+}
+
+/// The way the driver recommends trying next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rung {
+    /// Pixels of a picture of the window.
+    Pixels,
+    /// The page itself, for what a browser shows.
+    Page,
+    /// The real mouse and keyboard.
+    Foreground,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Next {
+    pub rung: Rung,
+    /// Why, in [`words`].
+    pub why: Option<String>,
+}
+
+fn next(data: &Value) -> Option<Next> {
+    let escalation = &data["escalation"];
+    let rung = match escalation["recommended"].as_str()? {
+        "px" => Rung::Pixels,
+        "page" => Rung::Page,
+        "foreground" => Rung::Foreground,
+        _ => return None,
+    };
+    let why = escalation["reason"].as_str().map(words);
+    Some(Next { rung, why })
 }
 
 #[derive(Debug)]
@@ -151,6 +198,7 @@ pub struct Reply {
     pub text: String,
     pub image: Option<Vec<u8>>,
     pub effect: Effect,
+    pub next: Option<Next>,
     /// [`super::Cua::epoch`] of the driver that answered.
     pub epoch: u64,
 }
@@ -161,7 +209,9 @@ pub enum Failure {
     /// The element or picture named is from an earlier reading.
     Stale,
     /// The window cannot be reached in the background; nothing was sent.
-    Unavailable(String),
+    Unavailable(String, Option<Next>),
+    /// The driver would not do it; nothing was sent.
+    Refused(String, Option<Next>),
     /// The window runs as administrator.
     Elevated,
     /// The user is typing or moving the mouse; nothing was sent.
@@ -179,7 +229,8 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Failure::Stale => f.write_str("that is from an earlier reading; read the window again"),
-            Failure::Unavailable(why) => {
+            Failure::Refused(why, _) => write!(f, "nothing was sent: Cua Driver refused it: {why}"),
+            Failure::Unavailable(why, _) => {
                 write!(
                     f,
                     "nothing was sent: the window cannot be used in the background: {why}"
@@ -219,10 +270,13 @@ pub fn reply(tool: Tool, result: CallToolResult) -> Result<Reply, Failure> {
         Some(
             "stale_element_token" | "stale_bare_row" | "stale_observation" | "stale_target" | "target_stale",
         ) => return Err(Failure::Stale),
-        Some("background_unavailable") => return Err(Failure::Unavailable(words(&text))),
+        Some("background_unavailable") => return Err(Failure::Unavailable(words(&text), next(&data))),
         Some("background_uipi_blocked") => return Err(Failure::Elevated),
         Some("user_busy" | "input_busy") => return Err(Failure::UserBusy),
         _ => {}
+    }
+    if data["effect"] == "refused" {
+        return Err(Failure::Refused(words(&text), next(&data)));
     }
     if result.is_error == Some(true) {
         return Err(Failure::Other(words(&text)));
@@ -230,6 +284,8 @@ pub fn reply(tool: Tool, result: CallToolResult) -> Result<Reply, Failure> {
     let effect = match data["effect"].as_str() {
         None if tool.reads() => Effect::None,
         Some("confirmed") => Effect::Confirmed,
+        Some("suspected_noop") => Effect::SuspectedNoop,
+        Some("partial") => Effect::Partial,
         _ => Effect::Unconfirmed,
     };
     let image = match result.content.iter().find_map(|block| block.as_image()) {
@@ -240,7 +296,9 @@ pub fn reply(tool: Tool, result: CallToolResult) -> Result<Reply, Failure> {
         ),
         None => None,
     };
+    let next = next(&data);
     Ok(Reply {
+        next,
         data,
         text,
         image,

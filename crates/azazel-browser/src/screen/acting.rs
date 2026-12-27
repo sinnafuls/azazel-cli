@@ -2,7 +2,7 @@
 //! `drag`, by `ref` or by pixels of a window capture. The real pointer, the keyboard focus and the
 //! window order stay the user's. Nothing is sent twice, and nothing moves to the foreground.
 
-use super::cua::{Check, Effect, Failure, Reply, Tool, WindowRead};
+use super::cua::{Check, Effect, Failure, Next, Reply, Rung, Tool, WindowRead};
 use super::driven::{blocking, locked, writes};
 use super::elements::Named;
 use super::safety::Showing;
@@ -155,23 +155,76 @@ fn told(action: &str, target: &str, effect: Effect) -> String {
         "scroll" => "scrolled",
         _ => "dragged in",
     };
-    if effect == Effect::Confirmed {
-        format!("{done} {target} (background, confirmed)")
-    } else {
-        format!(
-            "`{action}` sent to {target} in the background, not confirmed: check with `elements` \
-             or `capture` before doing it again"
-        )
+    let sent = format!("`{action}` sent to {target} in the background");
+    let check = "check with `elements` or `capture` before doing it again";
+    match effect {
+        Effect::Confirmed => format!("{done} {target} (background, confirmed)"),
+        Effect::SuspectedNoop => format!("{sent}, not confirmed: it probably did nothing; {check}"),
+        Effect::Partial => format!(
+            "{sent}, not confirmed: only part of it was done; look with `elements` or `capture` \
+             and do only what is missing"
+        ),
+        Effect::Unconfirmed | Effect::None => {
+            format!("{sent}, not confirmed: it cannot be verified; {check}")
+        }
     }
 }
 
-fn refused(failure: Failure) -> String {
-    let more = match failure {
-        Failure::Unavailable(_) => "; `foreground: true` raises the window and asks the user",
+/// The driver's recommendation as calls of this tool. Never made here.
+fn next_step(next: &Next, input: &Input, window: u32) -> String {
+    let action = input.action.as_str();
+    let element = input.reference.is_some() || action == "set";
+    let capture = format!("`capture` with `window: {window}`");
+    // What has no pixels of its own is clicked into first.
+    let into = format!("{capture}, `click` the field with `x`,`y`, then");
+    let step = match next.rung {
+        Rung::Page => "if this is a web page, open it with the `browser` tool and act there".to_string(),
+        Rung::Pixels => match action {
+            "click" | "scroll" => format!("{capture}, then `{action}` with `x`,`y` and no `ref`"),
+            "drag" => format!("{capture}, then `drag` with `from` and `to` and no `ref`"),
+            "key" => format!("{into} `key` with `window: {window}` and no `ref`"),
+            _ => format!("{into} `type` with `window: {window}` and no `ref` (it adds to what is there)"),
+        },
+        // `ref` and `set` work in the background only.
+        Rung::Foreground if !element => format!("the same `{action}` with `foreground: true`"),
+        Rung::Foreground => match action {
+            "click" | "scroll" => {
+                format!("{capture}, then `{action}` with `x`,`y` and `foreground: true`")
+            }
+            "drag" => format!("{capture}, then `drag` with `from`, `to` and `foreground: true`"),
+            "key" => {
+                format!("{into} `key` with `window: {window}` and no `ref`, both with `foreground: true`")
+            }
+            _ => format!(
+                "{into} `type` with `window: {window}` and no `ref`, both with `foreground: true` \
+                 (it adds to what is there)"
+            ),
+        },
+    };
+    let asks = match next.rung {
+        Rung::Foreground => ", which asks the user",
         _ => "",
     };
+    let why = next.why.as_ref().map(|why| format!(". {why}"));
+    format!("Next: {step}{asks}{}", why.unwrap_or_default())
+}
+
+/// A failure as the model is told it, with what to try where the driver or azazel knows.
+fn refused(failure: Failure, input: &Input, window: u32) -> String {
+    let next = match &failure {
+        Failure::Unavailable(_, next) => Some(next.clone().unwrap_or(Next {
+            rung: Rung::Foreground,
+            why: None,
+        })),
+        Failure::Refused(_, next) => next.clone(),
+        _ => None,
+    };
     let text = elements::visible(&failure.to_string());
-    format!("{}{more}", text.chars().take(700).collect::<String>())
+    let text: String = text.chars().take(700).collect();
+    match next {
+        Some(next) => format!("{text}. {}", next_step(&next, input, window)),
+        None => text,
+    }
 }
 
 impl ScreenTool {
@@ -221,7 +274,8 @@ impl ScreenTool {
             (None, None) => format!("\"{}\"", aim.title),
         };
         let showing = self.show(run, &aim, point, action);
-        let mut effect = Effect::Confirmed;
+        let mut effect = None;
+        let mut next = None;
         let mut sent = 0;
         let again = if action == "key" {
             key_repeats(input.repeat, Duration::ZERO)?
@@ -242,7 +296,7 @@ impl ScreenTool {
                     self.no_injection(input, step, &aim)?;
                     self.not_lost(step, &aim)
                 };
-                let reply = self.send(step, &aim, ctx, &mut check).await;
+                let reply = self.send(step, input, &aim, ctx, &mut check).await;
                 let reply = reply.map_err(|why| {
                     if sent == 0 {
                         return why;
@@ -253,8 +307,9 @@ impl ScreenTool {
                     )
                 })?;
                 sent += 1;
+                effect = Some(effect.map_or(reply.effect, |all: Effect| all.and(reply.effect)));
                 if reply.effect != Effect::Confirmed {
-                    effect = Effect::Unconfirmed;
+                    next = reply.next.or(next);
                 }
             }
         }
@@ -262,10 +317,22 @@ impl ScreenTool {
             run.cue(Cue::Click);
         }
         showing.done();
-        say(told(action, &target, effect))
+        // Every action is at least one call.
+        let mut said = told(action, &target, effect.unwrap_or(Effect::Unconfirmed));
+        if let Some(next) = next {
+            said = format!("{said}. {}", next_step(&next, input, aim.window));
+        }
+        say(said)
     }
 
-    async fn send(&self, step: &Step, aim: &Aim, ctx: &ToolCtx, check: Check<'_>) -> Result<Reply, String> {
+    async fn send(
+        &self,
+        step: &Step,
+        input: &Input,
+        aim: &Aim,
+        ctx: &ToolCtx,
+        check: Check<'_>,
+    ) -> Result<Reply, String> {
         let sent = self
             .cua
             .call_if(step.tool, step.args.clone(), &ctx.cancel, check)
@@ -278,7 +345,7 @@ impl ScreenTool {
             if failure == Failure::Stale {
                 locked(&self.state.refs).retire(u64::from(aim.window));
             }
-            refused(failure)
+            refused(failure, input, aim.window)
         })
     }
 
@@ -623,7 +690,7 @@ impl ScreenTool {
 
     /// Where on screen the driver's picture of the window is now. A picture at the window's own
     /// size also makes its pixel coordinates those of the window; element tokens stay valid.
-    async fn covers(&self, aim: &Aim, ctx: &ToolCtx) -> Result<Placement, String> {
+    async fn covers(&self, input: &Input, aim: &Aim, ctx: &ToolCtx) -> Result<Placement, String> {
         let read = WindowRead {
             pid: aim.pid,
             window: u64::from(aim.window),
@@ -635,7 +702,7 @@ impl ScreenTool {
         let state = state.map_err(|failure| match failure {
             // Only a read so far: nothing was sent.
             Failure::Stopped => "cancelled; nothing was sent".to_string(),
-            other => refused(other),
+            other => refused(other, input, aim.window),
         })?;
         let (x, y, width, height) = state
             .bounds
@@ -658,7 +725,7 @@ impl ScreenTool {
         if capture.target != Target::Window(u64::from(aim.window)) {
             return Err("that capture is not of the window of the element".to_string());
         }
-        let covers = self.covers(aim, ctx).await?;
+        let covers = self.covers(input, aim, ctx).await?;
         let mut out = [((0, 0), (0, 0)); N];
         for (slot, [x, y]) in out.iter_mut().zip(of) {
             let screen = capture.mapping.to_screen(x, y)?;

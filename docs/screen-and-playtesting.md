@@ -226,7 +226,7 @@ With it installed, `capture` and `zoom` of a window go through it. A change to t
 
 With the driver there, `click`, `type`, `set`, `key`, `scroll` and `drag` go to one window without moving your pointer, taking the keyboard or raising the window. Name the target by a `ref`, or by pixels of a window capture; `type` and `key` also take just `window`. The `[screen] allow_apps` list, the one-session lock and Esc hold as for real input, and are checked again right before each call to the driver.
 
-The result says whether the driver confirmed the action. If it did not, the agent is told to look before doing it again. azazel never sends an action twice and never goes from background to foreground by itself. 
+The result says whether the driver confirmed the action, could not verify it, saw nothing come of it or did only part of it; anything but confirmed tells the agent to look before doing it again. When the driver recommends another way (pixels of a capture, the `browser` tool or `foreground: true`), the result names the call to make; azazel does not make it. azazel never sends an action twice and never goes from background to foreground by itself. 
 A window that is not in front has as a rule no control with the keyboard focus, and a key or scroll posted to the window itself reaches none of its controls. So in the background:
 
 - `key` without a `ref` is sent only when a control of the window has the focus, or the window has no window inside it. Otherwise it says that nothing was sent.
