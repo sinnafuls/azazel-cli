@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.51.3] - 2026-12-27
+
 ### Fixed
 
 - On Windows, azazel could close without a word when it sent a desktop notification, leaving the terminal at the shell prompt with `[I` and `[O` typed into it on every change of focus.
