@@ -506,6 +506,15 @@ async fn an_action_that_says_nothing_of_its_effect_is_not_confirmed() {
 }
 
 #[tokio::test]
+async fn a_control_character_in_a_title_does_not_break_the_answer() {
+    let state = json!({ "title": "a\u{7}b\u{1b}c é" });
+    let bench = impatient(json!({ "calls": { "get_window_state": "raw" }, "state": state }));
+    let read = bench.call(Tool::GetWindowState).await.unwrap();
+    assert_eq!(read.data["title"], "a b c é");
+    bench.cua.shutdown().await;
+}
+
+#[tokio::test]
 async fn shutdown_ends_a_call_under_way() {
     let bench = bench(json!({ "calls": { "click": "hang" } }));
     let cancel = CancellationToken::new();

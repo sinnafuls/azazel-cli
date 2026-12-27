@@ -11,6 +11,7 @@ GitHub are its section here.
 
 ### Fixed
 
+- A control character in a window's text no longer breaks reading the window.
 - Saving a file at the moment azazel takes a checkpoint no longer loses that checkpoint (`checkpoints are off: … short read while indexing`); it is taken again.
 - A message sent to a working agent at the moment its tool finishes, such as one between the workers of a swarm, is now read at its next step instead of a step later or not at all.
 - A background session that is asked to end (`SIGTERM`, a shutdown) just as it starts now ends cleanly instead of staying in `azazel ps` as interrupted.

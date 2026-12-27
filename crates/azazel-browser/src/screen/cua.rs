@@ -665,6 +665,9 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// Fails a stream in which a line grows past [`MAX_ANSWER`], before it is held in memory.
+///
+/// Control characters other than the newline become spaces: the driver can put one from a
+/// window's text into a string unescaped, which JSON does not allow.
 struct Capped<R> {
     inner: R,
     line: usize,
@@ -681,7 +684,11 @@ impl<R: AsyncRead + Unpin> AsyncRead for Capped<R> {
         }
         let before = buf.filled().len();
         std::task::ready!(Pinned::new(&mut self.inner).poll_read(cx, buf))?;
-        let read = &buf.filled()[before..];
+        let read = &mut buf.filled_mut()[before..];
+        // No part of a longer UTF-8 sequence is below 0x80.
+        for byte in read.iter_mut().filter(|byte| **byte < 0x20 && **byte != b'\n') {
+            *byte = b' ';
+        }
         self.line = match read.iter().rposition(|&b| b == b'\n') {
             Some(at) => read.len() - at - 1,
             None => self.line + read.len(),
