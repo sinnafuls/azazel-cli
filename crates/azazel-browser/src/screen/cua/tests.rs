@@ -20,7 +20,11 @@ static FAKE: LazyLock<PathBuf> = LazyLock::new(|| {
         build.arg("--release");
     }
     build.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
-    assert!(build.status().unwrap().success(), "could not build the stand-in");
+    // CI builds every stand-in before the tests (AZAZEL_TEST_FIXTURES_BUILT).
+    assert!(
+        std::env::var_os("AZAZEL_TEST_FIXTURES_BUILT").is_some() || build.status().unwrap().success(),
+        "could not build the stand-in"
+    );
     profile_dir.join(format!("fake-cua-driver{}", std::env::consts::EXE_SUFFIX))
 });
 

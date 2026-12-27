@@ -28,9 +28,19 @@ For people and agents who change the workflows, the test groups, the image build
 - `cargo xtask release <x.y.z>` sets the version in `Cargo.toml` and `Cargo.lock` and dates the `## [Unreleased]` section of `CHANGELOG.md`, leaving a new empty one above it.
 - It never commits, tags or pushes.
 
+### Rust caches
+
+- Every Rust job uses `.github/actions/rust-cache` and ends with `.github/scripts/keep-rust-cache.sh save`. Without that last step the dependencies are compiled again after a week's old cache meets a changed manifest.
+- Runs on main save them. The `caches` job then deletes those a newer one replaced (`prune-rust-caches.sh`): GitHub keeps 10 GB and evicts by last use. Look at the usage it prints before adding a job with a cache of its own.
+- To start all caches afresh, raise `prefix-key` in the action and the prefix in `prune-rust-caches.sh`.
+
+### Stand-in programs of the tests
+
+- CI builds `tests/fixtures/*` together with the tests and sets `AZAZEL_TEST_FIXTURES_BUILT=1`, so the tests take them from `target/debug`. Without the variable a test builds the one it needs, as on your own machine.
+
 ### When CI runs
 
-- On pushes to main, on pull requests and by hand. Not on tags, and nothing enforces that a tagged commit was checked: push the release commit first, and tag it only once its `ci` and `release` runs are green. A newer push to main cancels a `ci` run still going, so push nothing else meanwhile.
+- On pushes to main, on pull requests and by hand. Not on tags, and nothing enforces that a tagged commit was checked: push the release commit first, and tag it only once its `ci` and `release` runs are green. A newer push to main cancels the `ci` run of an older push, so push nothing else meanwhile; a run started by hand is not cancelled by a push.
 
 ## Rules
 

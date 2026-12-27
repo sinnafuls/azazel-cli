@@ -5,8 +5,8 @@ name: ci
 # Windows and macOS as well; the release workflow builds every platform anyway.
 #
 # The Actions cache holds 10 GB per repository and evicts what was used longest ago, which the
-# release builds' dependency caches share. So the Rust caches are saved by runs on main only; pull
-# requests restore those.
+# release builds' dependency caches share. So the Rust caches are saved by runs on main only (pull
+# requests restore those), and the `caches` job deletes the ones a newer cache replaced.
 on:
   push:
     branches: [main]
@@ -17,9 +17,10 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same branch replaces the run still going for an older one.
+# A newer push to the same branch replaces the run still going for an older one. A run started by
+# hand has a group of its own, so neither cancels the other.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 # The Linux packages screen capture (the `screen` feature) links against; every Rust job on Linux
@@ -56,14 +57,14 @@ jobs:
       - run: bun run test
       - run: bun run build
 
-  # On Linux, clippy and the tests run on runners of their own, beside each other; on Windows and
-  # macOS (runs started by hand) one job does both. The Rust tests need no built web page: without
+  # Clippy and the tests run on runners of their own, beside each other; Windows and macOS only in
+  # runs started by hand. The Rust tests need no built web page: without
   # it the placeholder page is embedded, which is all the tests of `azazel-remote` ask for.
   check:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[{"os":"ubuntu-latest","task":"clippy"},{"os":"ubuntu-latest","task":"test"},{"os":"windows-latest","task":"all"},{"os":"macos-latest","task":"all"}]' || '[{"os":"ubuntu-latest","task":"clippy"},{"os":"ubuntu-latest","task":"test"}]') }}
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[{"os":"ubuntu-latest","task":"clippy"},{"os":"ubuntu-latest","task":"test"},{"os":"windows-latest","task":"clippy"},{"os":"windows-latest","task":"test"},{"os":"macos-latest","task":"clippy"},{"os":"macos-latest","task":"test"}]' || '[{"os":"ubuntu-latest","task":"clippy"},{"os":"ubuntu-latest","task":"test"}]') }}
     name: check (${{ matrix.os }}, ${{ matrix.task }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -105,26 +106,23 @@ jobs:
       - if: runner.os == 'Linux'
         uses: rui314/setup-mold@v1
       # The dependencies only: a fresh checkout is newer than any cached build of the workspace's
-      # own crates, so cargo rebuilds those whatever the cache holds. Only Linux caches are saved:
-      # the runs by hand are too rare to keep Windows and macOS ones.
-      - uses: Swatinem/rust-cache@v2
+      # own crates, so cargo rebuilds those whatever the cache holds.
+      - uses: ./.github/actions/rust-cache
         with:
           key: ${{ matrix.task }}
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && runner.os == 'Linux' }}
-      - if: matrix.task != 'test'
+      - if: matrix.task == 'clippy'
         run: cargo fmt --check
       - if: runner.os == 'Linux'
         run: |
           while [ ! -f "$RUNNER_TEMP/apt-done" ]; do sleep 2; done
           tail -5 "$RUNNER_TEMP/apt.log"
           exit "$(cat "$RUNNER_TEMP/apt-done")"
-      - if: matrix.task != 'test'
+      - if: matrix.task == 'clippy'
         run: cargo clippy --workspace --all-targets -- -D warnings
       # `azazel --ssh` through the real ssh: the runner logs in to itself with a key made for
       # this job, and the remote:: tests run through it beside the stand-in (AZAZEL_TEST_SSH).
       # Set up before the tests, so they run in the one test build instead of a second one.
-      - if: matrix.task == 'test'
+      - if: matrix.task == 'test' && runner.os == 'Linux'
         run: |
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/id_ed25519
@@ -140,14 +138,27 @@ jobs:
       # nextest runs every test in a process of its own, many at once. The docs check is one of
       # them (docs-check's the_docs_of_this_repository_agree_with_the_code), so it needs no build
       # of its own. nextest leaves doc examples out; `--doc` runs those. Most of the slow tests wait
-      # on processes and timers rather than use a core, so it runs three tests per core.
+      # on processes and timers rather than use a core, so it runs several tests per core.
+      # The stand-in programs of tests/fixtures are built with everything else, in one build that
+      # shares its dependencies: built by the first test that wants one, they compiled some of those
+      # again with other features while a dozen tests waited over a minute.
       - if: matrix.task == 'test'
+        env:
+          AZAZEL_TEST_FIXTURES_BUILT: "1"
         run: |
-          while [ ! -f "$RUNNER_TEMP/disk-freed" ]; do sleep 2; done
-          AZAZEL_TEST_SSH=1 cargo nextest run --workspace --no-fail-fast --test-threads 12
+          threads=8
+          if [ "$RUNNER_OS" = Linux ]; then
+            while [ ! -f "$RUNNER_TEMP/disk-freed" ]; do sleep 2; done
+            export AZAZEL_TEST_SSH=1
+            threads=12
+          fi
+          # macOS allows a shell 256 open files, too few for the team tests side by side.
+          if [ "$RUNNER_OS" = macOS ]; then ulimit -n 8192; fi
+          cargo build --workspace --bins --tests
+          cargo nextest run --workspace --no-fail-fast --test-threads "$threads"
           cargo test --workspace --doc
-      - if: matrix.task == 'all'
-        run: cargo test --workspace --no-fail-fast
+      - if: always()
+        run: bash .github/scripts/keep-rust-cache.sh save
 
   # Type-checks the build without any optional feature, beside the other jobs.
   no-default-features:
@@ -157,12 +168,12 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup show
       - uses: rui314/setup-mold@v1
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-cache
         with:
-          shared-key: check-no-default-features
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: check-no-default-features
       - run: cargo check --no-default-features -p azazel-cli
+      - if: always()
+        run: bash .github/scripts/keep-rust-cache.sh save
 
   # The container image of `azazel serve` (docs/hosted.md): built as the Dockerfile says, without
   # pushing, then started with a throwaway account that signs in over HTTP (tests/docker/smoke.sh).
@@ -233,11 +244,9 @@ jobs:
         working-directory: web
       - run: rustup show
       - uses: rui314/setup-mold@v1
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-cache
         with:
-          shared-key: e2e-binary
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: e2e-binary
       - run: |
           echo 'set man-db/auto-update false' | sudo debconf-communicate > /dev/null
           sudo dpkg-reconfigure man-db
@@ -260,6 +269,22 @@ jobs:
           path: web/build
           if-no-files-found: error
           retention-days: 1
+      - if: always()
+        run: bash .github/scripts/keep-rust-cache.sh save
+
+  # Keeps the caches within GitHub's 10 GB; see the note at the top.
+  caches:
+    needs: [check, no-default-features, e2e-binary]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash .github/scripts/prune-rust-caches.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   # The browser tests: Chromium on Linux against a real `azazel remote` in front of a scripted
   # background session (tests/fixtures/scripts/web_session.json), split over eight runners.

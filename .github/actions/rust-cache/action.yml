@@ -1,0 +1,23 @@
+name: Rust cache
+description: >-
+  Swatinem/rust-cache without its age rule. When a manifest or the lockfile changed, that action
+  deletes every restored file older than a week, by the time it was compiled: one edited line of a
+  Cargo.toml then compiled all 600 dependencies again. The last step of a job that uses this runs
+  .github/scripts/keep-rust-cache.sh, which dates the files ahead before they are saved; here they
+  get the present time back, since cargo rebuilds what depends on a file from the future.
+inputs:
+  key:
+    description: Names the cache; jobs that compile different things need different names
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: Swatinem/rust-cache@v2
+      with:
+        prefix-key: v1-rust
+        shared-key: ${{ inputs.key }}
+        cache-on-failure: true
+        # A cache saved on a tag or another branch is out of reach of every other ref.
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    - shell: bash
+      run: bash .github/scripts/keep-rust-cache.sh restored

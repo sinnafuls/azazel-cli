@@ -29,8 +29,9 @@ pub fn fixture_program(package: &str) -> PathBuf {
         build.arg("--release");
     }
     build.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    // CI builds every stand-in before the tests (AZAZEL_TEST_FIXTURES_BUILT).
     assert!(
-        build.status().unwrap().success(),
+        std::env::var_os("AZAZEL_TEST_FIXTURES_BUILT").is_some() || build.status().unwrap().success(),
         "could not build the {package} fixture"
     );
     let binary = profile_dir.join(format!("{package}{}", std::env::consts::EXE_SUFFIX));

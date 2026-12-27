@@ -122,11 +122,9 @@ jobs:
       # Caches the compiled dependencies (not the workspace's own crates, which change every
       # release) of this target. Saved by runs on main (pushes and manual ones), restored by all: a
       # cache saved on a tag or another branch is out of reach of the next release.
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-cache
         with:
-          shared-key: release-${{ matrix.target }}
-          cache-targets: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: release-${{ matrix.target }}
       # Linux builds in a Debian bookworm container (glibc 2.36), so the binary starts on every
       # distribution from Ubuntu 22.04 and Debian 12 on; the runner's own glibc is newer than
       # that of the LTS releases. The container is started by hand, not with `container:`, so the
@@ -139,6 +137,8 @@ jobs:
           sh .github/scripts/check-linux-binary.sh target/${{ matrix.target }}/dist/azazel 2.36
       - if: runner.os != 'Linux'
         run: cargo xtask dist --target ${{ matrix.target }}
+      - if: always()
+        run: bash .github/scripts/keep-rust-cache.sh save
       - name: Upload to the release
         if: ${{ github.ref_type == 'tag' }}
         env:

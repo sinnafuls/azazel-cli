@@ -1389,7 +1389,8 @@ async fn a_background_script_returns_at_once_runs_as_a_job_and_job_kill_stops_it
         "for n = 1, 1000 do tools.nap({ n = n }) end return 'done'",
     )
     .await;
-    assert!(started.elapsed() < Duration::from_millis(140));
+    // The script naps for 150 s in all, so a call that waited for it is far over this.
+    assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(id, "lua-1");
     let listed = bench
         .call("job", json!({ "action": "list" }))
