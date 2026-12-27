@@ -5,6 +5,10 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Added
+
+- `screen` says when an action probably did nothing or only partly worked, and what to try next.
+
 ### Changed
 
 - Sign-ins for Claude, Codex, Copilot and the Gemini CLI name current client versions; for Codex this keeps newly released models in the list.
@@ -12,10 +16,6 @@ GitHub are its section here.
 ### Fixed
 
 - A control character in a window's text no longer breaks reading the window.
-
-### Added
-
-- `screen` says when an action probably did nothing or only partly worked, and what to try next.
 - Saving a file at the moment azazel takes a checkpoint no longer loses that checkpoint (`checkpoints are off: … short read while indexing`); it is taken again.
 - A message sent to a working agent at the moment its tool finishes, such as one between the workers of a swarm, is now read at its next step instead of a step later or not at all.
 - A background session that is asked to end (`SIGTERM`, a shutdown) just as it starts now ends cleanly instead of staying in `azazel ps` as interrupted.
