@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.52.0] - 2026-12-27
+
 ### Added
 
 - `screen` says when an action probably did nothing or only partly worked, and what to try next.
