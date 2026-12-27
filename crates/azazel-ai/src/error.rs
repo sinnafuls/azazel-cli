@@ -27,6 +27,10 @@ pub enum AiError {
     Overloaded,
     #[error("the request exceeds the model's context window")]
     ContextOverflow,
+    /// The provider would not accept a request of this size in bytes (HTTP 413). Smaller images
+    /// may get it through; the context window is not what was passed.
+    #[error("the request is too large for the provider")]
+    PayloadTooLarge,
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("network error: {0}")]
@@ -63,6 +67,7 @@ impl AiError {
             AiError::Auth(_)
             | AiError::Quota { .. }
             | AiError::ContextOverflow
+            | AiError::PayloadTooLarge
             | AiError::InvalidRequest(_)
             | AiError::Refused { .. }
             | AiError::Aborted => false,

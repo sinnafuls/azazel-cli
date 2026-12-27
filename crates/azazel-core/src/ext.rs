@@ -1178,6 +1178,20 @@ impl AgentHooks for BusHooks {
         }
     }
 
+    async fn shrink_images(&self, _: &AgentInfo, messages: &mut Vec<Message>) -> usize {
+        let mut work = std::mem::take(messages);
+        let done = tokio::task::spawn_blocking(move || {
+            let changed = crate::media::shrink_images(&mut work);
+            (work, changed)
+        });
+        // A task that failed counts as nothing changed, and the caller then drops `messages`.
+        let Ok((work, changed)) = done.await else {
+            return 0;
+        };
+        *messages = work;
+        changed
+    }
+
     async fn before_request(&self, agent: &AgentInfo, request: &mut Request) {
         let prompt = self.prompt.prompt(agent).await;
         request.system = prompt.system;

@@ -341,7 +341,11 @@ pub fn decoder(provider: &ProviderConfig, model: &ModelInfo) -> Box<dyn Decoder>
 pub fn classify_error(status: u16, body: &str) -> Option<AiError> {
     // 413 comes from the edge proxy, often without a JSON body: the request is too large to accept.
     if status == 413 {
-        return Some(AiError::ContextOverflow);
+        return Some(if is_context_overflow(body) {
+            AiError::ContextOverflow
+        } else {
+            AiError::PayloadTooLarge
+        });
     }
     let parsed = serde_json::from_str::<Value>(body).ok();
     let (kind, message) = parsed.as_ref().map_or(("", ""), error_fields);
@@ -873,8 +877,8 @@ fn classify_kind(kind: &str, message: &str) -> Option<AiError> {
             message: message.to_string(),
         }),
         "authentication_error" | "permission_error" => Some(AiError::Auth(message.to_string())),
-        "request_too_large" => Some(AiError::ContextOverflow),
         _ if is_context_overflow(message) => Some(AiError::ContextOverflow),
+        "request_too_large" => Some(AiError::PayloadTooLarge),
         // A subscription refuses requests it will not bill to the plan (some tool names, a used-up
         // usage window) with a 400 about extra usage. Retrying on the same account does not help,
         // but another account or another model in the chain may answer.

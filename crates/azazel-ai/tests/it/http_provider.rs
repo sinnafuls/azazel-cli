@@ -676,3 +676,50 @@ async fn a_call_written_as_text_runs_only_for_the_tools_the_request_offered() {
         assert_eq!(message.tool_calls().count(), calls);
     }
 }
+
+#[tokio::test]
+async fn a_413_is_a_payload_error_for_every_wire() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    // Bedrock speaks through the AWS SDK, not through this provider.
+    let wires = [
+        WireApi::AnthropicMessages,
+        WireApi::OpenAiResponses,
+        WireApi::OpenAiChat,
+        WireApi::OpenRouter,
+        WireApi::GoogleGenerative,
+        WireApi::OllamaChat,
+        WireApi::AzureOpenAiResponses,
+        WireApi::AzureOpenAiChat,
+    ];
+    let cases = [
+        ("<html>Request Entity Too Large</html>", AiError::PayloadTooLarge),
+        (
+            r#"{"error":{"message":"Request body too large","type":"invalid_request_error"}}"#,
+            AiError::PayloadTooLarge,
+        ),
+        (
+            r#"{"error":{"message":"Request too large on tokens per minute: Limit 6000, Requested 9000"}}"#,
+            AiError::ContextOverflow,
+        ),
+    ];
+    for (body, expected) in cases {
+        server.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(413).set_body_string(body))
+            .mount(&server)
+            .await;
+        for wire in wires {
+            let config = ProviderConfig {
+                requires_key: false,
+                ..ProviderConfig::new("acme", wire, server.uri())
+            };
+            let credentials = Credentials::with_env(dir.path().join("auth.json"), Arc::new(|_| None));
+            let provider = HttpProvider::new(config, http_client(), Arc::new(credentials));
+            let result = provider
+                .stream(&model(), &request(), CancellationToken::new())
+                .await;
+            assert_eq!(result.err(), Some(expected.clone()), "{wire:?}: {body}");
+        }
+    }
+}

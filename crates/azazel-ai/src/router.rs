@@ -612,6 +612,7 @@ impl Router {
                 }
                 Err(
                     e @ (AiError::ContextOverflow
+                    | AiError::PayloadTooLarge
                     | AiError::InvalidRequest(_)
                     | AiError::Refused { .. }
                     | AiError::Aborted),
@@ -798,6 +799,7 @@ impl Router {
                 }
                 Err(
                     e @ (AiError::ContextOverflow
+                    | AiError::PayloadTooLarge
                     | AiError::InvalidRequest(_)
                     | AiError::Refused { .. }
                     | AiError::Aborted),

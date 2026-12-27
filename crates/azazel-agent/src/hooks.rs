@@ -25,6 +25,12 @@ pub trait AgentHooks: Send + Sync {
     /// May rewrite the messages about to be sent. The change is not persisted.
     async fn context(&self, _agent: &AgentInfo, _messages: &mut Vec<Message>) {}
 
+    /// The provider refused the request as too large to accept. Makes images in `messages`
+    /// smaller and returns how many it changed; 0 leaves the conversation as it was.
+    async fn shrink_images(&self, _agent: &AgentInfo, _messages: &mut Vec<Message>) -> usize {
+        0
+    }
+
     /// Last chance to change the request: system parts, tools, sampling.
     async fn before_request(&self, _agent: &AgentInfo, _request: &mut Request) {}
 

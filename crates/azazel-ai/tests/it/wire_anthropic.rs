@@ -1304,7 +1304,13 @@ fn classify_error_returns_only_what_the_generic_mapping_would_miss() {
     let cases = [
         (400, invalid, too_long, overflow.clone()),
         (400, invalid, over_limit, overflow.clone()),
-        (413, "request_too_large", "Request too large", overflow),
+        (
+            413,
+            "request_too_large",
+            "Request too large",
+            Some(AiError::PayloadTooLarge),
+        ),
+        (413, "request_too_large", too_long, overflow),
         (529, "overloaded_error", "Overloaded", overloaded.clone()),
         // The generic mapping would call this a plain server error.
         (500, "overloaded_error", "Overloaded", overloaded),
@@ -1341,7 +1347,7 @@ fn classify_error_returns_only_what_the_generic_mapping_would_miss() {
     // The edge proxy answers without the JSON envelope.
     assert_eq!(
         anthropic::classify_error(413, "<html>Payload Too Large</html>"),
-        Some(AiError::ContextOverflow)
+        Some(AiError::PayloadTooLarge)
     );
     assert_eq!(anthropic::classify_error(502, "<html>Bad Gateway</html>"), None);
     assert_eq!(anthropic::classify_error(400, ""), None);
@@ -1508,7 +1514,7 @@ fn a_full_usage_window_is_a_quota_error_with_its_reset_time() {
     // Everything else is what `classify_error` says.
     assert_eq!(
         anthropic::classify_response(413, &reqwest::header::HeaderMap::new(), ""),
-        Some(AiError::ContextOverflow)
+        Some(AiError::PayloadTooLarge)
     );
 }
 

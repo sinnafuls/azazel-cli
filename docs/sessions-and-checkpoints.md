@@ -513,7 +513,10 @@ An agent that is not offered `session_recall` (a sub-agent whose definition leav
 instead, `[result elided: <n> bytes; re-run the tool if needed]`, and a summary without ids.
 
 The UI reports `context compacted: <before> → <after> tokens`; `/context` shows what the context is made of. If
-a provider rejects a request as too large, azazel summarises and retries once.
+a provider rejects a request as past the context window, azazel summarises and retries once. A request refused as
+too large in bytes (HTTP 413) is first sent again with its large images scaled down, and is summarised only if
+that does not help or there is no such image. Only the conversation in memory changes: the session keeps the
+originals, so a resumed session sends them again.
 
 When a summary fails, azazel makes room without another model call and says so once per level. First every old
 tool result that may be elided is elided. If a forced summary has failed as well and the context is still at the

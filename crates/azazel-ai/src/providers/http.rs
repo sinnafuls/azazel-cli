@@ -836,6 +836,25 @@ const MAX_ERROR_BODY: usize = 2000;
 fn http_error(classify: Classify, status: u16, headers: &HeaderMap, body: &str) -> AiError {
     let retry_after = retry_after(headers);
     match classify(status, headers, body) {
+        Some(AiError::ContextOverflow) => return AiError::ContextOverflow,
+        // Too large to accept, whatever else the body says, unless it is a count of tokens that
+        // was passed: that is for a summary to mend, not smaller images.
+        _ if status == 413 => {
+            let lower = body.to_ascii_lowercase();
+            return if [
+                "token limit",
+                "tokens per minute",
+                "too many tokens",
+                "context window",
+            ]
+            .iter()
+            .any(|said| lower.contains(said))
+            {
+                AiError::ContextOverflow
+            } else {
+                AiError::PayloadTooLarge
+            };
+        }
         Some(AiError::RateLimit { retry_after: None }) => return AiError::RateLimit { retry_after },
         Some(error) => return error,
         None => {}

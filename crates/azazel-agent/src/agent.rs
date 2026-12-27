@@ -925,6 +925,7 @@ impl Actor {
         let mut stop_hook_active = false;
         let mut stop_blocks = 0u32;
         let mut overflowed = false;
+        let mut shrunk = false;
         let mut final_report = false;
         let mut rule_stops = 0u32;
         loop {
@@ -1008,6 +1009,15 @@ impl Actor {
                     }
                 }
             };
+            // A request too big in bytes is first sent again with smaller images; only when that
+            // is not enough is the conversation summarised.
+            if !shrunk && matches!(reply, Err(AiError::PayloadTooLarge)) {
+                shrunk = true;
+                if self.inbox.drive(self.core.shrink_images()).await {
+                    self.core.emit(AgentEvent::TurnEnd);
+                    continue;
+                }
+            }
             let message = match reply {
                 Ok(Reply::Message(message)) => *message,
                 Ok(Reply::Withdrawn(note)) => {
@@ -1023,7 +1033,7 @@ impl Actor {
                     self.core.emit(AgentEvent::TurnEnd);
                     return Ok(StopReason::Aborted);
                 }
-                Err(AiError::ContextOverflow) if !overflowed => {
+                Err(refused @ (AiError::ContextOverflow | AiError::PayloadTooLarge)) if !overflowed => {
                     overflowed = true;
                     self.core.emit(AgentEvent::TurnEnd);
                     // The forced summary of this turn just failed: the same one would again.
@@ -1039,7 +1049,7 @@ impl Actor {
                     match compacted {
                         Ok(true) => continue,
                         Ok(false) => {
-                            return Err(format!("{}; nothing left to compact", AiError::ContextOverflow));
+                            return Err(format!("{refused}; nothing left to compact"));
                         }
                         Err(error) => {
                             // The provider said the request is too large, so the window check is
@@ -1052,10 +1062,7 @@ impl Actor {
                             if dropped && !matches!(error, AiError::Aborted) && !cancel.is_cancelled() {
                                 continue;
                             }
-                            return Err(format!(
-                                "{}; compaction failed: {error}",
-                                AiError::ContextOverflow
-                            ));
+                            return Err(format!("{refused}; compaction failed: {error}"));
                         }
                     }
                 }
@@ -1065,6 +1072,7 @@ impl Actor {
                 }
             };
             overflowed = false;
+            shrunk = false;
 
             let stop = message.meta.as_ref().map_or(StopReason::Stop, |m| m.stop);
             let calls: Vec<Call> = message
@@ -1220,7 +1228,10 @@ impl Actor {
                     return Err(AiError::Aborted);
                 }
                 // Another model is not asked on its own: a refusal says what the user is to decide.
-                AiError::ContextOverflow | AiError::InvalidRequest(_) | AiError::Refused { .. } => {
+                AiError::ContextOverflow
+                | AiError::PayloadTooLarge
+                | AiError::InvalidRequest(_)
+                | AiError::Refused { .. } => {
                     return Err(error);
                 }
                 error => {
@@ -1458,6 +1469,25 @@ impl Core {
                 RouteEvent::TierDropped { model, tier } => AgentEvent::TierDropped { model, tier },
             });
         }
+    }
+
+    /// Has the hooks make the images of the context smaller; true when any got smaller. Only
+    /// the context in memory changes: the session keeps the originals.
+    async fn shrink_images(&mut self) -> bool {
+        let mut messages = self.entries.iter().map(|entry| entry.message.clone()).collect();
+        let changed = self.hooks.shrink_images(&self.info, &mut messages).await;
+        if changed == 0 {
+            return false;
+        }
+        for (entry, message) in self.entries.iter_mut().zip(messages) {
+            entry.message = message;
+        }
+        self.emit(AgentEvent::Notice {
+            text: format!(
+                "The request was too large for the provider, so images were scaled down ({changed}). The session keeps the originals."
+            ),
+        });
+        true
     }
 
     /// Elides old tool results and compacts when the context is close to the model's window.

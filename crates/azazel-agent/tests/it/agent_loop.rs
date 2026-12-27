@@ -3934,3 +3934,125 @@ async fn the_fallback_notice_is_repeated_only_when_it_escalates() {
     assert!(third.is_empty(), "{third:?}");
     assert_eq!(session.recorder.compactions.lock().unwrap().len(), 2);
 }
+
+/// Cuts every image of the conversation down to `small`.
+struct Shrinker;
+
+#[async_trait]
+impl AgentHooks for Shrinker {
+    async fn shrink_images(&self, _: &AgentInfo, messages: &mut Vec<Message>) -> usize {
+        let mut changed = 0;
+        for block in messages.iter_mut().flat_map(|message| &mut message.content) {
+            if let Block::Image { data, .. } = block
+                && data != "small"
+            {
+                *data = "small".into();
+                changed += 1;
+            }
+        }
+        changed
+    }
+}
+
+fn history_with_an_image() -> Vec<ContextEntry> {
+    let mut entries = history();
+    entries[0].message.content.push(Block::Image {
+        mime: "image/png".into(),
+        data: "large".into(),
+    });
+    entries
+}
+
+fn images(request: &Request) -> Vec<String> {
+    request
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            Block::Image { data, .. } => Some(data.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_request_too_large_shrinks_images_and_keeps_the_conversation() {
+    let mut session = start(Setup {
+        initial: history_with_an_image(),
+        hooks: Arc::new(Shrinker),
+        ..Setup::default()
+    });
+    session.mock.push("a", MockStep::fail(AiError::PayloadTooLarge));
+    session.mock.push("a", MockStep::text("third done"));
+    let events = session.run("third task").await;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::Idle {
+            stop: StopReason::Stop
+        })
+    ));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Notice { text } if text.contains("scaled down"))),
+        "{events:?}"
+    );
+    let requests = session.mock.requests_for("a");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(images(&requests[0]), ["large"]);
+    assert_eq!(images(&requests[1]), ["small"]);
+    assert_eq!(requests[1].messages.len(), requests[0].messages.len());
+    // Nothing was summarised, and nothing already in the session was rewritten.
+    assert!(session.recorder.compactions.lock().unwrap().is_empty());
+    assert!(session.recorder.edits.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_request_still_too_large_is_compacted() {
+    // With images that shrink, and with nothing to shrink them.
+    let cases: [(Arc<dyn AgentHooks>, usize); 2] = [(Arc::new(Shrinker), 2), (Arc::new(NoHooks), 1)];
+    for (hooks, refusals) in cases {
+        let mut session = start(Setup {
+            initial: history_with_an_image(),
+            hooks,
+            ..Setup::default()
+        });
+        for _ in 0..refusals {
+            session.mock.push("a", MockStep::fail(AiError::PayloadTooLarge));
+        }
+        session.mock.push("a", MockStep::text("## Goal\nboth tasks done"));
+        session.mock.push("a", MockStep::text("third done"));
+        let events = session.run("third task").await;
+        assert!(
+            matches!(
+                events.last(),
+                Some(AgentEvent::Idle {
+                    stop: StopReason::Stop
+                })
+            ),
+            "{events:?}"
+        );
+        assert_eq!(session.recorder.compactions.lock().unwrap().len(), 1);
+        let requests = session.mock.requests_for("a");
+        assert_eq!(requests.len(), refusals + 2);
+        assert!(
+            requests[refusals + 1].messages[0]
+                .text()
+                .contains("both tasks done")
+        );
+    }
+
+    // Refused even after the summary: the run ends and says why.
+    let mut session = start(Setup {
+        initial: history(),
+        ..Setup::default()
+    });
+    session.mock.push("a", MockStep::fail(AiError::PayloadTooLarge));
+    session.mock.push("a", MockStep::text("## Goal\nsummary"));
+    session.mock.push("a", MockStep::fail(AiError::PayloadTooLarge));
+    let events = session.run("third task").await;
+    match events.last() {
+        Some(AgentEvent::Failed { error }) => assert!(error.contains("too large"), "{error}"),
+        other => panic!("{other:?}"),
+    }
+}

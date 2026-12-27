@@ -454,7 +454,7 @@ What happens depends on the failure:
 - Models in cooldown are skipped unless every model in the chain is.
 - A response that breaks off mid-stream is discarded and counts as one attempt; a network or server failure waits the same backoff as before a retry.
 - A billing refusal ("Insufficient Balance") from an OpenAI-compatible provider is treated as a context overflow when the model's window is known and the request is estimated well over it (images count about 1500 tokens each). The provider's message is written to the log.
-- Context overflow, an invalid request and a user abort are not retried and do not fall back.
+- Context overflow, a request too large in bytes (HTTP 413), an invalid request and a user abort are not retried and do not fall back. A 413 is mended by [shrinking images or summarising](sessions-and-checkpoints.md#compaction).
 - A used-up usage allowance (a subscription's 5-hour or weekly window, for example) is not retried on the same
   account. With [several accounts](#several-accounts) the same model is asked again on the next one; otherwise the
   next model in the chain is tried.
