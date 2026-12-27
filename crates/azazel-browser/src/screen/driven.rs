@@ -419,7 +419,7 @@ impl ScreenTool {
 
     /// Downloads the driver if it is missing, watching for Esc meanwhile. `input`: the call sends
     /// input, and may not go on unwatched.
-    async fn fetch(&self, run: &Run, ctx: &ToolCtx, input: bool) -> Result<Fetch, String> {
+    pub(super) async fn fetch(&self, run: &Run, ctx: &ToolCtx, input: bool) -> Result<Fetch, String> {
         if self.cua.installed().await.map_err(said)? {
             return Ok(Fetch::Ready);
         }
@@ -444,7 +444,13 @@ impl ScreenTool {
         fetched.map_err(said)
     }
 
-    async fn elements(&self, input: &Input, run: &Run, ctx: &ToolCtx, store: Option<&ArtifactStore>) -> Done {
+    pub(super) async fn elements(
+        &self,
+        input: &Input,
+        run: &Run,
+        ctx: &ToolCtx,
+        store: Option<&ArtifactStore>,
+    ) -> Done {
         let selector = input
             .window
             .clone()

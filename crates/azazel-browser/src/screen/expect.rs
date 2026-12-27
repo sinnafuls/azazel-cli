@@ -16,7 +16,7 @@ const MAX_TEXT: usize = 200;
 /// Elements named where an expected one is missing.
 const MAX_SEEN: usize = 5;
 /// How long an expectation may take to come true after its action.
-const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
+pub(super) const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
 /// Between two readings of a window that is waited on.
 const POLL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 250 });
 
@@ -138,9 +138,21 @@ pub(super) enum Verdict {
     Unchecked(String),
 }
 
-const REFUSED: &str = "a condition asks for the value of a password field, or of a field not known \
+pub(super) const REFUSED: &str = "a condition asks for the value of a password field, or of a field not known \
                        to be none, and such a value is never read or compared; leave it out, or \
                        narrow `text` to another field";
+
+impl Verdict {
+    /// What the result of an action says of its `expect`.
+    pub(super) fn expectation(&self) -> String {
+        match self {
+            Verdict::Met => "Expectation met".to_string(),
+            Verdict::NotMet(seen) => format!("Expectation not met: {seen}"),
+            Verdict::Refused => format!("The expectation was not checked: {REFUSED}"),
+            Verdict::Unchecked(why) => format!("Could not check the expectation: {why}"),
+        }
+    }
+}
 
 /// Whether all `conditions` hold in `state`, the reading of a window with this title.
 fn evaluate(conditions: &Conditions, state: &super::cua::WindowState, title: &str) -> Verdict {
@@ -264,25 +276,6 @@ pub(super) fn fits(input: &Input) -> Result<(), String> {
 }
 
 impl ScreenTool {
-    /// What to add to the result of an action that was sent to `window`.
-    pub(super) async fn expected(
-        &self,
-        conditions: &Conditions,
-        window: u32,
-        pid: u32,
-        run: &Run,
-        ctx: &ToolCtx,
-    ) -> String {
-        let (verdict, read) = self.until(conditions, window, pid, SETTLE, run, ctx).await;
-        let said = match verdict {
-            Verdict::Met => "Expectation met".to_string(),
-            Verdict::NotMet(seen) => format!("Expectation not met: {seen}"),
-            Verdict::Refused => format!("The expectation was not checked: {REFUSED}"),
-            Verdict::Unchecked(why) => format!("Could not check the expectation: {why}"),
-        };
-        format!("{said}{}", ended(read, window))
-    }
-
     /// `wait` with `wait_for`.
     pub(super) async fn wait_for(&self, input: &Input, run: &Run, ctx: &ToolCtx) -> Done {
         let Some(conditions) = &input.wait_for else {
@@ -332,7 +325,7 @@ impl ScreenTool {
 
     /// Reads the window until the conditions hold, `limit` is over or there is no use in going
     /// on. Also says whether the window was read at all.
-    async fn until(
+    pub(super) async fn until(
         &self,
         conditions: &Conditions,
         window: u32,
@@ -372,6 +365,18 @@ impl ScreenTool {
         run: &Run,
         ctx: &ToolCtx,
     ) -> Result<Verdict, String> {
+        let (found, state) = self.fresh(window, pid, run, ctx).await?;
+        Ok(evaluate(conditions, &state, &found.title))
+    }
+
+    /// A reading of the window made now, which ends the refs given for it.
+    pub(super) async fn fresh(
+        &self,
+        window: u32,
+        pid: u32,
+        run: &Run,
+        ctx: &ToolCtx,
+    ) -> Result<(driven::Found, super::cua::WindowState), String> {
         if run.stopped() {
             return Err(run.why_stopped());
         }
@@ -400,11 +405,11 @@ impl ScreenTool {
             return Err(gone());
         }
         self.ask_about_passwords(found.id, &mut state).await?;
-        Ok(evaluate(conditions, &state, &found.title))
+        Ok((found, state))
     }
 }
 
-fn ended(read: bool, window: u32) -> String {
+pub(super) fn ended(read: bool, window: u32) -> String {
     match read {
         true => format!(". The refs of window {window} have ended; `elements` lists new ones"),
         false => String::new(),

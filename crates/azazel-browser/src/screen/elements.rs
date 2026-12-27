@@ -74,6 +74,43 @@ pub struct Named {
     frame: Option<(i32, i32, u32, u32)>,
     /// What the driver says of it being a password field; `None` when it does not.
     pub password: Option<bool>,
+    /// Where it is in the tree, when its listing showed no other element there.
+    place: Option<Place>,
+}
+
+/// The role and name of an element and of each it is in, itself first.
+type Place = Vec<(String, String)>;
+
+fn place(state: &WindowState, element: &Element) -> Place {
+    let by_index: HashMap<u64, &Element> = state.elements.iter().map(|e| (e.index, e)).collect();
+    let mut out = Vec::new();
+    let mut at = Some(element);
+    while let Some(element) = at
+        && out.len() <= state.elements.len()
+    {
+        let mut label = clean(&element.label);
+        // The driver names a nameless field by what is in it, which is not shown.
+        if closed(element) && label == clean(&element.value) {
+            label.clear();
+        }
+        out.push((element.role.clone(), label));
+        at = element.parent.and_then(|parent| by_index.get(&parent).copied());
+    }
+    out
+}
+
+/// The one element of `state` at `place`; `None` when there is none, or another beside it, or
+/// not all of the window was read.
+fn only<'a>(state: &'a WindowState, place_of: &Place, automation_id: &str) -> Option<&'a Element> {
+    if state.truncated || state.msaa {
+        return None;
+    }
+    let mut found = state.elements.iter().filter(|element| {
+        element.automation_id == automation_id
+            && Some(&element.role) == place_of.first().map(|own| &own.0)
+            && place(state, element) == *place_of
+    });
+    found.next().filter(|_| found.next().is_none())
 }
 
 impl Named {
@@ -81,6 +118,20 @@ impl Named {
     pub fn centre(&self) -> Option<(i32, i32)> {
         let (x, y, width, height) = self.frame.filter(|f| f.2 > 0 && f.3 > 0)?;
         Some((x + (width / 2) as i32, y + (height / 2) as i32))
+    }
+
+    /// The same element in a later reading of its window, when it is certain which it is: one
+    /// element had its role, name and place then, and one has them now.
+    pub(super) fn in_reading(&self, title: &str, state: &WindowState) -> Option<Named> {
+        let place = self.place.as_ref()?;
+        let element = only(state, place, &self.automation_id)?;
+        (!secret(element) && !element.token.is_empty()).then(|| Named {
+            title: clean(title),
+            token: element.token.clone(),
+            frame: element.frame,
+            password: element.password,
+            ..self.clone()
+        })
     }
 
     /// What to find it by without the driver.
@@ -185,6 +236,8 @@ impl Refs {
                         automation_id: element.automation_id.clone(),
                         frame: element.frame,
                         password: element.password,
+                        place: Some(place(state, element))
+                            .filter(|at| only(state, at, &element.automation_id).is_some()),
                     },
                 );
             }

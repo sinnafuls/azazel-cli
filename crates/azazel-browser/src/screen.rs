@@ -26,6 +26,7 @@ use crate::page::{self, ALT, CONTROL, META, SHIFT};
 
 mod abort;
 mod acting;
+mod batch;
 pub mod cua;
 mod driven;
 mod elements;
@@ -742,6 +743,10 @@ struct Input {
     app: Option<String>,
     args: Vec<String>,
     ms: Option<u64>,
+    steps: Option<Vec<Value>>,
+    /// The element of a step's `ref`, found before the steps ran.
+    #[serde(skip)]
+    named: Option<elements::Named>,
     expect: Option<expect::Conditions>,
     wait_for: Option<expect::Conditions>,
     seconds: Option<f64>,
@@ -1086,7 +1091,8 @@ act on a window in the background, by a `ref` from `elements` or by pixels of a 
 `key` need `ref` or `window`. A window that is not in front has no focused control: give `key`, `scroll` and \
 `type` the `ref` of the control, and expect chords like Ctrl+S to be refused unless the window has a menu \
 command for them. `set` replaces the value of a `ref`. With `expect` such an action also says whether the window \
-then shows what you meant, and `wait` with `wait_for` waits for it. `foreground: true` asks for the user's \
+then shows what you meant, and `wait` with `wait_for` waits for it. `steps` does several on one window in one \
+call, when you need no look between them. `foreground: true` asks for the user's \
 real mouse and keyboard, which `move`, `focus`, a held key and display pixels always need.";
 
 /// What the blocking part of an action hands back.
@@ -1633,7 +1639,7 @@ impl Tool for ScreenTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["windows", "elements", "capture", "zoom", "cursor", "focus", "open", "click", "move", "drag", "scroll", "key", "type", "wait", "record", "set"],
+                    "enum": ["windows", "elements", "capture", "zoom", "cursor", "focus", "open", "click", "move", "drag", "scroll", "key", "type", "wait", "record", "set", "steps"],
                     "description": "windows: list id, title, app, position and size. elements: the elements of `window` by role, name and ref, \
                         read through Cua Driver (Windows); narrow with `query`, add a picture with `image`. \
                         capture: image of `window`, \
@@ -1643,7 +1649,8 @@ impl Tool for ScreenTool {
                         capture. focus: bring `window` to the front. open: start `app` (a name, path, file or address). \
                         click/move: at `x`,`y`. drag: `from` (default: the pointer) to `to`. scroll: `dy`/`dx` at `x`,`y` \
                         (default: the pointer). key: `keys`, `repeat` times. type: `text` into the focused window. \
-                        wait: `ms`; or with `wait_for` and `window`, until that holds, at most `ms`. record: frames of `window` or the display for `seconds`."
+                        wait: `ms`; or with `wait_for` and `window`, until that holds, at most `ms`. record: frames of `window` or the display for `seconds`. \
+                        steps: `steps` on `window`."
                 },
                 "window": { "type": ["string", "integer"], "description": "Window id, or part of its title; for pointing actions, whose capture the pixels belong to" },
                 "ref": { "type": "string", "description": "An element from `elements` (e12), for click, type, set, key, scroll and drag" },
@@ -1685,6 +1692,11 @@ impl Tool for ScreenTool {
                     "type": ["object", "array"], "items": { "type": "object" },
                     "description": "wait: the conditions of `expect`, on `window`"
                 },
+                "steps": {
+                    "type": "array", "items": { "type": "object" }, "maxItems": batch::MAX_STEPS,
+                    "description": "steps: click, type, set, key, scroll, drag (with `expect` if wanted) or wait (`ms` or `wait_for`) \
+                        objects with the same fields, run in order until one fails or does not do what it should; ends with `elements`"
+                },
                 "seconds": { "type": "number", "exclusiveMinimum": 0, "maximum": MAX_RECORD_SECONDS, "description": "Length of the recording" },
                 "fps": { "type": "number", "exclusiveMinimum": 0, "maximum": MAX_RECORD_FPS, "description": "Frames per second (default 5)" }
             },
@@ -1704,19 +1716,43 @@ impl Tool for ScreenTool {
                 .unwrap_or_default()
                 .to_string(),
         ];
+        // Every step is held to the rules as the call of it would be. One whose action cannot be
+        // read here fails the whole call before anything is sent.
+        let steps = input.get("steps").and_then(Value::as_array);
+        for step in steps.into_iter().flatten() {
+            if let Some(action) = step.get("action").and_then(Value::as_str) {
+                subjects.push(action.to_string());
+            }
+        }
         // They read the window as `elements` does, and a rule about that holds for them.
-        let given = |key: &str| input.get(key).is_some_and(|v| !v.is_null());
-        if given("expect") || given("wait_for") {
+        let given = |key: &str| {
+            let has = |v: &Value| v.get(key).is_some_and(|v| !v.is_null());
+            has(input) || steps.into_iter().flatten().any(has)
+        };
+        if given("steps") || given("expect") || given("wait_for") {
             subjects.push("elements".to_string());
         }
         subjects
     }
 
+    fn approval_note(&self, input: &Value) -> Option<String> {
+        // The subjects name only the actions.
+        let steps = input.get("steps").and_then(Value::as_array)?;
+        Some(batch::listed(input, steps))
+    }
+
     async fn call(&self, input: Value, ctx: &ToolCtx) -> ToolOutput {
+        // A list would be read by position, past the rules, which look for names.
+        if !input.is_object() {
+            return ToolOutput::error("invalid input: not an object");
+        }
         let input: Input = match serde_json::from_value(input) {
             Ok(input) => input,
             Err(e) => return ToolOutput::error(format!("invalid input: {e}")),
         };
+        if input.steps.is_some() && input.action != "steps" {
+            return ToolOutput::error("nothing was sent: `steps` goes with the action `steps`");
+        }
         if let Err(why) = expect::fits(&input) {
             return ToolOutput::error(why);
         }
@@ -1742,6 +1778,12 @@ impl Tool for ScreenTool {
             }
         };
         let mut done = match input.action.as_str() {
+            "steps" => {
+                let done = self.batch(&input, &run, ctx, store.as_deref()).await;
+                // Kept only when a step sent something.
+                run.give_back();
+                done
+            }
             "wait" if input.wait_for.is_some() => self.wait_for(&input, &run, ctx).await,
             "wait" => match input.ms {
                 Some(ms) if ms <= MAX_WAIT_MS => tokio::select! {
@@ -2135,6 +2177,31 @@ mod tests {
             (Some(3), Some(2), Some(4))
         );
         assert!(DESCRIPTION.contains("untrusted") && DESCRIPTION.contains("zoom"));
+    }
+
+    #[tokio::test]
+    async fn every_step_is_a_subject_for_the_rules() {
+        let home = tempfile::tempdir().unwrap();
+        let tool = ScreenTool {
+            state: Arc::default(),
+            safety: Arc::new(Safety::new(home.path(), Vec::new())),
+            cua: Arc::new(cua::Cua::new(home.path().join("cua-driver"), false)),
+            driver: true,
+            foreground: foreground::Gate::new(azazel_core::config::ScreenForeground::Ask),
+        };
+        let input = json!({ "action": "steps", "window": 1, "steps": [
+            { "action": "click", "x": 1, "y": 2 },
+            { "action": "type", "text": "rm\u{202e} -rf", "expect": { "text": "done" } },
+            { "nonsense": true },
+        ] });
+        assert_eq!(tool.subjects(&input), ["steps", "click", "type", "elements"]);
+        // What the user approves shows every step and its text.
+        let note = tool.approval_note(&input).unwrap();
+        assert!(
+            note.contains("\n2. ") && note.contains(r"rm\u{202e} -rf"),
+            "{note}"
+        );
+        assert!(note.contains("nonsense"), "{note}");
     }
 
     #[test]

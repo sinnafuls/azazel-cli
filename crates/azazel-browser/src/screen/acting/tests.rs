@@ -72,10 +72,14 @@ impl scope::Apps for Faked {
     fn at(&self, _: Option<(i32, i32)>) -> Option<Result<[scope::Names; 2], String>> {
         None
     }
-    fn find(&self, _: &Value) -> Result<scope::Window, String> {
+    fn find(&self, selector: &Value) -> Result<scope::Window, String> {
+        let id = selector
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .unwrap_or(1);
         Ok(scope::Window {
-            id: 1,
-            pid: owner(&locked(&self.0), 1).unwrap_or_default(),
+            id,
+            pid: owner(&locked(&self.0), id).unwrap_or_default(),
             title: "Game".to_string(),
         })
     }
@@ -558,6 +562,111 @@ async fn a_condition_on_a_password_field_is_refused() {
     // Its value names nothing either, and a listing of it shows none.
     let text = rig.sent(wait(json!({ "text": "hunter2" }))).await;
     assert!(text.contains("not met") && !text.contains("with value"), "{text}");
+    rig.done().await;
+}
+
+fn steps(list: Value) -> Value {
+    json!({ "action": "steps", "window": 1, "steps": list })
+}
+
+fn names(rig: &Rig) -> Vec<String> {
+    rig.actions().into_iter().map(|action| action.0).collect()
+}
+
+#[tokio::test]
+async fn steps_stop_at_the_first_failure() {
+    let rig = rig(json!({ "scroll": "effect:suspected_noop:px" })).await;
+    let click = json!({ "action": "click", "ref": "e1" });
+    let scroll = json!({ "action": "scroll", "ref": "e1", "dy": 1 });
+    // A bad third step: the first two are not sent either.
+    for bad in [
+        json!({ "action": "focus" }),
+        json!({ "action": "steps", "steps": [] }),
+        json!({ "action": "click", "ref": "e1", "foreground": true }),
+        json!({ "action": "click", "ref": "e9" }),
+        json!({ "action": "type", "ref": "e1" }),
+        json!({ "action": "click", "ref": "e1", "query": "a" }),
+        json!({ "action": "wait" }),
+        json!(["click"]),
+    ] {
+        let text = rig.refused(steps(json!([click, click, bad]))).await;
+        assert!(text.contains("nothing was sent: step 3"), "{text}");
+    }
+    assert_eq!(rig.actions(), []);
+
+    let text = rig.sent(steps(json!([click, scroll, click]))).await;
+    assert!(text.contains("2 of 3 steps ran"), "{text}");
+    assert!(
+        text.contains("Stopped at step 2: it probably did nothing"),
+        "{text}"
+    );
+    assert!(text.contains("3. click: not run"), "{text}");
+    assert!(
+        text.contains("elements of"),
+        "it ends with a fresh listing: {text}"
+    );
+    assert_eq!(names(&rig), ["click", "scroll"]);
+    rig.done().await;
+
+    // An expectation that fails stops the steps; after one that is met, a `ref` is found again.
+    let rig = rig_after(json!({}), typed_state()).await;
+    let expect = |text: &str| json!({ "action": "click", "x": 10, "y": 20, "expect": { "text": text } });
+    let text = rig.sent(steps(json!([expect("Nothing"), click]))).await;
+    assert!(text.contains("its expectation was not met"), "{text}");
+    assert_eq!(names(&rig), ["click"]);
+    // The window now reads as another one: e1 is not certain to be any element of it.
+    let rig2 = rig_after(json!({}), typed_state()).await;
+    let text = rig2.refused(steps(json!([expect("Saved"), click]))).await;
+    assert!(
+        text.contains("2. click: not run") && text.contains("not certain"),
+        "{text}"
+    );
+    assert_eq!(names(&rig2), ["click"]);
+    rig2.done().await;
+    rig.done().await;
+
+    // The same window read again: the element is found and clicked by its new token.
+    let rig = rig_after(json!({}), Value::Null).await;
+    let wait = json!({ "action": "wait", "ms": 0, "wait_for": { "role": "textbox", "text": "field 0" } });
+    let text = rig.sent(steps(json!([wait, click]))).await;
+    assert!(text.contains("2 of 2 steps ran"), "{text}");
+    assert_eq!(names(&rig), ["click"]);
+    rig.done().await;
+}
+
+#[tokio::test]
+async fn a_step_cannot_leave_its_window() {
+    let rig = rig(json!({})).await;
+    let click = json!({ "action": "click", "ref": "e1" });
+    let elsewhere = json!({ "action": "type", "window": 2, "text": "a" });
+    let text = rig.refused(steps(json!([click, elsewhere]))).await;
+    assert!(text.contains("step 2: it names another window"), "{text}");
+    let other = json!({ "action": "steps", "window": 2, "steps": [click] });
+    let text = rig.refused(other).await;
+    assert!(
+        text.contains("allow_apps") || text.contains("not in the window"),
+        "{text}"
+    );
+    assert_eq!(rig.actions(), []);
+    // A window that changes hands during a step takes nothing, and no later step runs.
+    locked(&rig.desk).meanwhile = |desk| desk.owner = Some(11);
+    let set = json!({ "action": "set", "ref": "e1", "text": "a" });
+    let text = rig.refused(steps(json!([set, click]))).await;
+    assert!(text.contains("2. click: not run"), "{text}");
+    assert_eq!(rig.actions(), []);
+    rig.done().await;
+}
+
+#[tokio::test]
+async fn a_password_field_is_refused_inside_a_batch() {
+    let rig = rig(json!({})).await;
+    locked(&rig.desk).password = Ok(true);
+    let click = json!({ "action": "click", "ref": "e1" });
+    let typed = json!({ "action": "type", "ref": "e2", "text": "a" });
+    let text = rig.refused(steps(json!([click, typed, click]))).await;
+    assert!(text.contains("that is a password field"), "{text}");
+    assert!(text.contains("3. click: not run"), "{text}");
+    assert_eq!(names(&rig), ["click"]);
     rig.done().await;
 }
 

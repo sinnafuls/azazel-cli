@@ -5,6 +5,7 @@
 use super::cua::{Check, Effect, Failure, Next, Reply, Rung, Tool, WindowRead};
 use super::driven::{blocking, locked, writes};
 use super::elements::Named;
+use super::expect::{self, Verdict};
 use super::safety::Showing;
 use super::scope::Field;
 use super::*;
@@ -16,6 +17,15 @@ const MAX_TICKS: u32 = 50;
 struct Step {
     tool: Tool,
     args: Value,
+}
+
+/// An action the driver was asked for.
+pub(super) struct Sent {
+    pub(super) said: String,
+    pub(super) effect: Effect,
+    window: u32,
+    /// What `expect` came to, and whether the window was read for it.
+    pub(super) expected: Option<(Verdict, bool)>,
 }
 
 /// The window input goes to.
@@ -94,7 +104,7 @@ pub(super) fn needs_foreground(what: &str) -> String {
 }
 
 /// The driver's name of a key, and of the modifiers held with it.
-fn key_names(keys: &str) -> Result<(String, Vec<&'static str>), String> {
+pub(super) fn key_names(keys: &str) -> Result<(String, Vec<&'static str>), String> {
     let parsed = page::parse_keys(keys)?;
     let name = parsed.key.to_ascii_lowercase();
     let name = name.strip_prefix("arrow").unwrap_or(&name).to_string();
@@ -110,7 +120,7 @@ fn key_names(keys: &str) -> Result<(String, Vec<&'static str>), String> {
     Ok((name, modifiers))
 }
 
-fn click_step(input: &Input) -> Result<(Tool, Value), String> {
+pub(super) fn click_step(input: &Input) -> Result<(Tool, Value), String> {
     let button = input.button.as_deref().unwrap_or("left");
     mouse_button(input.button.as_deref())?;
     if input.modifiers.as_ref().is_some_and(|m| !m.is_empty()) {
@@ -126,7 +136,7 @@ fn click_step(input: &Input) -> Result<(Tool, Value), String> {
 }
 
 /// The driver's `direction` and `amount` for each axis of a scroll.
-fn scroll_steps(input: &Input) -> Result<Vec<(&'static str, u32)>, String> {
+pub(super) fn scroll_steps(input: &Input) -> Result<Vec<(&'static str, u32)>, String> {
     scroll_turns(input.dx, input.dy)?
         .into_iter()
         .map(|(axis, notches)| {
@@ -230,6 +240,17 @@ fn refused(failure: Failure, input: &Input, window: u32) -> String {
 impl ScreenTool {
     /// Performs `input` through the driver.
     pub(super) async fn act_in_background(&self, input: &Input, run: &Run, ctx: &ToolCtx) -> Done {
+        let sent = self.send_action(input, run, ctx).await?;
+        let mut said = sent.said;
+        if let Some((verdict, read)) = sent.expected {
+            let window = sent.window;
+            said = format!("{said}. {}{}", verdict.expectation(), expect::ended(read, window));
+        }
+        say(said)
+    }
+
+    /// One action, with all its checks.
+    pub(super) async fn send_action(&self, input: &Input, run: &Run, ctx: &ToolCtx) -> Result<Sent, String> {
         let done = self.perform_in_background(input, run, ctx).await;
         if done.is_err() {
             run.give_back();
@@ -237,7 +258,7 @@ impl ScreenTool {
         done
     }
 
-    async fn perform_in_background(&self, input: &Input, run: &Run, ctx: &ToolCtx) -> Done {
+    async fn perform_in_background(&self, input: &Input, run: &Run, ctx: &ToolCtx) -> Result<Sent, String> {
         if run.stopped() {
             return Err(run.why_stopped());
         }
@@ -318,15 +339,24 @@ impl ScreenTool {
         }
         showing.done();
         // Every action is at least one call.
-        let mut said = told(action, &target, effect.unwrap_or(Effect::Unconfirmed));
+        let effect = effect.unwrap_or(Effect::Unconfirmed);
+        let mut said = told(action, &target, effect);
         if let Some(next) = next {
             said = format!("{said}. {}", next_step(&next, input, aim.window));
         }
-        if let Some(conditions) = &input.expect {
-            let seen = self.expected(conditions, aim.window, aim.pid, run, ctx).await;
-            said = format!("{said}. {seen}");
-        }
-        say(said)
+        let expected = match &input.expect {
+            Some(conditions) => Some(
+                self.until(conditions, aim.window, aim.pid, expect::SETTLE, run, ctx)
+                    .await,
+            ),
+            None => None,
+        };
+        Ok(Sent {
+            said,
+            effect,
+            window: aim.window,
+            expected,
+        })
     }
 
     async fn send(
@@ -466,7 +496,11 @@ impl ScreenTool {
     /// The window a `ref`, a capture or `window` names.
     fn aim(&self, input: &Input) -> Result<Aim, String> {
         if let Some(reference) = &input.reference {
-            let named = locked(&self.state.refs).find(reference, self.cua.epoch())?;
+            // A step of `steps` was told its element before the first one ran.
+            let named = match &input.named {
+                Some(named) => named.clone(),
+                None => locked(&self.state.refs).find(reference, self.cua.epoch())?,
+            };
             let window = u32::try_from(named.window).map_err(|e| e.to_string())?;
             if self.safety.apps.owner(window) != Some(named.pid) {
                 locked(&self.state.refs).retire(named.window);
@@ -512,7 +546,7 @@ impl ScreenTool {
     }
 
     /// The capture whose pixels the call names, when its target is still where it was.
-    fn captured(&self, input: &Input) -> Result<Capture, String> {
+    pub(super) fn captured(&self, input: &Input) -> Result<Capture, String> {
         let apps = &self.safety.apps;
         let target = match (&input.window, input.display) {
             (Some(selector), _) => Some(Target::Window(u64::from(self.one_window(selector)?.id))),
