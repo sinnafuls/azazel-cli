@@ -846,8 +846,17 @@ fn two_clients_of_one_session_see_the_same_and_either_answers_an_approval() {
     // The second answers. Both number their commands alike; each gets its own answer.
     two.send(json!({ "id": 1, "type": "approval_response", "request_id": request_id, "decision": "allow" }));
     one.send(json!({ "id": 1, "type": "get_state" }));
-    let seen_one = one.until(|frame| frame["type"] == "idle");
-    let seen_two = two.until(|frame| frame["type"] == "idle");
+    // The run may end before the answer to a command is written, so both are waited for.
+    let answered_and_idle = |client: &Bridge| {
+        let (answered, idle) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+        client.until(|frame| {
+            answered.set(answered.get() || frame["id"] == 1);
+            idle.set(idle.get() || frame["type"] == "idle");
+            answered.get() && idle.get()
+        })
+    };
+    let seen_one = answered_and_idle(&one);
+    let seen_two = answered_and_idle(&two);
     let answer_one = seen_one.iter().find(|frame| frame["id"] == 1).unwrap();
     let answer_two = seen_two.iter().find(|frame| frame["id"] == 1).unwrap();
     assert!(answer_one["data"]["session_id"].is_string(), "{answer_one}");

@@ -100,6 +100,16 @@ jobs:
            sudo dpkg-reconfigure man-db
            sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends "${packages[@]}"
            echo $? > "$RUNNER_TEMP/apt-done") > "$RUNNER_TEMP/apt.log" 2>&1 &
+      # On Windows, most of the time goes into starting programs (git above all), writing small files and
+      # linking. So nothing scans what this throwaway machine builds, the tests' temporary folders are
+      # on the drive of the checkout, which is faster than C:, and LLVM's linker is used.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true
+          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled
+          New-Item -ItemType Directory -Force D:\tmp | Out-Null
+          "TEMP=D:\tmp", "TMP=D:\tmp", "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld" >> $env:GITHUB_ENV
       # Installs the toolchain and components pinned in rust-toolchain.toml.
       - run: rustup show
       # mold links the many test binaries in a fraction of the time ld takes.

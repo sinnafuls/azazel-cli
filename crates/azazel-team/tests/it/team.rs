@@ -470,7 +470,10 @@ pub(crate) fn user_texts(messages: &[Message]) -> Vec<String> {
         .collect()
 }
 
-/// Three agents that each nap 300 ms, started by one `task` call.
+/// How long each of [`three_nappers`] naps: long beside what a busy machine adds to a call.
+const NAP: Duration = Duration::from_millis(1500);
+
+/// Three agents that each nap for [`NAP`], started by one `task` call.
 async fn three_nappers(max_parallel: usize) -> (Duration, String) {
     let mut bench = Bench::new(max_parallel, false).await;
     let agents: Vec<Value> = (1..=3)
@@ -481,7 +484,7 @@ async fn three_nappers(max_parallel: usize) -> (Duration, String) {
     for n in 1..=3 {
         bench.mock.push(
             &format!("w{n}"),
-            MockStep::tools("", &[("n", "nap", json!({ "ms": 300 }))]),
+            MockStep::tools("", &[("n", "nap", json!({ "ms": NAP.as_millis() as u64 }))]),
         );
         bench
             .mock
@@ -495,16 +498,18 @@ async fn three_nappers(max_parallel: usize) -> (Duration, String) {
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_of_one_task_call_run_in_parallel_up_to_the_limit() {
     let (parallel, reports) = three_nappers(4).await;
-    assert!(parallel < Duration::from_millis(700), "took {parallel:?}");
+    // One after another they would take three naps.
+    assert!(parallel < NAP * 2, "took {parallel:?}");
     for n in 1..=3 {
         assert!(
-            reports.contains(&format!("## worker-{n} (done, 0s)\nreport {n}")),
+            reports.contains(&format!("## worker-{n} (done, "))
+                && reports.contains(&format!("s)\nreport {n}")),
             "{reports}"
         );
     }
     // With one slot the call does not wait for the queue: it names the agents that wait their turn.
     let (serial, text) = three_nappers(1).await;
-    assert!(serial < Duration::from_millis(300), "took {serial:?}");
+    assert!(serial < NAP, "took {serial:?}");
     assert!(
         text.starts_with("started: worker-1. queued: worker-2, worker-3"),
         "{text}"

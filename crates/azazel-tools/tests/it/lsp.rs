@@ -594,11 +594,22 @@ async fn warm_files_are_opened_when_the_server_starts() {
 
     bench.ok("read", json!({ "path": "a.fk" })).await;
     bench.until("running, 2 files open").await;
-    let opened: Vec<String> = bench
-        .received()
-        .into_iter()
-        .filter(|line| line.starts_with("textDocument/didOpen "))
-        .collect();
+    // The client counts a file as open once it has sent it, which is before the server notes it.
+    let opened = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let opened: Vec<String> = bench
+                .received()
+                .into_iter()
+                .filter(|line| line.starts_with("textDocument/didOpen "))
+                .collect();
+            if opened.len() >= 2 {
+                break opened;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the server is told of both files");
     assert_eq!(opened.len(), 2, "{opened:?}");
     // The warm file first, then the file that was touched; the missing one is passed over.
     assert!(opened[0].contains("/lib/core.fk\""), "{}", opened[0]);
