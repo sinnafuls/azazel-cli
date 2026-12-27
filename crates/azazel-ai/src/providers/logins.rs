@@ -75,7 +75,7 @@ const CLAUDE_CODE_BETA: &str = "claude-code-20250219";
 /// The Claude Code public OAuth client id, stored base64 so secret scanners stay quiet.
 const CLAUDE_CLIENT_ID: &str = "OWQxYzI1MGEtZTYxYi00NGQ5LTg4ZWQtNTk0NGQxOTYyZjVl";
 /// The CLI identity the subscription endpoint expects on the wire.
-const CLAUDE_USER_AGENT: &str = "claude-cli/2.1.321 (external, cli)";
+const CLAUDE_USER_AGENT: &str = "claude-cli/2.1.358 (external, cli)";
 /// The Codex CLI public OAuth client id.
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 /// The OpenAI claim that names the ChatGPT workspace a token is billed to.

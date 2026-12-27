@@ -94,8 +94,8 @@ const APP_URL: &str = "https://github.com/sinnafuls/azazel-cli";
 const ATTRIBUTION: &[(&str, &str)] = &[("HTTP-Referer", APP_URL), ("X-Title", "azazel")];
 /// The client identity GitHub Copilot's API serves; it refuses requests that name no editor.
 const COPILOT_HEADERS: &[(&str, &str)] = &[
-    ("User-Agent", "copilot/1.0.82"),
-    ("Editor-Version", "copilot/1.0.82"),
+    ("User-Agent", "copilot/1.0.129"),
+    ("Editor-Version", "copilot/1.0.129"),
     ("Copilot-Integration-Id", "copilot-developer-cli"),
     ("Openai-Intent", "conversation-agent"),
     ("X-GitHub-Api-Version", "2026-08-01"),

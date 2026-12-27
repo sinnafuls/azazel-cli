@@ -5,6 +5,10 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Changed
+
+- Sign-ins for Claude, Codex, Copilot and the Gemini CLI name current client versions, so newly released models are not held back.
+
 ### Fixed
 
 - Saving a file at the moment azazel takes a checkpoint no longer loses that checkpoint (`checkpoints are off: … short read while indexing`); it is taken again.

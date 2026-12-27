@@ -19,7 +19,7 @@ use crate::wire::{KeyHeader, add_headers, google};
 pub const PROJECT_FIELD: &str = "project_id";
 /// How the Gemini CLI describes itself; the service is offered to that client.
 const CLIENT_METADATA: &str = "ideType=IDE_UNSPECIFIED,platform=PLATFORM_UNSPECIFIED,pluginType=GEMINI";
-const CLI_VERSION: &str = "0.46.0";
+const CLI_VERSION: &str = "0.74.1";
 /// Limits of the models served here, which the model list does not state.
 const CONTEXT_WINDOW: u64 = 1_048_576;
 const MAX_OUTPUT: u32 = 65_536;
