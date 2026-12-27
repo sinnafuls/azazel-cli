@@ -2,7 +2,7 @@
 //! gate, and a script stays inside its limits.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1530,4 +1530,110 @@ async fn search_and_describe_find_saved_scripts_as_kind_script() {
         out.text_content(),
         "summarize-todos script | script | { dir: string } | tools.run(\"summarize-todos\", input)"
     );
+}
+
+/// Says what it was given. A call with `apply = true` writes. `step` lets a test hold one call
+/// open while another is made.
+#[derive(Default)]
+struct Typed {
+    entered: tokio::sync::Notify,
+    wrote: tokio::sync::Notify,
+    holding: AtomicBool,
+    overlapped: AtomicBool,
+}
+
+#[async_trait]
+impl Tool for Typed {
+    fn name(&self) -> &str {
+        "typed"
+    }
+    fn description(&self) -> &str {
+        "Takes typed fields. For tests."
+    }
+    fn schema(&self) -> Value {
+        json!({"type": "object", "properties": {
+            "apply": {"type": "boolean"},
+            "step": {"type": "string"},
+            "tags": {"type": "array"}
+        }})
+    }
+    fn access(&self, input: &Value) -> Access {
+        if input["apply"] == true {
+            Access::Write
+        } else {
+            Access::Read
+        }
+    }
+    fn subjects(&self, _: &Value) -> Vec<String> {
+        Vec::new()
+    }
+    async fn call(&self, input: Value, _: &ToolCtx) -> ToolOutput {
+        match input["step"].as_str() {
+            Some("hold") => {
+                self.holding.store(true, Ordering::SeqCst);
+                self.entered.notify_one();
+                // A write that wrongly runs beside this call ends the wait at once. One that is
+                // rightly held back cannot start until this call returns, so the wait runs out.
+                let _ = tokio::time::timeout(Duration::from_secs(1), self.wrote.notified()).await;
+                self.holding.store(false, Ordering::SeqCst);
+            }
+            Some("wait") => self.entered.notified().await,
+            Some("write") => {
+                if self.holding.load(Ordering::SeqCst) {
+                    self.overlapped.store(true, Ordering::SeqCst);
+                }
+                self.wrote.notify_one();
+            }
+            _ => {}
+        }
+        ToolOutput::text(input.to_string())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_table_reaches_an_array_field_as_a_list() {
+    let bench = Bench::new("auto", CodeLimits::default());
+    bench.registry.tools.add("test", Arc::new(Typed::default()));
+    let output = bench.run("return tools.typed({ tags = {} })").await;
+    assert!(!output.is_error, "{}", output.text_content());
+    assert_eq!(output.text_content(), r#"{"tags":[]}"#);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_with_a_wrong_type_is_told_the_field() {
+    let bench = Bench::new("auto", CodeLimits::default());
+    bench.registry.tools.add("test", Arc::new(Typed::default()));
+    let output = bench.run("return tools.typed({ tags = { a = 1 } })").await;
+    assert!(output.is_error);
+    assert!(
+        output
+            .text_content()
+            .contains("typed: `typed`: `tags` must be array, not an object."),
+        "{}",
+        output.text_content()
+    );
+    assert!(!bench.seen().iter().any(|call| call.starts_with("typed ")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_whose_flag_needs_repair_does_not_run_beside_other_calls() {
+    let bench = Bench::new("auto", CodeLimits::default());
+    let typed = Arc::new(Typed::default());
+    bench.registry.tools.add("test", typed.clone());
+    let output = bench
+        .run(
+            r#"
+            parallel({
+                function() tools.typed({ step = "hold" }) end,
+                function()
+                    tools.typed({ step = "wait" })
+                    tools.typed({ step = "write", apply = "true" })
+                end,
+            })
+            return "done"
+            "#,
+        )
+        .await;
+    assert!(!output.is_error, "{}", output.text_content());
+    assert!(!typed.overlapped.load(Ordering::SeqCst));
 }

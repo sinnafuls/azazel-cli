@@ -574,12 +574,19 @@ impl Run {
             call_id: format!("{}.{site}", self.ctx.call_id),
             ..self.ctx.clone()
         };
-        let shares = self
+        let tool = self
             .caller
             .available(&ctx)
-            .iter()
-            .find(|tool| tool.name() == name)
-            .is_none_or(|tool| tool.concurrency_safe(&input));
+            .into_iter()
+            .find(|tool| tool.name() == name);
+        // Repaired here as well as in the caller: `apply = "true"` is a write, and must be seen as
+        // one before it is decided what may run beside it.
+        let input = match &tool {
+            Some(tool) => azazel_agent::checked_input(tool.as_ref(), input)
+                .map_err(|message| format!("{name}: {message}"))?,
+            None => input,
+        };
+        let shares = tool.is_none_or(|tool| tool.concurrency_safe(&input));
         let output = if shares {
             let _beside = self.turns.read().await;
             self.caller.call(&ctx, name, input).await

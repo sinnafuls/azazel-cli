@@ -115,10 +115,30 @@ pub(crate) fn repair(schema: &Value, input: &mut Value, repairs: &mut Vec<String
 /// `tool`'s schema as a model's is. The error is what a model would be told.
 pub fn checked_input(tool: &dyn Tool, mut input: Value) -> Result<Value, String> {
     let schema = tool.schema();
+    empty_lists(&schema, &mut input);
     repair(&schema, &mut input, &mut Vec::new());
     match mismatch(tool.name(), &schema, &input) {
         Some(message) => Err(message),
         None => Ok(input),
+    }
+}
+
+/// A script's empty table has no keys to tell a list from an object by, and arrives as `{}`.
+/// Where a field takes a list and no object, it is the empty list.
+fn empty_lists(schema: &Value, input: &mut Value) {
+    let Some(object) = input.as_object_mut() else {
+        return;
+    };
+    let empty = Value::Object(Map::new());
+    for (key, value) in object {
+        let field = schema
+            .get("properties")
+            .and_then(|properties| properties.get(key));
+        if *value == empty
+            && field.is_some_and(|field| fits(field, &Value::Array(Vec::new())) && !fits(field, &empty))
+        {
+            *value = Value::Array(Vec::new());
+        }
     }
 }
 
