@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.52.1] - 2026-12-27
+
 ### Changed
 
 - `Allow this session` and `Always allow` on a `screen` call now cover only the actions of that call: allowing a click no longer allows typing. A bare `screen` rule you saved earlier still allows every action.
