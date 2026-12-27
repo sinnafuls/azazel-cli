@@ -170,6 +170,11 @@ struct Rig {
 /// The stand-in with `calls`, a window of two buttons-worth of fields: `e1`, known to be no
 /// password field, and `e2`, of which the driver does not say.
 async fn rig(calls: Value) -> Rig {
+    rig_after(calls, Value::Null).await
+}
+
+/// [`rig`], with a window that reads as `after` once an action was sent.
+async fn rig_after(calls: Value, after: Value) -> Rig {
     let row = |index: u64, role: &str, password: Value| {
         json!({
             "element_index": index, "role": role, "label": format!("field {index}"),
@@ -182,7 +187,7 @@ async fn rig(calls: Value) -> Rig {
         "elements": [row(0, "Edit", json!(false)), row(1, "Document", Value::Null)],
         "window_bounds": { "x": 100, "y": 200, "width": 400, "height": 300 },
     });
-    let bench = bench(json!({ "calls": calls, "state": state.clone() }));
+    let bench = bench(json!({ "calls": calls, "state": state.clone(), "after": after }));
     let home = tempfile::tempdir().unwrap();
     let desk = Shared::default();
     let mut safety = Safety::new(home.path(), vec!["game".to_string()]);
@@ -426,6 +431,133 @@ async fn the_recommended_next_step_is_passed_on() {
         actions.iter().all(|a| a.1["delivery_mode"] != "foreground"),
         "{actions:?}"
     );
+    rig.done().await;
+}
+
+/// The window after an action: the first field holds `typed`, the second is a password field.
+fn typed_state() -> Value {
+    let row = |index: u64, label: &str, value: &str, password: bool| {
+        json!({
+            "element_index": index, "role": "Edit", "label": label, "value": value,
+            "element_token": format!("s0000000b:{index}"), "is_password": password,
+            "frame": { "x": 110, "y": 220, "w": 40, "h": 20 },
+        })
+    };
+    json!({
+        "elements": [row(0, "Name", "typed", false), row(1, "Secret", "hunter2", true)],
+        "observations": [{ "role": "Text", "label": "Saved" }],
+        "window_bounds": { "x": 100, "y": 200, "width": 400, "height": 300 },
+    })
+}
+
+#[tokio::test]
+async fn an_expectation_that_fails_says_what_was_seen() {
+    let rig = rig_after(json!({}), typed_state()).await;
+    let click = |expect: Value| json!({ "action": "click", "window": 1, "x": 10, "y": 20, "expect": expect });
+    let met = json!([
+        { "role": "textbox", "text": "name", "value": "typed" },
+        { "text": "saved" },
+        { "text": "Loading", "gone": true },
+        { "title": "gam" },
+    ]);
+    let text = rig.sent(click(met)).await;
+    assert!(text.contains("Expectation met"), "{text}");
+    let unmet = json!([
+        { "role": "textbox", "text": "Name", "value": "other" },
+        { "text": "Saved", "gone": true },
+    ]);
+    let text = rig.sent(click(unmet)).await;
+    assert!(text.contains("sent to") || text.contains("clicked"), "{text}");
+    assert!(text.contains("Expectation not met"), "{text}");
+    assert!(text.contains(r#"with value \"typed\""#), "{text}");
+    assert!(text.contains("still there"), "{text}");
+    // Once for each call: a failed expectation repeats nothing.
+    let actions = rig.actions();
+    assert_eq!(actions.len(), 2, "{actions:?}");
+    assert!(
+        actions.iter().all(|a| a.1["delivery_mode"] == "background"),
+        "{actions:?}"
+    );
+    // A window that is gone is not one that shows what was expected.
+    locked(&rig.desk).owner = Some(11);
+    let text = rig.refused(click(json!({ "title": "Game" }))).await;
+    assert!(!text.contains("Expectation met"), "{text}");
+    rig.done().await;
+
+    let rig = rig_after(json!({ "get_window_state": "refuse:no" }), typed_state()).await;
+    let set = json!({ "action": "set", "ref": "e1", "text": "v", "expect": { "text": "Saved" } });
+    let text = rig.sent(set).await;
+    assert!(
+        text.contains("set e1") && text.contains("Could not check"),
+        "{text}"
+    );
+    assert!(!text.contains("not met"), "{text}");
+    rig.done().await;
+}
+
+#[tokio::test]
+async fn wait_for_ends_at_its_limit() {
+    let rig = rig_after(json!({}), typed_state()).await;
+    let wait = |ms: u64| json!({ "action": "wait", "window": 1, "ms": ms, "wait_for": { "text": "Saved" } });
+    let reads = || {
+        let calls = rig.bench.got("tools/call");
+        calls
+            .iter()
+            .filter(|c| c["params"]["name"] == "get_window_state")
+            .count()
+    };
+    let begun = Instant::now();
+    let text = rig.sent(wait(300)).await;
+    assert!(text.contains("not met after"), "{text}");
+    assert!(begun.elapsed() >= Duration::from_millis(300));
+    assert!(reads() > 1, "it looks again until the limit");
+    // By pixels: the readings ended the refs.
+    rig.sent(json!({ "action": "click", "x": 10, "y": 20 })).await;
+    let text = rig.sent(wait(10_000)).await;
+    assert!(text.contains("met after") && !text.contains("not met"), "{text}");
+    let before = reads();
+    rig.ctx.cancel.cancel();
+    let text = rig.refused(wait(10_000)).await;
+    assert!(
+        text.contains("could not check") || text.contains("abort"),
+        "{text}"
+    );
+    assert_eq!(reads(), before, "nothing is read after a cancel");
+    rig.done().await;
+
+    // What was not read may hold it: not "not met", and looked for until the limit all the same.
+    let mut large = typed_state();
+    large["truncated"] = true.into();
+    let rig = rig_after(json!({}), large).await;
+    rig.sent(json!({ "action": "click", "ref": "e1" })).await;
+    let begun = Instant::now();
+    let missing = json!({ "action": "wait", "window": 1, "ms": 300, "wait_for": { "text": "Done" } });
+    let text = rig.refused(missing).await;
+    assert!(
+        text.contains("could not check") && !text.contains("not met"),
+        "{text}"
+    );
+    assert!(begun.elapsed() >= Duration::from_millis(300));
+    rig.done().await;
+}
+
+#[tokio::test]
+async fn a_condition_on_a_password_field_is_refused() {
+    let rig = rig_after(json!({}), typed_state()).await;
+    rig.sent(json!({ "action": "click", "ref": "e1" })).await;
+    let wait = |condition: Value| json!({ "action": "wait", "window": 1, "ms": 0, "wait_for": condition });
+    let mut answers = Vec::new();
+    for guess in ["hunter2", "wrong"] {
+        let condition = json!({ "text": "Secret", "value": guess });
+        answers.push(rig.refused(wait(condition)).await);
+        let part = json!({ "role": "textbox", "value_contains": guess });
+        answers.push(rig.refused(wait(part)).await);
+    }
+    assert!(answers[0].contains("password field"), "{}", answers[0]);
+    assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+    // Its value names nothing either, and a listing of it shows none.
+    let text = rig.sent(wait(json!({ "text": "hunter2" }))).await;
+    assert!(text.contains("not met") && !text.contains("with value"), "{text}");
     rig.done().await;
 }
 

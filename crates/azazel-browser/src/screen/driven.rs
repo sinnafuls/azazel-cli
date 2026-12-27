@@ -16,11 +16,11 @@ pub(super) enum Route {
 }
 
 /// The window a selector names, as it is now.
-struct Found {
-    id: u64,
-    pid: u32,
-    title: String,
-    at: Placement,
+pub(super) struct Found {
+    pub(super) id: u64,
+    pub(super) pid: u32,
+    pub(super) title: String,
+    pub(super) at: Placement,
 }
 
 pub(super) async fn blocking<T: Send + 'static>(
@@ -36,7 +36,7 @@ const MAX_QUERY: usize = 200;
 
 /// Why a reading, or the download before one, did not happen. Nothing was to be done, so nothing
 /// may have been.
-fn said(failure: Failure) -> String {
+pub(super) fn said(failure: Failure) -> String {
     match failure {
         Failure::Stopped => "cancelled".to_string(),
         Failure::Lost => "the connection to Cua Driver ended".to_string(),
@@ -195,7 +195,7 @@ impl ScreenTool {
         }
     }
 
-    async fn read(
+    pub(super) async fn read(
         &self,
         found: &Found,
         elements: bool,
@@ -214,7 +214,11 @@ impl ScreenTool {
     }
 
     /// Asks UI Automation what the driver does not say: which fields are password fields.
-    async fn ask_about_passwords(&self, window: u64, state: &mut WindowState) -> Result<(), String> {
+    pub(super) async fn ask_about_passwords(
+        &self,
+        window: u64,
+        state: &mut WindowState,
+    ) -> Result<(), String> {
         let unknown: Vec<usize> = (0..state.elements.len())
             .filter(|&at| {
                 let element = &state.elements[at];

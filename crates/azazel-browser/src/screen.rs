@@ -29,6 +29,7 @@ mod acting;
 pub mod cua;
 mod driven;
 mod elements;
+mod expect;
 mod foreground;
 mod hook;
 mod lock;
@@ -741,6 +742,8 @@ struct Input {
     app: Option<String>,
     args: Vec<String>,
     ms: Option<u64>,
+    expect: Option<expect::Conditions>,
+    wait_for: Option<expect::Conditions>,
     seconds: Option<f64>,
     fps: Option<f64>,
 }
@@ -1082,7 +1085,8 @@ that `window` or `display` (or of `capture_id`); if the window moved or resized,
 act on a window in the background, by a `ref` from `elements` or by pixels of a window capture; `type` and \
 `key` need `ref` or `window`. A window that is not in front has no focused control: give `key`, `scroll` and \
 `type` the `ref` of the control, and expect chords like Ctrl+S to be refused unless the window has a menu \
-command for them. `set` replaces the value of a `ref`. `foreground: true` asks for the user's \
+command for them. `set` replaces the value of a `ref`. With `expect` such an action also says whether the window \
+then shows what you meant, and `wait` with `wait_for` waits for it. `foreground: true` asks for the user's \
 real mouse and keyboard, which `move`, `focus`, a held key and display pixels always need.";
 
 /// What the blocking part of an action hands back.
@@ -1639,7 +1643,7 @@ impl Tool for ScreenTool {
                         capture. focus: bring `window` to the front. open: start `app` (a name, path, file or address). \
                         click/move: at `x`,`y`. drag: `from` (default: the pointer) to `to`. scroll: `dy`/`dx` at `x`,`y` \
                         (default: the pointer). key: `keys`, `repeat` times. type: `text` into the focused window. \
-                        wait: `ms`. record: frames of `window` or the display for `seconds`."
+                        wait: `ms`; or with `wait_for` and `window`, until that holds, at most `ms`. record: frames of `window` or the display for `seconds`."
                 },
                 "window": { "type": ["string", "integer"], "description": "Window id, or part of its title; for pointing actions, whose capture the pixels belong to" },
                 "ref": { "type": "string", "description": "An element from `elements` (e12), for click, type, set, key, scroll and drag" },
@@ -1669,7 +1673,18 @@ impl Tool for ScreenTool {
                 "text": { "type": "string", "description": "Text to type; long or non-ASCII text goes through the clipboard" },
                 "app": { "type": "string", "description": "open: application name or path, or a file or address to open with its application" },
                 "args": { "type": "array", "items": { "type": "string" }, "description": "open: arguments for the application" },
-                "ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "description": "How long to wait" },
+                "ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "description": "How long to wait; with `wait_for`, at most this long" },
+                "expect": {
+                    "type": ["object", "array"], "items": { "type": "object" },
+                    "description": "click, type, set, key, scroll, drag in the background: check a fresh reading of the window afterwards. \
+                        A condition, or a list that must all hold: {role, text} an element as `elements` shows it (either or both; `text` \
+                        is part of its name); add `value` or `value_contains` for what is in it (never of a password field), or \
+                        `gone: true` for no such element; or {title} part of the window title"
+                },
+                "wait_for": {
+                    "type": ["object", "array"], "items": { "type": "object" },
+                    "description": "wait: the conditions of `expect`, on `window`"
+                },
                 "seconds": { "type": "number", "exclusiveMinimum": 0, "maximum": MAX_RECORD_SECONDS, "description": "Length of the recording" },
                 "fps": { "type": "number", "exclusiveMinimum": 0, "maximum": MAX_RECORD_FPS, "description": "Frames per second (default 5)" }
             },
@@ -1682,13 +1697,19 @@ impl Tool for ScreenTool {
     }
 
     fn subjects(&self, input: &Value) -> Vec<String> {
-        vec![
+        let mut subjects = vec![
             input
                 .get("action")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
-        ]
+        ];
+        // They read the window as `elements` does, and a rule about that holds for them.
+        let given = |key: &str| input.get(key).is_some_and(|v| !v.is_null());
+        if given("expect") || given("wait_for") {
+            subjects.push("elements".to_string());
+        }
+        subjects
     }
 
     async fn call(&self, input: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -1696,6 +1717,9 @@ impl Tool for ScreenTool {
             Ok(input) => input,
             Err(e) => return ToolOutput::error(format!("invalid input: {e}")),
         };
+        if let Err(why) = expect::fits(&input) {
+            return ToolOutput::error(why);
+        }
         one_coordinate_space();
         let store = ctx.services.get::<ArtifactStore>();
         let run = Run::new(&self.safety, ctx);
@@ -1705,6 +1729,12 @@ impl Tool for ScreenTool {
         };
         let real = match self.route(&input, &run, ctx).await {
             Ok(driven::Route::Background) => return finish(self.act_in_background(&input, &run, ctx).await),
+            Ok(driven::Route::Real(_)) if input.expect.is_some() => {
+                run.give_back();
+                return ToolOutput::error(
+                    "nothing was sent: `expect` needs Cua Driver, which this action would not go through",
+                );
+            }
             Ok(driven::Route::Real(note)) => note,
             Err(why) => {
                 run.give_back();
@@ -1712,6 +1742,7 @@ impl Tool for ScreenTool {
             }
         };
         let mut done = match input.action.as_str() {
+            "wait" if input.wait_for.is_some() => self.wait_for(&input, &run, ctx).await,
             "wait" => match input.ms {
                 Some(ms) if ms <= MAX_WAIT_MS => tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(ms)) => say(format!("waited {ms} ms")),

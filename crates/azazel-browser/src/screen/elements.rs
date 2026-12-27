@@ -222,17 +222,19 @@ impl Refs {
 }
 
 /// One line of a listing, before it has a ref.
-struct Row<'a> {
+pub(super) struct Row<'a> {
     /// The element of the line, or the one the text of the line is in.
     at: Option<u64>,
     depth: usize,
+    /// The role as it is shown.
+    pub(super) role: String,
     text: String,
-    element: Option<&'a Element>,
-    label: String,
+    pub(super) element: Option<&'a Element>,
+    pub(super) label: String,
 }
 
 /// Every line `state` may show, in its order.
-fn rows(state: &WindowState) -> Vec<Row<'_>> {
+pub(super) fn rows(state: &WindowState) -> Vec<Row<'_>> {
     let parents: HashMap<u64, Option<u64>> = state.elements.iter().map(|e| (e.index, e.parent)).collect();
     // What is in a closed field is not shown, whichever of the two the driver lists first.
     let closed: HashSet<u64> = state
@@ -270,10 +272,12 @@ fn rows(state: &WindowState) -> Vec<Row<'_>> {
         if label.is_empty() || note.role == "Edit" || inside(note.parent) {
             return None;
         }
+        let role = role_name(&note.role);
         Some(Row {
             at: note.parent,
             depth: depth_under(depths, note.parent),
-            text: format!("- {} \"{label}\"", role_name(&note.role)),
+            text: format!("- {role} \"{label}\""),
+            role,
             element: None,
             label,
         })
@@ -306,6 +310,7 @@ fn rows(state: &WindowState) -> Vec<Row<'_>> {
                 at: Some(element.index),
                 depth,
                 text: format!("- {role} \"{label}\"{}", describe(element, &label)),
+                role,
                 element: Some(element),
                 label,
             });
@@ -360,7 +365,7 @@ fn secret(element: &Element) -> bool {
 
 /// Whether nothing of what is in an element may be shown: a password field, or a field of which
 /// neither the driver nor UI Automation says.
-fn closed(element: &Element) -> bool {
+pub(super) fn closed(element: &Element) -> bool {
     known(element).unwrap_or_else(|| may_hold(element))
 }
 

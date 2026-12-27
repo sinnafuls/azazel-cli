@@ -4,7 +4,7 @@
 //! after stdin closes) and `calls`, which gives a tool one of `die`, `die_once`, `hang`,
 //! `ignore`, `cancellable`, `garbage`, `big`, `huge`, `unsure` (an unconfirmed effect), `once` (the first call works, later ones find the user busy), `raw` (BEL and ESC in the answer's
 //! strings are written unescaped), `effect:<effect>:<rung>` (that effect, with that recommended next)
-//! or `refuse:<code>`. `state` is what `get_window_state` answers. What it was started with goes to
+//! or `refuse:<code>`. `state` is what `get_window_state` answers, and `after` what it answers once an action was called. What it was started with goes to
 //! `start.json` and every message it gets to `messages.jsonl`.
 
 use std::io::{BufRead, Write};
@@ -135,8 +135,14 @@ fn call(script: &Value, id: &Value, params: &Value) -> bool {
         }
         _ => {
             let mut structured = json!({ "effect": "confirmed" });
-            if name == "get_window_state" && script["state"].is_object() {
-                structured = script["state"].clone();
+            if name == "get_window_state" {
+                let acted = std::path::Path::new("acted").exists() && script["after"].is_object();
+                let state = &script[if acted { "after" } else { "state" }];
+                if state.is_object() {
+                    structured = state.clone();
+                }
+            } else if !["list_windows", "end_session"].contains(&name) {
+                let _ = std::fs::write("acted", "");
             }
             let text = "done";
             let mut busy = false;

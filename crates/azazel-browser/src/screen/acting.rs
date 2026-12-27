@@ -322,6 +322,10 @@ impl ScreenTool {
         if let Some(next) = next {
             said = format!("{said}. {}", next_step(&next, input, aim.window));
         }
+        if let Some(conditions) = &input.expect {
+            let seen = self.expected(conditions, aim.window, aim.pid, run, ctx).await;
+            said = format!("{said}. {seen}");
+        }
         say(said)
     }
 
@@ -446,7 +450,7 @@ impl ScreenTool {
     }
 
     /// The one window `selector` names: what is sent in the background nobody sees arrive.
-    fn one_window(&self, selector: &Value) -> Result<scope::Window, String> {
+    pub(super) fn one_window(&self, selector: &Value) -> Result<scope::Window, String> {
         let mut found = self.safety.apps.matching(selector)?;
         match found.len() {
             1 => Ok(found.remove(0)),

@@ -8,6 +8,7 @@ GitHub are its section here.
 ### Added
 
 - `screen` says when an action probably did nothing or only partly worked, and what to try next.
+- `screen` can check an action's result (`expect`) and wait for something to appear (`wait_for`).
 
 ### Changed
 
