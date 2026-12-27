@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.52.2] - 2026-12-27
+
 ### Added
 
 - A built-in `repo-cleanup` skill: ask azazel to clean up a git repository and it stops tracking screenshots, agent plans, logs and other working files, without deleting your copies.
