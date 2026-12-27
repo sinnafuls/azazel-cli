@@ -720,8 +720,8 @@ impl PermissionState {
         };
     }
 
-    /// Whether the session runs without the safety guards: only deny rules, the push and kill guards and the delete floor
-    /// stop a call.
+    /// Whether the session runs without the safety guards: only deny rules, the push and
+    /// kill guards and the delete floor stop a call.
     fn bypass(&self) -> bool {
         self.mode() == PermissionMode::Bypass
     }
