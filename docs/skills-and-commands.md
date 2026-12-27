@@ -223,6 +223,7 @@ put a skill with the same `name` in `~/.azazel/skills` or the project.
 | `prompt-audit` | Reviewing instruction files (context files, rules, skills, agents, permissions, hooks, memories) for outdated, redundant, conflicting or over-forceful text, and proposing edits |
 | `refactoring` | Restructuring code without changing what it does |
 | `release-engineering` | Versioning, changelogs, CI matrices, cross-compiling, packaging |
+| `repo-cleanup` | Untracking working files committed by mistake (screenshots, agent plans, logs, build output): keeps the local copies, adds ignore rules, makes one local commit |
 | `reverse-engineering` | Understanding software or data without its source: binaries, file formats, protocols |
 | `security-review` | Looking for security defects in code you are allowed to assess |
 | `testing` | Writing tests, choosing their level, fixing flaky or slow tests |
