@@ -63,7 +63,7 @@ bedrock = ["azazel-ai/bedrock"]
 vertex = ["azazel-ai/vertex"]
 voice = ["dep:cpal", "reqwest/multipart"]
 # Desktop notifications when the terminal has none of its own, and keeping the machine awake.
-notify = ["dep:notify-rust", "dep:keepawake"]
+notify = ["dep:notify-rust", "dep:keepawake", "dep:winsafe", "winsafe/ole"]
 # Images shown inline in terminals that can draw them.
 images = ["azazel-tui/images"]
 # Mermaid diagrams: drawn as inline images, and written as SVG by `/open diagram`. Not in the

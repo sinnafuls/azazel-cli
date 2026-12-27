@@ -1561,7 +1561,7 @@ With `shell` empty, the first of these that exists is used:
 | System | Order |
 |---|---|
 | Linux, macOS | `bash`, then `sh` |
-| Windows | `bash.exe` on `PATH` (the WSL launcher in `System32` is skipped), then the `bash.exe` shipped with Git for Windows, then `pwsh`, then `powershell` |
+| Windows | `bash.exe` on `PATH` (the WSL launchers in `System32` and `WindowsApps` are skipped), then the `bash.exe` shipped with Git for Windows, then `pwsh`, then `powershell` |
 
 POSIX shells run the command with `-c`; PowerShell runs it with `-NoProfile -NonInteractive -Command` (without
 `-NonInteractive` for a [program in a terminal](#programs-in-a-terminal)). The `shell` tool's description tells the

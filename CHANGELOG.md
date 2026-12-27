@@ -5,6 +5,12 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, azazel could close without a word when it sent a desktop notification, leaving the terminal at the shell prompt with `[I` and `[O` typed into it on every change of focus.
+- On Windows with WSL from the Microsoft Store, agents ran their commands in WSL instead of Git Bash, which emptied `$variables` in commands and garbled the keys you typed while a command ran. That `bash.exe` is now skipped like the one in `System32`; set `tools.shell` to its path to keep using it.
+- On Windows, a program an agent starts no longer shares azazel's console, so it cannot change how your keys are read.
+
 ## [0.51.2] - 2026-12-26
 
 ### Changed

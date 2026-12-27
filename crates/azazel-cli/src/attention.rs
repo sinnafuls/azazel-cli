@@ -263,6 +263,8 @@ fn system_notification(title: &str, body: &str) {
     let sent = std::thread::Builder::new()
         .name("notify".to_string())
         .spawn(move || {
+            #[cfg(windows)]
+            hold_com();
             let mut notification = notify_rust::Notification::new();
             notification.appname("azazel").summary(&title).body(&body);
             if let Err(e) = notification.show() {
@@ -272,6 +274,32 @@ fn system_notification(title: &str, body: &str) {
     if let Err(e) = sent {
         tracing::debug!("desktop notification failed: {e}");
     }
+}
+
+/// Keeps COM running for as long as azazel does. The toast library keeps pointers to objects of
+/// Windows between notifications; when the last user of COM elsewhere in the process (reading a
+/// window, the microphone) finishes, Windows frees those objects and the next toast crashes.
+#[cfg(all(windows, feature = "notify"))]
+fn hold_com() {
+    static HELD: std::sync::Once = std::sync::Once::new();
+    HELD.call_once(|| {
+        let (ready, held) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("com".to_string())
+            .spawn(move || {
+                let com = winsafe::CoInitializeEx(winsafe::co::COINIT::MULTITHREADED);
+                if let Err(e) = &com {
+                    tracing::debug!("cannot keep COM running: {e}");
+                }
+                let _ = ready.send(());
+                loop {
+                    std::thread::park();
+                }
+            });
+        if spawned.is_ok() {
+            let _ = held.recv();
+        }
+    });
 }
 
 #[cfg(not(feature = "notify"))]

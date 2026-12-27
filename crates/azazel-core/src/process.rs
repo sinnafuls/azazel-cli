@@ -197,15 +197,18 @@ fn user_shell(value: Option<&str>) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Whether this `bash.exe` starts WSL: the one in `System32`, or the alias the Store version puts in
+/// `WindowsApps`. WSL sees a different filesystem, expands `$` in the command before bash gets it,
+/// and changes the input mode of the console it is started in.
+fn starts_wsl(bash: &Path) -> bool {
+    let path = bash.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    path.contains("\\windows\\system32\\") || path.contains("\\microsoft\\windowsapps\\")
+}
+
 fn windows_bash() -> Option<PathBuf> {
-    // `C:\Windows\System32\bash.exe` starts WSL, which sees a different filesystem.
-    let on_path = which::which_all("bash").ok().and_then(|mut found| {
-        found.find(|p| {
-            !p.to_string_lossy()
-                .to_ascii_lowercase()
-                .contains("\\windows\\system32")
-        })
-    });
+    let on_path = which::which_all("bash")
+        .ok()
+        .and_then(|mut found| found.find(|p| !starts_wsl(p)));
     on_path.or_else(|| {
         let git = which::which("git").ok()?;
         let bash = git.parent()?.parent()?.join("bin").join("bash.exe");
@@ -534,16 +537,19 @@ pub fn lowered(program: &Path, args: &[String], priority: ProcessPriority) -> (P
 }
 
 /// Makes the process `command` starts run at `priority` (Windows: `BELOW_NORMAL_PRIORITY_CLASS` or
-/// `IDLE_PRIORITY_CLASS`, which what it starts inherits).
+/// `IDLE_PRIORITY_CLASS`, which what it starts inherits). A command keeps only the first creation
+/// flags it is given, so the one [`detach_from_terminal`] needs is among them.
 #[cfg(windows)]
 pub fn lower(command: &mut CommandWrap, priority: ProcessPriority) {
-    use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS};
+    use windows::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, IDLE_PRIORITY_CLASS,
+    };
     let class = match priority {
         ProcessPriority::Normal => return,
         ProcessPriority::Low => BELOW_NORMAL_PRIORITY_CLASS,
         ProcessPriority::Idle => IDLE_PRIORITY_CLASS,
     };
-    command.wrap(process_wrap::tokio::CreationFlags(class));
+    command.wrap(process_wrap::tokio::CreationFlags(class | CREATE_NO_WINDOW));
 }
 
 /// Lowers the priority of a process that is already running, for one started through a
@@ -823,11 +829,17 @@ pub fn spawn_program(
 /// leaves it without a controlling terminal: a program that opens `/dev/tty` itself (`ssh` and
 /// `sudo` asking for a password, `git` asking for credentials) cannot read the user's keys from
 /// under the UI, nor write its prompt into the input. It fails instead, as with nobody to answer.
+/// On Windows it gets a console of its own that is not shown: one shared with the UI would let it
+/// change the mode the UI reads its keys in.
 pub fn detach_from_terminal(command: &mut CommandWrap) {
     #[cfg(unix)]
     command.wrap(process_wrap::tokio::ProcessSession);
     #[cfg(windows)]
-    command.wrap(process_wrap::tokio::JobObject);
+    {
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        command.wrap(process_wrap::tokio::CreationFlags(CREATE_NO_WINDOW));
+        command.wrap(process_wrap::tokio::JobObject);
+    }
 }
 
 /// A command for a helper program azazel starts itself: an MCP server, a language server, a debug
@@ -1250,6 +1262,52 @@ mod tests {
             buffer.push(&format!("l{i}"));
         }
         assert_eq!(buffer.omitted(), 3);
+    }
+
+    #[test]
+    fn a_bash_that_starts_wsl_is_not_the_shell() {
+        for wsl in [
+            r"C:\Windows\System32\bash.exe",
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+        ] {
+            assert!(starts_wsl(Path::new(wsl)), "{wsl}");
+        }
+        for own in [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\msys64\usr\bin\bash.exe",
+        ] {
+            assert!(!starts_wsl(Path::new(own)), "{own}");
+        }
+    }
+
+    /// At every priority, since the priority and the console are set by the same flags.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_agent_command_does_not_share_the_console_of_the_ui() {
+        let program = which::which("powershell").unwrap();
+        let script = "Add-Type -Namespace W -Name K -MemberDefinition '[DllImport(\"kernel32.dll\")] public static \
+                      extern uint GetConsoleProcessList(uint[] list, uint count);'; $l = New-Object 'UInt32[]' 64; \
+                      $n = [W.K]::GetConsoleProcessList($l, 64); $l[0..($n - 1)] -join ' '";
+        let args = ["-NoProfile", "-NonInteractive", "-Command", script].map(String::from);
+        for priority in [
+            ProcessPriority::Normal,
+            ProcessPriority::Low,
+            ProcessPriority::Idle,
+        ] {
+            let mut options = RunOptions::new(std::env::temp_dir());
+            options.priority = priority;
+            let out = run_program(&program, &args, options)
+                .await
+                .unwrap()
+                .output
+                .render();
+            let pids: Vec<u32> = out.split_whitespace().map(|pid| pid.parse().unwrap()).collect();
+            assert!(!pids.is_empty(), "no console at {priority:?}");
+            assert!(
+                !pids.contains(&std::process::id()),
+                "shared at {priority:?}: {out}"
+            );
+        }
     }
 
     #[tokio::test]
