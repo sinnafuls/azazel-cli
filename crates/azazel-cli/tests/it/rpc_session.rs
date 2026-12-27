@@ -178,6 +178,19 @@ impl Client {
             .collect()
     }
 
+    /// The messages once there are `count` of them: the lead writes down a note it is sent, which
+    /// may be just after the command that sent it was answered.
+    fn messages_once(&mut self, count: usize) -> Vec<(String, String)> {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let messages = self.messages();
+            if messages.len() >= count || std::time::Instant::now() > end {
+                return messages;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     fn tree(&mut self) -> Vec<TreeRow> {
         serde_json::from_value(self.ok(json!({ "type": "get_tree" }))).unwrap()
     }
@@ -620,7 +633,7 @@ fn a_shell_line_runs_and_the_session_is_exported() {
     assert!(private["output"].as_str().unwrap().contains("for-me-only"));
     // The lead is told about the first and not about the second.
     let notes: Vec<String> = client
-        .messages()
+        .messages_once(3)
         .into_iter()
         .skip(2)
         .map(|(_, text)| text)
@@ -745,9 +758,10 @@ fn a_rewind_takes_back_files_and_conversation() {
     );
 
     // The files only, named by the prompt: the conversation stays, and the lead is told.
+    let before = client.messages().len();
     client.ok(json!({ "type": "rewind", "entry_id": second_prompt.id, "what": "code" }));
     assert!(made.is_file() && !more.exists());
-    let messages = client.messages();
+    let messages = client.messages_once(before + 1);
     assert!(
         messages
             .last()
