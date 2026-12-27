@@ -497,6 +497,52 @@ fn suggested_rules_fit_the_call() {
 }
 
 #[test]
+fn allowing_a_screen_action_for_the_session_allows_only_that_action() {
+    let f = fixture("");
+    let agent = agent();
+    let decide = |subjects: &[&str]| {
+        let subjects: Vec<String> = subjects.iter().map(|s| s.to_string()).collect();
+        let call = Call {
+            agent: &agent,
+            tool: "screen",
+            access: Access::Exec,
+            subjects: &subjects,
+            shell: None,
+            command: None,
+        };
+        f.state.decide(&call, false, false)
+    };
+    let allow = |subjects: &[&str]| match decide(subjects) {
+        Verdict::Prompt { rule: Some(rule) } => f.state.allow_for_session(&rule.parse().unwrap()),
+        other => panic!("{other:?}"),
+    };
+
+    allow(&["click"]);
+    assert!(allowed(&decide(&["click"])));
+    for other in [
+        &["type"][..],
+        &["key"],
+        &["click", "elements"],
+        &["steps", "click", "elements"],
+    ] {
+        assert!(prompts(&decide(other)), "{other:?}");
+    }
+
+    // Several actions in one call: those, in any mix, and no other.
+    allow(&["steps", "click", "set", "click", "elements"]);
+    assert!(allowed(&decide(&["steps", "set", "elements"])));
+    assert!(prompts(&decide(&["steps", "set", "type", "elements"])));
+
+    // A name that is a pattern gets no rule to remember.
+    for name in ["*", "{type,key}", ""] {
+        assert!(
+            matches!(decide(&[name]), Verdict::Prompt { rule: None }),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn remembered_and_session_rules_can_be_forgotten() {
     let f = fixture("[permissions]\nallow = [\"shell(git status:*)\"]\n");
     std::fs::write(

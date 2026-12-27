@@ -186,9 +186,9 @@ pub fn glow(screen: (u32, u32), part: [u32; 4], scale: f32) -> Bitmap {
 }
 
 /// Boxes round controls, each with its label in a tag beside it, on a clear picture of `size`.
-pub fn boxes(size: (u32, u32), marks: &[Boxed], text: Text<'_>) -> Bitmap {
+/// `ink` tells how much of what is in a place would be lost under a tag.
+pub fn boxes(size: (u32, u32), marks: &[Boxed], text: Text<'_>, ink: &dyn Fn([f32; 4]) -> f32) -> Bitmap {
     let mut bitmap = Bitmap::new(size.0, size.1);
-    let edges = |rect: [u32; 4]| rect.map(|side| side as f32);
     // Green beside white, so that a box shows on light and on dark.
     for mark in marks {
         let rect = edges(mark.rect);
@@ -202,46 +202,12 @@ pub fn boxes(size: (u32, u32), marks: &[Boxed], text: Text<'_>) -> Bitmap {
         bitmap.fill(rect, ACCENT_DEEP, 1.0, line(0.0));
         bitmap.fill(rect, WHITE, 0.8, line(1.0));
     }
-    let shared = |a: [f32; 4], b: [f32; 4]| {
-        (a[2].min(b[2]) - a[0].max(b[0])).max(0.0) * (a[3].min(b[3]) - a[1].max(b[1])).max(0.0)
-    };
     let mut tags: Vec<[f32; 4]> = Vec::new();
-    for mark in marks {
+    for (at, mark) in marks.iter().enumerate() {
         let Some(label) = &mark.label else { continue };
         let mask = text(label, 11.0, true);
-        let (wide, tall) = (mask.width as f32 + 4.0, mask.height as f32);
-        let [left, top, right, bottom] = edges(mark.rect);
-        let room = (size.0 as f32 - wide, size.1 as f32 - tall);
-        // Above, below, right, left, and inside only when all of those cover more.
-        let places = [
-            (left, top - tall),
-            (left, bottom),
-            (right, top),
-            (left - wide, top),
-            (left, top),
-        ]
-        .map(|(x, y)| {
-            let (x, y) = (x.min(room.0).max(0.0), y.min(room.1).max(0.0));
-            [x, y, x + wide, y + tall]
-        });
-        // What a tag there would hide: of other tags, and of controls not much larger than it.
-        let cost = |place: [f32; 4]| {
-            let hidden: f32 = marks
-                .iter()
-                .map(|other| edges(other.rect))
-                .filter(|r| (r[2] - r[0]) * (r[3] - r[1]) < 20.0 * wide * tall)
-                .map(|r| shared(place, r))
-                .sum();
-            hidden + 4.0 * tags.iter().map(|tag| shared(place, *tag)).sum::<f32>()
-        };
-        let mut best = (cost(places[0]), places[0]);
-        for place in &places[1..] {
-            let cost = cost(*place);
-            if cost < best.0 {
-                best = (cost, *place);
-            }
-        }
-        let tag = best.1;
+        let needs = (mask.width as f32 + 4.0, mask.height as f32);
+        let tag = tag_place(size, marks, at, needs, &tags, ink);
         let shape = rounded(tag, 3.0);
         bitmap.fill(tag, SURFACE, 0.92, &shape);
         bitmap.fill(tag, ACCENT, 1.0, |x, y| (shape(x, y) + 0.5).abs() - 0.5);
@@ -249,6 +215,62 @@ pub fn boxes(size: (u32, u32), marks: &[Boxed], text: Text<'_>) -> Bitmap {
         tags.push(tag);
     }
     bitmap
+}
+
+fn edges(rect: [u32; 4]) -> [f32; 4] {
+    rect.map(|side| side as f32)
+}
+
+/// The area two rectangles have in common.
+fn shared(a: [f32; 4], b: [f32; 4]) -> f32 {
+    (a[2].min(b[2]) - a[0].max(b[0])).max(0.0) * (a[3].min(b[3]) - a[1].max(b[1])).max(0.0)
+}
+
+/// Where the tag of mark `at` hides least: text and other tags count most, then controls not
+/// much larger than it, its own the least of them, since a tag in it is not taken for another's.
+fn tag_place(
+    size: (u32, u32),
+    marks: &[Boxed],
+    at: usize,
+    (wide, tall): (f32, f32),
+    tags: &[[f32; 4]],
+    ink: &dyn Fn([f32; 4]) -> f32,
+) -> [f32; 4] {
+    let [left, top, right, bottom] = edges(marks[at].rect);
+    let room = (size.0 as f32 - wide, size.1 as f32 - tall);
+    // Above, below, right and left of it, then inside: at its right end, one tag further in (for
+    // rows lower than a tag), and at its left end.
+    let places = [
+        (left, top - tall),
+        (left, bottom),
+        (right, top),
+        (left - wide, top),
+        (right - wide - 1.0, top),
+        (right - 2.0 * wide - 2.0, top),
+        (left, top),
+    ]
+    .map(|(x, y)| {
+        let (x, y) = (x.min(room.0).max(0.0), y.min(room.1).max(0.0));
+        [x, y, x + wide, y + tall]
+    });
+    let cost = |place: [f32; 4]| {
+        let hidden: f32 = marks
+            .iter()
+            .enumerate()
+            .map(|(other, mark)| (other, edges(mark.rect)))
+            .filter(|(_, r)| (r[2] - r[0]) * (r[3] - r[1]) < 20.0 * wide * tall)
+            .map(|(other, r)| shared(place, r) * if other == at { 0.1 } else { 0.4 })
+            .sum();
+        hidden + 4.0 * ink(place) + 4.0 * tags.iter().map(|tag| shared(place, *tag)).sum::<f32>()
+    };
+    let mut best = (cost(places[0]), places[0]);
+    for place in &places[1..] {
+        let cost = cost(*place);
+        if cost < best.0 {
+            best = (cost, *place);
+        }
+    }
+    best.1
 }
 
 /// The pill at the top of the screen: `azazel is using this screen · [Esc] to stop`.
@@ -454,6 +476,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tags_keep_off_the_text_of_packed_rows_and_off_each_other() {
+        // Rows lower than a tag, filling the picture's width, with text in their left half.
+        let rows: Vec<Boxed> = (0..8)
+            .map(|row| Boxed {
+                rect: [0, row * 13, 200, row * 13 + 13],
+                label: Some(format!("e{row}")),
+            })
+            .collect();
+        let words = [2.0, 0.0, 100.0, 104.0];
+        let ink = |place: [f32; 4]| shared(place, words) / 4.0;
+        let mut tags = Vec::new();
+        for at in 0..rows.len() {
+            let tag = tag_place((200, 104), &rows, at, (28.0, 15.0), &tags, &ink);
+            assert_eq!(shared(tag, words), 0.0, "{at}: {tag:?}");
+            assert!(
+                tags.iter().all(|other| shared(tag, *other) == 0.0),
+                "{at}: {tag:?}"
+            );
+            // More of it is in its own row than in any other.
+            let own = shared(tag, edges(rows[at].rect));
+            let less = |(n, row): (usize, &Boxed)| n == at || shared(tag, edges(row.rect)) < own;
+            assert!(rows.iter().enumerate().all(less), "{at}: {tag:?}");
+            tags.push(tag);
+        }
+
+        // With room around it, a control is left whole.
+        let button = [Boxed {
+            rect: [50, 50, 110, 70],
+            label: Some("e1".to_string()),
+        }];
+        let tag = tag_place((200, 104), &button, 0, (28.0, 15.0), &[], &|_| 0.0);
+        assert_eq!(shared(tag, edges(button[0].rect)), 0.0);
     }
 
     #[test]

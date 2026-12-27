@@ -31,7 +31,8 @@ pub struct Boxed {
 pub fn draw_boxes(picture: &mut image::RgbaImage, boxes: &[Boxed]) {
     #[cfg(windows)]
     {
-        let drawn = draw::boxes(picture.dimensions(), boxes, &win::text);
+        let ink = |place: [f32; 4]| ink(picture, place);
+        let drawn = draw::boxes(picture.dimensions(), boxes, &win::text, &ink);
         for (pixel, over) in picture.pixels_mut().zip(&drawn.pixels) {
             // `over` has its colour multiplied by its alpha already.
             let under = 255 - u16::from(over[3]);
@@ -42,6 +43,20 @@ pub fn draw_boxes(picture: &mut image::RgbaImage, boxes: &[Boxed]) {
     }
     #[cfg(not(windows))]
     let _ = (picture, boxes);
+}
+
+/// How many pixels of `place` differ from the one to their left, as those of text do.
+#[cfg(windows)]
+fn ink(picture: &image::RgbaImage, place: [f32; 4]) -> f32 {
+    let [left, top, right, bottom] = place.map(|side| side.max(0.0) as u32);
+    let light = |x: u32, y: u32| {
+        let [r, g, b, _] = picture.get_pixel(x, y).0.map(i32::from);
+        (r + 2 * g + b) / 4
+    };
+    let rows = top..bottom.min(picture.height());
+    rows.flat_map(|y| (left.max(1)..right.min(picture.width())).map(move |x| (x, y)))
+        .filter(|&(x, y)| (light(x, y) - light(x - 1, y)).abs() > 40)
+        .count() as f32
 }
 
 /// A point on the desktop, in the units input events use.

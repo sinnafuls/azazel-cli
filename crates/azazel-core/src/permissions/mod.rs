@@ -1566,6 +1566,24 @@ impl PermissionState {
                 [subject] if subject.starts_with("domain:") => Some(format!("{}({subject})", call.tool)),
                 _ => None,
             },
+            // Approving a click is not approving what is typed. The names come from the model, so
+            // one that would mean something in a pattern gets no rule.
+            SubjectKind::Other if call.tool == "screen" => {
+                let mut actions: Vec<&str> = Vec::new();
+                for action in call.subjects {
+                    if action.is_empty() || !action.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        return None;
+                    }
+                    if !actions.contains(&action.as_str()) {
+                        actions.push(action);
+                    }
+                }
+                match actions.as_slice() {
+                    [] => None,
+                    [action] => Some(format!("screen({action})")),
+                    several => Some(format!("screen({{{}}})", several.join(","))),
+                }
+            }
             SubjectKind::Other => Some(call.tool.to_string()),
         }
     }

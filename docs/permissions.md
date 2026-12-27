@@ -317,7 +317,7 @@ neither `Allow this session` nor `Always allow` is offered. For a [secret file](
 allows that file until azazel exits, and `Always allow` is not offered.
 
 The suggested rule is narrow: `shell(cargo test:*)` for a single command with a subcommand, `edit(src/**)` for a
-file's directory, `web_fetch(domain:<host>)` for a host, the bare tool name for other tools. When no single rule
+file's directory, `web_fetch(domain:<host>)` for a host, `screen(click)` for a `screen` action (`screen({steps,click,elements})` for a call with several), the bare tool name for other tools. When no single rule
 covers the call (a pipeline of several commands, for example) neither of the two choices that need a rule is
 offered.
 

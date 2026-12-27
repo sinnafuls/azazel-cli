@@ -5,6 +5,14 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Changed
+
+- `Allow this session` and `Always allow` on a `screen` call now cover only the actions of that call: allowing a click no longer allows typing. A bare `screen` rule you saved earlier still allows every action.
+
+### Fixed
+
+- The numbers in a picture from `elements` keep off the text of tightly packed lists.
+
 ## [0.52.0] - 2026-12-27
 
 ### Added
