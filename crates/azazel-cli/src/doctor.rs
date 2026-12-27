@@ -710,7 +710,18 @@ fn tool_overrides(
 /// credentials and have no model list.
 struct Target {
     provider: Arc<dyn Provider>,
-    config: Option<ProviderConfig>,
+    http: Option<Arc<HttpProvider>>,
+}
+
+impl Target {
+    fn status(&self) -> Option<u16> {
+        self.http.as_ref().and_then(|http| http.last_status())
+    }
+
+    fn failure(&self, id: &str, error: &AiError, took: &str) -> (Severity, String) {
+        // The clouds tell no status, so nothing says whether their credential was turned down.
+        failure(id, error, self.status(), took)
+    }
 }
 
 /// The providers the user is signed in to or has a key for.
@@ -720,13 +731,16 @@ fn targets(setup: &Setup, credentials: &Arc<Credentials>) -> Vec<Target> {
         .providers
         .iter()
         .filter(|config| crate::models::usable(credentials, config))
-        .map(|config| Target {
-            provider: Arc::new(HttpProvider::new(
+        .map(|config| {
+            let http = Arc::new(HttpProvider::new(
                 config.clone(),
                 client.clone(),
                 credentials.clone(),
-            )),
-            config: Some(config.clone()),
+            ));
+            Target {
+                provider: http.clone(),
+                http: Some(http),
+            }
         })
         .collect();
     #[allow(unused_mut)]
@@ -752,46 +766,66 @@ fn targets(setup: &Setup, credentials: &Arc<Credentials>) -> Vec<Target> {
         clouds
             .into_iter()
             .filter(|provider| provider.configured())
-            .map(|provider| Target {
-                provider,
-                config: None,
-            }),
+            .map(|provider| Target { provider, http: None }),
     );
     targets
 }
 
 /// What a failed request means. Only the kind of failure and the status are told: the body a
-/// provider answers with can repeat what was sent.
-fn failure(id: &str, error: &AiError, took: &str) -> (Severity, String) {
-    let (severity, what) = match error {
-        AiError::Auth(_) => (
-            Severity::Error,
-            format!("credential rejected; run `azazel login {id}` or replace its key"),
-        ),
-        AiError::Network(_) | AiError::Stalled { .. } => (Severity::Warn, "could not be reached".to_string()),
-        other => {
-            let what = match other {
-                AiError::RateLimit { .. } => "rate limited".to_string(),
-                AiError::Quota { .. } => "usage limit reached".to_string(),
-                AiError::Overloaded => "overloaded".to_string(),
-                AiError::Server { status, .. } => format!("server error {status}"),
-                // Only azazel's own `HTTP <status>:`, not words of the provider's that start alike.
-                AiError::InvalidRequest(text) => match text.split_once(':') {
-                    Some((status, _))
-                        if status.strip_prefix("HTTP ").is_some_and(|code| {
-                            code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit())
-                        }) =>
-                    {
-                        status.to_string()
-                    }
-                    _ => "request refused".to_string(),
-                },
-                _ => "request failed".to_string(),
-            };
-            (Severity::Warn, format!("answered with an error: {what}"))
+/// provider answers with can repeat what was sent. `status` is what the provider answered with;
+/// `None` when it answered nothing.
+fn failure(id: &str, error: &AiError, status: Option<u16>, took: &str) -> (Severity, String) {
+    // Google reports a rejected key as 400, which its classifier tells from other bad requests.
+    if status == Some(401) || (status == Some(400) && matches!(error, AiError::Auth(_))) {
+        let text = format!("provider {id}: credential rejected; run `azazel login {id}` or replace its key");
+        return (Severity::Error, format!("{text} ({took})"));
+    }
+    let answered = |what: String| format!("answered with an error: {what}");
+    let what = match (error, status) {
+        (AiError::Network(_) | AiError::Stalled { .. }, _) => "could not be reached".to_string(),
+        (_, Some(status @ (402 | 403)))
+        | (AiError::Auth(_) | AiError::Quota { .. }, Some(status @ 400..)) => {
+            format!("refused, HTTP {status}")
         }
+        // The command's own words, a file's path: the error's text is left out.
+        (AiError::Auth(_), None) => {
+            format!("could not get the credential; check its key or run `azazel login {id}`")
+        }
+        (AiError::RateLimit { .. }, _) => answered("rate limited".to_string()),
+        (AiError::Quota { .. }, _) => answered("usage limit reached".to_string()),
+        (AiError::Overloaded, _) => answered("overloaded".to_string()),
+        (AiError::Server { status, .. }, _) => answered(format!("server error {status}")),
+        (AiError::InvalidRequest(_), Some(status @ 400..)) => answered(format!("HTTP {status}")),
+        _ => answered("request refused".to_string()),
     };
-    (severity, format!("provider {id}: {what} ({took})"))
+    (Severity::Warn, format!("provider {id}: {what} ({took})"))
+}
+
+/// Why no credential could be had for `id`. Only a sign-in the provider refused to renew is an
+/// error: every other reason says nothing about the credential.
+fn no_credential(
+    credentials: &Credentials,
+    id: &str,
+    error: &AiError,
+    since: u64,
+    took: &str,
+) -> (Severity, String) {
+    let label = credentials.selected(id);
+    let refused = credentials.logins().iter().any(|login| {
+        login.provider == id
+            && Some(&login.label) == label.as_ref()
+            && login.refusal.as_ref().is_some_and(|refusal| {
+                // An older refusal stands only when the token itself was turned down.
+                refusal.is_final()
+                    || (matches!(refusal.status, Some(400 | 401 | 403))
+                        && login.last_refresh.is_some_and(|(at, ok)| !ok && at >= since))
+            })
+    });
+    if refused && matches!(error, AiError::Auth(_)) {
+        let text = format!("provider {id}: sign-in refused; run `azazel login {id}` ({took})");
+        return (Severity::Error, text);
+    }
+    failure(id, error, None, took)
 }
 
 /// The cheapest model the catalogue prices among those the provider listed (all it knows of
@@ -921,7 +955,9 @@ async fn check(
     let mut has_list = false;
     // Whether requests may be cut off: not when a login could be renewed inside one.
     let mut bounded = true;
-    if let Some(config) = &target.config {
+    let since = now_ms();
+    if let Some(http) = &target.http {
+        let config = http.config();
         match renew_if_due(config, credentials, turn).await {
             Ok(safe) => bounded = safe,
             Err(None) => {
@@ -932,7 +968,7 @@ async fn check(
                 return report;
             }
             Err(Some(e)) => {
-                let (severity, text) = failure(&id, &e, &took(started));
+                let (severity, text) = no_credential(credentials, &id, &e, since, &took(started));
                 report.add(severity, text);
                 return report;
             }
@@ -956,10 +992,8 @@ async fn check(
                     return report;
                 }
             }
-            // Told like a refused request: the error's text can repeat what `api_key_command`
-            // wrote.
             Err(e) => {
-                let (severity, text) = failure(&id, &e, &took(started));
+                let (severity, text) = no_credential(credentials, &id, &e, since, &took(started));
                 report.add(severity, text);
                 return report;
             }
@@ -978,9 +1012,16 @@ async fn check(
                 listed = models;
             }
             Some(Err(e)) => {
-                let (severity, text) = failure(&id, &e, &took(started));
+                let status = target.status();
+                let (severity, text) = target.failure(&id, &e, &took(started));
                 report.add(severity, text);
-                return report;
+                // A key may be let in where listing is not, or the list may cost nothing while
+                // the account has nothing left: only the request can tell.
+                let refused = matches!(status, Some(402 | 403))
+                    || (status.is_some() && matches!(e, AiError::Auth(_) | AiError::Quota { .. }));
+                if !refused || matches!(severity, Severity::Error) {
+                    return report;
+                }
             }
             None => {
                 report.warn(format!("provider {id}: could not be reached ({})", took(started)));
@@ -1009,7 +1050,7 @@ async fn check(
             took(started)
         )),
         Some(Err(e)) => {
-            let (severity, text) = failure(&id, &e, &took(started));
+            let (severity, text) = target.failure(&id, &e, &took(started));
             report.add(severity, format!("{text}, asking {}", model.id));
         }
         None => report.warn(format!(

@@ -1088,14 +1088,23 @@ provider's credential comes from, never the secret.
 ### Checking credentials
 
 `azazel doctor` sends nothing to a provider. `azazel doctor --live` asks every provider you are signed in to or have
-a key for to list its models, all at once, and prints a line for each as soon as it is done, with the time taken: it
-works, rejects the credential, cannot be reached, answered with an error (a rate or usage limit, an overloaded or
-failing server, a refused request), or cannot be checked this way (it has no model list). A key given with
-`--api-key` is not used by `--live`. A sign-in that is about to expire is renewed first; the provider is skipped when
-that fails, or when another process holds `auth.json` for 20 seconds. `azazel doctor --live --spend` also sends one
-small request to the cheapest model of each provider, which uses your account; without `--spend` nothing is spent.
-The exit status is 1 when the report has a `FAIL` line: a problem found without the network, or a provider that
-rejects its credential. `/doctor` and `azazel bug` stay offline.
+a key for to list its models, all at once, and prints a line for each as soon as it is done, with the time taken. A
+key given with `--api-key` is not used by `--live`. A sign-in that is about to expire is renewed first; the provider
+is skipped when that fails, or when another process holds `auth.json` for 20 seconds. The line says that the provider:
+
+- works;
+- rejects the credential (HTTP 401, or a rejected key that Google reports as 400) or refused to renew the sign-in;
+- refused the request (HTTP 402 or 403, or a used-up quota), which a key without the right to list models also gets;
+- could not be reached;
+- answered with an error (a rate limit, an overloaded or failing server, a bad request);
+- gave no credential (the `api_key_command` failed, `auth.json` could not be written, a setting is missing);
+- cannot be checked this way (it has no model list).
+
+`azazel doctor --live --spend` also sends one small request to the cheapest model of each provider, which uses your
+account, also after a refused listing; without `--spend` nothing is spent. The exit status is 1 when the report has a
+`FAIL` line: a problem found without the network, a rejected credential or a refused sign-in. Bedrock and Vertex use
+their platform's credentials and tell no status, so they never fail the report. `/doctor` and `azazel bug` stay
+offline.
 
 ### Several accounts
 

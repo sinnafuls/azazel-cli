@@ -444,7 +444,11 @@ fn doctor_live_does_not_print_what_a_failing_key_command_wrote() {
     let provider = format!("base_url = \"http://127.0.0.1:9/v1\"\napi_key_command = \"{command}\"\n");
     let (output, log) = doctor_with(&provider, None, &["--live"]);
     let (out, err) = (text(&output.stdout), text(&output.stderr));
-    assert!(out.contains("provider corp:"), "{out}{err}");
+    assert!(output.status.success(), "{out}{err}");
+    assert!(
+        out.contains("warn  provider corp: could not get the credential"),
+        "{out}{err}"
+    );
     for shown in [&out, &err, &log] {
         assert!(!shown.contains("leaked-marker"), "{shown}");
     }
@@ -483,4 +487,59 @@ async fn doctor_live_tries_a_failing_renewal_once_and_skips_the_provider() {
         .map(|request| request.url.path().to_string())
         .collect();
     assert_eq!(paths, ["/token"], "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_live_warns_when_listing_is_refused_and_still_sends_the_request() {
+    let reply = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n\
+                 data: [DONE]\n\n";
+    let quota =
+        json!({ "error": { "code": "insufficient_quota", "message": "You exceeded your current quota" } });
+    for (status, body) in [(403, json!({})), (402, json!({})), (429, quota)] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(reply, "text/event-stream"))
+            .mount(&server)
+            .await;
+        // Nothing was listed, so the model has to be one the configuration knows.
+        let provider = format!(
+            "base_url = \"{}/v1\"\napi_key = \"{KEY}\"\n\
+             [models.\"corp/corp-small\"]\ncontext_window = 8000\nmax_output = 100\n",
+            server.uri()
+        );
+        let (output, _) = doctor_with(&provider, None, &["--live", "--spend"]);
+        let out = text(&output.stdout);
+        assert!(output.status.success(), "{status}: {out}");
+        assert!(
+            out.contains(&format!("warn  provider corp: refused, HTTP {status}")),
+            "{out}"
+        );
+        assert!(out.contains("works, corp-small answered a request"), "{out}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_live_fails_a_refused_renewal() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({ "error": "invalid_grant" })))
+        .mount(&server)
+        .await;
+    let provider = format!(
+        "base_url = \"{0}/v1\"\n[providers.corp.oauth]\nflow = \"pkce\"\nclient_id = \"c\"\n\
+         authorize_url = \"{0}/authorize\"\ntoken_url = \"{0}/token\"\n",
+        server.uri()
+    );
+    let auth = json!({ "corp": { "type": "oauth", "access": "a1", "refresh": "r1", "expires": 1 } });
+    let (output, _) = doctor_with(&provider, Some(auth), &["--live"]);
+    let out = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{out}");
+    assert!(out.contains("FAIL  provider corp: sign-in refused"), "{out}");
 }

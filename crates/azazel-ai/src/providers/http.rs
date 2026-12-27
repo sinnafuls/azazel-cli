@@ -3,7 +3,10 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU16, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -139,6 +142,8 @@ pub struct HttpProvider {
     declared: Vec<ModelInfo>,
     /// The Cloud project of each Cloud Code Assist login, looked up once per account.
     projects: tokio::sync::Mutex<HashMap<String, String>>,
+    /// The HTTP status of the last answer; 0 when nothing was answered.
+    status: AtomicU16,
     /// How long a response may stay silent, or take.
     stall: StallLimits,
     /// The configured headers that carry [`SESSION_ID`], as written. `config.headers` has them
@@ -220,6 +225,7 @@ impl HttpProvider {
             credentials,
             declared: Vec::new(),
             projects: tokio::sync::Mutex::default(),
+            status: AtomicU16::new(0),
             stall,
             session_headers,
         }
@@ -259,6 +265,13 @@ impl HttpProvider {
         self
     }
 
+    /// The HTTP status of the answer the last listing or request got, which tells apart what one
+    /// kind of [`AiError`] covers. `None` when nothing was answered: it failed before anything was
+    /// sent, or no response arrived.
+    pub fn last_status(&self) -> Option<u16> {
+        Some(self.status.load(Ordering::Relaxed)).filter(|status| *status != 0)
+    }
+
     pub fn config(&self) -> &ProviderConfig {
         &self.config
     }
@@ -289,7 +302,13 @@ impl HttpProvider {
     ) -> Result<reqwest::Response, AiError> {
         let limits = self.credentials.limits();
         let id = &self.config.id;
-        match send_request(request, wire.classify_error, cancel).await {
+        let sent = send_request(request, wire.classify_error, cancel).await;
+        let status = match &sent {
+            Ok(response) => Some(response.status().as_u16()),
+            Err(failed) => failed.status,
+        };
+        self.status.store(status.unwrap_or_default(), Ordering::Relaxed);
+        match sent {
             Ok(response) => {
                 if let Some((account, model)) = account {
                     limits.record(id, account, (wire.limits)(response.headers()));
@@ -610,6 +629,7 @@ impl Provider for HttpProvider {
         req: &Request,
         cancel: CancellationToken,
     ) -> Result<EventStream, AiError> {
+        self.status.store(0, Ordering::Relaxed);
         // A request with hosted tools goes out in the format the provider serves them in; any
         // other in the format the model is served on.
         let api = match req.hosted.is_empty() {
@@ -666,6 +686,7 @@ impl Provider for HttpProvider {
     /// What the provider's discovery finds, then the models the configuration names that it did
     /// not report. A provider that does not answer within the first-event limit has stalled.
     async fn list_models(&self) -> Result<Vec<ModelInfo>, AiError> {
+        self.status.store(0, Ordering::Relaxed);
         let mut models = match self.config.discovery {
             Discovery::Off => Vec::new(),
             kind => {
