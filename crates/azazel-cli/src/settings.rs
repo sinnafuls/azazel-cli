@@ -509,7 +509,8 @@ impl Settings {
         // Bypass as the mode every session starts in is confirmed, with "No" first.
         if setting.path == "permissions.mode" && typed == PermissionMode::Bypass.as_str() {
             let question = "Start every session in bypass mode?\nNothing is asked about and no \
-                            safety guard applies: only your deny rules and the push guard are left.";
+                            safety guard applies, except your deny rules and the guards against \
+                            pushing, killing azazel and deleting system or home folders.";
             let answers = ["No".to_string(), "Yes, bypass permissions".to_string()];
             if ui.0.select(question, &answers).await.ok() != Some(1) {
                 return None;

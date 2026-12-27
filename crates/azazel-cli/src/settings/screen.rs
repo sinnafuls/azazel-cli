@@ -1554,7 +1554,8 @@ impl Screen {
             }
             Edit::Confirm { list, .. } => {
                 let warning = "Start every session in bypass mode? Nothing is asked about and no safety \
-                               guard applies: only your deny rules and the push guard are left.";
+                               guard applies, except your deny rules and the guards against pushing, killing \
+                               azazel and deleting system or home folders.";
                 let mut lines: Vec<Line> = text::wrap(warning, width)
                     .iter()
                     .map(|line| theme.paint(Role::Warning, line))

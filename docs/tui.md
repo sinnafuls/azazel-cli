@@ -133,7 +133,7 @@ The colour of the rules tells you what `Enter` will do:
 | `mode_plan` colour | Permission mode `plan` |
 | `mode_edits` colour | Permission mode `accept-edits` |
 | `mode_auto` colour | Permission mode `auto` |
-| `error` colour | Permission mode `bypass`: nothing is asked and no guard applies |
+| `error` colour | Permission mode `bypass`: nothing is asked, and only the guards that hold in every mode apply |
 | `bash` colour (pink) | The input starts with `!`: it runs as a shell command |
 
 ### Window size

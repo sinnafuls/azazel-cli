@@ -151,8 +151,9 @@ pub enum Command {
     /// [`Models`].
     SetModel { chain: Vec<String> },
     /// Changes the permission mode of the session, for the lead and every sub-agent: `plan`,
-    /// `manual`, `accept-edits`, `auto` or `bypass`. `bypass` lifts every guard but deny rules
-    /// and the push guard; a client that offers it should have the user confirm first.
+    /// `manual`, `accept-edits`, `auto` or `bypass`. `bypass` lifts every guard but deny rules,
+    /// the push and kill guards and the delete floor; a client that offers it should have the
+    /// user confirm first.
     SetMode { mode: String },
     /// Makes the lead another primary agent (`build`, `plan`, or one of the user's
     /// definitions with `mode: primary`): its identity, tools, limits, model and thinking level

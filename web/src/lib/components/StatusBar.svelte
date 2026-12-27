@@ -143,7 +143,7 @@
 		manual: 'You approve each action',
 		'accept-edits': 'Edits flow, commands are yours',
 		auto: 'No approvals, every guard on',
-		bypass: 'No approvals, no guards'
+		bypass: 'No approvals, almost no guards'
 	};
 	// The rows of the phone's menu, named as the chips they stand for.
 	const rows = $derived([
@@ -523,8 +523,9 @@
 		<AlertDialog.Header>
 			<AlertDialog.Title>Use bypass?</AlertDialog.Title>
 			<AlertDialog.Description>
-				For the lead and every sub-agent. Bypass lifts every guard except deny rules and the push
-				guard. Agents will edit files and run commands without asking.
+				For the lead and every sub-agent. Bypass lifts every guard except deny rules and the guards
+				against pushing, killing azazel and deleting system or home folders. Agents will edit files
+				and run commands without asking.
 			</AlertDialog.Description>
 		</AlertDialog.Header>
 		<AlertDialog.Footer>

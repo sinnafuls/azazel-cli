@@ -21,7 +21,7 @@ There are five modes. One mode governs the whole session: the lead, every sub-ag
 | `manual` (default) | You approve each action | Read-only tools on paths inside the project | Everything else | |
 | `accept-edits` | Edits flow, commands are yours | As `manual`, plus file writes inside the project | Commands, network, writes outside the project | |
 | `auto` | No approvals, every guard on | Everything | Only what a guard forces: an `ask` rule, a protected path, a secret file, a destructive command | |
-| `bypass` | No approvals, no guards | Everything, including protected paths, secret files, destructive commands and what `ask` rules name | Nothing | Only what a `deny` rule, the push guard, the kill guard or the [delete floor](#folders-that-are-never-deleted) refuses |
+| `bypass` | No approvals, only the guards that hold in every mode | Everything, including protected paths, secret files, destructive commands and what `ask` rules name | Nothing | Only what a `deny` rule, the push guard, the kill guard or the [delete floor](#folders-that-are-never-deleted) refuses |
 
 "Inside the project" means under the folder azazel was started in (the working directory, `--cwd`) or one of
 `permissions.additional_dirs`, plus directories added with `--add-dir <DIR>` or, for the rest of the run,
@@ -249,7 +249,7 @@ Some commands destroy work that no checkpoint or `git` history brings back, or r
 | `Remove-Item -Recurse` (also as `ri`, `rm`, `del`, `erase`, `rd`, `rmdir`, with `-r` or `-rec`), `rd /s`, `rmdir /s`, `del /s` on the same targets as `rm -r` | The Windows forms of `rm -r` |
 | `format <drive>:`, `diskpart` | Formats a drive or changes its partitions |
 | `vssadmin delete shadows` | Deletes the copies Windows restores files from |
-| `bcdedit` with a switch that changes something (`/set`, `/delete`, …) | Changes how the machine boots |
+| `bcdedit /set`, `bcdedit /delete` and its other switches that change something | Changes how the machine boots |
 | `git reset --hard` | Discards uncommitted changes |
 | `git clean -f` | Deletes untracked files |
 | `git checkout -- .`, `git checkout .`, `git restore .` | Discards uncommitted changes |

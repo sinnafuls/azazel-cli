@@ -28,7 +28,8 @@ pub enum PermissionMode {
     /// Nothing is approved, and every safety guard stays: deny rules, protected paths, secret
     /// files, destructive commands, the push guard.
     Auto,
-    /// Nothing is approved and no guard applies but the user's deny rules and the push guard.
+    /// Nothing is approved and no guard applies but the user's deny rules, the push and kill guards
+    /// and the delete floor.
     Bypass,
 }
 

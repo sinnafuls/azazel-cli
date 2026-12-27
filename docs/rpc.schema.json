@@ -267,7 +267,7 @@
             "type",
             "mode"
           ],
-          "description": "Changes the permission mode of the session, for the lead and every sub-agent: `plan`,\n`manual`, `accept-edits`, `auto` or `bypass`. `bypass` lifts every guard but deny rules\nand the push guard; a client that offers it should have the user confirm first."
+          "description": "Changes the permission mode of the session, for the lead and every sub-agent: `plan`,\n`manual`, `accept-edits`, `auto` or `bypass`. `bypass` lifts every guard but deny rules,\nthe push and kill guards and the delete floor; a client that offers it should have the\nuser confirm first."
         },
         {
           "type": "object",

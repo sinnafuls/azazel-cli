@@ -23,7 +23,8 @@
 		manual: 'You approve each change and each command.',
 		'accept-edits': 'Edits inside the project go through; commands still ask.',
 		auto: 'No approvals. Every guard stays on.',
-		bypass: 'No approvals and no guards, except deny rules and the push guard.'
+		bypass:
+			'No approvals. Only deny rules and the guards against pushing, killing azazel and deleting system or home folders stay.'
 	};
 	const RULES: [string, string, string][] = [
 		['permissions.allow', 'Allow', 'Never asks.'],
@@ -197,8 +198,8 @@
 		<AlertDialog.Header>
 			<AlertDialog.Title>Use bypass?</AlertDialog.Title>
 			<AlertDialog.Description>
-				Bypass lifts every guard except deny rules and the push guard. Agents will edit files and
-				run commands without asking.
+				Bypass lifts every guard except deny rules and the guards against pushing, killing azazel
+				and deleting system or home folders. Agents will edit files and run commands without asking.
 			</AlertDialog.Description>
 		</AlertDialog.Header>
 		<AlertDialog.Footer>

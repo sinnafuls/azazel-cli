@@ -91,10 +91,11 @@ subscriptions have left and when each window resets. See [models and logins](doc
 | `manual` (default) | You approve every action beyond reading the project |
 | `accept-edits` | File edits inside the project go through; commands still ask |
 | `auto` | No approvals, but protected paths, secret files and destructive commands still ask |
-| `bypass` | No approvals and no guards |
+| `bypass` | No approvals, and only the guards that hold in every mode |
 
-A few things hold in every mode. Rules you mark `deny` are refused, sub-agents cannot push, and commands that
-would kill azazel by name (and with it your own session) are refused. Before each prompt azazel snapshots the
+A few things hold in every mode. Rules you mark `deny` are refused, sub-agents cannot push, commands that
+would kill azazel by name (and with it your own session) are refused, and so is deleting a drive root, your home
+folder, a system folder or a credentials folder. Before each prompt azazel snapshots the
 project into a separate repository, so `/rewind` can take back the files, the conversation or both without
 touching your git history. See [permissions](docs/permissions.md) and
 [sessions and checkpoints](docs/sessions-and-checkpoints.md).
