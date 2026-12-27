@@ -341,6 +341,35 @@ async fn a_busy_loop_stops_at_the_time_limit_while_waiting_for_tools_does_not_co
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_script_that_fills_memory_is_stopped_and_the_next_one_runs() {
+    let bench = Bench::new("manual", CodeLimits::default());
+    // Strings that differ, so that each one takes memory of its own.
+    let fill = "local t = {}\nwhile true do t[#t + 1] = string.rep('x', 1024 * 1024) .. #t end";
+
+    let stopped = bench.run(fill).await;
+    assert!(stopped.is_error);
+    assert_eq!(
+        stopped.text_content(),
+        "script error: the script used more than 256 MB of memory"
+    );
+
+    // Catching the error does not lift the limit.
+    let caught = bench
+        .run(&format!(
+            "local first = pcall(function()\n{fill}\nend)\nlocal second = pcall(function()\n{fill}\nend)\n\
+             return {{ first, second }}"
+        ))
+        .await;
+    assert!(!caught.is_error, "{}", caught.text_content());
+    let caught: Value = serde_json::from_str(&caught.text_content()).unwrap();
+    assert_eq!(caught, json!([false, false]));
+
+    let next = bench.run("return 1 + 1").await;
+    assert!(!next.is_error, "{}", next.text_content());
+    assert_eq!(next.text_content(), "2");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_fifty_first_tool_call_fails_and_some_tools_cannot_be_called_at_all() {
     let bench = Bench::new("manual", CodeLimits::default());
     bench.write("a.txt", "one\n");

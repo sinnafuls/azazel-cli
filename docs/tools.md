@@ -787,8 +787,8 @@ return table.concat(counts, "\n")
   `json.encode` and `json.decode` are available.
 - The script runs in a fresh sandboxed Luau VM: no file, process or network access except through `tools`.
 - Limits: 120 seconds of the script's own running time (waiting for a tool, an agent or a model does not count), 50
-  calls of tools, agents and `classify` together, 64 KB of result. A longer result is cut and kept whole as
-  `artifact://<call id>-code`.
+  calls of tools, agents and `classify` together, 64 KB of result, 256 MB of memory. A longer result is cut and
+  kept whole as `artifact://<call id>-code`; a script that passes the memory limit ends with an error.
 - `eval` itself, `task` and the other team tools cannot be called through `tools`; a script starts agents with
   `agents.run`.
 - `tools.run(name, input)` runs one of the user's [saved scripts](skills-and-commands.md#saved-scripts) in a VM of

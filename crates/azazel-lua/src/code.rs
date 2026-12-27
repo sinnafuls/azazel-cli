@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::convert::{from_lua, to_lua, tool_input};
 use crate::replay::{Journal, Kind, Lookup, Outcome, Site};
-use crate::script::{describe, locked};
+use crate::script::{self, locked};
 
 /// The tool a script runs in; it cannot call itself.
 const EVAL: &str = "eval";
@@ -62,6 +62,8 @@ const STORE_ENTRY: &str = "run_code_store";
 /// The longest key `store` takes, and the most JSON one stored value may be.
 const MAX_KEY_BYTES: usize = 200;
 const MAX_STORED_BYTES: usize = 256 * 1024;
+/// What the VM of one script may allocate.
+const MAX_VM_BYTES: usize = 256 * 1024 * 1024;
 
 const INTRO: &str = "`language: \"luau\"` runs a script that calls your other tools, to do a job of several steps in one call: \
      read a dozen files and return only the lines that matter, search and then filter, make the same \
@@ -77,7 +79,7 @@ const INTRO: &str = "`language: \"luau\"` runs a script that calls your other to
      value)` keeps a JSON value in the session for later scripts; `load(key)` reads it. \
      `tools.search(query)` finds tools not listed below and the user's saved scripts, which \
      `tools.run(name, input)` runs; `tools.describe(name)` returns a tool's description and parameters. Limits: 120 s of script time (waiting for a tool, an agent or a \
-     model does not count), 50 calls of tools, agents and `classify` together, 64 KB of result. \
+     model does not count), 50 calls of tools, agents and `classify` together, 64 KB of result, 256 MB of memory. \
      In the background a call that needs approval pauses the script; it reruns once answered. \
      `eval` and the agent tools cannot be called through `tools`.";
 
@@ -740,7 +742,7 @@ impl Run {
         input: Value,
         depth: usize,
     ) -> Result<Value, String> {
-        let lua = Lua::new();
+        let lua = new_vm().map_err(|e| describe(&e))?;
         install(&lua, self, depth).map_err(|e| describe(&e))?;
         let input = to_lua(&lua, &input).map_err(|e| describe(&e))?;
         lua.globals().raw_set("input", input).map_err(|e| describe(&e))?;
@@ -1139,9 +1141,33 @@ enum PassEnd {
     Diverged(String),
 }
 
+/// An empty VM that cannot allocate more than [`MAX_VM_BYTES`].
+fn new_vm() -> mlua::Result<Lua> {
+    let lua = Lua::new();
+    lua.set_memory_limit(MAX_VM_BYTES)?;
+    Ok(lua)
+}
+
+/// [`script::describe`], with the VM's bare "not enough memory" replaced by the limit it passed.
+fn describe(error: &mlua::Error) -> String {
+    let mut cause = error;
+    while let mlua::Error::CallbackError { cause: inner, .. }
+    | mlua::Error::WithContext { cause: inner, .. } = cause
+    {
+        cause = inner;
+    }
+    match cause {
+        mlua::Error::MemoryError(_) => format!(
+            "the script used more than {} MB of memory",
+            MAX_VM_BYTES / (1024 * 1024)
+        ),
+        _ => script::describe(cause),
+    }
+}
+
 /// A VM with the globals of a script, and `code` loaded as its function.
 fn prepare(run: &Arc<Run>, code: String) -> Result<(Lua, Function), String> {
-    let lua = Lua::new();
+    let lua = new_vm().map_err(|e| describe(&e))?;
     install(&lua, run, 0).map_err(|e| describe(&e))?;
     lua.sandbox(true).map_err(|e| describe(&e))?;
     let watched = run.clone();
