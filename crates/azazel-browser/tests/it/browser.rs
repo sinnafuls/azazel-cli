@@ -301,7 +301,11 @@ async fn a_page_is_opened_read_clicked_typed_into_and_captured() {
     let network = bench
         .ok(json!({ "action": "network", "filter": "/second" }))
         .await;
-    assert_eq!(network, format!("GET 200 Document {site}/second"));
+    assert!(network.starts_with('#'), "{network}");
+    assert!(
+        network.ends_with(&format!(" GET 200 Document {site}/second")),
+        "{network}"
+    );
 
     // Tabs: a second one becomes current; closing it returns to the first.
     bench
@@ -985,4 +989,50 @@ async fn two_browsers_start_at_once_in_one_process() {
     assert!(!y.is_error, "{}", y.text_content());
     a.session.shutdown().await;
     b.session.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_request_is_shown_with_its_headers_and_body() {
+    if find_binary("", &|name| std::env::var(name).ok()).is_none() {
+        eprintln!("skipped: no Chromium-based browser on this machine");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let bench = Bench::new(dir.path());
+    let site = serve(PAGE).await;
+    bench
+        .ok(json!({ "action": "open", "url": format!("{site}/?access_token=tok-123") }))
+        .await;
+    bench.ok(json!({ "action": "wait", "for": "idle" })).await;
+
+    let listed = bench
+        .ok(json!({ "action": "network", "filter": "access_token" }))
+        .await;
+    assert!(listed.contains("access_token=[hidden]"), "{listed}");
+    let number: u64 = listed[1..listed.find(' ').unwrap()].parse().unwrap();
+    let input = json!({ "action": "network", "request": number });
+    assert_eq!(bench.tool.subjects(&input), ["network", "domain:127.0.0.1"]);
+
+    let shown = bench.ok(input).await;
+    println!("{shown}");
+    assert!(shown.contains("content-type: text/html"), "{shown}");
+    assert!(shown.contains("<h1>Fixture page</h1>"), "{shown}");
+    assert!(!shown.contains("tok-123"), "{shown}");
+
+    // Cookies are reported apart from the other headers: the name shows, the value never does.
+    bench
+        .ok(json!({ "action": "eval", "expression": "document.cookie = 'sid=cookie-999'" }))
+        .await;
+    bench.ok(json!({ "action": "reload" })).await;
+    bench.ok(json!({ "action": "wait", "for": "idle" })).await;
+    let listed = bench
+        .ok(json!({ "action": "network", "filter": "access_token" }))
+        .await;
+    let last = listed.lines().last().unwrap();
+    let number: u64 = last[1..last.find(' ').unwrap()].parse().unwrap();
+    let again = bench.ok(json!({ "action": "network", "request": number })).await;
+    println!("{again}");
+    assert!(again.contains("Cookie: [hidden]"), "{again}");
+    assert!(!again.contains("cookie-999"), "{again}");
+    bench.session.shutdown().await;
 }

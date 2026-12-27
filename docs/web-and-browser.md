@@ -404,7 +404,7 @@ the session ends. If you close its window or it crashes, the next `open` starts 
 | `screenshot` | `tab?`, `full_page?`, `ref?` / `selector?` | PNG of the viewport, the whole page, or one element; saved under artifacts and returned as an image |
 | `resize` | `width`, `height` (200 to 8000) | Sets the tab's viewport in CSS pixels, for responsive checks |
 | `console` | `tab?` | The last 100 console messages and uncaught exceptions |
-| `network` | `tab?`, `filter?` (URL substring) | The last 100 requests: method, status, type, URL |
+| `network` | `tab?`, `filter?` (URL substring), `request?` | The last 100 requests: number, method, status, type, URL. With `request`, that number's headers, timing and the start of its text bodies; see [network requests](#network-requests) |
 | `tabs` | | Lists tabs; `*` marks the current one. Pop-ups and links opened in new tabs are adopted |
 | `close` | `tab?` | Closes a tab |
 | `fill_login` | `ref_user?`, `ref_password?`, `submit?`, `tab?` | Types the login stored for this page into the fields; see [signing in](#signing-in) |
@@ -429,6 +429,21 @@ A typical exchange, as tool inputs:
 {"action": "screenshot"}
 {"action": "console"}
 ```
+
+### Network requests
+
+`network` lists requests with a number each; `{"action": "network", "request": 12}` shows one of them: the request
+and response headers, how long it took, and the first 4000 characters of its text bodies (JSON, text, HTML,
+JavaScript, XML and form data). Bodies are asked of the browser at that moment, so one it has dropped, a binary one,
+one over 5 MB and one of a redirected request are only named. Headers are kept for the last 100 requests of a tab.
+
+The values of `Cookie`, `Set-Cookie`, `Authorization`, `Proxy-Authorization` and of headers whose names suggest a
+key, token, secret, session or CSRF value are shown as `[hidden]`, and so are such parameters in addresses (in the
+listing too) and such fields in JSON and form bodies. `[tools] redact_output` and the session's stored secrets apply
+as to any result. This goes by names: a secret under an ordinary name, or inside free text, can still be shown.
+
+Looking at one request needs what `network` needs and also the request's site: a rule such as
+`deny = ["browser(domain:tracker.example)"]` covers it even when the page is on another site.
 
 ### Signing in
 

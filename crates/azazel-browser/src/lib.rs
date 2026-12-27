@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use azazel_agent::agent::ABORTED_TEXT;
-use azazel_agent::{Access, ShapeCtx, Tool, ToolCtx, ToolOutput};
+use azazel_agent::{Access, OutputRedactor, ShapeCtx, Tool, ToolCtx, ToolOutput};
 use azazel_ai::ServiceStore;
 use azazel_core::{
     ArtifactStore, Event, EventHandler, EventKind, ExtCtx, ExtError, Extension, Outcome, Registrar, Ui,
@@ -88,6 +88,7 @@ impl Tool for BrowserTool {
                 "width": { "type": "integer", "minimum": 200, "maximum": 8000, "description": "Viewport width for resize" },
                 "height": { "type": "integer", "minimum": 200, "maximum": 8000, "description": "Viewport height for resize" },
                 "filter": { "type": "string", "description": "Substring of the URL, for network" },
+                "request": { "type": "integer", "minimum": 1, "description": "network: show this # of the list with headers and body" },
                 "ref_user": { "type": "string", "description": "Ref of the user name or e-mail field, for fill_login" },
                 "ref_password": { "type": "string", "description": "Ref of the password field, for fill_login" },
                 "reason": { "type": "string", "description": "What the user is asked to do in the browser, for handoff" }
@@ -102,6 +103,15 @@ impl Tool for BrowserTool {
 
     fn subjects(&self, input: &Value) -> Vec<String> {
         let action = input.get("action").and_then(Value::as_str).unwrap_or_default();
+        // One request needs what the listing needs, and the site it went to.
+        if action == "network"
+            && let Some(number) = input.get("request").and_then(Value::as_u64)
+        {
+            let host = self.0.request_host(number);
+            return std::iter::once(action.to_string())
+                .chain(host.map(|host| format!("domain:{host}")))
+                .collect();
+        }
         let host = input.get("url").and_then(Value::as_str).and_then(page::host_of);
         match (action, host) {
             ("open" | "navigate", Some(host)) => vec![format!("domain:{host}")],
@@ -122,6 +132,9 @@ impl Tool for BrowserTool {
             return ToolOutput::error(format!("`{url}` is not an http or https URL"));
         }
         let artifacts = ctx.services.get::<ArtifactStore>();
+        if let Some(redactor) = ctx.services.get::<OutputRedactor>() {
+            self.0.redact_with(redactor);
+        }
         let act = async {
             if input.action != "handoff" {
                 return self

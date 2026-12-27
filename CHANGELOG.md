@@ -14,6 +14,7 @@ GitHub are its section here.
 - A built-in `computer-use` skill for working in desktop applications.
 - Pictures from `elements` (with `image`) number the controls they show.
 - `azazel doctor --live` checks that your providers answer; `--spend` also sends one small request.
+- The `browser` tool shows the headers and body of a network request.
 
 ### Changed
 
