@@ -7,7 +7,7 @@ GitHub are its section here.
 
 ### Changed
 
-- Sign-ins for Claude, Codex, Copilot and the Gemini CLI name current client versions, so newly released models are not held back.
+- Sign-ins for Claude, Codex, Copilot and the Gemini CLI name current client versions; for Codex this keeps newly released models in the list.
 
 ### Fixed
 

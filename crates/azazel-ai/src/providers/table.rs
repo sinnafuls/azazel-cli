@@ -92,10 +92,11 @@ pub(super) const fn row(
 /// What azazel tells a gateway that credits traffic to the application sending it.
 const APP_URL: &str = "https://github.com/sinnafuls/azazel-cli";
 const ATTRIBUTION: &[(&str, &str)] = &[("HTTP-Referer", APP_URL), ("X-Title", "azazel")];
+const COPILOT_CLIENT: &str = "copilot/1.0.129";
 /// The client identity GitHub Copilot's API serves; it refuses requests that name no editor.
 const COPILOT_HEADERS: &[(&str, &str)] = &[
-    ("User-Agent", "copilot/1.0.129"),
-    ("Editor-Version", "copilot/1.0.129"),
+    ("User-Agent", COPILOT_CLIENT),
+    ("Editor-Version", COPILOT_CLIENT),
     ("Copilot-Integration-Id", "copilot-developer-cli"),
     ("Openai-Intent", "conversation-agent"),
     ("X-GitHub-Api-Version", "2026-08-01"),
