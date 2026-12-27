@@ -91,12 +91,13 @@ mod tests {
     use crate::skills::{SkillRoot, SkillSource, discover};
 
     /// The skills every installation has.
-    const REQUIRED: [&str; 26] = [
+    const REQUIRED: [&str; 27] = [
         "api-design",
         "audit",
         "azazel-extensions",
         "browser-testing",
         "code-review",
+        "computer-use",
         "debt-ledger",
         "debugging",
         "dependency-audit",

@@ -140,7 +140,7 @@ and a Docker setup. See [remote](docs/remote.md), [hosted](docs/hosted.md) and
 | [MCP](docs/mcp.md) | Connect any MCP server, or serve azazel to another MCP client |
 | [Hooks](docs/hooks.md) | Run a command on tool calls and other events |
 | [Rules](docs/rules.md) | Instructions that apply always, by path or on request; other tools' rule files are read too |
-| [Skills and commands](docs/skills-and-commands.md) | 25 built-in skills (debugging, code review, security review, refactoring and more) and your own slash commands |
+| [Skills and commands](docs/skills-and-commands.md) | 27 built-in skills (debugging, code review, security review, refactoring and more) and your own slash commands |
 | [Extensions](docs/extensions.md) | Luau scripts that add tools, commands and event handlers, or a Rust crate built on `azazel_cli::Builder` |
 | [Packages](docs/packages.md) | Install bundles of skills, agents, commands and extensions |
 | [RPC](docs/rpc.md) and [ACP](docs/acp.md) | Drive a session from another program over JSON lines, or use azazel as an editor's agent |
