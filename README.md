@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/sinnafuls/azazel-cli/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/sinnafuls/azazel-cli/ci.yml?branch=main&style=flat&colorA=222222&label=CI" alt="CI"></a>
-  <a href="https://github.com/sinnafuls/azazel-cli/releases/latest"><img src="https://img.shields.io/github/v/release/sinnafuls/azazel-cli?style=flat&colorA=222222&colorB=8b5cf6" alt="Latest release"></a>
+  <a href="https://github.com/sinnafuls/azazel-cli/actions/workflows/ci.yml"><img src="https://github.com/sinnafuls/azazel-cli/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/sinnafuls/azazel-cli/releases/latest"><img src="https://img.shields.io/badge/release-latest-8b5cf6?style=flat&colorA=222222" alt="Latest release"></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-keep-E05735?style=flat&colorA=222222" alt="Changelog"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-DEA584?style=flat&colorA=222222&logo=rust&logoColor=white" alt="Rust"></a>
   <a href="#licence"><img src="https://img.shields.io/badge/licence-MIT%20or%20Apache--2.0-3FB950?style=flat&colorA=222222" alt="Licence: MIT or Apache-2.0"></a>
