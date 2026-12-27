@@ -113,6 +113,13 @@ fn only<'a>(state: &'a WindowState, place_of: &Place, automation_id: &str) -> Op
     found.next().filter(|_| found.next().is_none())
 }
 
+/// Whether an element has an id or a name of its own. Without either, or named only by what is
+/// in it, whatever takes its place in the tree looks just like it.
+fn told_apart(element: &Element) -> bool {
+    let label = clean(&element.label);
+    !element.automation_id.is_empty() || (!label.is_empty() && label != clean(&element.value))
+}
+
 impl Named {
     /// The middle of the element on screen.
     pub fn centre(&self) -> Option<(i32, i32)> {
@@ -236,8 +243,9 @@ impl Refs {
                         automation_id: element.automation_id.clone(),
                         frame: element.frame,
                         password: element.password,
-                        place: Some(place(state, element))
-                            .filter(|at| only(state, at, &element.automation_id).is_some()),
+                        place: Some(place(state, element)).filter(|at| {
+                            told_apart(element) && only(state, at, &element.automation_id).is_some()
+                        }),
                     },
                 );
             }

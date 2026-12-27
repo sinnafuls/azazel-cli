@@ -179,6 +179,11 @@ async fn rig(calls: Value) -> Rig {
 
 /// [`rig`], with a window that reads as `after` once an action was sent.
 async fn rig_after(calls: Value, after: Value) -> Rig {
+    rig_with(calls, Value::Null, after).await
+}
+
+/// [`rig_after`], with a window whose elements are `first` instead, when they are given.
+async fn rig_with(calls: Value, first: Value, after: Value) -> Rig {
     let row = |index: u64, role: &str, password: Value| {
         json!({
             "element_index": index, "role": role, "label": format!("field {index}"),
@@ -191,6 +196,10 @@ async fn rig_after(calls: Value, after: Value) -> Rig {
         "elements": [row(0, "Edit", json!(false)), row(1, "Document", Value::Null)],
         "window_bounds": { "x": 100, "y": 200, "width": 400, "height": 300 },
     });
+    let state = match first {
+        Value::Null => state,
+        first => first,
+    };
     let bench = bench(json!({ "calls": calls, "state": state.clone(), "after": after }));
     let home = tempfile::tempdir().unwrap();
     let desk = Shared::default();
@@ -667,6 +676,137 @@ async fn a_password_field_is_refused_inside_a_batch() {
     assert!(text.contains("that is a password field"), "{text}");
     assert!(text.contains("3. click: not run"), "{text}");
     assert_eq!(names(&rig), ["click"]);
+    rig.done().await;
+}
+
+/// A button and a textbox with neither a name nor an id, as one page after another has them.
+fn page(button: &str) -> Value {
+    let row = |index: u64, role: &str, label: &str| {
+        json!({
+            "element_index": index, "role": role, "label": label, "is_password": false,
+            "element_token": format!("s0000000a:{index}"),
+            "frame": { "x": 110, "y": 220, "w": 40, "h": 20 },
+        })
+    };
+    json!({
+        "elements": [row(0, "Button", button), row(1, "Edit", "")],
+        "window_bounds": { "x": 100, "y": 200, "width": 400, "height": 300 },
+    })
+}
+
+#[tokio::test]
+async fn a_nameless_element_is_not_found_again_after_a_reading() {
+    let mut after = page("Next");
+    after["observations"] = json!([{ "role": "Text", "label": "Step 2" }]);
+    let rig = rig_with(json!({}), page("Next"), after).await;
+    let next = json!({ "action": "click", "ref": "e1", "expect": { "text": "Step 2" } });
+    let typed = json!({ "action": "type", "ref": "e2", "text": "a" });
+    let text = rig.refused(steps(json!([next, typed]))).await;
+    assert!(
+        text.contains("2. type: not run") && text.contains("not certain"),
+        "{text}"
+    );
+    assert_eq!(names(&rig), ["click"]);
+    rig.done().await;
+}
+
+#[tokio::test]
+async fn an_escape_or_a_cancel_during_a_wait_ends_the_steps() {
+    for escape in [true, false] {
+        let rig = rig(json!({})).await;
+        let wait = json!({ "action": "wait", "ms": 10_000 });
+        let click = json!({ "action": "click", "ref": "e1" });
+        let lock = rig.home.path().join("screen.lock");
+        // The desktop is taken once the steps are under way.
+        let stop = async {
+            while !lock.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            match escape {
+                true => assert!(rig.tool.safety.escape_for_test()),
+                false => rig.ctx.cancel.cancel(),
+            }
+        };
+        let begun = Instant::now();
+        let (text, ()) = tokio::join!(rig.refused(steps(json!([wait, click]))), stop);
+        assert!(begun.elapsed() < Duration::from_secs(8), "the wait went on");
+        assert!(text.contains("2. click: not run"), "{text}");
+        assert_eq!(rig.actions(), []);
+        assert!(!lock.exists(), "nothing was sent, so the desktop is given back");
+        rig.done().await;
+    }
+}
+
+#[tokio::test]
+async fn no_step_starts_after_the_time_for_all_of_them() {
+    let rig = rig(json!({})).await;
+    let click = json!({ "action": "click", "ref": "e1" });
+    let lock = rig.home.path().join("screen.lock");
+    *locked(&rig.tool.state.step_limit) = Some(Duration::ZERO);
+    let text = rig.refused(steps(json!([click, click]))).await;
+    assert!(
+        text.contains("1. click: not run") && text.contains("are over"),
+        "{text}"
+    );
+    assert_eq!(rig.actions(), []);
+    assert!(!lock.exists(), "a stopped batch gives the desktop back");
+
+    *locked(&rig.tool.state.step_limit) = Some(Duration::from_millis(100));
+    let wait = json!({ "action": "wait", "ms": 10_000 });
+    // By pixels: the listing that ended the first batch ended its refs.
+    let click = json!({ "action": "click", "x": 10, "y": 20 });
+    let text = rig.sent(steps(json!([wait, click]))).await;
+    assert!(text.contains("the time for all steps is over"), "{text}");
+    assert!(text.contains("2. click: not run"), "{text}");
+    assert_eq!(rig.actions(), []);
+    rig.done().await;
+}
+
+#[tokio::test]
+async fn the_permission_rules_hold_for_every_step() {
+    use azazel_agent::{Gate, GateDecision};
+    use azazel_core::config::{Config, LoadOptions};
+    use azazel_core::ext::{EventBus, ExtCtx};
+    use azazel_core::permissions::{PermissionState, gate::PermissionGate};
+
+    let rig = rig(json!({})).await;
+    let input = steps(json!([
+        { "action": "click", "x": 1, "y": 1 },
+        { "action": "type", "text": "a" },
+    ]));
+    // What the gate says of the call under these rules; `None` when it may run.
+    let verdict = async |rules: &str| {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".azazel")).unwrap();
+        let home = project.path().join("home");
+        let paths = azazel_core::paths::Paths::discover(project.path(), Some(&home.to_string_lossy()));
+        std::fs::write(paths.project_config(), format!("[permissions]\n{rules}")).unwrap();
+        let options = LoadOptions {
+            trusted: true,
+            ..LoadOptions::default()
+        };
+        let loaded = Config::load(&paths, &options).unwrap();
+        let state = Arc::new(PermissionState::new(&paths, &loaded).unwrap());
+        let services = Arc::new(Services::new());
+        let bus = Arc::new(EventBus::new(ExtCtx {
+            services: services.clone(),
+            cwd: paths.cwd.clone(),
+            session_id: "s".into(),
+        }));
+        let gate = PermissionGate::new(state, bus, services, true);
+        match gate.before(&rig.ctx.agent, &rig.tool, "c1", &input).await {
+            GateDecision::Allow { .. } => None,
+            GateDecision::Deny { reason } => Some(reason),
+        }
+    };
+    let denied = verdict("deny = [\"screen(type)\"]").await.unwrap();
+    assert!(denied.contains("screen(type)"), "{denied}");
+    // With nobody to ask, a call that would be asked about is refused.
+    let part = "allow = [\"screen(steps)\", \"screen(click)\"]";
+    let asked = verdict(part).await.unwrap();
+    assert!(asked.contains("permission required"), "{asked}");
+    let all = "allow = [\"screen(steps)\", \"screen(click)\", \"screen(type)\", \"screen(elements)\"]";
+    assert_eq!(verdict(all).await, None);
     rig.done().await;
 }
 

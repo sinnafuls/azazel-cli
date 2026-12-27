@@ -172,9 +172,9 @@ impl ScreenTool {
                 "`steps` needs Cua Driver, and `[screen] driver` is \"off\"".to_string(),
             ));
         }
-        let window = self.one_window(selector)?;
-        run.window_listed(window.id)?;
-        match self.fetch(run, ctx, true).await? {
+        let window = self.one_window(selector).map_err(nothing)?;
+        run.window_listed(window.id).map_err(nothing)?;
+        match self.fetch(run, ctx, true).await.map_err(nothing)? {
             Fetch::Ready => {}
             Fetch::NoPlatform => {
                 return Err(nothing(
@@ -196,10 +196,11 @@ impl ScreenTool {
         if let Err(why) = run.watch_ahead()
             && run.stopped()
         {
-            return Err(why);
+            return Err(nothing(why));
         }
 
-        let end = Instant::now() + LIMIT;
+        let limit = self.step_limit();
+        let end = Instant::now() + limit;
         // Once a step has read the window, the driver may know the listed elements no longer.
         let mut read = false;
         let (mut lines, mut stopped, mut failed, mut ran) = (Vec::new(), None, false, 0);
@@ -213,7 +214,7 @@ impl ScreenTool {
             let ready = if run.stopped() {
                 Err(run.why_stopped())
             } else if Instant::now() >= end {
-                Err(format!("the {} s for all steps are over", LIMIT.as_secs()))
+                Err(format!("the {} s for all steps are over", limit.as_secs()))
             } else if self.safety.apps.owner(window.id) != Some(window.pid) {
                 Err("the window is gone".to_string())
             } else {
@@ -277,6 +278,15 @@ impl ScreenTool {
         }
         content.insert(0, Block::text(text));
         Ok(content)
+    }
+
+    /// No step starts after this long.
+    fn step_limit(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(limit) = *locked(&self.state.step_limit) {
+            return limit;
+        }
+        LIMIT
     }
 
     /// The element of a step's `ref`, after checking that the step stays in `window`.

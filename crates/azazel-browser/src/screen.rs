@@ -786,6 +786,9 @@ struct State {
     /// What the driver answered to input, for the live tests.
     #[cfg(test)]
     replies: Mutex<Vec<String>>,
+    /// The time for `steps`, when a test shortens it.
+    #[cfg(test)]
+    step_limit: Mutex<Option<Duration>>,
 }
 
 impl State {
