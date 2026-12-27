@@ -17,6 +17,33 @@ mod scene;
 #[cfg(windows)]
 mod win;
 
+/// A control to box in a picture: `left`, `top`, `right`, `bottom` in its pixels, and what to
+/// write beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Boxed {
+    pub rect: [u32; 4],
+    pub label: Option<String>,
+}
+
+/// Draws the boxes onto `picture`. Only Windows has the font, and only there are there
+/// controls to box.
+pub fn draw_boxes(picture: &mut image::RgbaImage, boxes: &[Boxed]) {
+    #[cfg(windows)]
+    {
+        let drawn = draw::boxes(picture.dimensions(), boxes, &win::text);
+        for (pixel, over) in picture.pixels_mut().zip(&drawn.pixels) {
+            // `over` has its colour multiplied by its alpha already.
+            let under = 255 - u16::from(over[3]);
+            for (channel, value) in pixel.0.iter_mut().zip(over).take(3) {
+                *channel = (u16::from(*value) + u16::from(*channel) * under / 255).min(255) as u8;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (picture, boxes);
+}
+
 /// A point on the desktop, in the units input events use.
 pub type Point = (i32, i32);
 

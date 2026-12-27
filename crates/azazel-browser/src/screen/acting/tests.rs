@@ -28,6 +28,9 @@ struct Desk {
     inner: Option<&'static str>,
     /// Whether two windows answer to a title.
     twins: bool,
+    /// Whether the window is somewhere else each time it is looked at.
+    drifts: bool,
+    moved: i32,
     /// Whether a control of the window has its keyboard focus.
     focused: bool,
     /// What UI Automation says of an element, besides the password.
@@ -48,6 +51,8 @@ impl Default for Desk {
             classes: &["Notepad"],
             inner: None,
             twins: false,
+            drifts: false,
+            moved: 0,
             focused: false,
             takes_text: true,
             scrolls: (true, true),
@@ -94,7 +99,11 @@ impl scope::Apps for Faked {
         Ok(locked(&self.0).inner.map(|app| vec![app.to_string()]))
     }
     fn place(&self, _: u32) -> Result<Placement, String> {
-        Ok(PLACE)
+        let mut desk = locked(&self.0);
+        desk.moved += i32::from(desk.drifts);
+        let mut at = PLACE;
+        at.origin.0 += desk.moved;
+        Ok(at)
     }
     fn field(&self, _: u32, _: &scope::Wanted) -> Result<scope::Field, String> {
         let mut desk = locked(&self.0);
@@ -807,6 +816,32 @@ async fn the_permission_rules_hold_for_every_step() {
     assert!(asked.contains("permission required"), "{asked}");
     let all = "allow = [\"screen(steps)\", \"screen(click)\", \"screen(type)\", \"screen(elements)\"]";
     assert_eq!(verdict(all).await, None);
+    rig.done().await;
+}
+
+#[tokio::test]
+async fn a_window_that_moved_while_it_was_read_gets_no_boxes() {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(400, 300)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let mut state = page("Next");
+    state["picture"] = base64::engine::general_purpose::STANDARD
+        .encode(png.into_inner())
+        .into();
+    let mut rig = rig_with(json!({}), state, Value::Null).await;
+    let services = Services::default();
+    services.insert(Arc::new(ArtifactStore::new(rig.home.path().join("artifacts"))));
+    rig.ctx = ctx(services);
+    let list = json!({ "action": "elements", "window": 1, "image": true });
+    let text = rig.sent(list.clone()).await;
+    assert!(text.contains("capture ") && !text.contains("no boxes"), "{text}");
+    locked(&rig.desk).drifts = true;
+    let text = rig.sent(list).await;
+    assert!(
+        text.contains("no boxes in the picture: the window moved"),
+        "{text}"
+    );
     rig.done().await;
 }
 

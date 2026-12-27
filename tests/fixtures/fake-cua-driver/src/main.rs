@@ -165,8 +165,14 @@ fn call(script: &Value, id: &Value, params: &Value) -> bool {
             if let Some(code) = what.strip_prefix("refuse:") {
                 structured = json!({ "code": code });
             }
+            let mut content = vec![json!({ "type": "text", "text": text })];
+            // The picture of a state that has one, when it was asked for.
+            let picture = structured["picture"].as_str().map(str::to_string);
+            if let Some(data) = picture.filter(|_| params["arguments"]["include_screenshot"] == true) {
+                content.push(json!({ "type": "image", "data": data, "mimeType": "image/png" }));
+            }
             let result = json!({
-                "content": [{ "type": "text", "text": text }],
+                "content": content,
                 "structuredContent": structured,
                 "isError": busy || what.starts_with("refuse:"),
             });

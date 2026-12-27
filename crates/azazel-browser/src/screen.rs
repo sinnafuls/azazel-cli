@@ -1659,7 +1659,7 @@ impl Tool for ScreenTool {
                 "ref": { "type": "string", "description": "An element from `elements` (e12), for click, type, set, key, scroll and drag" },
                 "foreground": { "type": "boolean", "description": "Use the user's real mouse and keyboard, which they are asked for; only when the background cannot" },
                 "query": { "type": "string", "description": "elements: only rows containing this text (a|b for either), with their parents" },
-                "image": { "type": "boolean", "description": "elements: also return a picture of the window" },
+                "image": { "type": "boolean", "description": "elements: also return a picture of the window, its controls boxed and numbered with their refs" },
                 "display": { "type": "integer", "minimum": 0, "description": "Display index" },
                 "capture_id": { "type": "integer", "minimum": 1, "description": "Pixels belong to this capture instead of the latest of `window`/`display`" },
                 "region": {

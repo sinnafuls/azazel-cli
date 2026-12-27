@@ -20,7 +20,7 @@ One tool with an `action`.
 | Action | Parameters | Result |
 |---|---|---|
 | `windows` | | One line per titled window: id, title, app, position, size, and `minimised` when it is |
-| `elements` | `window`, `query?`, `image?` | The elements of the window, one per line: role, name, value and a ref such as `[ref=e12]`; needs [Cua Driver](#cua-driver). `query` (at most 200 characters, `a\|b` for either) keeps the shown rows with that text and what they are in, `image` adds a picture |
+| `elements` | `window`, `query?`, `image?` | The elements of the window, one per line: role, name, value and a ref such as `[ref=e12]`; needs [Cua Driver](#cua-driver). `query` (at most 200 characters, `a\|b` for either) keeps the shown rows with that text and what they are in, `image` adds a picture of the same reading with a box round each listed control and the number of its `ref` beside it (a password field is boxed without one). At most 80 are boxed, the largest left out first, and none when the window moved or changed size while it was read. A plain `capture` has no boxes |
 | `capture` | `window?`, `display?`, `region?` | An image of the window, else of the display (the primary one by default). The text names the capture id |
 | `zoom` | `region`, `window?`, `display?`, `capture_id?` | The `region` (`[x, y, width, height]` in pixels of the capture) of that capture's target as it is now, at the screen's own resolution, for reading small text. It does not change what `x` and `y` mean |
 | `cursor` | `window?`, `display?`, `capture_id?` | Where the pointer is, in pixels of the capture, or that it is off the capture, or its screen position when there is no capture |

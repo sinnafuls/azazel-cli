@@ -213,6 +213,20 @@ impl Refs {
         state: &WindowState,
         query: Option<&str>,
     ) -> String {
+        self.list_marked(window, pid, title, epoch, state, query).0
+    }
+
+    /// [`Refs::list`], and what of it can be boxed in a picture of the same reading.
+    pub fn list_marked(
+        &mut self,
+        window: u64,
+        pid: u32,
+        title: &str,
+        epoch: u64,
+        state: &WindowState,
+        query: Option<&str>,
+    ) -> (String, Vec<Mark>) {
+        let mut marks = Vec::new();
         self.retire(window);
         let title = clean(title);
         let first = self.last + 1;
@@ -227,9 +241,15 @@ impl Refs {
             if let Some((number, _)) = number {
                 line.push_str(&format!(" [ref=e{number}]"));
             }
-            if out.push(&line)
-                && let Some((number, element)) = number
-            {
+            let listed = out.push(&line);
+            // A password field has no ref, and is boxed without one.
+            if listed && let Some(element) = row.element.filter(|e| number.is_some() || secret(e)) {
+                marks.push(Mark {
+                    number: number.map(|n| n.0),
+                    frame: element.frame,
+                });
+            }
+            if listed && let Some((number, element)) = number {
                 self.last = number;
                 named.insert(
                     number,
@@ -278,8 +298,17 @@ impl Refs {
         if state.truncated {
             text.push_str("the window was too large to read to the end\n");
         }
-        text
+        (text, marks)
     }
+}
+
+/// A control of a listing as it is boxed in a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    /// The number of its ref.
+    pub number: Option<u32>,
+    /// Where on screen it is: `x`, `y`, width, height.
+    pub frame: Option<(i32, i32, u32, u32)>,
 }
 
 /// One line of a listing, before it has a ref.

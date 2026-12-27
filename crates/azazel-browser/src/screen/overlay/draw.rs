@@ -1,6 +1,8 @@
 //! The overlay's pictures, drawn into memory: no window is involved, so they can be looked at
 //! and tested without a desktop. Sizes are in logical pixels, times the monitor's scale.
 
+use super::Boxed;
+
 /// The accent and its darker partner: the bright one reads on dark backgrounds, the deep one on
 /// light ones, and they are drawn side by side.
 const ACCENT: Rgb = [0x15, 0xBA, 0x81];
@@ -179,6 +181,72 @@ pub fn glow(screen: (u32, u32), part: [u32; 4], scale: f32) -> Bitmap {
             bitmap.blend(x, y, ACCENT, (3.5 * scale + 0.5 - edge).clamp(0.0, 1.0));
             bitmap.blend(x, y, ACCENT_DEEP, (1.5 * scale + 0.5 - edge).clamp(0.0, 1.0));
         }
+    }
+    bitmap
+}
+
+/// Boxes round controls, each with its label in a tag beside it, on a clear picture of `size`.
+pub fn boxes(size: (u32, u32), marks: &[Boxed], text: Text<'_>) -> Bitmap {
+    let mut bitmap = Bitmap::new(size.0, size.1);
+    let edges = |rect: [u32; 4]| rect.map(|side| side as f32);
+    // Green beside white, so that a box shows on light and on dark.
+    for mark in marks {
+        let rect = edges(mark.rect);
+        let line = |inset: f32| {
+            let shape = rounded(
+                [rect[0] + inset, rect[1] + inset, rect[2] - inset, rect[3] - inset],
+                0.0,
+            );
+            move |x: f32, y: f32| (shape(x, y) + 0.5).abs() - 0.5
+        };
+        bitmap.fill(rect, ACCENT_DEEP, 1.0, line(0.0));
+        bitmap.fill(rect, WHITE, 0.8, line(1.0));
+    }
+    let shared = |a: [f32; 4], b: [f32; 4]| {
+        (a[2].min(b[2]) - a[0].max(b[0])).max(0.0) * (a[3].min(b[3]) - a[1].max(b[1])).max(0.0)
+    };
+    let mut tags: Vec<[f32; 4]> = Vec::new();
+    for mark in marks {
+        let Some(label) = &mark.label else { continue };
+        let mask = text(label, 11.0, true);
+        let (wide, tall) = (mask.width as f32 + 4.0, mask.height as f32);
+        let [left, top, right, bottom] = edges(mark.rect);
+        let room = (size.0 as f32 - wide, size.1 as f32 - tall);
+        // Above, below, right, left, and inside only when all of those cover more.
+        let places = [
+            (left, top - tall),
+            (left, bottom),
+            (right, top),
+            (left - wide, top),
+            (left, top),
+        ]
+        .map(|(x, y)| {
+            let (x, y) = (x.min(room.0).max(0.0), y.min(room.1).max(0.0));
+            [x, y, x + wide, y + tall]
+        });
+        // What a tag there would hide: of other tags, and of controls not much larger than it.
+        let cost = |place: [f32; 4]| {
+            let hidden: f32 = marks
+                .iter()
+                .map(|other| edges(other.rect))
+                .filter(|r| (r[2] - r[0]) * (r[3] - r[1]) < 20.0 * wide * tall)
+                .map(|r| shared(place, r))
+                .sum();
+            hidden + 4.0 * tags.iter().map(|tag| shared(place, *tag)).sum::<f32>()
+        };
+        let mut best = (cost(places[0]), places[0]);
+        for place in &places[1..] {
+            let cost = cost(*place);
+            if cost < best.0 {
+                best = (cost, *place);
+            }
+        }
+        let tag = best.1;
+        let shape = rounded(tag, 3.0);
+        bitmap.fill(tag, SURFACE, 0.92, &shape);
+        bitmap.fill(tag, ACCENT, 1.0, |x, y| (shape(x, y) + 0.5).abs() - 0.5);
+        bitmap.text(&mask, tag[0] + 2.0, tag[1], WHITE, 1.0);
+        tags.push(tag);
     }
     bitmap
 }

@@ -2,6 +2,8 @@
 //! the driver is installed. They wait on it, so they run here and not with the quick actions.
 
 use super::cua::{Failure, Fetch, WindowRead, WindowState};
+use super::elements::Mark;
+use super::overlay::Boxed;
 use super::*;
 use azazel_core::Ui;
 use azazel_core::config::PermissionMode;
@@ -49,6 +51,40 @@ struct Shown {
     bytes: Vec<u8>,
     size: (u32, u32),
     covers: Placement,
+    /// Marks that were given no box because there were too many.
+    left_out: usize,
+}
+
+/// More boxes than this and the picture under them is lost.
+const MAX_BOXES: usize = 80;
+
+/// The boxes of `marks` in a picture of `size` that shows `covers`, and how many marks that
+/// are in the picture have none. The largest are left out first.
+fn boxes(mut marks: Vec<Mark>, covers: Placement, size: (u32, u32)) -> (Vec<Boxed>, usize) {
+    let mapping = Mapping {
+        origin: covers.origin,
+        extent: covers.extent,
+        shown: size,
+    };
+    marks.sort_by_key(|mark| mark.frame.map_or(0, |f| u64::from(f.2) * u64::from(f.3)));
+    // The part of a side that is in the picture, as screen units.
+    let along = |start: i32, length: u32, origin: i32, extent: u32| {
+        let low = i64::from(start).max(i64::from(origin));
+        let high = (i64::from(start) + i64::from(length)).min(i64::from(origin) + i64::from(extent));
+        (high > low).then_some((low as i32, (high - 1) as i32))
+    };
+    let mut placed = marks.into_iter().filter_map(|mark| {
+        let (x, y, width, height) = mark.frame?;
+        let (left, right) = along(x, width, covers.origin.0, covers.extent.0)?;
+        let (top, bottom) = along(y, height, covers.origin.1, covers.extent.1)?;
+        let (from, to) = (mapping.to_pixels(left, top)?, mapping.to_pixels(right, bottom)?);
+        Some(Boxed {
+            rect: [from.0, from.1, to.0 + 1, to.1 + 1],
+            label: mark.number.map(|n| format!("e{n}")),
+        })
+    });
+    let kept: Vec<Boxed> = placed.by_ref().take(MAX_BOXES).collect();
+    (kept, placed.count())
 }
 
 /// What of a picture is wanted.
@@ -62,7 +98,7 @@ enum Cut {
 }
 
 /// The picture of a reading, cut and encoded off the async threads.
-async fn shown(state: &mut WindowState, found: &Found, cut: Cut) -> Result<Shown, String> {
+async fn shown(state: &mut WindowState, found: &Found, cut: Cut, marks: Vec<Mark>) -> Result<Shown, String> {
     let bytes = state.picture.take().ok_or_else(|| {
         let why = state.no_picture.as_deref().unwrap_or("it gave none");
         format!("no picture of window \"{}\": {why}", found.title)
@@ -89,8 +125,22 @@ async fn shown(state: &mut WindowState, found: &Found, cut: Cut) -> Result<Shown
                 extent: (part[2], part[3]),
             };
         }
+        // Drawn at the size the model sees, so that the numbers stay readable.
+        let size = fit(image.width(), image.height(), MAX_IMAGE_SIDE);
+        let (boxes, left_out) = boxes(marks, covers, size);
+        if !boxes.is_empty() {
+            if size != image.dimensions() {
+                image = image::imageops::resize(&image, size.0, size.1, FilterType::Triangle);
+            }
+            overlay::draw_boxes(&mut image, &boxes);
+        }
         let (bytes, size) = shown_jpeg(&image)?;
-        Ok(Shown { bytes, size, covers })
+        Ok(Shown {
+            bytes,
+            size,
+            covers,
+            left_out,
+        })
     })
     .await
 }
@@ -478,7 +528,7 @@ impl ScreenTool {
         let side = input.image.then_some(MAX_IMAGE_SIDE);
         let mut state = self.read(&found, true, side, ctx).await.map_err(said)?;
         self.ask_about_passwords(found.id, &mut state).await?;
-        let text = locked(&self.state.refs).list(
+        let (mut text, mut marks) = locked(&self.state.refs).list_marked(
             found.id,
             found.pid,
             &found.title,
@@ -486,11 +536,26 @@ impl ScreenTool {
             &state,
             input.query.as_deref(),
         );
-        let mut content = vec![Block::text(text)];
-        if input.image {
-            let picture = shown(&mut state, &found, Cut::Whole).await?;
-            content.extend(self.keep(&found, picture, store)?);
+        if !input.image {
+            return Ok(vec![Block::text(text)]);
         }
+        // Boxes drawn where the controls were are wrong in a picture of a window that moved.
+        let safety = self.safety.clone();
+        let window = u32::try_from(found.id).ok();
+        let now = blocking(move || safety.apps.place(window.ok_or("no such window")?)).await;
+        if !now.is_ok_and(|now| now == found.at) {
+            marks.clear();
+            text.push_str("no boxes in the picture: the window moved or changed size while it was read\n");
+        }
+        let picture = shown(&mut state, &found, Cut::Whole, marks).await?;
+        if picture.left_out > 0 {
+            text.push_str(&format!(
+                "{} controls have no box in the picture, to keep it readable; narrow with `query`\n",
+                picture.left_out
+            ));
+        }
+        let mut content = vec![Block::text(text)];
+        content.extend(self.keep(&found, picture, store)?);
         Ok(content)
     }
 
@@ -505,7 +570,9 @@ impl ScreenTool {
         let found = self.look_up(selector).await.map_err(Failure::Other)?;
         let mut state = self.read(&found, false, Some(MAX_IMAGE_SIDE), ctx).await?;
         let cut = input.region.map_or(Cut::Whole, Cut::Region);
-        let picture = shown(&mut state, &found, cut).await.map_err(Failure::Other)?;
+        let picture = shown(&mut state, &found, cut, Vec::new())
+            .await
+            .map_err(Failure::Other)?;
         locked(&self.state.refs).retire(found.id);
         self.keep(&found, picture, store).map_err(Failure::Other)
     }
@@ -517,6 +584,7 @@ impl ScreenTool {
             bytes,
             size: shown,
             covers,
+            ..
         } = picture;
         let mapping = Mapping {
             origin: covers.origin,
@@ -562,7 +630,7 @@ impl ScreenTool {
         let cut = Cut::Zoom(capture.mapping, region);
         let Shown {
             bytes, size: shown, ..
-        } = shown(&mut state, &found, cut).await?;
+        } = shown(&mut state, &found, cut, Vec::new()).await?;
         let number = self.state.zooms.fetch_add(1, Ordering::Relaxed) + 1;
         let name = format!("zoom-{number}.jpg");
         let path = store
@@ -782,6 +850,86 @@ mod tests {
         let (why, ()) = tokio::join!(refused(&tool, &ctx, click), pressed);
         assert!(why.contains("pressed Esc"), "{why}");
         assert!(!home.path().join("screen.lock").exists());
+    }
+
+    fn control(index: u64, role: &str, frame: (i32, i32, u32, u32)) -> super::super::cua::Element {
+        super::super::cua::Element {
+            index,
+            role: role.to_string(),
+            label: format!("control {index}"),
+            token: format!("s1:{index}"),
+            password: Some(false),
+            frame: Some(frame),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn boxes_carry_the_refs_of_the_list() {
+        let mut password = control(1, "Edit", (10, 40, 100, 20));
+        password.password = Some(true);
+        password.value = "hunter2".to_string();
+        let state = WindowState {
+            elements: vec![
+                control(0, "Button", (10, 10, 40, 20)),
+                password,
+                control(2, "Button", (60, 10, 40, 20)),
+            ],
+            ..WindowState::default()
+        };
+        let mut refs = super::super::elements::Refs::default();
+        // An earlier reading, so that the numbers do not start at one.
+        refs.list(1, 10, "Game", 1, &state, None);
+        let (text, marks) = refs.list_marked(1, 10, "Game", 1, &state, None);
+        let (drawn, left_out) = boxes(marks, at(0, 0, 200, 100), (200, 100));
+        assert_eq!(left_out, 0);
+        let labels: Vec<&str> = drawn.iter().filter_map(|b| b.label.as_deref()).collect();
+        assert_eq!(labels, ["e3", "e4"]);
+        assert!(
+            labels.iter().all(|l| text.contains(&format!("[ref={l}]"))),
+            "{text}"
+        );
+        // The password field is boxed, without a ref or anything of what is in it.
+        assert_eq!(drawn.len(), 3);
+        assert!(
+            drawn
+                .iter()
+                .any(|b| b.label.is_none() && b.rect == [10, 40, 110, 60])
+        );
+
+        // Only what the query lists is boxed.
+        let (_, marks) = refs.list_marked(1, 10, "Game", 1, &state, Some("control 2"));
+        assert_eq!(marks.len(), 1);
+    }
+
+    #[test]
+    fn boxes_follow_the_scale_of_the_picture_and_leave_out_what_is_not_in_it() {
+        let mark = |number: u32, frame| Mark {
+            number: Some(number),
+            frame,
+        };
+        let marks = vec![
+            mark(1, Some((-160, 90, 80, 40))),
+            // Partly in it: cut at its edge.
+            mark(2, Some((-220, 50, 40, 20))),
+            mark(3, Some((900, 90, 40, 20))),
+            mark(4, Some((-100, 90, 0, 20))),
+            mark(5, None),
+        ];
+        // A window at (-200, 50), shown at half its size.
+        let (drawn, left_out) = boxes(marks, at(-200, 50, 400, 300), (200, 150));
+        let got: Vec<(&str, [u32; 4])> = drawn
+            .iter()
+            .map(|b| (b.label.as_deref().unwrap_or_default(), b.rect))
+            .collect();
+        assert_eq!(got, [("e2", [0, 0, 10, 10]), ("e1", [20, 20, 60, 40])]);
+        assert_eq!(left_out, 0);
+
+        let many = (0..100).map(|i| mark(i, Some((0, 0, 100 - i, 5)))).collect();
+        let (drawn, left_out) = boxes(many, at(0, 0, 200, 100), (200, 100));
+        assert_eq!((drawn.len(), left_out), (MAX_BOXES, 100 - MAX_BOXES));
+        // The largest are the ones left out.
+        assert!(drawn.iter().all(|b| b.rect[2] <= MAX_BOXES as u32));
     }
 
     #[test]

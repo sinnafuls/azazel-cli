@@ -12,6 +12,7 @@ GitHub are its section here.
 - Destructive Windows commands (`Remove-Item -Recurse`, `rd /s`, `format`, …) are asked about like `rm -r`.
 - `screen` runs several steps in one call (`steps`).
 - A built-in `computer-use` skill for working in desktop applications.
+- Pictures from `elements` (with `image`) number the controls they show.
 
 ### Changed
 

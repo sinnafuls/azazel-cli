@@ -24,7 +24,7 @@ Use `screen` for what only a window offers.
 `elements` and input in the background need Cua Driver, which is Windows only. Without it, work from `capture` and pixels with the real mouse and keyboard.
 
 1. `windows`: find the window, and use its id from here on. `open` starts an application.
-2. `elements { window }`: its controls by role, name and value, each with a `ref`. Narrow a long list with `query`. Use `capture` (and `zoom` for small text) for what the list does not show, then act by `x`,`y` of that capture.
+2. `elements { window }`: its controls by role, name and value, each with a `ref`. Narrow a long list with `query`. With `image: true` you also get a picture with each control boxed and numbered by its `ref`. Use `capture` (and `zoom` for small text) for what the list does not show, then act by `x`,`y` of that capture.
 3. Act by `ref`: `click`, `set` (replaces a value), `type` (adds text), `key`, `scroll`, `drag`.
 4. Say what should happen with `expect`, such as `{"role": "textbox", "text": "Name", "value": "Ada"}`, `{"text": "Saving", "gone": true}` or `{"title": "report.txt"}`.
 5. When the application needs time, use `wait { window, wait_for: … }`, not a guessed `ms`.
