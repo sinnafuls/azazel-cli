@@ -9,6 +9,7 @@ GitHub are its section here.
 
 - `screen` says when an action probably did nothing or only partly worked, and what to try next.
 - `screen` can check an action's result (`expect`) and wait for something to appear (`wait_for`).
+- Destructive Windows commands (`Remove-Item -Recurse`, `rd /s`, `format`, …) are asked about like `rm -r`.
 
 ### Changed
 

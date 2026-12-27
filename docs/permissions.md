@@ -244,6 +244,10 @@ Some commands destroy work that no checkpoint or `git` history brings back, or r
 | Command | Why |
 |---|---|
 | `rm -r` on `/`, `~`, `..`, or a path outside the project and its extra directories | Deletes a directory tree outside the project |
+| `Remove-Item -Recurse` (also as `ri`, `rm`, `del`, `erase`, `rd`, `rmdir`, with `-r` or `-rec`), `rd /s`, `rmdir /s`, `del /s` on the same targets as `rm -r` | The Windows forms of `rm -r` |
+| `format <drive>:`, `diskpart` | Formats a drive or changes its partitions |
+| `vssadmin delete shadows` | Deletes the copies Windows restores files from |
+| `bcdedit` with a switch that changes something (`/set`, `/delete`, …) | Changes how the machine boots |
 | `git reset --hard` | Discards uncommitted changes |
 | `git clean -f` | Deletes untracked files |
 | `git checkout -- .`, `git checkout .`, `git restore .` | Discards uncommitted changes |
@@ -258,7 +262,7 @@ Some commands destroy work that no checkpoint or `git` history brings back, or r
 | `drop database` in a `psql` or `mysql` `-c`/`-e` argument | Drops a database |
 | `curl`, `wget`, `iwr` or `irm` piped into `sh`, `bash`, `zsh`, `iex`, `pwsh`, `python` or another interpreter; `bash <(curl …)`, `sh -c "$(curl …)"`, `eval "$(curl …)"`, `iex (irm …)` | Runs what it downloads without anyone having read it |
 
-The check looks at the parsed command words, so it finds these inside pipelines, `&&` lists, subshells and `sh -c` scripts, and it is not fooled by a command that merely mentions one (`echo git reset --hard`).
+The check looks at the parsed command words, so it finds these inside pipelines, `&&` lists, subshells and `sh -c` scripts, and it is not fooled by a command that merely mentions one (`echo git reset --hard`). Scripts handed to `cmd /c` and `powershell -Command` are read too.
 
 `rm -r` inside the project, for example `rm -r target/tmp`, is ordinary work. A download that is saved (`curl -o install.sh …`) or read as data (`curl … | jq .`, `curl … | python -m json.tool`, `curl … | bash process.sh`) is ordinary too: only an interpreter that takes its program from the pipe counts. A command line that cannot be parsed is split roughly and checked the same way.
 

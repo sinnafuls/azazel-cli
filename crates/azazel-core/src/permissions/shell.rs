@@ -2311,10 +2311,187 @@ fn parent_dir(target: &str) -> bool {
     !target.is_empty() && target.split(['/', '\\']).all(|part| part == "..")
 }
 
+/// The words of every command in `command`, those of a script handed to `cmd /c`,
+/// `powershell -Command` or a shell's `-c` included.
+fn invocations(command: &str, analysis: &ShellAnalysis) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    if analysis.parsed {
+        for simple in &analysis.commands {
+            add_invocation(simple.words.clone(), 0, &mut out);
+        }
+    } else {
+        add_statements(&parse_statements(command), 0, &mut out);
+    }
+    out
+}
+
+fn add_statements(statements: &[Statement], depth: usize, out: &mut Vec<Vec<String>>) {
+    for stage in statements.iter().flatten() {
+        add_invocation(strip_wrappers(stage_words(stage), false), depth, out);
+        for item in stage {
+            if let Item::Sub(sub) = item {
+                add_statements(&sub.statements, depth, out);
+            }
+        }
+    }
+}
+
+fn add_invocation(words: Vec<String>, depth: usize, out: &mut Vec<Vec<String>>) {
+    if depth < MAX_NESTING
+        && let Some(script) = windows_script(&words, false).or_else(|| inline_script(&words))
+    {
+        add_statements(&parse_statements(&script), depth + 1, out);
+    }
+    out.push(words);
+}
+
+/// The letters of a `cmd` switch, also of several written together (`/s/q`); `None` for a path.
+fn cmd_switches(arg: &str) -> Option<Vec<char>> {
+    let mut letters = Vec::new();
+    for part in arg.strip_prefix('/')?.split('/').filter(|part| !part.is_empty()) {
+        let mut chars = part.chars();
+        let letter = chars.next()?;
+        if !(letter.is_ascii_alphabetic() || letter == '?') || !matches!(chars.next(), None | Some(':')) {
+            return None;
+        }
+        letters.push(letter.to_ascii_lowercase());
+    }
+    (!letters.is_empty()).then_some(letters)
+}
+
+/// A PowerShell parameter as its lower-case name and the value written after `:`.
+fn ps_parameter(arg: &str) -> Option<(String, Option<&str>)> {
+    let name = arg.strip_prefix('-').filter(|name| !name.starts_with('-'))?;
+    let (name, value) = match name.split_once(':') {
+        Some((name, value)) => (name, Some(value)),
+        None => (name, None),
+    };
+    Some((name.to_ascii_lowercase(), value))
+}
+
+/// The targets, as written, of a command that deletes whole directory trees: `rm -r`,
+/// `Remove-Item -Recurse` under any of its names and `rd /s`, `del /s`. `None` for other commands.
+fn recursive_delete(words: &[String]) -> Option<Vec<String>> {
+    let (first, args) = words.split_first()?;
+    let lower = first.to_ascii_lowercase();
+    let name = program(&lower);
+    if !matches!(
+        name,
+        "rm" | "remove-item" | "ri" | "rd" | "rmdir" | "del" | "erase"
+    ) {
+        return None;
+    }
+    let cmd = !matches!(name, "rm" | "remove-item" | "ri")
+        && args
+            .iter()
+            .any(|arg| cmd_switches(arg).is_some_and(|letters| letters.contains(&'s')));
+    let powershell = |arg: &String| {
+        ps_parameter(arg).is_some_and(|(name, value)| {
+            !name.is_empty()
+                && "recurse".starts_with(&name)
+                && !value.is_some_and(|v| v.eq_ignore_ascii_case("$false"))
+        })
+    };
+    // A cluster of `rm`'s own letters: `-Force` has an `r` in it and is not one.
+    let posix = |arg: &String| {
+        name == "rm"
+            && (arg == "--recursive"
+                || arg.strip_prefix('-').is_some_and(|letters| {
+                    letters.contains(['r', 'R']) && letters.chars().all(|c| "dfiIrRv".contains(c))
+                }))
+    };
+    if !cmd && !args.iter().any(|arg| powershell(arg) || posix(arg)) {
+        return None;
+    }
+    let mut targets = Vec::new();
+    let mut options_over = false;
+    let mut skip = false;
+    for arg in args {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        let target = if options_over {
+            arg.as_str()
+        } else if arg == "--" {
+            options_over = true;
+            continue;
+        } else if cmd && cmd_switches(arg).is_some() {
+            continue;
+        } else if let Some((parameter, value)) = ps_parameter(arg) {
+            let begins = |full: &str| parameter.len() > 1 && full.starts_with(&parameter);
+            // The values of these are patterns and settings, not what is deleted.
+            skip = value.is_none()
+                && (matches!(parameter.as_str(), "ea" | "ev")
+                    || ["filter", "include", "exclude", "erroraction", "errorvariable"]
+                        .iter()
+                        .any(|full| begins(full)));
+            match value {
+                Some(value) if begins("path") || begins("literalpath") || parameter == "lp" => value,
+                _ => continue,
+            }
+        } else if arg.starts_with('-') {
+            continue;
+        } else {
+            arg.as_str()
+        };
+        // PowerShell takes a list: `Remove-Item -Recurse a, b`.
+        targets.extend(target.split(',').filter(|t| !t.is_empty()).map(str::to_string));
+    }
+    Some(targets)
+}
+
+/// `target` with a variable that names the home folder written as `~`.
+fn home_as_tilde(target: &str) -> String {
+    const HOMES: [&str; 5] = [
+        "$HOME",
+        "${HOME}",
+        "$env:HOME",
+        "$env:USERPROFILE",
+        "%USERPROFILE%",
+    ];
+    for home in HOMES {
+        if let Some((head, rest)) = target.split_at_checked(home.len())
+            && head.eq_ignore_ascii_case(home)
+            && (rest.is_empty() || rest.starts_with(['/', '\\']))
+        {
+            return format!("~{}", rest.replace('\\', "/"));
+        }
+    }
+    target.to_string()
+}
+
 /// What one simple command destroys, in words that follow "this command".
 fn destroys(words: &[String], outside: &dyn Fn(&str) -> bool) -> Option<&'static str> {
     let (first, args) = words.split_first()?;
-    let name = program(first).to_ascii_lowercase();
+    let name = program(&first.to_ascii_lowercase()).to_string();
+    if let Some(targets) = recursive_delete(words) {
+        let rm = name == "rm";
+        let mut found = None;
+        for target in &targets {
+            let target = home_as_tilde(target);
+            if root_or_home(&target) {
+                return Some(if rm {
+                    "deletes everything under / or your home directory (rm -r)"
+                } else {
+                    "deletes everything under a drive or your home directory (recursive delete)"
+                });
+            }
+            if parent_dir(&target) {
+                found = Some(if rm {
+                    "deletes the directory above the one it runs in (rm -r)"
+                } else {
+                    "deletes the directory above the one it runs in (recursive delete)"
+                });
+            } else if found.is_none() && !target.contains('$') && outside(&target) {
+                found = Some(if rm {
+                    "deletes a directory tree outside the project (rm -r)"
+                } else {
+                    "deletes a directory tree outside the project (recursive delete)"
+                });
+            }
+        }
+        return found;
+    }
     // What follows the options: `--` ends them.
     let targets = || {
         let mut options_over = false;
@@ -2329,24 +2506,46 @@ fn destroys(words: &[String], outside: &dyn Fn(&str) -> bool) -> Option<&'static
             !arg.starts_with('-')
         })
     };
+    let has = |flag: &str| args.iter().any(|arg| is_windows_flag(arg, flag));
     match name.as_str() {
-        "rm" => {
-            if !has_flag(args, &['r', 'R'], &["--recursive"]) {
-                return None;
-            }
-            let mut found = None;
-            for target in targets() {
-                if root_or_home(target) {
-                    return Some("deletes everything under / or your home directory (rm -r)");
-                }
-                if parent_dir(target) {
-                    found = Some("deletes the directory above the one it runs in (rm -r)");
-                } else if found.is_none() && !target.contains('$') && outside(target) {
-                    found = Some("deletes a directory tree outside the project (rm -r)");
-                }
-            }
-            found
-        }
+        "format" | "format.com" => args
+            .iter()
+            .any(|arg| {
+                let drive = arg.trim_end_matches(['/', '\\']);
+                drive.len() == 2
+                    && drive.ends_with(':')
+                    && drive.starts_with(|c: char| c.is_ascii_alphabetic())
+            })
+            .then_some("formats a drive (format)"),
+        "diskpart" => Some("changes disks and partitions (diskpart)"),
+        "vssadmin" => (args.len() > 1
+            && args[0].eq_ignore_ascii_case("delete")
+            && args[1].eq_ignore_ascii_case("shadows"))
+        .then_some("deletes volume shadow copies (vssadmin delete shadows)"),
+        "bcdedit" => [
+            "set",
+            "delete",
+            "deletevalue",
+            "create",
+            "createstore",
+            "copy",
+            "import",
+            "default",
+            "displayorder",
+            "toolsdisplayorder",
+            "bootsequence",
+            "timeout",
+            "bootems",
+            "ems",
+            "emssettings",
+            "dbgsettings",
+            "debug",
+            "bootdebug",
+            "hypervisorsettings",
+        ]
+        .iter()
+        .any(|flag| has(flag))
+        .then_some("changes the boot configuration (bcdedit)"),
         "git" => {
             let mut words = positionals(args, &["-C", "-c", "--git-dir", "--work-tree", "--namespace"]);
             let subcommand = words.next()?;
@@ -2448,23 +2647,27 @@ fn destroys(words: &[String], outside: &dyn Fn(&str) -> bool) -> Option<&'static
 /// `clean -f`, `checkout .`, `restore .`, `branch -D`, `stash drop|clear`; `dd of=/dev/…`;
 /// `mkfs`; `chmod -R` and `chown -R` on `/` or `~`; `terraform destroy`; `kubectl delete
 /// namespace`; `docker system prune -a`; `drop database` given to `psql` or `mysql`; a download
-/// handed to an interpreter (`curl … | sh`, `iwr … | iex`, `bash <(curl …)`).
+/// handed to an interpreter (`curl … | sh`, `iwr … | iex`, `bash <(curl …)`); `Remove-Item
+/// -Recurse`, `rd /s` and `del /s` like `rm -r`; `format <drive>:`, `diskpart`, `vssadmin delete
+/// shadows` and a `bcdedit` that changes something.
 pub fn destructive(
     command: &str,
     analysis: &ShellAnalysis,
     outside: &dyn Fn(&str) -> bool,
 ) -> Option<&'static str> {
-    let destroyed = if analysis.parsed {
-        analysis
-            .commands
-            .iter()
-            .find_map(|simple| destroys(&simple.words, outside))
-    } else {
-        // Not parsed (PowerShell, or a syntax error): split roughly and look at the same words.
-        command
-            .split([';', '|', '&', '\n'])
-            .find_map(|part| destroys(&rough_words(part), outside))
-    };
+    let destroyed = invocations(command, analysis)
+        .iter()
+        .find_map(|words| destroys(words, outside))
+        .or_else(|| {
+            // Not parsed (PowerShell, or a syntax error): also split roughly, quotes or not.
+            (!analysis.parsed)
+                .then(|| {
+                    command
+                        .split([';', '|', '&', '\n'])
+                        .find_map(|part| destroys(&rough_words(part), outside))
+                })
+                .flatten()
+        });
     destroyed.or_else(|| {
         analysis
             .runs_download
@@ -3804,6 +4007,95 @@ pkill azazel",
             words("Get-Content \".env\" | Select-String KEY; type 'a b'", false),
             ["Get-Content", ".env", "Select-String", "KEY", "type", "a", "b"]
         );
+    }
+
+    #[test]
+    fn windows_deletes_are_recognised() {
+        // Drives, the home folder, `..` and `/…` count as outside the project.
+        let outside =
+            |path: &str| path.starts_with(['/', '~']) || path.contains(':') || path.starts_with("..");
+        let risk = |command: &str, posix: bool| destructive(command, &analyze(command, posix), &outside);
+        for command in [
+            r"Remove-Item -Recurse -Force C:\",
+            r"remove-item -r ~",
+            r"ri -rec $env:USERPROFILE\Documents",
+            r"rm -RECURSE -Force D:\data",
+            r"del -Recurse -Path C:\old",
+            r"erase -r -LiteralPath:C:\old",
+            r"rd -Recurse ..",
+            r"rmdir -Recurse build, C:\old",
+            r#"Remove-Item -Recurse "C:\Program Files\app""#,
+            r"if ($true) { Remove-Item -Recurse C:\old }",
+            r"rd /s /q C:\",
+            r"RMDIR /S %USERPROFILE%\projects",
+            r"del /s/q C:\*",
+            r"cmd /c rd /s /q C:\old",
+            r#"powershell -NoProfile -Command "Remove-Item -Recurse C:\old""#,
+            "format C:",
+            "format.com d: /q",
+            "diskpart",
+            "diskpart /s wipe.txt",
+            "vssadmin delete shadows /all /quiet",
+            "bcdedit /set {default} safeboot minimal",
+            "bcdedit /delete {current}",
+        ] {
+            assert!(risk(command, false).is_some(), "should be destructive: {command}");
+        }
+        for command in [
+            "cmd /c 'rd /s /q C:/old'",
+            "cmd.exe //c 'del /s C:/old'",
+            "powershell -c 'ri -r C:/old'",
+            "pwsh -Command 'git reset --hard'",
+        ] {
+            assert!(risk(command, true).is_some(), "should be destructive: {command}");
+        }
+        for command in [
+            r"Remove-Item C:\one.txt",
+            r"Remove-Item -Force C:\one.txt",
+            r"rm -Force C:\one.txt",
+            r"Remove-Item -Recurse:$false C:\old",
+            r"del /q C:\one.txt",
+            "Get-ChildItem | Remove-Item",
+            "Write-Output 'format C:'",
+            "cargo fmt; format --check",
+            "vssadmin list shadows",
+            "bcdedit",
+            "bcdedit /enum all",
+        ] {
+            assert_eq!(risk(command, false), None, "should be ordinary: {command}");
+        }
+    }
+
+    #[test]
+    fn windows_switches_are_not_paths() {
+        // Everything that starts with `/` is outside, so a switch read as a path would show.
+        for command in [
+            "rd /s /q build",
+            "rmdir /S/Q build",
+            "del /s /q /f /a:h *.obj",
+            "cmd /c rd /s/q target",
+        ] {
+            assert_eq!(risk(command), None, "{command}");
+        }
+        assert!(risk("rd /s /q /srv/data").is_some());
+    }
+
+    #[test]
+    fn deleting_a_build_folder_is_not_destructive() {
+        for command in [
+            r"Remove-Item -Recurse -Force .\target",
+            r"Remove-Item -Path build -Recurse -ErrorAction SilentlyContinue",
+            r"rm -r -fo node_modules, dist",
+            r"ri -Recurse -Filter *.log logs",
+            "rd /s /q build",
+            r"del /s /q target\tmp",
+        ] {
+            for posix in [false, true] {
+                let outside = |path: &str| path.starts_with(['/', '~']) || path.starts_with("..");
+                let found = destructive(command, &analyze(command, posix), &outside);
+                assert_eq!(found, None, "{command}");
+            }
+        }
     }
 
     #[test]
