@@ -1731,6 +1731,64 @@ $t.Start()
         .await;
     }
 
+    /// Conditions, several steps in one call and the numbered picture, which is left in
+    /// `tmp/live-screen/` for a person to look at.
+    #[tokio::test]
+    #[ignore = "sends input to its own window: ask the user first"]
+    async fn live_steps_conditions_and_numbered_picture() {
+        let shape = Shape {
+            secret: true,
+            topmost: true,
+            ..Shape::default()
+        };
+        with_window(shape, async |live| {
+            let watch = Watch::start();
+            let holds = |value: &str| json!({ "role": "textbox", "text": "name", "value": value });
+
+            let [press, name] = <[String; 2]>::try_from(live.refs(&["press", "name"]).await).unwrap();
+            let list = json!([
+                { "action": "type", "ref": name, "text": "abc", "expect": holds("abc") },
+                { "action": "click", "ref": press },
+                { "action": "wait", "wait_for": { "title": "azazel live test" } },
+                { "action": "click", "ref": press },
+            ]);
+            let said = live.call(json!({ "action": "steps", "steps": list })).await;
+            println!("{said}");
+            assert!(said.contains("4 of 4 steps ran"), "{said}");
+            live.shows("clicks=2;name=abc;").await;
+            watch.check(live, "steps");
+
+            // An expectation that does not come true ends the call before the next step.
+            let [press, name] = <[String; 2]>::try_from(live.refs(&["press", "name"]).await).unwrap();
+            let list = json!([
+                { "action": "set", "ref": name, "text": "xyz", "expect": holds("other") },
+                { "action": "click", "ref": press },
+            ]);
+            let (_, said) = live.tried(json!({ "action": "steps", "steps": list })).await;
+            println!("{said}");
+            assert!(said.contains("2. click: not run"), "{said}");
+            live.shows("clicks=2;name=xyz;").await;
+            watch.check(live, "steps that stop");
+
+            let wait = json!({ "action": "wait", "ms": 5000, "wait_for": holds("xyz") });
+            println!("{}", live.call(wait).await);
+
+            let picture = json!({ "action": "elements", "image": true });
+            println!(
+                "{}",
+                live.call(picture).await.chars().take(3000).collect::<String>()
+            );
+            let to = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/live-screen");
+            std::fs::create_dir_all(&to).unwrap();
+            for file in std::fs::read_dir(live.home.path().join("artifacts")).unwrap() {
+                let file = file.unwrap();
+                std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
+            }
+            watch.check(live, "numbered picture");
+        })
+        .await;
+    }
+
     /// Pixels of a capture, in a test of its own: run it only after the one above passed.
     #[tokio::test]
     #[ignore = "drags in its own window: ask the user first"]
