@@ -191,7 +191,7 @@ fn off_limits(path: &str, home: Option<&Path>) -> Option<&'static str> {
     if path == "/" || (drive && path.len() == 2) {
         return Some("a drive or file system root");
     }
-    if let Some(home) = home {
+    if let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) {
         let home = key(&normal(home));
         let below = |path: &str, dir: &str| path.strip_prefix(dir).is_some_and(|r| r.starts_with('/'));
         if path == home {
@@ -610,7 +610,10 @@ impl PermissionState {
             roots: RwLock::new(roots),
             cwd: paths.cwd.clone(),
             home: canonical(&paths.home),
-            user_home: std::env::home_dir().map(|home| canonical(&home)),
+            // An empty `HOME` is none: made absolute it would be the working directory.
+            user_home: std::env::home_dir()
+                .filter(|home| !home.as_os_str().is_empty())
+                .map(|home| canonical(&home)),
             plans_dir: canonical(&paths.plans_dir()),
             local_config: paths.project_local_config(),
             destructive: permissions.destructive,
@@ -1159,14 +1162,18 @@ impl PermissionState {
         let (analysis, command) = (call.shell?, call.command?);
         shell::recursive_delete_targets(command, analysis)
             .iter()
-            .find_map(|target| {
+            .find_map(|(target, removes_links)| {
                 let mut path = shell::home_as_tilde(target).replace('\\', "/");
                 // What a variable holds is unknown.
                 if path.starts_with(['$', '%']) {
                     return None;
                 }
                 if path == "~" || path.starts_with("~/") {
-                    path = format!("{}{}", normal(ctx.home?), &path[1..]);
+                    if ctx.home.is_some_and(|home| home.as_os_str().is_empty()) {
+                        return None;
+                    }
+                    // With the root as home, its normal form is empty.
+                    path = format!("{}/{}", normal(ctx.home?), path[1..].trim_start_matches('/'));
                 }
                 // Git Bash names the drive `C:` as `/c`.
                 if cfg!(windows)
@@ -1176,16 +1183,33 @@ impl PermissionState {
                 {
                     path = format!("{}:{}", char::from(*drive), &path[2..]);
                 }
+                // A share is not looked at, which would talk to its server. Elsewhere `//etc` is `/etc`.
+                // A share names a server after the `//`; `//` and `//*` alone are the root.
+                if cfg!(windows)
+                    && path
+                        .strip_prefix("//")
+                        .is_some_and(|rest| rest.starts_with(|c| c != '/' && c != '*'))
+                {
+                    return None;
+                }
                 if !path.starts_with('/') && !starts_with_drive(&path) {
                     path = format!("{}/{path}", normal(ctx.cwd));
                 }
                 let written = fold(&path);
                 let (path, what) = match off_limits(&written, ctx.home) {
                     Some(what) => (written, what),
-                    // A share is not looked at: that would talk to its server.
-                    None if written.starts_with("//") => return None,
                     None => {
-                        let real = normal(&canonical(Path::new(&written)));
+                        // `rm link` removes the link; `link/` and `link/*` what it leads to.
+                        let last = path.rsplit('/').next().unwrap_or_default();
+                        let entry = !matches!(last, "" | "." | ".." | "*" | "**" | ".*" | "*.*");
+                        let full = Path::new(&written);
+                        let real = match (full.parent(), full.file_name()) {
+                            (Some(parent), Some(name)) if *removes_links && entry => {
+                                canonical(parent).join(name)
+                            }
+                            _ => canonical(full),
+                        };
+                        let real = normal(&real);
                         let what = off_limits(&real, ctx.home)?;
                         (real, what)
                     }

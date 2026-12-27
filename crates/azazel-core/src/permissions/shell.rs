@@ -2311,45 +2311,126 @@ fn parent_dir(target: &str) -> bool {
     !target.is_empty() && target.split(['/', '\\']).all(|part| part == "..")
 }
 
+/// One command, and whether a POSIX shell runs it.
+type Invocation = (Vec<String>, bool);
+
 /// The words of every command in `command`, those of a script handed to `cmd /c`,
 /// `powershell -Command` or a shell's `-c` included.
-fn invocations(command: &str, analysis: &ShellAnalysis) -> Vec<Vec<String>> {
+fn invocations(command: &str, analysis: &ShellAnalysis) -> Vec<Invocation> {
     let mut out = Vec::new();
     if analysis.parsed {
         for simple in &analysis.commands {
-            add_invocation(simple.words.clone(), 0, &mut out);
+            add_invocation(simple.words.clone(), true, 0, &mut out);
         }
     } else {
-        // A `\` ends a Windows path far more often than it continues a line there.
-        let command = command.replace("\\\r\n", "/\n").replace("\\\n", "/\n");
-        add_statements(&parse_statements(&command), 0, &mut out);
+        add_script(command, false, true, 0, &mut out);
     }
     out
 }
 
-fn add_statements(statements: &[Statement], depth: usize, out: &mut Vec<Vec<String>>) {
-    for stage in statements.iter().flatten() {
-        let mut words = stage_words(stage);
-        // What follows a `#` is a comment, not something a command acts on.
-        if let Some(at) = words.iter().position(|word| word.starts_with('#')) {
-            words.truncate(at);
+/// `comments` says whether `#` starts one; in `cmd` it does not.
+fn add_script(script: &str, posix: bool, comments: bool, depth: usize, out: &mut Vec<Invocation>) {
+    let mut text = if posix {
+        script.to_string()
+    } else {
+        keep_trailing_separators(script)
+    };
+    if comments {
+        text = strip_comments(&text, posix);
+    }
+    add_statements(&parse_statements(&text), posix, depth, out);
+}
+
+/// In PowerShell and `cmd` a `\` that ends a word at the end of a line (`.\dist\`) ends a path;
+/// it is written as `/` so that it is not read as a line continuation. A `\` after white space
+/// stays one, as in a command written for a POSIX shell.
+fn keep_trailing_separators(script: &str) -> String {
+    script
+        .split_inclusive('\n')
+        .map(|line| {
+            let body = line.trim_end_matches(['\r', '\n']);
+            match body.strip_suffix('\\') {
+                Some(head) if head.ends_with(|c: char| !c.is_whitespace()) => {
+                    format!("{head}/{}", &line[body.len()..])
+                }
+                _ => line.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// `text` without its comments: `#` to the end of the line where it starts a word, and
+/// PowerShell's `<# … #>`. A `#` inside quotes is text.
+fn strip_comments(text: &str, posix: bool) -> String {
+    let escape = if posix { '\\' } else { '`' };
+    let mut out = String::with_capacity(text.len());
+    let mut quote = None;
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        if c == escape && quote != Some('\'') {
+            out.push(c);
+            out.extend(chars.next().map(|(_, c)| c));
+            continue;
         }
-        add_invocation(strip_wrappers(words, false), depth, out);
+        if let Some(open) = quote {
+            if c == open {
+                quote = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if !posix
+            && text[at..].starts_with("<#")
+            && let Some(end) = text[at + 2..].find("#>")
+        {
+            let after = at + 2 + end + 2;
+            while chars.as_str().len() > text.len() - after {
+                chars.next();
+            }
+            out.push(' ');
+            continue;
+        } else if c == '#'
+            && !out.ends_with("${")
+            && out
+                .chars()
+                .next_back()
+                .is_none_or(|before| before.is_whitespace() || ";&|(){}".contains(before))
+        {
+            let end = text[at..].find('\n').map_or(text.len(), |end| at + end);
+            while chars.as_str().len() > text.len() - end {
+                chars.next();
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn add_statements(statements: &[Statement], posix: bool, depth: usize, out: &mut Vec<Invocation>) {
+    for stage in statements.iter().flatten() {
+        add_invocation(stage_words(stage), posix, depth, out);
         for item in stage {
             if let Item::Sub(sub) = item {
-                add_statements(&sub.statements, depth, out);
+                add_statements(&sub.statements, posix, depth, out);
             }
         }
     }
 }
 
-fn add_invocation(words: Vec<String>, depth: usize, out: &mut Vec<Vec<String>>) {
-    if depth < MAX_NESTING
-        && let Some(script) = windows_script(&words, false).or_else(|| inline_script(&words))
-    {
-        add_statements(&parse_statements(&script), depth + 1, out);
+fn add_invocation(words: Vec<String>, posix: bool, depth: usize, out: &mut Vec<Invocation>) {
+    // As for the kill guard: `timeout`, `nice` and the like hide nothing here either.
+    let words = strip_wrappers(words, true);
+    if depth < MAX_NESTING {
+        if let Some(script) = windows_script(&words, false) {
+            let cmd = words
+                .first()
+                .is_some_and(|w| program(&w.to_ascii_lowercase()) == "cmd");
+            add_script(&script, false, !cmd, depth + 1, out);
+        } else if let Some(script) = inline_script(&words) {
+            add_script(&script, true, true, depth + 1, out);
+        }
     }
-    out.push(words);
+    out.push((words, posix));
 }
 
 /// The letters of a `cmd` switch, also of several written together (`/s/q`); `None` for a path.
@@ -2455,12 +2536,19 @@ fn recursive_delete(words: &[String]) -> Option<Vec<String>> {
     Some(targets)
 }
 
-/// The targets, as written, of every recursive delete in `command`.
-pub fn recursive_delete_targets(command: &str, analysis: &ShellAnalysis) -> Vec<String> {
+/// The targets, as written, of every recursive delete in `command`, and whether a link named by
+/// one is removed itself rather than followed. Only POSIX `rm` is known to do that; what
+/// `Remove-Item` and `rd` do with a link depends on the version, so they are taken to follow it.
+pub fn recursive_delete_targets(command: &str, analysis: &ShellAnalysis) -> Vec<(String, bool)> {
     invocations(command, analysis)
         .iter()
-        .filter_map(|words| recursive_delete(words))
-        .flatten()
+        .flat_map(|(words, posix)| {
+            let removes_links = *posix && words.first().is_some_and(|w| program(w) == "rm");
+            recursive_delete(words)
+                .into_iter()
+                .flatten()
+                .map(move |target| (target, removes_links))
+        })
         .collect()
 }
 
@@ -2681,7 +2769,7 @@ pub fn destructive(
 ) -> Option<&'static str> {
     let destroyed = invocations(command, analysis)
         .iter()
-        .find_map(|words| destroys(words, outside))
+        .find_map(|(words, _)| destroys(words, outside))
         .or_else(|| {
             // Not parsed (PowerShell, or a syntax error): also split roughly, quotes or not.
             (!analysis.parsed)

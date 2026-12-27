@@ -277,6 +277,8 @@ A recursive delete (any of the `rm -r` and Windows forms above) is refused in ev
 - a system folder (`/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/boot`, `/var`, `/System`, `/Library`, the Windows folder, Program Files) or everything directly in it (`/etc/*`); a single folder further down, such as `/var/tmp/x`, is not refused;
 - `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, or anything inside them.
 
+A link is judged by where it leads, except that `rm -r link` in a POSIX shell, which removes only the link, is judged by the link itself (`rm -r link/` follows it). `Remove-Item` and `rd` are always taken to follow a link.
+
 The message names the path. If it really has to go, run the command yourself, outside azazel. No rule or hook lifts this. It guards against mistakes, not against someone who hides a command: a path built at run time, or one reached by a `cd` earlier in the same line, is not seen.
 
 ```toml

@@ -1515,8 +1515,19 @@ fn the_floor_holds_in_bypass_and_when_destructive_is_allowed() {
     let bypass = fixture("");
     bypass.state.set_mode(PermissionMode::Bypass);
     let allow = fixture("[permissions]\nmode = \"auto\"\ndestructive = \"allow\"\n");
+    let mut wrong = Vec::new();
+    // Where there are no shares, `//etc` is `/etc`.
+    if cfg!(unix) && floor_of(&bypass, "rm -rf //etc", true).is_none() {
+        wrong.push("not refused: rm -rf //etc".to_string());
+    }
     for f in [&bypass, &allow] {
         for command in [
+            "timeout 60 rm -rf ~/",
+            "nice rm -rf /*",
+            "rm -rf //",
+            "exec rm -rf /etc",
+            "winpty rm -rf ~",
+            "nice -n 5 bash -c 'rm -rf ~'",
             "rm -rf /",
             "echo hi && sudo rm -rf /*",
             "rm -rf /tmp/..",
@@ -1531,9 +1542,16 @@ fn the_floor_holds_in_bypass_and_when_destructive_is_allowed() {
             "bash -c 'rm -rf ~/.docker'",
             "cmd //c 'rd /s /q C:/Windows'",
         ] {
-            assert!(floor_of(f, command, true).is_some(), "{command}");
+            if floor_of(f, command, true).is_none() {
+                wrong.push(format!("not refused: {command}"));
+            }
         }
         for command in [
+            r"timeout 60 rm -r ~",
+            "Write-Output 'a # b'; Remove-Item -Recurse ~",
+            "<#\nnote\n#> Remove-Item -Recurse ~",
+            "Write-Output a#b; Remove-Item -Recurse ~",
+            "Remove-Item -Recurse ~\\\r\n",
             r"Remove-Item -Recurse -Force C:\",
             r"rd /s /q D:\*",
             r"ri -r $env:USERPROFILE\.kube",
@@ -1541,12 +1559,15 @@ fn the_floor_holds_in_bypass_and_when_destructive_is_allowed() {
             r#"Remove-Item -Recurse "C:\Program Files""#,
             r#"powershell -Command "Remove-Item -Recurse c:\windows""#,
         ] {
-            assert!(floor_of(f, command, false).is_some(), "{command}");
+            if floor_of(f, command, false).is_none() {
+                wrong.push(format!("not refused: {command}"));
+            }
         }
         for command in [
             "rm -rf target",
             "rm -rf ./*",
             "rm -rf /var/tmp/x",
+            "rm -rf //server/share",
             "rm -rf /var/tmp/*",
             "rm -rf /etc/app",
             "rm -rf ~/projects/old",
@@ -1554,21 +1575,106 @@ fn the_floor_holds_in_bypass_and_when_destructive_is_allowed() {
             "rm -f /etc",
             "echo 'rm -rf /'",
         ] {
-            assert_eq!(floor_of(f, command, true), None, "{command}");
+            if floor_of(f, command, true).is_some() {
+                wrong.push(format!("refused: {command}"));
+            }
         }
         for command in [
+            "rm -rf \\\n  node_modules \\\n  dist",
+            "rm -rf \\\r\n  node_modules \\\r\n  dist",
+            "git status # was: cd x; rm -rf ~",
+            "git status # a & rm -rf ~ | rm -rf /",
+            "Get-ChildItem <# rm -rf ~; #> .",
+            "pwsh -Command 'git status # was: x; rm -rf ~'",
             "rd /s /q build",
             "Remove-Item -Recurse build # not /",
             "Remove-Item -Recurse .\\dist\\\nGet-ChildItem ~",
         ] {
-            assert_eq!(floor_of(f, command, false), None, "{command}");
+            if floor_of(f, command, false).is_some() {
+                wrong.push(format!("refused: {command}"));
+            }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     // Where the command runs decides what `*` is.
     let home = canonical(&std::env::home_dir().unwrap());
     bypass.state.set_agent_cwd("lead", home);
     assert!(floor_of(&bypass, "rm -rf *", true).is_some());
     assert_eq!(floor_of(&bypass, "rm -rf build", true), None);
+}
+
+/// A fixture in bypass mode whose user has `home` as the home folder.
+fn floor_fixture_with_home(home: &Path) -> Fixture {
+    let mut f = fixture("");
+    Arc::get_mut(&mut f.state).unwrap().user_home = Some(home.to_path_buf());
+    f.state.set_mode(PermissionMode::Bypass);
+    f
+}
+
+#[test]
+fn a_home_that_is_the_root_or_empty_is_judged_as_what_it_is() {
+    let root = floor_fixture_with_home(Path::new("/"));
+    let empty = floor_fixture_with_home(Path::new(""));
+    let mut wrong = Vec::new();
+    for command in ["rm -rf ~", "rm -rf ~/*", "rm -rf $HOME", "rm -rf ~/.ssh"] {
+        if floor_of(&root, command, true).is_none() {
+            wrong.push(format!("not refused: {command}"));
+        }
+    }
+    for command in ["rm -rf build", "rm -rf ./*", "rm -rf *", "rm -rf ~/build"] {
+        for f in [&root, &empty] {
+            if floor_of(f, command, true).is_some() {
+                wrong.push(format!("refused: {command}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A link to the folder `to`; a junction on Windows, which needs no special right.
+fn link_dir(to: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, link).unwrap();
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, to])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn rm_of_a_link_removes_the_link_and_is_not_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = canonical(tmp.path());
+    std::fs::create_dir_all(home.join(".ssh").join("sub")).unwrap();
+    let f = floor_fixture_with_home(&home);
+    link_dir(&home.join(".ssh"), &f.paths.project_root.join("link"));
+    let mut wrong = Vec::new();
+    for command in ["rm -rf link", "rm -rf ./link"] {
+        if floor_of(&f, command, true).is_some() {
+            wrong.push(format!("refused: {command}"));
+        }
+    }
+    // What is in the folder the link leads to is what these delete.
+    for (command, posix) in [
+        ("rm -rf link/", true),
+        ("rm -rf link/*", true),
+        ("rm -rf link/sub", true),
+        ("rm -r ./link", false),
+        ("Remove-Item -Recurse link", false),
+        ("rd /s /q link", false),
+        ("powershell -Command 'rm -r link'", true),
+    ] {
+        if floor_of(&f, command, posix).is_none() {
+            wrong.push(format!("not refused: {command}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
