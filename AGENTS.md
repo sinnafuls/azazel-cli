@@ -212,6 +212,7 @@ That prints `Wrote and verified hello.txt.` and leaves `tmp/live/project/hello.t
   `Paths`, `frontmatter`, `text::redact`). Replace a convention everywhere or not at all.
 - **Text for users** (messages, docs, help) is plain English: say what happens and what to do. Comments say
   why, not what.
+- **Working files.** Don't commit screenshots, plans, decision logs or other working files.
 - **Dependencies.** A new crate needs a reason that outweighs its size; check with
   `cargo xtask bench-startup`. Optional subsystems are Cargo features of `azazel-cli`.
 - **HTTPS.** The binary has one TLS implementation, rustls on `ring`, and `reqwest` comes without a
