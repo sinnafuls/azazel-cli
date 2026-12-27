@@ -422,7 +422,9 @@ async fn run(cli: Cli, extensions: Vec<Box<dyn Extension>>) -> u8 {
             };
             return browser_cmd::run(action, &paths, &config).await;
         }
-        Some(Sub::Doctor) => return doctor::run(&paths, trusted).await,
+        Some(Sub::Doctor { live, spend }) => {
+            return doctor::run(&cli, &paths, trusted, *live, *spend).await;
+        }
         Some(Sub::Bug {
             description,
             transcript,

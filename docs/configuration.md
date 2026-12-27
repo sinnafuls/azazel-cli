@@ -602,7 +602,7 @@ A bad flag value exits with status 2: an unknown tool, a model name that matches
 | Command | Actions | Does |
 |---|---|---|
 | `azazel init` | | Choose the default model and create the project's config file; see [getting started](getting-started.md) |
-| `azazel doctor` | | Check the installation and the project's setup |
+| `azazel doctor` | | Check the installation and the project's setup. `azazel doctor [--live] [--spend]`: `--live` also asks your providers whether they answer, `--spend` sends each one small request; see [checking credentials](models-and-logins.md#checking-credentials) |
 | `azazel remote` | | Follow and steer the background sessions from a browser or a phone: `azazel remote [--port N] [--view] [--json] [--share] [--tunnel] [--tailscale] [--public-url URL]`; see [remote](remote.md) |
 | `azazel serve` | `password`, `sessions` | Serve the background sessions to a browser behind a user name and password: `azazel serve [--bind ADDRESS] [--port N] [--insecure-http]`. `password` reads a new password from standard input and signs everyone out; `sessions [--revoke-all]` lists or ends the signed-in sessions. See [hosted](hosted.md) |
 | `azazel connect` | | Connect this PC to a hosted azazel so its sessions can work on this PC's files: `azazel connect <url> [--code <code>] [--name <name>] [--allow read|edit|full]`. The code comes from the server's Machines page and is needed once. See [hosted](hosted.md#connecting-your-pcs) |

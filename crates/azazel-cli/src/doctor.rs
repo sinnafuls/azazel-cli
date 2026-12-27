@@ -1,9 +1,14 @@
 //! `azazel doctor` and `/doctor`: what the harness found on this machine and in this project.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use azazel_ai::providers::http::{HttpProvider, http_client};
 use azazel_ai::providers::presets;
-use azazel_ai::{Catalog, ModelSpec, RetryPolicy, Router};
+use azazel_ai::{
+    AiError, Auth, Catalog, Credentials, Discovery, Message, ModelInfo, ModelSpec, Provider, ProviderConfig,
+    Request, RetryPolicy, Router, StreamEvent,
+};
 use azazel_core::checkpoint::Checkpoints;
 use azazel_core::config::AdvisorWhen;
 use azazel_core::packages::Packages;
@@ -11,6 +16,17 @@ use azazel_core::process::Shell;
 use azazel_core::skills::{discover, standard_roots};
 use azazel_core::trust::needs_trust;
 use azazel_core::{Config, LoadOptions, Paths, TrustStore};
+use azazel_tui::text::redact;
+use futures::StreamExt;
+use tokio_util::sync::CancellationToken;
+
+use crate::cli::Cli;
+use crate::roles_cli::Setup;
+
+/// How long the one request of `--spend` may take.
+const SPEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// The output cap of that request: the least the Responses API accepts.
+const SPEND_OUTPUT: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -686,8 +702,254 @@ fn tool_overrides(
         .collect()
 }
 
+/// A provider `--live` asks; `config` is `None` for the clouds, which use their platform's own
+/// credentials and have no model list.
+struct Target {
+    provider: Arc<dyn Provider>,
+    config: Option<ProviderConfig>,
+}
+
+/// The providers the user is signed in to or has a key for.
+fn targets(setup: &Setup, credentials: &Arc<Credentials>) -> Vec<Target> {
+    let client = http_client();
+    let mut targets: Vec<Target> = setup
+        .providers
+        .iter()
+        .filter(|config| crate::models::usable(credentials, config))
+        .map(|config| Target {
+            provider: Arc::new(HttpProvider::new(
+                config.clone(),
+                client.clone(),
+                credentials.clone(),
+            )),
+            config: Some(config.clone()),
+        })
+        .collect();
+    #[allow(unused_mut)]
+    let mut clouds: Vec<Arc<dyn Provider>> = Vec::new();
+    #[cfg(feature = "bedrock")]
+    {
+        let settings = setup.config.providers.get(presets::BEDROCK);
+        clouds.push(Arc::new(azazel_ai::providers::bedrock::BedrockProvider::new(
+            settings.and_then(|s| s.region.clone()),
+            settings.and_then(|s| s.profile.clone()),
+        )));
+    }
+    #[cfg(feature = "vertex")]
+    {
+        let settings = setup.config.providers.get(presets::VERTEX);
+        clouds.push(Arc::new(azazel_ai::providers::vertex::VertexProvider::new(
+            settings.and_then(|s| s.project.clone()),
+            settings.and_then(|s| s.location.clone()),
+            client.clone(),
+        )));
+    }
+    targets.extend(
+        clouds
+            .into_iter()
+            .filter(|provider| provider.configured())
+            .map(|provider| Target {
+                provider,
+                config: None,
+            }),
+    );
+    targets
+}
+
+/// What a failed request means. Only the kind of failure and the status are told: the body a
+/// provider answers with can repeat what was sent.
+fn failure(id: &str, error: &AiError, took: &str) -> (Severity, String) {
+    let (severity, what) = match error {
+        AiError::Auth(_) => (
+            Severity::Error,
+            format!("credential rejected; run `azazel login {id}` or replace its key"),
+        ),
+        AiError::Network(_) | AiError::Stalled { .. } => (Severity::Warn, "could not be reached".to_string()),
+        other => {
+            let what = match other {
+                AiError::RateLimit { .. } => "rate limited".to_string(),
+                AiError::Quota { .. } => "usage limit reached".to_string(),
+                AiError::Overloaded => "overloaded".to_string(),
+                AiError::Server { status, .. } => format!("server error {status}"),
+                AiError::InvalidRequest(text) => match text.split_once(':') {
+                    Some((status, _)) if status.starts_with("HTTP ") => status.to_string(),
+                    _ => "request refused".to_string(),
+                },
+                _ => "request failed".to_string(),
+            };
+            (Severity::Warn, format!("answered with an error: {what}"))
+        }
+    };
+    (severity, format!("provider {id}: {what} ({took})"))
+}
+
+/// The cheapest model the catalogue prices among those the provider listed (all it knows of
+/// when there is no list), else the first listed.
+// shortcut: the price is the only sign of a small model; upgrade when the catalogue marks them.
+fn cheap_model(catalog: &Catalog, id: &str, listed: &[ModelInfo]) -> Option<ModelInfo> {
+    let price = |model: &ModelInfo| {
+        let price = model.cost.map_or(0.0, |cost| cost.input + cost.output);
+        // Free and unpriced entries come last: they are often the ones that are turned away.
+        if price > 0.0 { price } else { f64::MAX }
+    };
+    catalog
+        .for_provider(id)
+        .into_iter()
+        .filter(|model| listed.is_empty() || listed.iter().any(|l| l.id == model.id))
+        .min_by(|a, b| price(a).total_cmp(&price(b)))
+        .or_else(|| listed.iter().find(|model| !model.id.contains("embed")))
+        .cloned()
+}
+
+/// One small request to `model`, with no retry and no other model to fall back on.
+async fn send_one(provider: &dyn Provider, model: &ModelInfo) -> Result<(), AiError> {
+    let request = Request {
+        messages: vec![Message::user("Reply with OK.")],
+        max_output: Some(SPEND_OUTPUT),
+        one_off: true,
+        ..Request::default()
+    };
+    let mut events = provider.stream(model, &request, CancellationToken::new()).await?;
+    while let Some(event) = events.next().await {
+        match event {
+            StreamEvent::Done { .. } => return Ok(()),
+            StreamEvent::Error { error, .. } => return Err(error),
+            _ => {}
+        }
+    }
+    Err(AiError::Network("the reply ended early".to_string()))
+}
+
+/// The findings of one provider.
+async fn check(target: Target, credentials: &Credentials, catalog: &Catalog, spend: bool) -> Report {
+    let mut report = Report::default();
+    let id = target.provider.id().to_string();
+    let started = Instant::now();
+    let took = |since: Instant| format!("{:.1} s", since.elapsed().as_secs_f64());
+    let mut listed = Vec::new();
+    let mut has_list = false;
+    if let Some(config) = &target.config {
+        // A stored login has no time limit here: it may be renewed, and giving that up half way
+        // could lose the new token. The renewal's requests have limits of their own.
+        let stored = credentials
+            .source(config)
+            .is_some_and(|source| source.starts_with("auth.json"));
+        let resolved = if stored {
+            credentials.resolve(config).await
+        } else {
+            match tokio::time::timeout(crate::models::LIST_TIMEOUT, credentials.resolve(config)).await {
+                Ok(resolved) => resolved,
+                Err(_) => {
+                    report.warn(format!(
+                        "provider {id}: cannot be checked, its key did not arrive ({})",
+                        took(started)
+                    ));
+                    return report;
+                }
+            }
+        };
+        match resolved {
+            Ok(auth) => {
+                if let Some(variable) = config.unset_variable()
+                    && !matches!(auth, Auth::OAuth { .. })
+                {
+                    report.warn(format!(
+                        "provider {id}: cannot be checked, its address needs {variable} set"
+                    ));
+                    return report;
+                }
+            }
+            // Told like a refused request: the error's text can repeat what `api_key_command`
+            // wrote.
+            Err(e) => {
+                let (severity, text) = failure(&id, &e, &took(started));
+                report.add(severity, text);
+                return report;
+            }
+        }
+        has_list = config.discovery != Discovery::Off;
+    }
+    if has_list {
+        let answer = tokio::time::timeout(crate::models::LIST_TIMEOUT, target.provider.list_models()).await;
+        match answer {
+            Ok(Ok(models)) => {
+                report.ok(format!(
+                    "provider {id}: works, {} models listed ({})",
+                    models.len(),
+                    took(started)
+                ));
+                listed = models;
+            }
+            Ok(Err(e)) => {
+                let (severity, text) = failure(&id, &e, &took(started));
+                report.add(severity, text);
+                return report;
+            }
+            Err(_) => {
+                report.warn(format!("provider {id}: could not be reached ({})", took(started)));
+                return report;
+            }
+        }
+    } else {
+        report.ok(format!(
+            "provider {id}: cannot be checked this way (no model list) ({})",
+            took(started)
+        ));
+    }
+    if !spend {
+        return report;
+    }
+    let Some(model) = cheap_model(catalog, &id, &listed) else {
+        report.warn(format!("provider {id}: no request sent, no model of it is known"));
+        return report;
+    };
+    let started = Instant::now();
+    match tokio::time::timeout(SPEND_TIMEOUT, send_one(target.provider.as_ref(), &model)).await {
+        Ok(Ok(())) => report.ok(format!(
+            "provider {id}: works, {} answered a request ({})",
+            model.id,
+            took(started)
+        )),
+        Ok(Err(e)) => {
+            let (severity, text) = failure(&id, &e, &took(started));
+            report.add(severity, format!("{text}, asking {}", model.id));
+        }
+        Err(_) => report.warn(format!(
+            "provider {id}: could not be reached ({}), asking {}",
+            took(started),
+            model.id
+        )),
+    }
+    report
+}
+
+/// `--live`: asks the providers, all at the same time.
+async fn live_checks(cli: &Cli, paths: &Paths, trusted: bool, spend: bool) -> Report {
+    let mut report = Report::default();
+    let setup = match Setup::new(cli, paths.clone(), trusted) {
+        Ok(setup) => setup,
+        Err(e) => {
+            report.error(format!("live check: {}", redact(&e)));
+            return report;
+        }
+    };
+    let catalog = Catalog::load(Some(&paths.models_cache()), &setup.config.models);
+    let credentials = Arc::new(crate::app::credentials(paths, trusted).configured(&setup.config.providers));
+    let targets = targets(&setup, &credentials);
+    if targets.is_empty() {
+        report.warn("live check: no provider has a credential");
+    }
+    let checks = targets
+        .into_iter()
+        .map(|target| check(target, &credentials, &catalog, spend));
+    for checked in futures::future::join_all(checks).await {
+        report.findings.extend(checked.findings);
+    }
+    report
+}
+
 /// Runs `azazel doctor`: prints the report; the exit code is 1 when a finding is an error.
-pub async fn run(paths: &Paths, trusted: bool) -> u8 {
+pub async fn run(cli: &Cli, paths: &Paths, trusted: bool, live: bool, spend: bool) -> u8 {
     // Reading credentials through a key command can take a moment; nothing else here blocks.
     let report = match tokio::time::timeout(Duration::from_secs(30), examine(paths, trusted)).await {
         Ok(report) => report,
@@ -697,5 +959,14 @@ pub async fn run(paths: &Paths, trusted: bool) -> u8 {
         }
     };
     print!("{}", report.render());
-    u8::from(report.has_errors())
+    let mut failed = report.has_errors();
+    if live {
+        if spend {
+            println!("--spend: sending one small request to each provider, which uses your accounts");
+        }
+        let checked = live_checks(cli, paths, trusted, spend).await;
+        print!("{}", checked.render());
+        failed |= checked.has_errors();
+    }
+    u8::from(failed)
 }

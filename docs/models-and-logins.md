@@ -1085,6 +1085,15 @@ For each request the provider's credential is the first of:
 An environment key therefore wins over a stored sign-in for the same provider. `azazel doctor` shows where each
 provider's credential comes from, never the secret.
 
+### Checking credentials
+
+`azazel doctor` sends nothing to a provider. `azazel doctor --live` asks every provider you are signed in to or have
+a key for to list its models, all at once, and says for each whether it works, rejects the credential, cannot be
+reached or cannot be checked this way (it has no model list), with the time taken. A sign-in that is about to
+expire is renewed on the way. `azazel doctor --live --spend` also sends one small request to the cheapest model of
+each provider, which uses your account; without `--spend` nothing is spent. The exit status is 1 when a provider
+rejects its credential. `/doctor` and `azazel bug` stay offline.
+
 ### Several accounts
 
 `auth.json` can hold several keys or sign-ins for one provider. The entry under the provider's id is the default

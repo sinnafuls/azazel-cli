@@ -13,6 +13,8 @@ use assert_cmd::Command;
 use azazel_cli::share::{self, Shared};
 use azazel_core::SessionStore;
 use serde_json::json;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 static FIXTURE: LazyLock<PathBuf> = LazyLock::new(|| fixture_program("fake-gh"));
 
@@ -281,4 +283,113 @@ fn an_issue_that_cannot_be_opened_leaves_the_report_and_says_why() {
     let output = sandbox.bug(&["--session", "no-such-session"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(sandbox.reports().len(), 1);
+}
+
+/// `azazel` with the one provider `corp` at `server`, and nothing of this machine's
+/// environment that could name a real one.
+fn doctor(server: &MockServer, args: &[&str]) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("project/.git")).unwrap();
+    std::fs::create_dir_all(dir.path().join("home")).unwrap();
+    std::fs::write(
+        dir.path().join("home/config.toml"),
+        format!(
+            "[roles]\ndefault = [\"corp/corp-small\"]\n\
+             [providers.corp]\napi = \"openai-chat\"\nbase_url = \"{}/v1\"\napi_key = \"{KEY}\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let mut command = Command::cargo_bin("azazel").unwrap();
+    command.env_clear();
+    for name in ["PATH", "SystemRoot", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+        .env("AZAZEL_HOME", dir.path().join("home"))
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .arg("--cwd")
+        .arg(dir.path().join("project"))
+        .arg("doctor")
+        .args(args)
+        .write_stdin("")
+        .output()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_live_reports_a_rejected_key_without_printing_it() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": { "message": format!("bad key {KEY}, request body-marker") }
+        })))
+        .mount(&server)
+        .await;
+
+    let output = doctor(&server, &["--live", "--spend"]);
+    let (out, err) = (text(&output.stdout), text(&output.stderr));
+    assert_eq!(output.status.code(), Some(1), "{out}{err}");
+    assert!(out.contains("FAIL  provider corp: credential rejected"), "{out}");
+    for hidden in [KEY, "body-marker"] {
+        assert!(!out.contains(hidden) && !err.contains(hidden), "{out}{err}");
+    }
+    // A provider that rejects the credential is not sent a request that would be paid for.
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_sends_nothing_by_default() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": [{ "id": "corp-small" }] })))
+        .mount(&server)
+        .await;
+    let reply = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n\
+                 data: [DONE]\n\n";
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(reply, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let sent = async || server.received_requests().await.unwrap();
+
+    let offline = doctor(&server, &[]);
+    assert!(offline.status.success(), "{offline:?}");
+    assert!(!doctor(&server, &["--spend"]).status.success());
+    assert!(sent().await.is_empty());
+
+    let live = doctor(&server, &["--live"]);
+    let out = text(&live.stdout);
+    assert!(live.status.success(), "{live:?}");
+    assert!(out.contains("provider corp: works, 1 models listed"), "{out}");
+    assert!(
+        sent()
+            .await
+            .iter()
+            .all(|request| request.method.as_str() == "GET")
+    );
+
+    let spent = doctor(&server, &["--live", "--spend"]);
+    let out = text(&spent.stdout);
+    println!("{out}");
+    assert!(spent.status.success(), "{spent:?}");
+    assert!(out.contains("uses your accounts"), "{out}");
+    assert!(out.contains("works, corp-small answered a request"), "{out}");
+    let posts: Vec<_> = sent()
+        .await
+        .into_iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .collect();
+    assert_eq!(posts.len(), 1);
+    let body: serde_json::Value = posts[0].body_json().unwrap();
+    let cap = body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"));
+    assert_eq!(cap, Some(&json!(16)), "{body}");
 }

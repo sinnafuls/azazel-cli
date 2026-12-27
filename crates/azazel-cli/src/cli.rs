@@ -384,7 +384,14 @@ pub enum Sub {
     /// Choose the default model and create this project's config file
     Init,
     /// Check the installation and this project's setup
-    Doctor,
+    Doctor {
+        /// Ask each provider you have a credential for to list its models
+        #[arg(long)]
+        live: bool,
+        /// Also send one small request to each provider, which uses your account
+        #[arg(long, requires = "live")]
+        spend: bool,
+    },
     /// Write a bug report (version, system, doctor, settings without secrets, log) as a zip
     Bug {
         /// What went wrong

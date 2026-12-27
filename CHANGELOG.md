@@ -13,6 +13,7 @@ GitHub are its section here.
 - `screen` runs several steps in one call (`steps`).
 - A built-in `computer-use` skill for working in desktop applications.
 - Pictures from `elements` (with `image`) number the controls they show.
+- `azazel doctor --live` checks that your providers answer; `--spend` also sends one small request.
 
 ### Changed
 
