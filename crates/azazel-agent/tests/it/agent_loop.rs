@@ -538,6 +538,46 @@ impl Gate for HoldWrite {
     async fn after(&self, _: &AgentInfo, _: &dyn Tool, _: &str, _: &mut ToolOutput) {}
 }
 
+/// Sends the agent a message as its first turn ends, too late for the agent to look at its commands
+/// before it builds the next request.
+#[derive(Default)]
+struct LastMoment {
+    agent: std::sync::OnceLock<AgentHandle>,
+    sent: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl AgentHooks for LastMoment {
+    async fn turn_end(&self, _: &AgentInfo) {
+        if !self.sent.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let agent = self.agent.get().unwrap();
+            assert!(agent.send(AgentCmd::Append(UserInput::text("the port is 7"))));
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_is_appended_as_a_turn_ends_is_in_the_next_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let hooks = Arc::new(LastMoment::default());
+    let mut session = start(Setup {
+        tools: vec![Arc::new(ReadFile(dir.path().into()))],
+        hooks: hooks.clone(),
+        ..Setup::default()
+    });
+    assert!(hooks.agent.set(session.agent.clone()).is_ok());
+    session.mock.push(
+        "a",
+        MockStep::tools("", &[("c1", "read", json!({"path": "x.txt"}))]),
+    );
+    session.mock.push("a", MockStep::text("done"));
+    session.run("go").await;
+
+    let requests = session.mock.requests_for("a");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(last_user_text(&requests[1]), "the port is 7");
+}
+
 #[tokio::test]
 async fn write_then_read_then_answer_with_a_steer_during_the_tool_batch() {
     let dir = tempfile::tempdir().unwrap();

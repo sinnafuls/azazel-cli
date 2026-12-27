@@ -87,6 +87,14 @@ fn without_commit(errors: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Whether git failed because a file got shorter or longer while it was read: someone saved it.
+fn changed_while_read(errors: &str) -> bool {
+    errors.contains("short read while indexing") || errors.contains("file changed before we could read it")
+}
+
+/// How often a snapshot is tried again when a file was saved while git read it.
+const ADD_RETRIES: u32 = 3;
+
 /// Why `root` must not be snapshotted wholesale, if so.
 fn unsafe_root(root: &Path, user_home: Option<&Path>) -> Option<&'static str> {
     if root.parent().is_none() {
@@ -542,9 +550,23 @@ impl Checkpoints {
         }
     }
 
-    /// Brings the index up to the tree. Git cannot add a repository that has no commit yet, such as
-    /// one a build made below `target/`, and gives up on everything because of it: those are left out.
+    /// Brings the index up to the tree, again when a file was saved while git read it.
     async fn add_all(&self) -> Result<(), GitError> {
+        let mut retries = 0;
+        loop {
+            match self.add_all_once().await {
+                Err(GitError::Failed(reason)) if retries < ADD_RETRIES && changed_while_read(&reason) => {
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Git cannot add a repository that has no commit yet, such as
+    /// one a build made below `target/`, and gives up on everything because of it: those are left out.
+    async fn add_all_once(&self) -> Result<(), GitError> {
         // With `--ignore-errors` one run names all of them.
         let failed = match self.git(&["add", "--all", "--ignore-errors"]).await {
             Err(GitError::Failed(reason)) => reason,
@@ -1061,6 +1083,53 @@ mod tests {
             }
             path
         }
+    }
+
+    /// git, whose first `add` fails the way it does when a file is saved while it is read.
+    fn interrupted_git(f: &Fixture) -> PathBuf {
+        let dir = f.paths.home.join("interrupted");
+        std::fs::create_dir_all(&dir).unwrap();
+        if cfg!(windows) {
+            let path = dir.join("git.cmd");
+            let script = "@echo off\r\nif not \"%1\"==\"add\" goto run\r\n\
+                          if exist \"%~dp0failed\" goto run\r\ntype nul > \"%~dp0failed\"\r\n\
+                          echo error: short read while indexing a.txt 1>&2\r\nexit /b 128\r\n\
+                          :run\r\ngit.exe %*\r\n";
+            std::fs::write(&path, script).unwrap();
+            path
+        } else {
+            let path = dir.join("git");
+            let script = "#!/bin/sh\nhere=$(dirname \"$0\")\n\
+                          if [ \"$1\" = add ] && [ ! -e \"$here/failed\" ]; then\n: > \"$here/failed\"\n\
+                          echo 'error: short read while indexing a.txt' >&2\nexit 128\nfi\nexec git \"$@\"\n";
+            std::fs::write(&path, script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            // See `stuck_git`: "text file busy".
+            for _ in 0..100 {
+                match std::process::Command::new(&path).arg("--version").output() {
+                    Ok(_) => break,
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+            path
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_saved_while_it_is_read_does_not_lose_the_snapshot() {
+        let f = fixture();
+        write(&f, "a.txt", b"v1");
+        let mut ck = checkpoints(&f, 100_000);
+        ck.program = interrupted_git(&f).into();
+        let commit = ck.snapshot("one").await.unwrap().unwrap();
+        assert!(f.paths.home.join("interrupted/failed").exists());
+        write(&f, "a.txt", b"v2");
+        ck.restore(&commit).await.unwrap();
+        assert_eq!(read(&f, "a.txt").as_deref(), Some(&b"v1"[..]));
     }
 
     #[tokio::test]

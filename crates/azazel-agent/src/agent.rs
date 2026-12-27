@@ -623,6 +623,21 @@ impl Inbox {
         }
     }
 
+    /// Reads every command already sent. `drive` returns as soon as its future is done, so one sent
+    /// just before a tool ended can still be in the channel when the next request is built.
+    fn pull_sent(&mut self) {
+        while !self.closed {
+            match self.rx.try_recv() {
+                Ok(command) => self.while_busy(command),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.closed = true;
+                    self.stop();
+                }
+            }
+        }
+    }
+
     /// All queued steering inputs as one user message.
     fn take_steer(&mut self) -> Option<Message> {
         self.pull_counted();
@@ -1116,6 +1131,7 @@ impl Actor {
             if cancel.is_cancelled() {
                 return Ok(StopReason::Aborted);
             }
+            self.inbox.pull_sent();
             if let Some(steer) = self.inbox.take_steer() {
                 self.core.push(steer);
             }
