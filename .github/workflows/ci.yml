@@ -119,6 +119,9 @@ jobs:
           exit "$(cat "$RUNNER_TEMP/apt-done")"
       - if: matrix.task == 'clippy'
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # The build without any optional feature.
+      - if: matrix.task == 'clippy' && runner.os == 'Linux'
+        run: cargo check --no-default-features -p azazel-cli
       # `azazel --ssh` through the real ssh: the runner logs in to itself with a key made for
       # this job, and the remote:: tests run through it beside the stand-in (AZAZEL_TEST_SSH).
       # Set up before the tests, so they run in the one test build instead of a second one.
@@ -160,40 +163,34 @@ jobs:
       - if: always()
         run: bash .github/scripts/keep-rust-cache.sh save
 
-  # Type-checks the build without any optional feature, beside the other jobs.
-  no-default-features:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup show
-      - uses: rui314/setup-mold@v1
-      - uses: ./.github/actions/rust-cache
-        with:
-          key: check-no-default-features
-      - run: cargo check --no-default-features -p azazel-cli
-      - if: always()
-        run: bash .github/scripts/keep-rust-cache.sh save
-
-  # The container image of `azazel serve` (docs/hosted.md): built as the Dockerfile says, without
-  # pushing, then started with a throwaway account that signs in over HTTP (tests/docker/smoke.sh).
-  # It builds the page and the binary inside the image, so it waits for no other job, with the quick
-  # `dev` profile (the release workflow builds the binary that ships). No layers go to the Actions
-  # cache: the compile, nearly all of the time, is redone after any change, and the layers would
-  # crowd out the Rust caches. The full variant reuses the builder's layers of the first build.
-  # The compose files under deploy/ are checked for syntax with a throwaway .env.
+  # The container image of `azazel serve` (docs/hosted.md), without pushing: made from the binary of
+  # `e2e-binary` the way the release makes it from its archives, then started with a throwaway account
+  # that signs in over HTTP (tests/docker/smoke.sh). `docker-compile` covers the image that compiles
+  # azazel itself. The compose files under deploy/ are checked for syntax with a throwaway .env.
   docker:
+    needs: e2e-binary
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: azazel-test-binary
+          path: ${{ runner.temp }}/azazel-bin
+      - name: Pack the binary as a release archive
+        run: |
+          mkdir -p archives azazel-linux-x86_64
+          install "$RUNNER_TEMP/azazel-bin/azazel" azazel-linux-x86_64/azazel
+          tar -cf - azazel-linux-x86_64 | gzip -1 > archives/azazel-linux-x86_64.tar.gz
+          rm -r azazel-linux-x86_64
       - uses: docker/setup-buildx-action@v4
       - uses: docker/build-push-action@v7
         with:
           context: .
           push: false
           load: true
-          build-args: CARGO_PROFILE=dev
+          build-args: BINARY_SOURCE=prebuilt
+          build-contexts: archives=archives
           tags: azazel:ci
       - run: bash tests/docker/smoke.sh azazel:ci
       - name: Build the full variant
@@ -203,15 +200,21 @@ jobs:
           push: false
           build-args: |
             VARIANT=full
-            CARGO_PROFILE=dev
+            BINARY_SOURCE=prebuilt
+          build-contexts: archives=archives
           tags: azazel:ci-full
       - name: Caddy stack
         # Caddy issues a certificate of its own CA for localhost, so curl -k; the image is the one just built.
+        # Port 443 is now and then taken on the runner, so the stack listens on others, and curl (here
+        # and in the script) goes there for https://localhost.
         run: |
+          printf '%s\n' 'services:' '  caddy:' '    ports: !override ["18080:80", "18443:443"]' > deploy/caddy/ports.yaml
+          echo 'connect-to = "localhost:443:127.0.0.1:18443"' >> ~/.curlrc
+          compose=(docker compose -f deploy/caddy/compose.yaml -f deploy/caddy/ports.yaml)
           docker tag azazel:ci azazel:local
           printf '%s\n' AZAZEL_ADMIN_USER=ci AZAZEL_ADMIN_PASSWORD=ci-password-123 AZAZEL_DOMAIN=localhost ACME_EMAIL=ci@example.com > deploy/caddy/.env
-          AZAZEL_IMAGE=azazel:local docker compose -f deploy/caddy/compose.yaml up -d --no-build
-          trap 'docker compose -f deploy/caddy/compose.yaml logs; docker compose -f deploy/caddy/compose.yaml down -v' EXIT
+          AZAZEL_IMAGE=azazel:local "${compose[@]}" up -d --no-build
+          trap '"${compose[@]}" logs; "${compose[@]}" down -v' EXIT
           for _ in $(seq 1 60); do curl -ksf https://localhost/health && break; sleep 1; done
           curl -ksf https://localhost/health | grep -q '"ok":true'
           code=$(curl -ks -o /dev/null -w '%{http_code}' -X POST -H 'X-Azazel: 1' -H 'Origin: https://localhost' \
@@ -227,9 +230,36 @@ jobs:
           done
           docker compose -f compose.yaml config -q
 
-  # The binary the end-to-end tests drive: a build with the scripted provider (`test-support`) and
-  # `remote`, made beside the check job so the browser tests need not wait for all of it. It builds
-  # the page it embeds itself (about 20 seconds) rather than wait for the checks of the web job.
+  # The image as `docker build .` makes it, compiling azazel inside: 9 minutes, so only when the files
+  # that say how change, and in runs started by hand. The toolchain image and the features are those
+  # `e2e-binary` compiles with on every run.
+  docker-compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: See whether the image's files changed
+        id: changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          AFTER: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # Without an answer (a run by hand, a new branch) it is built.
+          files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$AFTER" --jq '.files[].filename') || files=Dockerfile
+          if [ -z "$BEFORE" ] || grep -qxE 'Dockerfile|\.dockerignore|rust-toolchain\.toml|\.cargo/.*|\.github/workflows/ci\.yml' <<< "$files"; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.changed.outputs.build
+        uses: actions/checkout@v4
+      - if: steps.changed.outputs.build
+        run: |
+          docker build --build-arg CARGO_PROFILE=dev -t azazel:compiled .
+          bash tests/docker/smoke.sh azazel:compiled
+
+  # The binary the end-to-end tests drive and the `docker` job puts in the image: a build with the
+  # scripted provider (`test-support`) and the features of the image, compiled in the container the
+  # image compiles in, so that it starts in both places. It builds the page it embeds itself (about 20
+  # seconds) rather than wait for the checks of the web job.
   e2e-binary:
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -242,18 +272,17 @@ jobs:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile && bun run build
         working-directory: web
-      - run: rustup show
-      - uses: rui314/setup-mold@v1
       - uses: ./.github/actions/rust-cache
         with:
           key: e2e-binary
-      - run: |
-          echo 'set man-db/auto-update false' | sudo debconf-communicate > /dev/null
-          sudo dpkg-reconfigure man-db
-          read -ra packages <<< "$LINUX_PACKAGES"
-          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends "${packages[@]}"
       # `fake-gh` plays GitHub's `gh` for the Projects tests of `azazel serve`.
-      - run: cargo build -p azazel-cli --features test-support,remote,serve -p fake-gh
+      - run: |
+          rust=$(sed -n 's/^ARG RUST_VERSION=//p' Dockerfile | head -1)
+          features=$(sed -n 's/^ARG FEATURES=//p' Dockerfile)
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src \
+            -e HOME=/tmp -e CARGO_HOME=/src/target/cargo-home -e RUSTUP_TOOLCHAIN="$rust" \
+            -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG "rust:$rust-bookworm" \
+            cargo build --locked -p azazel-cli --no-default-features --features "$features,test-support" -p fake-gh
       - uses: actions/upload-artifact@v4
         with:
           name: azazel-test-binary
@@ -274,7 +303,7 @@ jobs:
 
   # Keeps the caches within GitHub's 10 GB; see the note at the top.
   caches:
-    needs: [check, no-default-features, e2e-binary]
+    needs: [check, e2e-binary]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:

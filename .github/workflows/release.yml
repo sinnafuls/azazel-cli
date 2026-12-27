@@ -1,10 +1,11 @@
 name: release
 
-# Pushing a tag such as v0.2.0 builds every platform and publishes a GitHub release with
-# azazel-<os>-<arch>.(zip|tar.gz) and a .sha256 beside each. The install scripts and
+# Pushing a tag such as v0.2.0 publishes a GitHub release with azazel-<os>-<arch>.(zip|tar.gz) and a
+# .sha256 beside each. The archives are the ones the push of that commit to main built (see below);
+# only when there are none does the tag build every platform itself. The install scripts and
 # `azazel update` download from the latest release by these names.
 #
-# Every platform builds on GitHub's runners. The release is published once the builds are over,
+# Every platform builds on GitHub's runners. When the tag builds, the release is published once the builds are over,
 # with whatever archives were uploaded, so a platform whose build failed can be added later by
 # re-running the failed jobs (`gh run rerun <run id> --failed`): every step can run again on an
 # existing release.
@@ -14,9 +15,9 @@ name: release
 # Two other ways to run it publish nothing:
 # - By hand (`gh workflow run release --ref <branch> -f dry_run=true`): builds every platform and
 #   keeps the archives as workflow artifacts. Use it to try a change to this file or to the build.
-# - A push to main that changes the lockfile, the toolchain or this file: builds only to fill the
-#   dependency cache. A tag can read caches made on main, but not those made on another tag, so
-#   without these runs every release would compile every dependency again.
+# - A push to main that changes a version, the lockfile, the toolchain or this file, which every
+#   release commit does: builds the archives a tag of that commit publishes, and fills the
+#   dependency cache. A tag can read caches made on main, but not those made on another tag.
 on:
   push:
     tags: ["v*"]
@@ -40,6 +41,11 @@ jobs:
   create:
     if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      reused: ${{ steps.archives.outputs.reused }}
     steps:
       - uses: actions/checkout@v4
       - name: Check the tag matches the crate version
@@ -69,9 +75,21 @@ jobs:
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md --draft
           fi
+      - name: Take the archives main built for this commit
+        id: archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash .github/scripts/find-release-archives.sh "$GITHUB_SHA" found | tee result
+          if grep -qx reused=true result; then
+            gh release upload "$GITHUB_REF_NAME" found/azazel-* --clobber
+          fi
+          cat result >> "$GITHUB_OUTPUT"
 
   # The web page of `azazel remote`, built once: every platform embeds the same files.
   web:
+    needs: [create]
+    if: ${{ !cancelled() && needs.create.result != 'failure' && needs.create.outputs.reused != 'true' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -148,8 +166,8 @@ jobs:
           shopt -s nullglob
           files=(dist/azazel-*.zip dist/azazel-*.tar.gz dist/*.sha256)
           gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
-      - name: Keep the archive (manual run)
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+      - name: Keep the archive (for the tag of this commit, or to try by hand)
+        if: ${{ github.ref_type != 'tag' }}
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
@@ -158,11 +176,12 @@ jobs:
             dist/azazel-*.tar.gz
             dist/*.sha256
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 7
+          compression-level: 0
 
   publish:
     needs: [create, build]
-    # Also when a platform's build failed or never started: its archive is added by a re-run.
+    # Also when the builds were not needed, or a platform's failed: its archive is added by a re-run.
     if: ${{ !cancelled() && github.ref_type == 'tag' && needs.create.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
