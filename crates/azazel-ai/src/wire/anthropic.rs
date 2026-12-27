@@ -185,7 +185,9 @@ pub fn build_request(
     // Copilot's Messages route takes a GitHub login, which is no Claude subscription.
     if matches!(auth, Auth::OAuth { .. })
         && !crate::wire::openai_chat::is_copilot(provider)
-        && let Some(system) = body.get_mut("system").and_then(Value::as_array_mut)
+        && let Some(system) = body
+            .as_object_mut()
+            .and_then(|body| body.entry("system").or_insert_with(|| json!([])).as_array_mut())
     {
         // A subscription login must say which client is asking; the API rate limits a login that
         // does not identify as the CLI the token was issued to.

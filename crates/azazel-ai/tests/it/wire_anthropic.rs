@@ -987,6 +987,33 @@ fn only_claude_4_5_and_later_search_deferred_tools() {
 }
 
 #[test]
+fn a_subscription_login_names_its_client_without_a_system_prompt_too() {
+    let client = azazel_ai::tls::client();
+    let (provider, model) = (provider(), model(MANUAL_MODEL));
+    let mut req = request(vec![Message::user("hi")]);
+    req.system = Vec::new();
+    let system = |auth: Auth| -> Value {
+        let sent = anthropic::build_request(&client, &provider, &model, &req, &auth)
+            .build()
+            .unwrap();
+        let body: Value = serde_json::from_slice(sent.body().unwrap().as_bytes().unwrap()).unwrap();
+        body["system"].clone()
+    };
+
+    let login = system(Auth::OAuth {
+        access: "tok-mock".to_string(),
+        fields: BTreeMap::new(),
+    });
+    assert!(
+        login[0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Claude Code")),
+        "{login}"
+    );
+    assert_eq!(system(Auth::ApiKey("sk-mock".to_string())), Value::Null);
+}
+
+#[test]
 fn a_subscription_login_has_every_cache_mark_kept_for_an_hour() {
     let client = azazel_ai::tls::client();
     let (provider, model) = (provider(), model(MANUAL_MODEL));
