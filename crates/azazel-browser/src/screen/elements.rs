@@ -202,8 +202,8 @@ impl Refs {
         }
     }
 
-    /// The listing of a fresh reading of `window`, which replaces its earlier refs. `query`
-    /// keeps the rows that show it, with what they are in.
+    /// The text of [`Refs::list_marked`].
+    #[cfg(test)]
     pub fn list(
         &mut self,
         window: u64,
@@ -216,7 +216,9 @@ impl Refs {
         self.list_marked(window, pid, title, epoch, state, query).0
     }
 
-    /// [`Refs::list`], and what of it can be boxed in a picture of the same reading.
+    /// The listing of a fresh reading of `window`, which replaces its earlier refs, and what of
+    /// it can be boxed in a picture of the same reading. `query` keeps the rows that show it,
+    /// with what they are in.
     pub fn list_marked(
         &mut self,
         window: u64,

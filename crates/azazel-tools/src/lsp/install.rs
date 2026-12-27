@@ -86,6 +86,8 @@ impl Places {
         }
         std::process::Command::new(rustup)
             .args(["which", "rust-analyzer"])
+            // Or it downloads the project's whole toolchain first when that is missing.
+            .env("RUSTUP_AUTO_INSTALL", "0")
             .env_remove(azazel_core::process::MACHINE_SECRET_ENV)
             .stdin(std::process::Stdio::null())
             .output()

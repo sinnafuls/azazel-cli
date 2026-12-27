@@ -30,6 +30,7 @@ GitHub are its section here.
 - A background session that is asked to end (`SIGTERM`, a shutdown) just as it starts now ends cleanly instead of staying in `azazel ps` as interrupted.
 - A script that calls a tool with wrong arguments is told which field is wrong before anything runs.
 - A script that uses more than 256 MB is stopped instead of exhausting the machine.
+- Looking for `rust-analyzer`, as `azazel doctor` does, no longer makes rustup download a project's whole Rust toolchain when it is missing.
 
 ## [0.51.3] - 2026-12-27
 
