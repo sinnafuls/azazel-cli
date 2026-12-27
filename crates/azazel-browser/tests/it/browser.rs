@@ -1014,7 +1014,6 @@ async fn a_network_request_is_shown_with_its_headers_and_body() {
     assert_eq!(bench.tool.subjects(&input), ["network", "domain:127.0.0.1"]);
 
     let shown = bench.ok(input).await;
-    println!("{shown}");
     assert!(shown.contains("content-type: text/html"), "{shown}");
     assert!(shown.contains("<h1>Fixture page</h1>"), "{shown}");
     assert!(!shown.contains("tok-123"), "{shown}");
@@ -1031,7 +1030,6 @@ async fn a_network_request_is_shown_with_its_headers_and_body() {
     let last = listed.lines().last().unwrap();
     let number: u64 = last[1..last.find(' ').unwrap()].parse().unwrap();
     let again = bench.ok(json!({ "action": "network", "request": number })).await;
-    println!("{again}");
     assert!(again.contains("Cookie: [hidden]"), "{again}");
     assert!(!again.contains("cookie-999"), "{again}");
     bench.session.shutdown().await;

@@ -112,7 +112,7 @@ impl Tool for BrowserTool {
                 .chain(host.map(|host| format!("domain:{host}")))
                 .collect();
         }
-        let host = input.get("url").and_then(Value::as_str).and_then(page::host_of);
+        let host = input.get("url").and_then(Value::as_str).and_then(rule_host);
         match (action, host) {
             ("open" | "navigate", Some(host)) => vec![format!("domain:{host}")],
             _ => vec![action.to_string()],
@@ -222,6 +222,13 @@ impl Extension for BrowserExt {
     }
 }
 
+/// The host a domain rule is matched against: `docs.rs.` is `docs.rs`.
+fn rule_host(url: &str) -> Option<String> {
+    let host = page::host_of(url)?;
+    let host = host.trim_end_matches('.');
+    (!host.is_empty()).then(|| host.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -246,6 +253,10 @@ mod tests {
         assert_eq!(
             subjects(json!({ "action": "navigate", "url": "http://localhost:5173/" })),
             ["domain:localhost"]
+        );
+        assert_eq!(
+            subjects(json!({ "action": "open", "url": "https://Tracker.example./x" })),
+            ["domain:tracker.example"]
         );
         assert_eq!(subjects(json!({ "action": "click", "ref": "e3" })), ["click"]);
         // A URL on an action that does not load it grants nothing.

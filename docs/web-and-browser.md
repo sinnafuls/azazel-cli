@@ -435,7 +435,11 @@ A typical exchange, as tool inputs:
 `network` lists requests with a number each; `{"action": "network", "request": 12}` shows one of them: the request
 and response headers, how long it took, and the first 4000 characters of its text bodies (JSON, text, HTML,
 JavaScript, XML and form data). Bodies are asked of the browser at that moment, so one it has dropped, a binary one,
-one over 5 MB and one of a redirected request are only named. Headers are kept for the last 100 requests of a tab.
+one over 5 MB and one of a redirected request are only named. The 5 MB is the size after decompression. A body with a
+JSON type that cannot be parsed is not shown, because its fields cannot be masked.
+
+Headers are kept for the last 100 requests of a tab, at most 64 each way; a value over 4000 bytes is only named, and
+a result shows about 8000 bytes of request headers and as much of response headers.
 
 The values of `Cookie`, `Set-Cookie`, `Authorization`, `Proxy-Authorization` and of headers whose names suggest a
 key, token, secret, session or CSRF value are shown as `[hidden]`, and so are such parameters in addresses (in the
