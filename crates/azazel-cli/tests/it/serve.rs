@@ -132,8 +132,7 @@ impl Server {
         stream.set_read_timeout(Some(LIMIT)).unwrap();
         stream.write_all(head.as_bytes()).unwrap();
         stream.write_all(body.as_bytes()).unwrap();
-        let mut raw = String::new();
-        stream.read_to_string(&mut raw).unwrap();
+        let raw = crate::common::read_response(&mut stream);
         let status = raw.split_whitespace().nth(1).unwrap().parse().unwrap();
         let body = raw
             .split_once("\r\n\r\n")

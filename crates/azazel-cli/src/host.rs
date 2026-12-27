@@ -271,6 +271,9 @@ pub async fn run(app: Arc<App>, active: Active, options: Options) -> u8 {
             return EXIT_FAILED;
         }
     };
+    // Before the entry is written: from then on others know the process and may ask it to end, which
+    // without a handler would kill it and leave the entry behind.
+    let terminated = terminations();
     let entry = Entry {
         id: id.clone(),
         pid: std::process::id(),
@@ -376,7 +379,7 @@ pub async fn run(app: Arc<App>, active: Active, options: Options) -> u8 {
     });
     tokio::join!(
         rpc::serve_lines(app, active, commands, lines, waiting, Arc::default()),
-        host.serve(listener, frames, watched),
+        host.serve(listener, frames, watched, terminated),
     );
     let _ = std::fs::remove_file(running::entry_file(&home, &id));
     let _ = std::fs::remove_file(running::queue_file(&home, &id));
@@ -426,6 +429,7 @@ impl Host {
         listener: Listener,
         mut frames: mpsc::UnboundedReceiver<Option<String>>,
         watched: Option<(Arc<Scheduler>, mpsc::UnboundedReceiver<triggers::Event>)>,
+        mut terminated: mpsc::UnboundedReceiver<()>,
     ) {
         let (reports, mut msgs) = mpsc::unbounded_channel::<Msg>();
         // The triggers of the project (`azazel schedule add --on …`), watched while this
@@ -434,7 +438,6 @@ impl Host {
         let mut connections = 0u64;
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut terminated = terminations();
         loop {
             tokio::select! {
                 // What the session wrote is logged before anything a client asks next.

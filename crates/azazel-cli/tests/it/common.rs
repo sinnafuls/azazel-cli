@@ -166,3 +166,30 @@ pub fn stop_background_hosts(home: &Path) {
         }
     }
 }
+
+/// The response on `stream`, read until all of it is there: up to its `Content-Length`, or to the end of
+/// the connection when it names none. Windows may report a connection the server closed after its
+/// answer as aborted, so the end is not waited for without need.
+#[cfg(feature = "serve")]
+pub fn read_response(stream: &mut impl std::io::Read) -> String {
+    let mut raw = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let text = String::from_utf8_lossy(&raw);
+        if let Some((head, _)) = text.split_once("\r\n\r\n") {
+            let length = head.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            });
+            if length.is_some_and(|length| raw.len() >= head.len() + 4 + length) {
+                break;
+            }
+        }
+        match stream.read(&mut chunk).unwrap() {
+            0 => break,
+            read => raw.extend_from_slice(&chunk[..read]),
+        }
+    }
+    String::from_utf8(raw).unwrap()
+}
