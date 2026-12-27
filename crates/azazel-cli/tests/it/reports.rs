@@ -288,18 +288,26 @@ fn an_issue_that_cannot_be_opened_leaves_the_report_and_says_why() {
 /// `azazel` with the one provider `corp` at `server`, and nothing of this machine's
 /// environment that could name a real one.
 fn doctor(server: &MockServer, args: &[&str]) -> Output {
+    let provider = format!("base_url = \"{}/v1\"\napi_key = \"{KEY}\"\n", server.uri());
+    doctor_with(&provider, None, args).0
+}
+
+/// `azazel doctor` with `corp` configured by the lines `provider` and `auth` in `auth.json`:
+/// what it printed, and what it logged.
+fn doctor_with(provider: &str, auth: Option<serde_json::Value>, args: &[&str]) -> (Output, String) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("project/.git")).unwrap();
     std::fs::create_dir_all(dir.path().join("home")).unwrap();
     std::fs::write(
         dir.path().join("home/config.toml"),
         format!(
-            "[roles]\ndefault = [\"corp/corp-small\"]\n\
-             [providers.corp]\napi = \"openai-chat\"\nbase_url = \"{}/v1\"\napi_key = \"{KEY}\"\n",
-            server.uri()
+            "[roles]\ndefault = [\"corp/corp-small\"]\n[providers.corp]\napi = \"openai-chat\"\n{provider}"
         ),
     )
     .unwrap();
+    if let Some(auth) = auth {
+        std::fs::write(dir.path().join("home/auth.json"), auth.to_string()).unwrap();
+    }
     let mut command = Command::cargo_bin("azazel").unwrap();
     command.env_clear();
     for name in ["PATH", "SystemRoot", "TEMP", "TMP"] {
@@ -307,17 +315,19 @@ fn doctor(server: &MockServer, args: &[&str]) -> Output {
             command.env(name, value);
         }
     }
-    command
+    let output = command
         .env("AZAZEL_HOME", dir.path().join("home"))
         .env("HOME", dir.path())
         .env("USERPROFILE", dir.path())
         .arg("--cwd")
         .arg(dir.path().join("project"))
-        .arg("doctor")
+        .args(["--debug", "doctor"])
         .args(args)
         .write_stdin("")
         .output()
-        .unwrap()
+        .unwrap();
+    let log = std::fs::read_to_string(dir.path().join("home/logs/azazel.log")).unwrap_or_default();
+    (output, log)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -331,12 +341,14 @@ async fn doctor_live_reports_a_rejected_key_without_printing_it() {
         .mount(&server)
         .await;
 
-    let output = doctor(&server, &["--live", "--spend"]);
+    let provider = format!("base_url = \"{}/v1\"\napi_key = \"{KEY}\"\n", server.uri());
+    let (output, log) = doctor_with(&provider, None, &["--live", "--spend"]);
     let (out, err) = (text(&output.stdout), text(&output.stderr));
     assert_eq!(output.status.code(), Some(1), "{out}{err}");
     assert!(out.contains("FAIL  provider corp: credential rejected"), "{out}");
     for hidden in [KEY, "body-marker"] {
         assert!(!out.contains(hidden) && !err.contains(hidden), "{out}{err}");
+        assert!(!log.contains(hidden), "{log}");
     }
     // A provider that rejects the credential is not sent a request that would be paid for.
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -377,7 +389,6 @@ async fn doctor_sends_nothing_by_default() {
 
     let spent = doctor(&server, &["--live", "--spend"]);
     let out = text(&spent.stdout);
-    println!("{out}");
     assert!(spent.status.success(), "{spent:?}");
     assert!(out.contains("uses your accounts"), "{out}");
     assert!(out.contains("works, corp-small answered a request"), "{out}");
@@ -392,4 +403,84 @@ async fn doctor_sends_nothing_by_default() {
         .get("max_tokens")
         .or_else(|| body.get("max_completion_tokens"));
     assert_eq!(cap, Some(&json!(16)), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_live_only_warns_about_a_rate_limit_or_an_unreachable_server() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&server)
+        .await;
+    let limited = doctor(&server, &["--live"]);
+    let out = text(&limited.stdout);
+    assert!(limited.status.success(), "{limited:?}");
+    assert!(
+        out.contains("warn  provider corp: answered with an error: rate limited"),
+        "{out}"
+    );
+
+    // A port nothing listens on any more.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let provider = format!("base_url = \"http://{closed}/v1\"\napi_key = \"{KEY}\"\n");
+    let (gone, _) = doctor_with(&provider, None, &["--live"]);
+    let out = text(&gone.stdout);
+    assert!(gone.status.success(), "{gone:?}");
+    assert!(out.contains("warn  provider corp: could not be reached"), "{out}");
+}
+
+#[test]
+fn doctor_live_does_not_print_what_a_failing_key_command_wrote() {
+    // The marker is put together by the shell, so that it is not in the command itself.
+    let command = if cfg!(windows) {
+        "echo leak^ed-marker 1>&2 & exit 1"
+    } else {
+        "printf 'leak%s' ed-marker >&2; exit 1"
+    };
+    let provider = format!("base_url = \"http://127.0.0.1:9/v1\"\napi_key_command = \"{command}\"\n");
+    let (output, log) = doctor_with(&provider, None, &["--live"]);
+    let (out, err) = (text(&output.stdout), text(&output.stderr));
+    assert!(out.contains("provider corp:"), "{out}{err}");
+    for shown in [&out, &err, &log] {
+        assert!(!shown.contains("leaked-marker"), "{shown}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_live_tries_a_failing_renewal_once_and_skips_the_provider() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let provider = format!(
+        "base_url = \"{0}/v1\"\n[providers.corp.oauth]\nflow = \"pkce\"\nclient_id = \"c\"\n\
+         authorize_url = \"{0}/authorize\"\ntoken_url = \"{0}/token\"\n",
+        server.uri()
+    );
+    // Due, and still good for a minute: a request's own renewal would fall back on it and try
+    // again.
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 60_000;
+    let auth = json!({ "corp": { "type": "oauth", "access": "a1", "refresh": "r1", "expires": expires } });
+
+    let (output, _) = doctor_with(&provider, Some(auth), &["--live", "--spend"]);
+    let out = text(&output.stdout);
+    assert!(out.contains("warn  provider corp:"), "{out}");
+    let paths: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.url.path().to_string())
+        .collect();
+    assert_eq!(paths, ["/token"], "{out}");
 }

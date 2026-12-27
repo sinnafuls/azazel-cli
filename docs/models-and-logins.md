@@ -1088,10 +1088,13 @@ provider's credential comes from, never the secret.
 ### Checking credentials
 
 `azazel doctor` sends nothing to a provider. `azazel doctor --live` asks every provider you are signed in to or have
-a key for to list its models, all at once, and says for each whether it works, rejects the credential, cannot be
-reached or cannot be checked this way (it has no model list), with the time taken. A sign-in that is about to
-expire is renewed on the way. `azazel doctor --live --spend` also sends one small request to the cheapest model of
-each provider, which uses your account; without `--spend` nothing is spent. The exit status is 1 when a provider
+a key for to list its models, all at once, and prints a line for each as soon as it is done, with the time taken: it
+works, rejects the credential, cannot be reached, answered with an error (a rate or usage limit, an overloaded or
+failing server, a refused request), or cannot be checked this way (it has no model list). A key given with
+`--api-key` is not used by `--live`. A sign-in that is about to expire is renewed first; the provider is skipped when
+that fails, or when another process holds `auth.json` for 20 seconds. `azazel doctor --live --spend` also sends one
+small request to the cheapest model of each provider, which uses your account; without `--spend` nothing is spent.
+The exit status is 1 when the report has a `FAIL` line: a problem found without the network, or a provider that
 rejects its credential. `/doctor` and `azazel bug` stay offline.
 
 ### Several accounts

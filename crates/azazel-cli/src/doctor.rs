@@ -1,8 +1,11 @@
 //! `azazel doctor` and `/doctor`: what the harness found on this machine and in this project.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use azazel_ai::credentials::{account_key, now_ms};
+use azazel_ai::oauth::refresh::{REFRESH_MARGIN, Renewal, refresh_login};
 use azazel_ai::providers::http::{HttpProvider, http_client};
 use azazel_ai::providers::presets;
 use azazel_ai::{
@@ -18,6 +21,7 @@ use azazel_core::trust::needs_trust;
 use azazel_core::{Config, LoadOptions, Paths, TrustStore};
 use azazel_tui::text::redact;
 use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::Cli;
@@ -771,8 +775,15 @@ fn failure(id: &str, error: &AiError, took: &str) -> (Severity, String) {
                 AiError::Quota { .. } => "usage limit reached".to_string(),
                 AiError::Overloaded => "overloaded".to_string(),
                 AiError::Server { status, .. } => format!("server error {status}"),
+                // Only azazel's own `HTTP <status>:`, not words of the provider's that start alike.
                 AiError::InvalidRequest(text) => match text.split_once(':') {
-                    Some((status, _)) if status.starts_with("HTTP ") => status.to_string(),
+                    Some((status, _))
+                        if status.strip_prefix("HTTP ").is_some_and(|code| {
+                            code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit())
+                        }) =>
+                    {
+                        status.to_string()
+                    }
                     _ => "request refused".to_string(),
                 },
                 _ => "request failed".to_string(),
@@ -820,33 +831,119 @@ async fn send_one(provider: &dyn Provider, model: &ModelInfo) -> Result<(), AiEr
     Err(AiError::Network("the reply ended early".to_string()))
 }
 
+/// `future` under `limit`, when there is one; `None` when it passed.
+async fn limited<T>(limit: Option<Duration>, future: impl Future<Output = T>) -> Option<T> {
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, future).await.ok(),
+        None => Some(future.await),
+    }
+}
+
+/// Waits until no other process holds the lock of `auth.json`, for `LIST_TIMEOUT` at most: the
+/// renewal that follows waits for it with no limit of its own.
+// shortcut: a process that takes the lock right after is waited for without limit; upgrade when
+// `azazel-ai` can bound that wait itself.
+async fn lock_is_free(auth_file: &Path) -> bool {
+    let Ok(lock) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(auth_file.with_extension("json.lock"))
+    else {
+        // The renewal opens it too and says what is wrong.
+        return true;
+    };
+    let deadline = Instant::now() + crate::models::LIST_TIMEOUT;
+    // Dropping the file lets the lock go again.
+    while matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    true
+}
+
+/// Renews the stored sign-in `config` uses when it is due, before anything that has a time limit:
+/// a renewal cut off after the server gave out a new refresh token would lose the sign-in.
+/// `Ok(false)` says it can still become due while the provider is checked, so nothing may be cut
+/// off then either. `Err(None)` says `auth.json` stayed locked.
+async fn renew_if_due(
+    config: &ProviderConfig,
+    credentials: &Credentials,
+    turn: &tokio::sync::Mutex<()>,
+) -> Result<bool, Option<AiError>> {
+    let login = credentials
+        .source(config)
+        .is_some_and(|source| source.starts_with("auth.json (login"));
+    let Some(label) = login.then(|| credentials.selected(&config.id)).flatten() else {
+        return Ok(true);
+    };
+    let within = |ahead: Duration| {
+        let ahead = u64::try_from(ahead.as_millis()).unwrap_or(u64::MAX);
+        let soon = now_ms().saturating_add(ahead);
+        credentials.logins().iter().any(|login| {
+            login.provider == config.id && login.label == label && login.expires.is_some_and(|at| at <= soon)
+        })
+    };
+    if within(REFRESH_MARGIN) {
+        // One at a time, so that the lock is not found held by this run's own renewals.
+        let _turn = turn.lock().await;
+        if !lock_is_free(credentials.auth_file()).await {
+            return Err(None);
+        }
+        let key = account_key(&config.id, &label);
+        let renewal = refresh_login(credentials, config, &key, REFRESH_MARGIN)
+            .await
+            .map_err(Some)?;
+        if matches!(renewal, Renewal::CannotRenew { .. }) {
+            return Ok(true);
+        }
+    }
+    Ok(!within(
+        REFRESH_MARGIN + crate::models::LIST_TIMEOUT + SPEND_TIMEOUT,
+    ))
+}
+
 /// The findings of one provider.
-async fn check(target: Target, credentials: &Credentials, catalog: &Catalog, spend: bool) -> Report {
+async fn check(
+    target: Target,
+    credentials: &Credentials,
+    catalog: &Catalog,
+    spend: bool,
+    turn: &tokio::sync::Mutex<()>,
+) -> Report {
     let mut report = Report::default();
     let id = target.provider.id().to_string();
     let started = Instant::now();
     let took = |since: Instant| format!("{:.1} s", since.elapsed().as_secs_f64());
     let mut listed = Vec::new();
     let mut has_list = false;
+    // Whether requests may be cut off: not when a login could be renewed inside one.
+    let mut bounded = true;
     if let Some(config) = &target.config {
-        // A stored login has no time limit here: it may be renewed, and giving that up half way
-        // could lose the new token. The renewal's requests have limits of their own.
-        let stored = credentials
-            .source(config)
-            .is_some_and(|source| source.starts_with("auth.json"));
-        let resolved = if stored {
-            credentials.resolve(config).await
-        } else {
-            match tokio::time::timeout(crate::models::LIST_TIMEOUT, credentials.resolve(config)).await {
-                Ok(resolved) => resolved,
-                Err(_) => {
-                    report.warn(format!(
-                        "provider {id}: cannot be checked, its key did not arrive ({})",
-                        took(started)
-                    ));
-                    return report;
-                }
+        match renew_if_due(config, credentials, turn).await {
+            Ok(safe) => bounded = safe,
+            Err(None) => {
+                report.warn(format!(
+                    "provider {id}: cannot be checked, its login is due and auth.json is locked ({})",
+                    took(started)
+                ));
+                return report;
             }
+            Err(Some(e)) => {
+                let (severity, text) = failure(&id, &e, &took(started));
+                report.add(severity, text);
+                return report;
+            }
+        }
+        let limit = bounded.then_some(crate::models::LIST_TIMEOUT);
+        let Some(resolved) = limited(limit, credentials.resolve(config)).await else {
+            report.warn(format!(
+                "provider {id}: cannot be checked, its key did not arrive ({})",
+                took(started)
+            ));
+            return report;
         };
         match resolved {
             Ok(auth) => {
@@ -870,9 +967,9 @@ async fn check(target: Target, credentials: &Credentials, catalog: &Catalog, spe
         has_list = config.discovery != Discovery::Off;
     }
     if has_list {
-        let answer = tokio::time::timeout(crate::models::LIST_TIMEOUT, target.provider.list_models()).await;
-        match answer {
-            Ok(Ok(models)) => {
+        let limit = bounded.then_some(crate::models::LIST_TIMEOUT);
+        match limited(limit, target.provider.list_models()).await {
+            Some(Ok(models)) => {
                 report.ok(format!(
                     "provider {id}: works, {} models listed ({})",
                     models.len(),
@@ -880,12 +977,12 @@ async fn check(target: Target, credentials: &Credentials, catalog: &Catalog, spe
                 ));
                 listed = models;
             }
-            Ok(Err(e)) => {
+            Some(Err(e)) => {
                 let (severity, text) = failure(&id, &e, &took(started));
                 report.add(severity, text);
                 return report;
             }
-            Err(_) => {
+            None => {
                 report.warn(format!("provider {id}: could not be reached ({})", took(started)));
                 return report;
             }
@@ -904,17 +1001,18 @@ async fn check(target: Target, credentials: &Credentials, catalog: &Catalog, spe
         return report;
     };
     let started = Instant::now();
-    match tokio::time::timeout(SPEND_TIMEOUT, send_one(target.provider.as_ref(), &model)).await {
-        Ok(Ok(())) => report.ok(format!(
+    let limit = bounded.then_some(SPEND_TIMEOUT);
+    match limited(limit, send_one(target.provider.as_ref(), &model)).await {
+        Some(Ok(())) => report.ok(format!(
             "provider {id}: works, {} answered a request ({})",
             model.id,
             took(started)
         )),
-        Ok(Err(e)) => {
+        Some(Err(e)) => {
             let (severity, text) = failure(&id, &e, &took(started));
             report.add(severity, format!("{text}, asking {}", model.id));
         }
-        Err(_) => report.warn(format!(
+        None => report.warn(format!(
             "provider {id}: could not be reached ({}), asking {}",
             took(started),
             model.id
@@ -923,14 +1021,16 @@ async fn check(target: Target, credentials: &Credentials, catalog: &Catalog, spe
     report
 }
 
-/// `--live`: asks the providers, all at the same time.
-async fn live_checks(cli: &Cli, paths: &Paths, trusted: bool, spend: bool) -> Report {
+/// `--live`: asks the providers, all at the same time, and prints what each answered as soon as
+/// it did, so that a slow one hides no other. Whether there was an error.
+async fn live_checks(cli: &Cli, paths: &Paths, trusted: bool, spend: bool) -> bool {
     let mut report = Report::default();
     let setup = match Setup::new(cli, paths.clone(), trusted) {
         Ok(setup) => setup,
         Err(e) => {
             report.error(format!("live check: {}", redact(&e)));
-            return report;
+            print!("{}", report.render());
+            return true;
         }
     };
     let catalog = Catalog::load(Some(&paths.models_cache()), &setup.config.models);
@@ -938,14 +1038,19 @@ async fn live_checks(cli: &Cli, paths: &Paths, trusted: bool, spend: bool) -> Re
     let targets = targets(&setup, &credentials);
     if targets.is_empty() {
         report.warn("live check: no provider has a credential");
+        print!("{}", report.render());
     }
-    let checks = targets
+    let turn = tokio::sync::Mutex::new(());
+    let mut checks: FuturesUnordered<_> = targets
         .into_iter()
-        .map(|target| check(target, &credentials, &catalog, spend));
-    for checked in futures::future::join_all(checks).await {
-        report.findings.extend(checked.findings);
+        .map(|target| check(target, &credentials, &catalog, spend, &turn))
+        .collect();
+    let mut failed = false;
+    while let Some(checked) = checks.next().await {
+        print!("{}", checked.render());
+        failed |= checked.has_errors();
     }
-    report
+    failed
 }
 
 /// Runs `azazel doctor`: prints the report; the exit code is 1 when a finding is an error.
@@ -964,9 +1069,7 @@ pub async fn run(cli: &Cli, paths: &Paths, trusted: bool, live: bool, spend: boo
         if spend {
             println!("--spend: sending one small request to each provider, which uses your accounts");
         }
-        let checked = live_checks(cli, paths, trusted, spend).await;
-        print!("{}", checked.render());
-        failed |= checked.has_errors();
+        failed |= live_checks(cli, paths, trusted, spend).await;
     }
     u8::from(failed)
 }
