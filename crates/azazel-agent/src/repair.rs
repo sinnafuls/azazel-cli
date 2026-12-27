@@ -111,6 +111,17 @@ pub(crate) fn repair(schema: &Value, input: &mut Value, repairs: &mut Vec<String
     mend(schema, input, &mut String::new(), repairs);
 }
 
+/// The input of a call that does not come from a model (a script's), mended and checked against
+/// `tool`'s schema as a model's is. The error is what a model would be told.
+pub fn checked_input(tool: &dyn Tool, mut input: Value) -> Result<Value, String> {
+    let schema = tool.schema();
+    repair(&schema, &mut input, &mut Vec::new());
+    match mismatch(tool.name(), &schema, &input) {
+        Some(message) => Err(message),
+        None => Ok(input),
+    }
+}
+
 /// The types a schema allows, `None` when it says nothing about the type.
 fn types(schema: &Value) -> Option<Vec<&str>> {
     match schema.get("type") {

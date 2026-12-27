@@ -19,6 +19,7 @@ pub use hooks::{
     TranscriptSink,
 };
 pub use inspect::{Category, CategoryKind, ContextReport, RequestRecord};
+pub use repair::checked_input;
 pub use tool::{
     Access, ArtifactSink, CodeFirst, CodeFirstVisible, Deferral, LIVE_LINE_CHARS, Offer, OutputRedactor,
     ResultShaper, Services, ShapeCtx, ShapeRequest, Shaper, Timeout, Tool, ToolCtx, ToolOutput, ToolPolicy,

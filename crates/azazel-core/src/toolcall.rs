@@ -149,7 +149,7 @@ pub fn deferral() -> Option<Arc<Deferral>> {
 /// How long a cancelled tool gets to wind down before its task is dropped.
 const ABORT_GRACE: Duration = Duration::from_secs(2);
 
-/// Runs one tool call: lookup, `gate.before`, the call, `gate.after`. Registered as a service.
+/// Runs one tool call: lookup, the schema check, `gate.before`, the call, `gate.after`. Registered as a service.
 pub struct ToolCaller {
     pub tools: Arc<ToolRegistry>,
     pub gate: Arc<dyn Gate>,
@@ -205,7 +205,8 @@ impl ToolCaller {
     }
 
     /// Calls tool `name` with `input` as the agent of `ctx`; `ctx.call_id` identifies the call to
-    /// the gate and to hooks. A refusal, an unknown tool and a cancelled call are error results.
+    /// the gate and to hooks. The input is mended and checked against the tool's schema first, as a
+    /// model's is. A refusal, an unknown tool, wrong input and a cancelled call are error results.
     pub async fn call(&self, ctx: &ToolCtx, name: &str, input: Value) -> ToolOutput {
         let Some(tool) = self.available(ctx).into_iter().find(|tool| tool.name() == name) else {
             return ToolOutput::error(format!("unknown tool `{name}`"));
@@ -213,6 +214,10 @@ impl ToolCaller {
         if ctx.cancel.is_cancelled() {
             return ToolOutput::error(ABORTED_TEXT);
         }
+        let input = match azazel_agent::checked_input(tool.as_ref(), input) {
+            Ok(input) => input,
+            Err(message) => return ToolOutput::error(message),
+        };
         let decision = tokio::select! {
             _ = ctx.cancel.cancelled() => return ToolOutput::error(ABORTED_TEXT),
             decision = self.gate.before(&ctx.agent, tool.as_ref(), &ctx.call_id, &input) => decision,
@@ -423,6 +428,75 @@ mod tests {
         assert!(!output.is_error);
         assert_eq!(output.text_content(), "echo c1 {\"rewritten\":true}\n[seen]");
         assert_eq!(*gate.0.lock().unwrap(), ["before lead echo c1", "after echo"]);
+    }
+
+    /// A tool with a typed field, which says what it was given.
+    struct Typed;
+
+    #[async_trait]
+    impl Tool for Typed {
+        fn name(&self) -> &str {
+            "typed"
+        }
+        fn description(&self) -> &str {
+            "test"
+        }
+        fn schema(&self) -> Value {
+            json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]})
+        }
+        fn access(&self, _: &Value) -> Access {
+            Access::Read
+        }
+        fn subjects(&self, _: &Value) -> Vec<String> {
+            Vec::new()
+        }
+        async fn call(&self, input: Value, _: &ToolCtx) -> ToolOutput {
+            ToolOutput::text(input.to_string())
+        }
+    }
+
+    /// Allows everything and keeps the inputs it was asked about.
+    #[derive(Default)]
+    struct Seen(Mutex<Vec<Value>>);
+
+    #[async_trait]
+    impl Gate for Seen {
+        async fn before(&self, _: &AgentInfo, _: &dyn Tool, _: &str, input: &Value) -> GateDecision {
+            self.0.lock().unwrap().push(input.clone());
+            GateDecision::Allow { input: None }
+        }
+        async fn after(&self, _: &AgentInfo, _: &dyn Tool, _: &str, _: &mut ToolOutput) {}
+    }
+
+    fn typed_caller() -> (ToolCaller, Arc<Seen>) {
+        let tools = Arc::new(ToolRegistry::default());
+        tools.add("test", Arc::new(Typed));
+        let gate = Arc::new(Seen::default());
+        (ToolCaller::new(tools, gate.clone()), gate)
+    }
+
+    #[tokio::test]
+    async fn a_scripted_call_with_a_wrong_type_never_reaches_the_gate() {
+        let (caller, gate) = typed_caller();
+        let output = caller
+            .call(&ctx("lead", "c1"), "typed", json!({"n": "three"}))
+            .await;
+        assert!(output.is_error);
+        let text = output.text_content();
+        assert!(
+            text.starts_with("`typed`: `n` must be integer, not a string."),
+            "{text}"
+        );
+        assert!(gate.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_scripted_call_is_repaired_like_a_model_call() {
+        let (caller, gate) = typed_caller();
+        let output = caller.call(&ctx("lead", "c1"), "typed", json!({"n": "3"})).await;
+        assert!(!output.is_error);
+        assert_eq!(output.text_content(), "{\"n\":3}");
+        assert_eq!(*gate.0.lock().unwrap(), [json!({"n": 3})]);
     }
 
     #[tokio::test]
