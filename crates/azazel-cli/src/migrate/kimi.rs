@@ -266,7 +266,11 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     config(&mut found, &root);
     pi::mcp_servers(&mut found, &root.join("mcp.json"), &home, false);
     skills(&mut found, &root.join("skills"), &home);
-    skills(&mut found, &env.config.join("agents").join("skills"), &home);
+    skills(
+        &mut found,
+        &env.home.join(".config").join("agents").join("skills"),
+        &home,
+    );
     let shared = env.home.join(".agents").join("skills");
     if shared.is_dir() {
         found.in_place.push(InPlace {

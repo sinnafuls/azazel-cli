@@ -2271,6 +2271,7 @@ fn kimi_config_resources_and_sign_ins_are_found() {
     assert_eq!(found.servers.len(), 2);
     assert_eq!(file_to(&found, "skills/changelog").kind, Kind::Skills);
     assert!(lossy(&found, "a skill in one file"));
+    assert_eq!(file_to(&found, "skills/shared").scope, Scope::Home);
     assert!(text_of(&found, "rules/kimi-agents.md").contains("Run the tests"));
     assert_eq!(
         file_to(&found, "skills/release").scope,
