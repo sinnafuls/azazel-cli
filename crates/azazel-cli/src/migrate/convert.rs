@@ -1415,6 +1415,8 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
             "use_skill" | "skills" => "skill",
             _ => return None,
         },
+        // Their conversations are not read.
+        Source::Editors => return None,
         Source::Roo => match name {
             "read_file" => "read",
             "write_to_file" | "write_file" => "write",

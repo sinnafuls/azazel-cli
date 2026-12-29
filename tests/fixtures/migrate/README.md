@@ -17,6 +17,7 @@ The shapes follow each harness's own description of its files:
 | Kimi CLI | The files Kimi CLI writes under `~/.kimi` (github.com/MoonshotAI/kimi-cli) |
 | Mistral Vibe | The files and session stores Mistral Vibe writes under `~/.vibe` (github.com/mistralai/mistral-vibe) |
 | DeepSeek TUI (CodeWhale) | The files DeepSeek TUI writes under `~/.codewhale` and `~/.deepseek` (github.com/codewhale-hq/Codewhale) |
+| Cursor, VS Code, Windsurf, Claude Desktop | The MCP pages of their documentation |
 | Codex CLI | `docs/config.md` and the `RolloutLine`, `SessionMeta`, `ResponseItem` and `EventMsg` types of `codex-rs/protocol` (github.com/openai/codex), and the custom-prompts and config-reference pages of its documentation |
 | Hermes | `persistence/sqlite/_schema_ddl.py`, `hermes_cli/config_defaults.py` and the memory and MCP tools of Hermes Agent (github.com/NousResearch/hermes-agent); its `state.db` is created by the test that needs it |
 | OpenCode | The config, credential and session schemas of `packages/core` and `packages/schema` (github.com/anomalyco/opencode), the JSON storage of its earlier releases included; its database is created by the test that needs it |

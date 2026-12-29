@@ -22,7 +22,7 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush`, `goose`, `cline`, `roo` (or `roo-code`) or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush`, `goose`, `cline`, `roo` (or `roo-code`), `editors` or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
@@ -96,6 +96,7 @@ a session attached from elsewhere.
 | Goose | `~/.config/goose`, its data in `~/.local/share/goose` (`%APPDATA%\Block\goose` on Windows) | `GOOSE_PATH_ROOT`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` |
 | Cline | `~/.cline`, its data in `~/.cline/data`, `Documents/Cline`, and the storage of the extension in VS Code, VS Code Insiders, Cursor, VSCodium and Windsurf | `CLINE_DIR`, `CLINE_DATA_DIR`, `CLINE_DB_DATA_DIR`, `CLINE_SESSION_DATA_DIR`, `CLINE_PROVIDER_SETTINGS_PATH`, `CLINE_MCP_SETTINGS_PATH` |
 | Roo Code | `~/.roo`, and the storage of the extension in VS Code, VS Code Insiders, Cursor, VSCodium and Windsurf | `roo-cline.customStoragePath` in the editor's settings |
+| Cursor, VS Code, Windsurf and Claude Desktop (`editors`) | The files [`azazel mcp import`](mcp.md#importing-from-other-clients) reads | |
 
 A harness that is not installed is left out without a word; when none is found the command says where it
 looked.
@@ -522,6 +523,12 @@ command line's `read_files`, `editor`, `run_commands` and their like are renamed
 Its `read_file` is `read`, `write_to_file` is `write`, `apply_diff`, `edit`, `search_replace` and `edit_file`
 are `edit`, `apply_patch` is `patch`, `search_files` is `grep`, `list_files` is `glob`, `execute_command` is
 `shell`, `update_todo_list` is `todo` and `new_task` is `task`.
+
+## Cursor, VS Code, Windsurf and Claude Desktop
+
+`--from editors` brings over the MCP servers of these four programs. Those of a project's `.cursor/mcp.json` and
+`.vscode/mcp.json` go into that project's `.azazel/mcp.json`. The rule files of Cursor and Windsurf in a project
+are read where they are ([rules](rules.md)). The chats, settings and sign-ins of these programs are not read.
 
 ## The report
 

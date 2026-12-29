@@ -575,7 +575,7 @@ pub enum Sub {
     /// keys, skills, commands, agents, MCP servers, rules, settings, chats and memory
     Migrate {
         /// Where from: pi, omp, jcode, claude, codex, hermes, opencode, gemini, qwen, kimi, vibe,
-        /// deepseek, continue, crush, goose, cline, roo or all; several separated by commas
+        /// deepseek, continue, crush, goose, cline, roo, editors or all; several separated by commas
         #[arg(long, value_name = "SOURCE", value_delimiter = ',')]
         from: Vec<String>,
         /// Only these kinds: models, keys, skills, commands, agents, mcp, rules, settings, chats, memory

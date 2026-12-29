@@ -1,0 +1,6 @@
+{
+  "mcpServers": {
+    "off": { "command": "off-server", "disabled": true },
+    "broken": { "args": ["x"] }
+  }
+}

@@ -14,6 +14,7 @@ mod continue_dev;
 mod convert;
 mod crush;
 mod deepseek;
+mod editors;
 mod gemini;
 mod goose;
 mod hermes;
@@ -87,6 +88,7 @@ pub fn root_of(source: Source, env: &Env) -> PathBuf {
         Source::Goose => goose::root(env),
         Source::Cline => cline::root(env),
         Source::Roo => roo::root(env),
+        Source::Editors => editors::root(env),
     }
 }
 
@@ -113,6 +115,7 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
             Source::Goose => goose::scan(env, project),
             Source::Cline => cline::scan(env, project),
             Source::Roo => roo::scan(env, project),
+            Source::Editors => editors::scan(env, project),
         })
         .collect()
 }
@@ -139,6 +142,7 @@ fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         Source::Goose => goose::scan_project(env, project, found),
         Source::Cline => cline::scan_project(env, project, found),
         Source::Roo => roo::scan_project(env, project, found),
+        Source::Editors => editors::scan_project(env, project, found),
     }
     for note in &mut found.lossy {
         note.project = Some(project.to_path_buf());
@@ -165,6 +169,7 @@ fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
         Source::Crush => crush::read_chat(reference),
         Source::Goose => goose::read_chat(reference),
         Source::Cline | Source::Roo => cline::read_chat(found, reference),
+        Source::Editors => Err("the chats of these programs are not read".to_string()),
     }
 }
 

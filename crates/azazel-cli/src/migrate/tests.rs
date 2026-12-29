@@ -3553,6 +3553,48 @@ fn reasoning_stays_with_its_own_reply() {
     assert!(read.contains("kept") && !read.contains("lost"), "{read}");
 }
 
+// ---------------------------------------------------------------- editors
+
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn the_servers_of_editors_go_to_the_home_or_the_project_they_were_set_for() {
+    let sandbox = Sandbox::new("editors");
+    let found = sandbox.found(Source::Editors);
+    // The entry without a command or an address.
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    assert!(found.in_place.iter().any(|p| p.path.ends_with(".cursorrules")));
+
+    let report = sandbox.migrate(Source::Editors, &everything()).await.render();
+    assert!(!report.contains("test-key"), "{report}");
+    assert!(report.contains("${workspaceFolder}"), "{report}");
+
+    let home = sandbox.json("azazel/mcp.json");
+    let servers = home["mcpServers"].as_object().unwrap();
+    let mut names: Vec<&str> = servers.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["files", "gh", "off", "wind"]);
+    assert_eq!(servers["files"]["env"]["TOKEN"], "test-key-desktop");
+    assert_eq!(servers["gh"]["env"]["KEY"], "${GH_KEY}");
+    assert_eq!(servers["off"]["enabled"], false);
+    assert_eq!(servers["wind"]["url"], "https://wind.example/mcp");
+    let project = sandbox.json("project/.azazel/mcp.json");
+    assert_eq!(project["mcpServers"]["here"]["command"], "here-server");
+    assert_eq!(project["mcpServers"].as_object().unwrap().len(), 1);
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn an_editors_servers_are_read_once_in_the_home_directory_and_not_at_all_without_one() {
+    let sandbox = Sandbox::new("editors");
+    let home = azazel_core::paths::canonical(&sandbox.path("home"));
+    let found = scan(&Env::at(&home), &home, &[Source::Editors]).remove(0);
+    assert_eq!(found.servers.iter().filter(|s| s.name == "off").count(), 1);
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+
+    let empty = tempfile::tempdir().unwrap();
+    assert!(scan(&Env::at(empty.path()), empty.path(), &[Source::Editors]).is_empty());
+}
+
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.

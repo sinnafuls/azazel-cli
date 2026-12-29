@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "files": { "command": "npx", "args": ["-y", "fs-server"], "env": { "TOKEN": "test-key-desktop" } }
+  }
+}

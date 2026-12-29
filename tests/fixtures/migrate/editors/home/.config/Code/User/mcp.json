@@ -1,0 +1,6 @@
+{
+  // The servers of the user.
+  "servers": {
+    "gh": { "command": "gh-mcp", "args": ["${workspaceFolder}"], "env": { "KEY": "${env:GH_KEY}" } },
+  },
+}
