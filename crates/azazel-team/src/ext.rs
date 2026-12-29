@@ -146,6 +146,7 @@ impl SystemPartProvider for TeamPart {
              - Small or strictly sequential work: do it yourself.\n\
              - A brief says what is already known or ruled out, gives paths and lines, and says whether the agent may edit. Never write \"based on your findings, fix it\": do the synthesis yourself.\n\
              - Until an agent's report arrives you do not know what it found; say it is still running rather than guessing.\n\
+             - When a report changes nothing for the user, say so in one line; do not repeat a status or questions you already gave.\n\
              - After non-trivial changes by coders, have a `verifier` or `reviewer` check before you call it done, and spot-check one `path:line` of any report you rely on.\n\
              Agents you can start:\n",
         );

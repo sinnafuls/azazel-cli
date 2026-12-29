@@ -1014,7 +1014,10 @@ The agent left these terminals running (use or stop them with the pty tool):
         }
         self.announce();
         if deliver && let Some(parent) = info.parent.as_deref().and_then(|parent| self.handle_of(parent)) {
-            let message = UserInput::text(finished.as_message());
+            let message = UserInput {
+                next_step: true,
+                ..UserInput::text(finished.as_message())
+            };
             // A worker of a swarm is never started again by what it started: its part may be
             // under check already. It reads the result at its next step, if it has one.
             if info
@@ -1175,10 +1178,13 @@ The agent left these terminals running (use or stop them with the pty tool):
                 && let Some(parent_id) = parent
                 && let Some(parent) = self.handle_of(&parent_id)
             {
-                let started = UserInput::text(format!(
-                    "<agent-started id=\"{id}\" queued=\"{}s\">it has a slot and is working</agent-started>",
-                    waited.as_secs()
-                ));
+                let started = UserInput {
+                    next_step: true,
+                    ..UserInput::text(format!(
+                        "<agent-started id=\"{id}\" queued=\"{}s\">it has a slot and is working</agent-started>",
+                        waited.as_secs()
+                    ))
+                };
                 // As for a result: a worker of a swarm is not started by it.
                 if self.is_worker(&parent_id) {
                     parent.send(AgentCmd::Append(started));
@@ -2105,13 +2111,30 @@ impl Team {
             .unwrap_or_else(PoisonError::into_inner)
             .push(entry.clone());
         let deadline = Instant::now() + timeout;
-        let mut steering = inner.handle_of(&caller.id).map(|handle| handle.steering());
+        let handle = inner.handle_of(&caller.id);
+        let mut steering = handle.as_ref().map(|handle| handle.steering());
         if caller.id != LEAD {
             inner.lend_slot(&caller.id);
         }
+        // A result that came in just before this call is in the caller's queue, and is read when
+        // the call returns.
+        let in_queue = || {
+            handle.as_ref().is_some_and(|handle| {
+                handle.queued().iter().any(|input| {
+                    input
+                        .text
+                        .strip_prefix("<agent-result id=\"")
+                        .and_then(|rest| rest.split_once('"'))
+                        .is_some_and(|(id, _)| ids.as_ref().is_none_or(|ids| ids.iter().any(|i| i == id)))
+                })
+            })
+        };
         let outcome = loop {
             if steering.as_mut().is_some_and(|rx| *rx.borrow_and_update() > 0) {
                 break WaitOutcome::Steered;
+            }
+            if in_queue() {
+                break WaitOutcome::Message;
             }
             {
                 let mut members = inner.members();

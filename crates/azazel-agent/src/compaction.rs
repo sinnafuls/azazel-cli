@@ -571,11 +571,16 @@ fn is_peer_message(text: &str) -> bool {
             .is_some_and(|first| first.contains("\" part=\""))
 }
 
+/// Whether `text` is what became of an agent this one started, which the summary covers.
+fn is_agent_report(text: &str) -> bool {
+    text.starts_with("<agent-result id=\"") || text.starts_with("<agent-started id=\"")
+}
+
 /// The text blocks of a user message that may be the user's: a message can hold what the user
 /// or the parent said beside what a peer did.
 pub(crate) fn users_blocks(message: &Message) -> impl Iterator<Item = &str> {
     message.content.iter().filter_map(|block| match block {
-        Block::Text { text } if !is_peer_message(text) => Some(text.as_str()),
+        Block::Text { text } if !is_peer_message(text) && !is_agent_report(text) => Some(text.as_str()),
         _ => None,
     })
 }

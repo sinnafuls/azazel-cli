@@ -37,6 +37,9 @@ wait for a slot returns at once, even with `wait: true`. It says which agents `s
 (`queued: x (3 of 3 slots busy; it starts when one frees)`), the agents that did get a slot keep running, and every
 result arrives as a message, as with `wait: false`.
 
+A result that arrives as a message is read before the parent's next step while the parent works, together with any
+others that came in. An idle parent starts one turn for it.
+
 - A short `<agent-started>` message tells the parent when a queued agent gets its slot.
 - `agent_wait` blocks for the next result.
 - `agent_stop` cancels a queued agent before it starts; its result is `stopped before it started`.

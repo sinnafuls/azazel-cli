@@ -638,13 +638,23 @@ impl Inbox {
         }
     }
 
-    /// All queued steering inputs as one user message.
+    /// The content of every follow-up meant for the next step, taken out of the queue.
+    fn take_next_step(&mut self) -> Vec<Block> {
+        let mut waiting = locked(&self.follow_up);
+        let (now, later): (VecDeque<_>, VecDeque<_>) =
+            waiting.drain(..).partition(|input: &UserInput| input.next_step);
+        *waiting = later;
+        now.into_iter().flat_map(|input| input.content).collect()
+    }
+
+    /// All queued steering inputs, and the follow-ups meant for the next step, as one user message.
     fn take_steer(&mut self) -> Option<Message> {
         self.pull_counted();
-        if self.steer.is_empty() {
+        let mut content = self.take_next_step();
+        content.extend(self.steer.drain(..).flat_map(|input| input.content));
+        if content.is_empty() {
             return None;
         }
-        let content: Vec<Block> = self.steer.drain(..).flat_map(|input| input.content).collect();
         let taken = std::mem::take(&mut self.counted);
         self.steering
             .send_modify(|pending| *pending = pending.saturating_sub(taken));
@@ -743,7 +753,13 @@ impl Actor {
         loop {
             let next = locked(&self.inbox.follow_up).pop_front();
             let command = match next {
-                Some(input) => AgentCmd::Prompt(input),
+                Some(mut input) => {
+                    // One run answers all of them, not one each.
+                    if input.next_step {
+                        input.content.extend(self.inbox.take_next_step());
+                    }
+                    AgentCmd::Prompt(input)
+                }
                 None => match self.inbox.rx.recv().await {
                     Some(command) => command,
                     None => break,

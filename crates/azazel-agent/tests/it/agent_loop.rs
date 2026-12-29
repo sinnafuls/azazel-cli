@@ -2845,6 +2845,36 @@ async fn send_now_steers_a_busy_agent_and_a_late_steer_does_not_jump_the_queue()
 }
 
 #[tokio::test]
+async fn follow_ups_for_the_next_step_are_read_together_by_the_run_in_progress() {
+    let (mut session, mut entered, release) = held(&["first done", "later done"]);
+    assert!(session.agent.prompt(UserInput::text("first")));
+    within(entered.recv()).await.unwrap();
+    let next = |text: &str| UserInput {
+        next_step: true,
+        ..UserInput::text(text)
+    };
+    assert!(session.agent.follow_up(next("report one")));
+    assert!(session.agent.follow_up(named("a", "later")));
+    assert!(session.agent.follow_up(next("report two")));
+    release.notify_one();
+    for _ in 0..2 {
+        within(session.until_terminal()).await;
+    }
+    let seen: Vec<String> = session
+        .mock
+        .requests_for("a")
+        .iter()
+        .map(last_user_text)
+        .collect();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(
+        seen[1].contains("report one") && seen[1].contains("report two") && !seen[1].contains("later"),
+        "{seen:?}"
+    );
+    assert_eq!(seen[2], "later");
+}
+
+#[tokio::test]
 async fn send_now_of_an_idle_agents_entry_is_a_stale_id() {
     let session = start(Setup::default());
     assert!(session.agent.queue_send_now("a").is_err());

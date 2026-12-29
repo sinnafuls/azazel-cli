@@ -5,6 +5,12 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Reports of background agents reach a working lead at its next step, all at once. They waited until it was idle and then started a turn each, so old reports came in late and the lead repeated itself.
+- `agent_wait` returns at once when the result it waits for came in just before the call.
+- The summary of a long conversation no longer keeps agents' reports as if they were your messages.
+
 ## [0.52.2] - 2026-12-27
 
 ### Added

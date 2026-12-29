@@ -27,6 +27,9 @@ pub struct UserInput {
     pub request_id: Option<String>,
     /// Sent as a follow-up: only these can be edited, moved or taken back while they wait.
     pub follow_up: bool,
+    /// A follow-up a working agent reads before its next request, with all others like it,
+    /// instead of once it is idle. Unlike a steer it does not end a wait the agent is in.
+    pub next_step: bool,
 }
 
 impl UserInput {
@@ -35,6 +38,7 @@ impl UserInput {
             content: vec![Block::text(text)],
             request_id: None,
             follow_up: false,
+            next_step: false,
         }
     }
 
@@ -44,6 +48,7 @@ impl UserInput {
             content,
             request_id: None,
             follow_up: false,
+            next_step: false,
         }
     }
 

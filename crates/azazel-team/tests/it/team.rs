@@ -591,7 +591,7 @@ async fn stopping_an_agent_cancels_what_it_is_doing() {
         .delayed(Duration::from_millis(1500)),
     );
     bench.mock.push("lead", MockStep::text("stopped it"));
-    // The result of the stopped agent reaches the lead as a message, which it answers.
+    // The result of the stopped agent reaches the lead as a message: in this run, or in one more.
     bench.mock.push("lead", MockStep::text("noted"));
     bench
         .mock
@@ -609,7 +609,9 @@ async fn stopping_an_agent_cancels_what_it_is_doing() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(bench.nap_cancelled.load(Ordering::SeqCst));
-    bench.until_idle().await;
+    while !lead_inbox(&bench).contains("<agent-result id=\"worker-1\"") {
+        bench.until_idle().await;
+    }
     let delivered = bench
         .mock
         .requests_for("lead")
@@ -1780,7 +1782,10 @@ async fn a_task_call_with_no_free_slot_returns_at_once_and_the_start_of_the_queu
 async fn wait_false_names_the_started_and_the_queued_agents_apart() {
     let mut bench = Bench::new(1, false).await;
     two_workers(&bench, false, 300);
-    bench.mock.push("lead", MockStep::text("ok"));
+    // What the workers report while the lead answers is read in the same run.
+    for _ in 0..4 {
+        bench.mock.push("lead", MockStep::text("ok"));
+    }
     let calls = bench.run("go").await;
     assert!(
         calls[0].2.starts_with(
@@ -1792,7 +1797,9 @@ async fn wait_false_names_the_started_and_the_queued_agents_apart() {
     // With a slot for each there is nothing queued to name.
     let mut roomy = Bench::new(4, false).await;
     two_workers(&roomy, false, 50);
-    roomy.mock.push("lead", MockStep::text("ok"));
+    for _ in 0..3 {
+        roomy.mock.push("lead", MockStep::text("ok"));
+    }
     let calls = roomy.run("go").await;
     assert!(
         calls[0]
@@ -1888,6 +1895,43 @@ async fn a_wait_ends_after_wait_secs_and_the_agent_reports_later() {
         "{delivered}"
     );
     assert!(delivered.contains("slow report"));
+}
+
+/// The lead starts two workers without waiting; they finish while it does `step`. Returns what its
+/// calls returned.
+async fn lead_at_work(step: MockStep) -> (Bench, Vec<(String, bool, String, Duration)>) {
+    let mut bench = Bench::new(4, false).await;
+    two_workers(&bench, false, 10);
+    bench.mock.push("lead", step);
+    // More than are needed, so that a turn too many shows as a request too many.
+    for _ in 0..4 {
+        bench.mock.push("lead", MockStep::text("noted"));
+    }
+    let calls = bench.run("go").await;
+    (bench, calls)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn results_that_come_while_the_lead_works_are_read_at_its_next_step_and_start_no_turns() {
+    let nap = MockStep::tools("", &[("n", "nap", json!({ "ms": 1500 }))]);
+    let (bench, _) = lead_at_work(nap).await;
+    assert!(bench.lead.queued().is_empty(), "a turn is still to come");
+    let requests = bench.mock.requests_for("lead");
+    assert_eq!(requests.len(), 3, "{}", lead_inbox(&bench));
+    let read = user_texts(&requests[2].messages).join("\n");
+    assert!(read.contains("one done") && read.contains("two done"), "{read}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_ends_at_once_for_a_result_that_came_just_before_it() {
+    // The results come while the model is still writing the call that waits for them.
+    let wait = json!({ "ids": ["worker-1"], "timeout_secs": 20 });
+    let step = MockStep::tools("", &[("w", "agent_wait", wait)]).delayed(Duration::from_millis(1500));
+    let (bench, calls) = lead_at_work(step).await;
+    assert_eq!(calls[1].2, "a message for you arrived; it follows");
+    let requests = bench.mock.requests_for("lead");
+    let read = user_texts(&requests[2].messages).join("\n");
+    assert_eq!(read.matches("one done").count(), 1, "{read}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
