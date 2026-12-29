@@ -108,7 +108,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     instructions(&mut found, env, &config_dir, &config, &Scope::Home);
 
     chats(&mut found, &data, &databases);
-    scan_project(env, project, &mut found);
+    super::scan_project(env, project, &mut found);
     Some(found)
 }
 

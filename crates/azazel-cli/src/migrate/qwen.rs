@@ -454,7 +454,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     let runtime = runtime_dir(env, &settings);
     found.chats = chats_under(&runtime);
     memories(&mut found, env, &runtime, project);
-    scan_project(env, project, &mut found);
+    super::scan_project(env, project, &mut found);
     Some(found)
 }
 
