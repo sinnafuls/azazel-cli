@@ -596,6 +596,9 @@ pub enum Sub {
         #[arg(long, conflicts_with_all = ["from", "only", "dry_run", "overwrite", "project", "all_projects"])]
         fix_chats: bool,
     },
+    /// Move over from another coding agent: opens the interactive UI, where the agent brings your
+    /// setup over with you
+    Convert,
     /// Install and manage packages of skills, agents, commands and extensions
     Pkg {
         #[command(subcommand)]

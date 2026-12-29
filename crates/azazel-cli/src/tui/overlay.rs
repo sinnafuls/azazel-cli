@@ -199,6 +199,8 @@ pub enum Action {
     TerminalSetup(Box<super::setup::Change>),
     /// `/migrate`: the sources and the kinds to bring over, ticked in a form.
     Migrate(Box<super::migrate::Offer>),
+    /// The first-time question whether to bring another harness's setup over.
+    Welcome,
     /// The plan of a migration; the first row brings it over.
     MigrateGo(Box<super::migrate::Pick>),
     /// `/settings`: the screen goes back to the command once it has given up the keyboard.

@@ -44,6 +44,12 @@ fn ask(script: &Value, prompt: &str, wanted: &str) -> (String, Duration) {
         .unwrap();
     let mut command = CommandBuilder::new(assert_cmd::cargo::cargo_bin("azazel"));
     command.env("AZAZEL_HOME", dir.path().join("home"));
+    // On Unix the terminal starts the program in `HOME`, which has to exist.
+    std::fs::create_dir_all(dir.path().join("user")).unwrap();
+    // A new home looks for other harnesses: never in the real user's folders.
+    for variable in ["HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"] {
+        command.env(variable, dir.path().join("user"));
+    }
     command.env("AZAZEL_MOCK_SCRIPT", dir.path().join("script.json"));
     command.args(["--set", "session.auto_name=false", "--no-memory"]);
     command.args(["--set", "notify.desktop=\"off\""]);
@@ -129,6 +135,12 @@ fn an_unterminated_paste_does_not_freeze_a_question() {
         .unwrap();
     let mut command = CommandBuilder::new(assert_cmd::cargo::cargo_bin("azazel"));
     command.env("AZAZEL_HOME", dir.path().join("home"));
+    // On Unix the terminal starts the program in `HOME`, which has to exist.
+    std::fs::create_dir_all(dir.path().join("user")).unwrap();
+    // A new home looks for other harnesses: never in the real user's folders.
+    for variable in ["HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"] {
+        command.env(variable, dir.path().join("user"));
+    }
     command.env("AZAZEL_MOCK_SCRIPT", super::common::script_fixture("forms.json"));
     command.args(["--set", "session.auto_name=false", "--no-memory", "--cwd"]);
     command.arg(&project);

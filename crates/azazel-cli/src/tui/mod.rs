@@ -59,6 +59,7 @@ mod voice;
 #[cfg(not(feature = "voice"))]
 #[path = "voice_off.rs"]
 mod voice;
+mod welcome;
 
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
@@ -317,6 +318,8 @@ enum Internal {
     ClipboardText(Option<String>),
     /// A step of `/migrate` finished beside the UI loop.
     Migrate(migrate::Step),
+    /// Another harness was found on a new home: what the first-time question names.
+    Welcome(String),
     /// The program of `statusline.command` printed its line, or did not.
     StatusCommand(statusbar::CommandLine),
     /// How many files differ from the last commit; none where git cannot say.
@@ -335,6 +338,10 @@ enum Internal {
 pub struct Tui {
     /// The session, in this process or in another.
     backend: Box<dyn Backend>,
+    /// What waits for a usable model (see [`welcome`]).
+    welcome: Option<welcome::Welcome>,
+    /// Commands started by [`Tui::other_command`] whose outcome has not come back.
+    commands_running: usize,
     /// What the open session holds, to read: the live store of a local session, a copy of a
     /// remote one that [`Tui::sync`] brings up to date.
     session: Arc<SessionStore>,
@@ -689,6 +696,8 @@ async fn run_on(mut backend: Box<dyn Backend>, env: Env, first_prompt: Option<St
     renderer.set_rewraps(azazel_tui::term::rewraps(&|name| std::env::var(name).ok()));
     let mut tui = Tui {
         backend,
+        welcome: None,
+        commands_running: 0,
         session,
         env,
         guard,
@@ -806,11 +815,13 @@ async fn run_on(mut backend: Box<dyn Backend>, env: Env, first_prompt: Option<St
         }
         crate::update::check_in_background(&tui.env.paths, tui.env.config.update.auto);
     }
-    if let Some(prompt) = first_prompt {
+    // `true` when it has said what to do and opened the settings itself.
+    let waits = tui.welcome_start(first_prompt.as_deref());
+    if let Some(prompt) = first_prompt.filter(|_| !waits) {
         // Sent as if typed: without a model it is kept in the editor while settings open.
         tui.editor.set_text(&prompt);
         tui.submit(false).await;
-    } else if !tui.backend.has_model() {
+    } else if !waits && !tui.backend.has_model() {
         // A first run has nothing to answer with: go straight to signing in or adding a key.
         tui.info(
             "Welcome! azazel needs a model before it can work. Sign in with a Claude or ChatGPT \
@@ -974,6 +985,7 @@ impl Tui {
             {
                 self.open_models(opening, Some(done)).await;
             }
+            self.welcome_tick().await;
             self.models_tick();
             self.follow_terminals();
             self.voice_tick();
@@ -1659,13 +1671,20 @@ impl Tui {
             Internal::Remote(event) => return self.on_remote(event).await,
             Internal::Clipboard(clip) => return self.on_clipboard(clip),
             Internal::ClipboardText(text) => return self.on_clipboard_text(text),
-            Internal::Migrate(step) => return self.on_migrate(step).await,
+            Internal::Migrate(step) => {
+                if matches!(step, migrate::Step::Done(_)) {
+                    crate::convert::mark_asked(&self.env.paths);
+                }
+                return self.on_migrate(step).await;
+            }
+            Internal::Welcome(found) => return self.welcome = Some(welcome::Welcome::Ask(found)),
             Internal::StatusCommand(line) => return self.on_status_command(line),
             Internal::ChangedFiles(changed) => return self.on_changed_files(changed),
             Internal::RewindChanges(changes) => return self.on_rewind_changes(&changes),
             Internal::Models(update) => return self.on_models(update).await,
             Internal::OpenModels(opening, done) => return self.models_waiting = Some((opening, done)),
             Internal::Command(outcome) => {
+                self.commands_running = self.commands_running.saturating_sub(1);
                 return match outcome {
                     CommandOutcome::Done => {}
                     CommandOutcome::Show(shown) => self.info(&shown),
@@ -2475,6 +2494,9 @@ impl Tui {
                 if let overlay::Kind::Status(editor) = kind {
                     self.set_statusline(editor.before(), false);
                 }
+                if matches!(action, Action::Welcome) {
+                    return self.welcome_answer(None).await;
+                }
                 return action.cancel();
             }
             Outcome::Chosen(index) => (index, String::new()),
@@ -2508,6 +2530,7 @@ impl Tui {
             | Action::UiSecrets { .. }
             | Action::Migrate(_)) => action.cancel(),
             Action::MigrateGo(pick) => self.migrate_go(*pick, choice),
+            Action::Welcome => self.welcome_answer(Some(choice)).await,
             Action::AgentPane | Action::Usage(_) | Action::Stats(_) | Action::Models { .. } => {}
             #[cfg(feature = "remote")]
             Action::Remote => {}

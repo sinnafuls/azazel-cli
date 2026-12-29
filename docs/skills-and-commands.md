@@ -207,6 +207,7 @@ put a skill with the same `name` in `~/.azazel/skills` or the project.
 | `browser-testing` | Checking a web page or app in a real browser with the `browser` tool |
 | `code-review` | Reviewing a diff, branch or pull request: rubric, severities, findings format |
 | `computer-use` | Working in a desktop application with the `screen` tool: reading its controls, acting, checking the result |
+| `convert` | Moving over from another coding agent: runs `azazel migrate`, asks what to bring, then handles what it leaves out; `azazel convert` starts it |
 | `debt-ledger` | Listing the `shortcut: <limit>; upgrade when <trigger>` comments of a codebase as a table, flagging those without a trigger |
 | `debugging` | Finding the cause of a failure: reproduce, isolate, hypothesise, instrument, fix, prove |
 | `dependency-audit` | Checking lockfiles, runtimes and base images for known vulnerabilities (osv-scanner, trivy or the OSV API; CISA KEV; endoflife.date) and reporting what to upgrade; run it with `/security-check [path or focus]`. Read-only |

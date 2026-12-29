@@ -51,6 +51,29 @@ take it anyway. In `/migrate` a third list appears when other projects have some
 project ticked. A project's MCP servers wait for your approval as before, and bringing files into a project
 does not trust it. When writing into one project fails, the report says so and the others are still done.
 
+## Let the agent do it
+
+```sh
+azazel convert
+```
+
+This opens the terminal UI on a new session in azazel's own scratch directory (`~/.azazel/convert`), not in your
+project, with the built-in [`convert` skill](skills-and-commands.md#built-in-skills) started. The agent runs
+`azazel migrate` for you: it shows what a dry run found, asks what to bring over, and only then copies it. It
+then goes through what was left out (hooks, settings with no exact equivalent, commands in forms azazel does not
+support) and looks for harnesses `azazel migrate` does not know, proposing each change before making it. It does
+not read credential files, copy subscription sign-ins or change the other program's files. It uses your model;
+with none set up, the settings open first and the convert starts once a model can be used. It needs a terminal.
+In a session you already have open, `/skill:convert` does the same.
+
+## The first-time question
+
+On a new azazel home, the terminal UI asks once, when it has a usable model and finds another harness:
+`Found Claude Code (...) and Codex CLI (...). Bring it over?` You can let the agent do it (as above, in this
+session), open the `/migrate` popup, or choose not now. It is not asked again, whatever you answer. It is never
+asked of a home that has conversations or an import behind it, when you give a prompt on the command line, or in
+a session attached from elsewhere.
+
 ## Where each harness is looked for
 
 | Source | Directory | Changed by |

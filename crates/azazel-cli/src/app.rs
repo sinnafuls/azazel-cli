@@ -1314,6 +1314,12 @@ impl App {
                 cores,
                 &|name| std::env::var_os(name).is_some(),
             ));
+            // The `convert` skill, among others, runs `azazel` itself.
+            vars.extend(crate::convert::path_with_self());
+            // And with `--home`, that `azazel` has to use the same home.
+            if let Some(home) = &cli.home {
+                vars.push(("AZAZEL_HOME".to_string(), home.to_string_lossy().into_owned()));
+            }
             env.set(vars);
             env.set_priority(config.tools.priority);
             env.set_worktree_target(config.team.worktree_target, which::which("sccache").is_ok());

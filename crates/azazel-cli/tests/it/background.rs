@@ -1282,6 +1282,12 @@ fn interactive_in(
     let mut command = CommandBuilder::new(assert_cmd::cargo::cargo_bin("azazel"));
     command.env("AZAZEL_HOME", sandbox.home());
     command.env("AZAZEL_MOCK_SCRIPT", sandbox.dir.path().join("script.json"));
+    // On Unix the terminal starts the program in `HOME`, which has to exist.
+    std::fs::create_dir_all(sandbox.dir.path().join("user")).unwrap();
+    // A new home looks for other harnesses: never in the real user's folders.
+    for variable in ["HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"] {
+        command.env(variable, sandbox.dir.path().join("user"));
+    }
     command.args(["--set", "session.auto_name=false", "--no-memory"]);
     command.args(["--set", "notify.desktop=\"off\""]);
     command.args(["--set", "session.resume=\"last\""]);

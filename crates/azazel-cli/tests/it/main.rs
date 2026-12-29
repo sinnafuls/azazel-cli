@@ -12,6 +12,7 @@ mod client;
 mod common;
 mod connect;
 mod context;
+mod convert;
 mod durable;
 mod github;
 mod goal;

@@ -496,6 +496,7 @@ impl Tui {
     /// UI loop (some wait on the network or on the user elsewhere); their outcome comes back
     /// through it.
     pub(super) fn other_command(&mut self, name: &str, args: &str) {
+        self.commands_running += 1;
         self.backend.command(name, args, self.internal_tx.clone());
     }
 

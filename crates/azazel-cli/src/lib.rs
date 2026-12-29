@@ -15,6 +15,7 @@ mod config_cli;
 #[cfg(feature = "connect")]
 pub mod connect;
 pub mod context;
+mod convert;
 #[cfg(feature = "detach")]
 pub mod detach;
 #[cfg(feature = "diagrams")]
@@ -339,6 +340,12 @@ async fn run(cli: Cli, extensions: Vec<Box<dyn Extension>>) -> u8 {
     if open_picker {
         cli.command = None;
     }
+    // `azazel convert` is the interactive UI too, on a scratch directory with the skill started.
+    let converting = matches!(cli.command, Some(Sub::Convert));
+    if converting && let Err(why) = convert::prepare(&mut cli) {
+        eprintln!("azazel: {why}");
+        return print::EXIT_USAGE;
+    }
     // Print mode and `azazel goal` are run for nobody to watch. ACP, RPC and the sessions of
     // `azazel remote` and `/bg` also have no terminal, but a person answers them.
     cli.unattended |= (cli.print && cli.command.is_none()) || matches!(cli.command, Some(Sub::Goal { .. }));
@@ -373,7 +380,8 @@ async fn run(cli: Cli, extensions: Vec<Box<dyn Extension>>) -> u8 {
         eprintln!("azazel: the interactive UI needs a terminal; pass -p \"prompt\" to run without one");
         return print::EXIT_USAGE;
     }
-    let trusted = project_trust(&cli, &paths, interactive);
+    // Nothing in the scratch directory of `convert` asks to be trusted.
+    let trusted = !converting && project_trust(&cli, &paths, interactive);
     // The files of `-f` are named from where azazel was started, also when the run moves to
     // a worktree.
     let files = match print::files(&cli.files, &paths.cwd) {
@@ -493,7 +501,7 @@ async fn run(cli: Cli, extensions: Vec<Box<dyn Extension>>) -> u8 {
             return sessions::export(&paths, session.as_deref(), *format, file.as_deref(), *sanitize);
         }
         // Taken for the interactive UI above.
-        Some(Sub::Open) => None,
+        Some(Sub::Open | Sub::Convert) => None,
         Some(Sub::Completions { shell }) => {
             let mut command = <Cli as clap::CommandFactory>::command();
             clap_complete::generate(*shell, &mut command, "azazel", &mut std::io::stdout());
@@ -594,7 +602,12 @@ async fn run(cli: Cli, extensions: Vec<Box<dyn Extension>>) -> u8 {
                 projects: project,
                 all_projects: *all_projects,
             };
-            return migrate::run(&args, &paths).await;
+            let code = migrate::run(&args, &paths).await;
+            // Someone who has imported is not asked whether to.
+            if !*dry_run && code == print::EXIT_OK {
+                convert::mark_asked(&paths);
+            }
+            return code;
         }
         Some(Sub::Update { check }) => return update::run(&paths, *check).await,
         Some(Sub::Pkg { action }) => return pkg::run(action, &paths),
@@ -819,6 +832,7 @@ async fn run(cli: Cli, extensions: Vec<Box<dyn Extension>>) -> u8 {
         let first = match (cli.continue_run, open_picker) {
             (true, _) => Some("/continue".to_string()),
             (false, true) => Some("/open".to_string()),
+            (false, false) if converting => Some(convert::COMMAND.to_string()),
             (false, false) => (!prompt.trim().is_empty()).then_some(prompt),
         };
         tui::run(Arc::new(app), active, first).await

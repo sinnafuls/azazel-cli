@@ -86,6 +86,11 @@ impl Paths {
     pub fn browser_profile_dir(&self) -> PathBuf {
         self.home.join("browser-profile")
     }
+    /// The scratch directory `azazel convert` works in: azazel's own, so no project is touched
+    /// and there is nothing to trust.
+    pub fn convert_dir(&self) -> PathBuf {
+        self.home.join("convert")
+    }
     pub fn cache_dir(&self) -> PathBuf {
         self.home.join("cache")
     }

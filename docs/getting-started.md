@@ -133,7 +133,9 @@ asks once whether you trust it. See [trust](configuration.md#trust).
 
 Coming from pi, omp, jcode, Claude Code or Codex CLI? `azazel migrate --dry-run` shows what `azazel migrate`
 would bring over: models and roles, API keys, skills, commands, agents, MCP servers, rules, settings,
-conversations and memory. See [migrating](migrating.md).
+conversations and memory. `azazel convert` does the same with the agent's help, and also deals with what
+`azazel migrate` leaves out. A new azazel home that finds one of these asks once in the terminal UI whether to bring
+it over. See [migrating](migrating.md).
 
 ## A first prompt
 
