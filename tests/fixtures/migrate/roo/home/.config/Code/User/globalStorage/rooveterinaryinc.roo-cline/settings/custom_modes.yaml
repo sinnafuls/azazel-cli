@@ -1,0 +1,20 @@
+customModes:
+  - slug: auditor
+    name: Auditor
+    roleDefinition: You audit code.
+    customInstructions: Report only.
+    groups:
+      - read
+  - slug: writer
+    name: Writer
+    roleDefinition: You write documentation.
+    description: Writes documentation
+    groups:
+      - read
+      - - edit
+        - fileRegex: \.md$
+          description: Markdown only
+      - browser
+  - slug: nogroups
+    name: Broken
+    roleDefinition: No groups.

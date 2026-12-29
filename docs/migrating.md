@@ -1,6 +1,6 @@
 # Migrating from another harness
 
-`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale), Continue, Crush, Goose or Cline into azazel: providers,
+`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale), Continue, Crush, Goose, Cline or Roo Code into azazel: providers,
 models and roles, API keys, skills, custom commands, agent definitions, MCP servers, rule files, settings,
 conversations and memories.
 
@@ -22,7 +22,7 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush`, `goose`, `cline` or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush`, `goose`, `cline`, `roo` (or `roo-code`) or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
@@ -95,13 +95,14 @@ a session attached from elsewhere.
 | Crush | `~/.config/crush`, its data in `~/.local/share/crush` (`%LOCALAPPDATA%\crush` on Windows) | `CRUSH_GLOBAL_CONFIG`, `CRUSH_GLOBAL_DATA`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` |
 | Goose | `~/.config/goose`, its data in `~/.local/share/goose` (`%APPDATA%\Block\goose` on Windows) | `GOOSE_PATH_ROOT`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` |
 | Cline | `~/.cline`, its data in `~/.cline/data`, `Documents/Cline`, and the storage of the extension in VS Code, VS Code Insiders, Cursor, VSCodium and Windsurf | `CLINE_DIR`, `CLINE_DATA_DIR`, `CLINE_DB_DATA_DIR`, `CLINE_SESSION_DATA_DIR`, `CLINE_PROVIDER_SETTINGS_PATH`, `CLINE_MCP_SETTINGS_PATH` |
+| Roo Code | `~/.roo`, and the storage of the extension in VS Code, VS Code Insiders, Cursor, VSCodium and Windsurf | `roo-cline.customStoragePath` in the editor's settings |
 
 A harness that is not installed is left out without a word; when none is found the command says where it
 looked.
 
 ## What is brought over
 
-Hermes, OpenCode, Continue, Crush, Goose and Cline are described [below](#hermes); the table covers the others.
+Hermes, OpenCode, Continue, Crush, Goose, Cline and Roo Code are described [below](#hermes); the table covers the others.
 
 | Kind | From | To |
 |---|---|---|
@@ -503,6 +504,24 @@ What Cline adds to your messages (`<environment_details>`, the `<task>` tags) is
 `read`, `write_to_file` is `write`, `replace_in_file` is `edit`, `apply_patch` is `patch`, `search_files` is
 `grep`, `list_files` is `glob`, `execute_command` is `shell`, `new_task` and `use_subagents` are `task`; the
 command line's `read_files`, `editor`, `run_commands` and their like are renamed the same way.
+
+## Roo Code
+
+| Kind | From | To, and what is left |
+|---|---|---|
+| `models`, `keys` | none | Roo keeps its provider profiles and keys in the editor's secret storage, which cannot be read; add them with `azazel login` |
+| `skills` | `~/.roo/skills`, `.roo/skills` | Skills limited to one mode are named. `.agents/skills` is read where it is |
+| `agents` | `custom_modes.yaml` of the extension, `.roomodes`, each with its `rules-<mode>` directory | The `read`, `edit`, `command` and `mcp` tool groups. A group limited to some files is not given to the agent |
+| `commands` | `~/.roo/commands`, `.roo/commands` | Commands of the same names |
+| `rules` | `~/.roo/rules`, `.roo/rules`, else `.roorules` | `rules/roo/`. Rules of the built-in modes are named. `.clinerules` and `AGENTS.md` are read where they are |
+| `mcp` | `mcp_settings.json` of the extension, `.roo/mcp.json` | `alwaysAllow` and other fields are named |
+| `settings` | none | The extension's settings are not read; those in the editor's `settings.json` are named |
+| `chats` | `tasks/` of the extension's storage | A sub-task becomes its task's agent. Tool calls that older tasks wrote as XML stay text |
+| `memory` | none | Roo keeps none |
+
+Its `read_file` is `read`, `write_to_file` is `write`, `apply_diff`, `edit`, `search_replace` and `edit_file`
+are `edit`, `apply_patch` is `patch`, `search_files` is `grep`, `list_files` is `glob`, `execute_command` is
+`shell`, `update_todo_list` is `todo` and `new_task` is `task`.
 
 ## The report
 

@@ -1,0 +1,7 @@
+{
+  "id": "child-1",
+  "ts": 1767225600000,
+  "task": "run them",
+  "workspace": "/work/app",
+  "parentTaskId": "parent-1"
+}

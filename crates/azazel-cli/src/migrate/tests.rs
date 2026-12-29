@@ -3358,6 +3358,99 @@ fn cline_sessions_are_read_from_the_database_with_their_sub_agents() {
     assert!(found.problems.iter().any(|p| p.contains("no usable id")));
 }
 
+// ---------------------------------------------------------------- Roo Code
+
+#[test]
+fn roo_is_found_and_a_restricted_mode_gains_no_tools() {
+    let sandbox = Sandbox::new("roo");
+    let found = sandbox.found(Source::Roo);
+    let shown = format!("{:?}", found.problems);
+    // The broken history item and the mode without groups.
+    assert_eq!(found.problems.len(), 2, "{shown}");
+    assert!(found.keys.is_empty() && found.settings.is_empty());
+    for named in [
+        "secret storage",
+        "roo-cline.allowedCommands",
+        "alwaysAllow",
+        "rules-code",
+        "browser",
+    ] {
+        assert!(lossy(&found, named), "{named}: {:?}", found.lossy);
+    }
+
+    let tools = |name: &str| {
+        let text = text_of(&found, &format!("agents/{name}.md"));
+        let def =
+            azazel_core::agents::parse_def(Path::new(name), &text, azazel_core::agents::DefSource::Home)
+                .unwrap();
+        let grants = def.tools.unwrap();
+        ["read", "write", "edit", "patch", "shell", "mcp__docs__search"]
+            .into_iter()
+            .filter(|tool| grants.iter().any(|grant| grant.lists_tool(tool)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tools("auditor"), ["read"]);
+    // Editing only Markdown cannot be expressed, so there is no editing.
+    assert_eq!(tools("writer"), ["read"]);
+    assert_eq!(tools("runner"), ["shell", "mcp__docs__search"]);
+    assert!(text_of(&found, "agents/auditor.md").contains("Check error handling."));
+    assert!(text_of(&found, "agents/runner.md").contains("Run one thing at a time."));
+
+    file_to(&found, "rules/roo/style.md");
+    file_to(&found, "rules/roo/tabs.md");
+    assert!(!found.files.iter().any(|f| f.to.ends_with("roorules.md")));
+    file_to(&found, "commands/ship.md");
+    file_to(&found, "commands/deploy.md");
+    file_to(&found, "skills/release-notes");
+    let mut servers: Vec<&str> = found.servers.iter().map(|s| s.name.as_str()).collect();
+    servers.sort_unstable();
+    assert_eq!(servers, ["docs", "files", "here"]);
+
+    // The parent links form a circle; one of the two leads.
+    let mut ids: Vec<&str> = found.chats.iter().map(|c| c.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["child-1", "older-1"]);
+}
+
+#[tokio::test]
+async fn a_roo_migration_names_no_secret_and_brings_a_task_over_once() {
+    let sandbox = Sandbox::new("roo");
+    let found = sandbox.found(Source::Roo);
+    let chat = read_chat(&found, found.chats.iter().find(|c| c.id == "child-1").unwrap()).unwrap();
+    assert_eq!(chat.agents.len(), 1);
+    let said = spoken(&chat.agents[0].1.turns);
+    assert!(!said.concat().contains("environment_details"), "{said:?}");
+
+    let report = migrate(&sandbox.paths(), &[found], &everything()).await;
+    // The two problems of the scan.
+    assert_eq!(report.count(Status::Failed), 2, "{}", report.render());
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+    let sessions = sandbox.sessions("/work/app");
+    assert_eq!(sessions.len(), 2);
+    let again = sandbox.migrate(Source::Roo, &everything()).await;
+    assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
+}
+
+#[test]
+fn roo_storage_that_was_moved_is_found() {
+    let sandbox = Sandbox::new("roo");
+    let moved = sandbox.path("elsewhere");
+    std::fs::rename(
+        sandbox.path("home/.config/Code/User/globalStorage/rooveterinaryinc.roo-cline"),
+        &moved,
+    )
+    .unwrap();
+    let settings = serde_json::json!({ "roo-cline.customStoragePath": moved });
+    std::fs::write(
+        sandbox.path("home/.config/Code/User/settings.json"),
+        settings.to_string(),
+    )
+    .unwrap();
+    let found = sandbox.found(Source::Roo);
+    let chat = found.chats.iter().find(|c| c.id == "child-1").unwrap();
+    assert_eq!(read_chat(&found, chat).unwrap().agents.len(), 1);
+}
+
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.

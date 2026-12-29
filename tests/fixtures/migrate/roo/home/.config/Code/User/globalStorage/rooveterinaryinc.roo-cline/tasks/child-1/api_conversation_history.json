@@ -1,0 +1,10 @@
+[
+  {
+    "role": "user",
+    "content": "<task>\nrun them\n</task>"
+  },
+  {
+    "role": "assistant",
+    "content": "Ran."
+  }
+]

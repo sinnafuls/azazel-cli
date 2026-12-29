@@ -1,0 +1,11 @@
+{
+  "id": "parent-1",
+  "ts": 1767225600000,
+  "task": "<task>\nfix the tests\n</task>",
+  "workspace": "/work/app",
+  "childIds": [
+    "child-1"
+  ],
+  "parentTaskId": "child-1",
+  "mode": "code"
+}

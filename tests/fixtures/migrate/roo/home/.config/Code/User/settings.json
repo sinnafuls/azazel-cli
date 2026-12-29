@@ -1,0 +1,5 @@
+{
+  // editor settings
+  "roo-cline.allowedCommands": ["git log"],
+  "editor.fontSize": 14,
+}

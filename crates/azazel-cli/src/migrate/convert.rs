@@ -1415,6 +1415,20 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
             "use_skill" | "skills" => "skill",
             _ => return None,
         },
+        Source::Roo => match name {
+            "read_file" => "read",
+            "write_to_file" | "write_file" => "write",
+            "apply_diff" | "edit" | "search_replace" | "search_and_replace" | "edit_file" => "edit",
+            "apply_patch" => "patch",
+            "search_files" => "grep",
+            "list_files" => "glob",
+            "execute_command" => "shell",
+            "update_todo_list" => "todo",
+            "new_task" => "task",
+            "ask_followup_question" => "ask_user",
+            "skill" => "skill",
+            _ => return None,
+        },
     };
     Some(azazel)
 }

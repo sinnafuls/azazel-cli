@@ -1,0 +1,13 @@
+{
+  "customModes": [
+    {
+      "slug": "runner",
+      "name": "Runner",
+      "roleDefinition": "You run things.",
+      "groups": [
+        "command",
+        "mcp"
+      ]
+    }
+  ]
+}

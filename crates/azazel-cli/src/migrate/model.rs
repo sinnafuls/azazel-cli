@@ -25,10 +25,11 @@ pub enum Source {
     Crush,
     Goose,
     Cline,
+    Roo,
 }
 
 impl Source {
-    pub const ALL: [Source; 16] = [
+    pub const ALL: [Source; 17] = [
         Source::Pi,
         Source::Omp,
         Source::Jcode,
@@ -45,6 +46,7 @@ impl Source {
         Source::Crush,
         Source::Goose,
         Source::Cline,
+        Source::Roo,
     ];
 
     /// The name on the command line, in file names and in what an imported session records.
@@ -66,6 +68,7 @@ impl Source {
             Source::Crush => "crush",
             Source::Goose => "goose",
             Source::Cline => "cline",
+            Source::Roo => "roo",
         }
     }
 
@@ -88,6 +91,7 @@ impl Source {
             Source::Crush => "Crush",
             Source::Goose => "Goose",
             Source::Cline => "Cline",
+            Source::Roo => "Roo Code",
         }
     }
 
@@ -106,6 +110,7 @@ impl Source {
                 "qwen-code" => Some(Source::Qwen),
                 "kimi-cli" => Some(Source::Kimi),
                 "mistral-vibe" => Some(Source::Vibe),
+                "roo-code" => Some(Source::Roo),
                 "codewhale" | "deepseek-tui" => Some(Source::Deepseek),
                 _ => None,
             })

@@ -162,9 +162,9 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
             });
         }
     }
-    for (dir, what) in [("hooks", "hooks"), ("plugins", "plugins")] {
-        if home.join(dir).is_dir() {
-            found.lossy(Kind::Settings, format!("Cline's {what} are not carried over"));
+    for name in ["hooks", "plugins"] {
+        if home.join(name).is_dir() {
+            found.lossy(Kind::Settings, format!("Cline's {name} are not carried over"));
         }
     }
 
@@ -660,16 +660,15 @@ pub(super) fn mcp_file(found: &mut Found, file: &Path, scope: &Scope, url_kind: 
 
 /// Adds an agent definition. `tools` of `None` is every tool, so a source that limits them
 /// must always pass a list.
-pub(super) fn add_agent(
-    found: &mut Found,
+pub(super) fn add_agent<'a>(
+    found: &'a mut Found,
     file: &Path,
     scope: &Scope,
     name: &str,
     description: &str,
     tools: Option<Vec<&str>>,
     body: &str,
-    notes: Vec<String>,
-) {
+) -> Option<&'a mut FileItem> {
     if name.is_empty()
         || !name
             .chars()
@@ -679,7 +678,7 @@ pub(super) fn add_agent(
             Kind::Agents,
             format!("{}: `{name}` is no agent name; left out", file.display()),
         );
-        return;
+        return None;
     }
     let mut meta = Map::new();
     meta.insert("name".to_string(), name.into());
@@ -693,7 +692,7 @@ pub(super) fn add_agent(
             Kind::Agents,
             format!("agent {name}: not a definition azazel can use: {why}"),
         );
-        return;
+        return None;
     }
     found.files.push(FileItem {
         kind: Kind::Agents,
@@ -701,8 +700,9 @@ pub(super) fn add_agent(
         from: file.to_path_buf(),
         to: Path::new("agents").join(format!("{name}.md")),
         body: Body::Text(text),
-        notes,
+        notes: Vec::new(),
     });
+    found.files.last_mut()
 }
 
 /// Cline's configured agents: YAML frontmatter and a system prompt in a `.yml` file.
@@ -783,7 +783,9 @@ fn agents(found: &mut Found, dir: &Path, scope: &Scope) {
             notes.push(format!("frontmatter dropped: {}", other.join(", ")));
         }
         let description = text(&meta, "description").unwrap_or(&name).to_string();
-        add_agent(found, &file, scope, &name, &description, tools, body, notes);
+        if let Some(item) = add_agent(found, &file, scope, &name, &description, tools, body) {
+            item.notes = notes;
+        }
     }
 }
 
@@ -818,7 +820,13 @@ pub(super) fn descendants(root: &str, mut children: impl FnMut(&str) -> Vec<Stri
 /// Which of `ids` are the user's own conversations; the others belong under one of those.
 /// Conversations whose links form a circle are not lost: one of them leads it.
 pub(super) fn top_level<'a>(ids: &'a [String], children: &HashMap<String, Vec<String>>) -> HashSet<&'a str> {
-    let below: HashSet<&str> = children.values().flatten().map(String::as_str).collect();
+    // A link from a conversation that is not here makes nothing a sub-agent.
+    let below: HashSet<&str> = children
+        .iter()
+        .filter(|(parent, _)| ids.contains(parent))
+        .flat_map(|(_, children)| children)
+        .map(String::as_str)
+        .collect();
     let mut tops = HashSet::new();
     let mut reached: HashSet<String> = HashSet::new();
     let first = ids.iter().filter(|id| !below.contains(id.as_str()));

@@ -21,6 +21,7 @@ GitHub are its section here.
 - `azazel migrate --from crush` brings over Crush's providers, keys, commands, context files, MCP servers and chats.
 - `azazel migrate --from goose` brings over Goose's providers, keys, extensions, hints, recipes, memories and chats.
 - `azazel migrate --from cline` brings over Cline's providers, keys, MCP servers, rules, workflows, skills, agents and chats.
+- `azazel migrate --from roo` brings over Roo Code's modes (as agents), MCP servers, rules, commands, skills and chats.
 
 ### Fixed
 

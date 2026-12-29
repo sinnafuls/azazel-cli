@@ -25,6 +25,7 @@ mod opencode;
 mod pi;
 mod projects;
 mod qwen;
+mod roo;
 #[cfg(feature = "memory")]
 mod sqlite;
 #[cfg(test)]
@@ -85,6 +86,7 @@ pub fn root_of(source: Source, env: &Env) -> PathBuf {
         Source::Crush => crush::root(env),
         Source::Goose => goose::root(env),
         Source::Cline => cline::root(env),
+        Source::Roo => roo::root(env),
     }
 }
 
@@ -110,6 +112,7 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
             Source::Crush => crush::scan(env, project),
             Source::Goose => goose::scan(env, project),
             Source::Cline => cline::scan(env, project),
+            Source::Roo => roo::scan(env, project),
         })
         .collect()
 }
@@ -135,6 +138,7 @@ fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         Source::Crush => crush::scan_project(env, project, found),
         Source::Goose => goose::scan_project(env, project, found),
         Source::Cline => cline::scan_project(env, project, found),
+        Source::Roo => roo::scan_project(env, project, found),
     }
     for note in &mut found.lossy {
         note.project = Some(project.to_path_buf());
@@ -161,6 +165,7 @@ fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
         Source::Crush => crush::read_chat(reference),
         Source::Goose => goose::read_chat(reference),
         Source::Cline => cline::read_chat(reference),
+        Source::Roo => roo::read_chat(reference),
     }
 }
 

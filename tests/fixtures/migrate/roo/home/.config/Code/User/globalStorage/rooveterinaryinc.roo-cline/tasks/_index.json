@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "updatedAt": 1,
+  "entries": [
+    {
+      "id": "parent-1",
+      "ts": 1767225600000,
+      "task": "<task>\nfix the tests\n</task>",
+      "workspace": "/work/app",
+      "childIds": [
+        "child-1"
+      ]
+    },
+    {
+      "id": "older-1",
+      "ts": 1767225600000,
+      "task": "older task",
+      "workspace": "/work/app"
+    }
+  ]
+}

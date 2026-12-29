@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "docs": {
+      "type": "streamable-http",
+      "url": "https://docs.example/mcp",
+      "headers": {
+        "Authorization": "Bearer test-key-roo-header"
+      },
+      "alwaysAllow": [
+        "search"
+      ]
+    },
+    "files": {
+      "command": "files-server",
+      "env": {
+        "FILES_SECRET": "test-key-roo-env"
+      }
+    }
+  }
+}
