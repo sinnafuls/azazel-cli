@@ -1,0 +1,12 @@
+{
+ "mcp": {
+  "tickets": {
+   "command": "tickets-server"
+  }
+ },
+ "options": {
+  "context_paths": [
+   "docs/conventions.md"
+  ]
+ }
+}

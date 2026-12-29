@@ -21,3 +21,4 @@ The shapes follow each harness's own description of its files:
 | Hermes | `persistence/sqlite/_schema_ddl.py`, `hermes_cli/config_defaults.py` and the memory and MCP tools of Hermes Agent (github.com/NousResearch/hermes-agent); its `state.db` is created by the test that needs it |
 | OpenCode | The config, credential and session schemas of `packages/core` and `packages/schema` (github.com/anomalyco/opencode), the JSON storage of its earlier releases included; its database is created by the test that needs it |
 | Continue | The YAML schemas of `packages/config-yaml`, and the paths, session types and prompt and rule loaders of `core` and `extensions/cli` (github.com/continuedev/continue) |
+| Crush | The configuration loader, the database migrations and the message types of `internal/config`, `internal/db` and `internal/message` (github.com/charmbracelet/crush); its database is created by the test that needs it |

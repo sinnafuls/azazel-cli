@@ -1,6 +1,6 @@
 # Migrating from another harness
 
-`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale) or Continue into azazel: providers,
+`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale), Continue or Crush into azazel: providers,
 models and roles, API keys, skills, custom commands, agent definitions, MCP servers, rule files, settings,
 conversations and memories.
 
@@ -22,7 +22,7 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue` or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush` or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
@@ -92,13 +92,14 @@ a session attached from elsewhere.
 | Mistral Vibe | `~/.vibe` | `VIBE_HOME` |
 | DeepSeek TUI (CodeWhale) | `~/.codewhale`, and the older `~/.deepseek` | `CODEWHALE_HOME` (then `~/.deepseek` is not read), `CODEWHALE_CONFIG_PATH` |
 | Continue | `~/.continue` | `CONTINUE_GLOBAL_DIR` |
+| Crush | `~/.config/crush`, its data in `~/.local/share/crush` (`%LOCALAPPDATA%\crush` on Windows) | `CRUSH_GLOBAL_CONFIG`, `CRUSH_GLOBAL_DATA`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` |
 
 A harness that is not installed is left out without a word; when none is found the command says where it
 looked.
 
 ## What is brought over
 
-Hermes, OpenCode and Continue are described [below](#hermes); the table covers the others.
+Hermes, OpenCode, Continue and Crush are described [below](#hermes); the table covers the others.
 
 | Kind | From | To |
 |---|---|---|
@@ -438,6 +439,25 @@ Its `read_file` and `read_file_range` are `read`, `create_new_file` is `write`, 
 `single_find_and_replace` and `multi_edit` are `edit`, `grep_search` is `grep`, `file_glob_search` and `ls` are
 `glob`, `run_terminal_command` is `shell`, `search_web` is `web_search`, `fetch_url_content` is `web_fetch`; the
 command line's `Read`, `Write`, `Edit`, `Bash` and their like are renamed the same way.
+
+## Crush
+
+| Kind | From | To, and what is left |
+|---|---|---|
+| `models` | `crush.json` in both directories: `providers`, `models` | Providers, the `default` role (`large`) and `smol` (`small`). Disabled providers, extra headers and bodies are named |
+| `keys` | `providers.<id>.api_key` | `$NAME` becomes `api_key_env`; a key a shell command computes is named |
+| sign-ins | `providers.<id>.oauth` | Listed; the tokens are never copied |
+| `skills` | `skills/`, `global_skills_paths`, the project's `.crush/skills` and `.cursor/skills` | `.agents/skills` and `.claude/skills` are read where they are |
+| `commands` | `commands/` (also `~/.crush/commands` and the data directory's) | A single `$NAME` becomes `$ARGUMENTS`; several become `$1`, `$2`, ... in order of appearance |
+| `rules` | `CRUSH.md`, `~/.config/AGENTS.md`, `context_paths`, `global_context_paths` | `rules/crush-*.md`. A project's `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and Cursor or Copilot rules are read where they are |
+| `mcp` | `mcp` | A value computed by `$( … )` is left out and named |
+| `settings` | `permissions.allowed_tools`, `options.default_mode` | `permissions.allow`; `yolo` becomes `auto`. Hooks, language servers and other options are named |
+| `chats` | `crush.db` of every project in `projects.json` | Sub-agent sessions become the session's agents; the last compaction stays one, earlier summaries are not kept |
+| `memory` | none | Crush keeps none |
+
+`crushrc` files are shell programs: they are named and never run. Its `view` is `read`, `edit` and `multiedit`
+are `edit`, `ls` and `glob` are `glob`, `bash` is `shell`, `fetch` and `web_fetch` are `web_fetch`, `todos` is
+`todo` and `agent` is `task`.
 
 ## The report
 

@@ -1,0 +1,11 @@
+{
+ "providers": {
+  "anthropic": {
+   "api_key": "test-key-crush-anthropic-token",
+   "oauth": {
+    "access_token": "test-key-crush-anthropic-token",
+    "refresh_token": "test-key-crush-refresh"
+   }
+  }
+ }
+}

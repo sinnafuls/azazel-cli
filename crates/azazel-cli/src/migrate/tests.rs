@@ -1947,6 +1947,186 @@ fn continue_reads_the_older_json_and_a_broken_file_does_not_stop_the_rest() {
     file_to(&found, "rules/continue/tone.md");
 }
 
+/// Crush's fixture with its data directory where this system keeps it.
+fn crush_sandbox() -> Sandbox {
+    let sandbox = Sandbox::new("crush");
+    if cfg!(windows) {
+        std::fs::create_dir_all(sandbox.path("home/AppData/Local")).unwrap();
+        std::fs::rename(
+            sandbox.path("home/.local/share/crush"),
+            sandbox.path("home/AppData/Local/crush"),
+        )
+        .unwrap();
+    }
+    sandbox
+}
+
+fn crush_data(sandbox: &Sandbox) -> PathBuf {
+    sandbox.path(match cfg!(windows) {
+        true => "home/AppData/Local/crush",
+        false => "home/.local/share/crush",
+    })
+}
+
+/// A project Crush lists, with a database in its default data directory. A first summary is
+/// written over by a second that kept the answer before it, and one sub-agent ran.
+fn crush_database(sandbox: &Sandbox) {
+    let project = sandbox.project();
+    std::fs::create_dir_all(project.join(".crush")).unwrap();
+    std::fs::write(
+        crush_data(sandbox).join("projects.json"),
+        serde_json::json!({ "projects": [{ "path": project, "data_dir": project.join(".crush") }] })
+            .to_string(),
+    )
+    .unwrap();
+    let conn = rusqlite::Connection::open(project.join(".crush/crush.db")).unwrap();
+    conn.execute_batch(
+        r#"CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, title TEXT NOT NULL,
+            created_at INTEGER NOT NULL, summary_message_id TEXT, summary_cut_message_id TEXT);
+        CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,
+            parts TEXT NOT NULL, model TEXT, provider TEXT, created_at INTEGER NOT NULL,
+            is_summary_message INTEGER NOT NULL DEFAULT 0);
+
+        INSERT INTO sessions VALUES ('main', NULL, 'Count the files', 1767225600, 's2', 'm2');
+        INSERT INTO sessions VALUES ('title-main', 'main', 'Generate a title', 1767225600, NULL, NULL);
+        INSERT INTO sessions VALUES ('m1$$c1', 'main', 'look around', 1767225601, NULL, NULL);
+
+        INSERT INTO messages VALUES ('m1', 'main', 'user',
+            '[{"type":"text","data":{"text":"how many files"}}]', NULL, NULL, 1767225601, 0);
+        INSERT INTO messages VALUES ('s1', 'main', 'assistant',
+            '[{"type":"text","data":{"text":"an old summary"}}]', NULL, NULL, 1767225601, 1);
+        INSERT INTO messages VALUES ('m2', 'main', 'assistant',
+            '[{"type":"reasoning","data":{"thinking":"List them."}},
+              {"type":"tool_call","data":{"id":"c1","name":"bash","input":"{\"command\":\"ls\"}"}},
+              {"type":"finish","data":{"reason":"tool_use"}}]', 'claude-example', 'anthropic', 1767225602, 0);
+        INSERT INTO messages VALUES ('m3', 'main', 'tool',
+            '[{"type":"tool_result","data":{"tool_call_id":"c1","content":"a.txt"}}]', NULL, NULL, 1767225603, 0);
+        INSERT INTO messages VALUES ('s2', 'main', 'assistant',
+            '[{"type":"text","data":{"text":"There is one file."}}]', NULL, NULL, 1767225604, 1);
+        INSERT INTO messages VALUES ('m4', 'main', 'user',
+            '[{"type":"text","data":{"text":"read it"}}]', NULL, NULL, 1767225605, 0);
+        INSERT INTO messages VALUES ('m5', 'main', 'assistant',
+            '[{"type":"tool_call","data":{"id":"c2","name":"view","input":"{\"file_path\":\"a.txt\"}"}}]',
+            'claude-example', 'anthropic', 1767225606, 0);
+        INSERT INTO messages VALUES ('broken', 'main', 'user', '[{', NULL, NULL, 1767225607, 0);
+
+        INSERT INTO messages VALUES ('h1', 'm1$$c1', 'user',
+            '[{"type":"text","data":{"text":"look around"}}]', NULL, NULL, 1767225602, 0);
+        "#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn crush_is_found_in_its_directories_and_converted() {
+    let sandbox = crush_sandbox();
+    crush_database(&sandbox);
+    let found = sandbox.found(Source::Crush);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+
+    let roles: Vec<(&str, &str)> = found
+        .roles
+        .iter()
+        .map(|role| (role.name.as_str(), role.chain[0].as_str()))
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            ("default", "anthropic/claude-example:high"),
+            ("smol", "team/small-model")
+        ]
+    );
+    let team = found.providers.iter().find(|p| p.id == "team").unwrap();
+    assert_eq!(
+        team.settings.base_url.as_deref(),
+        Some("https://gateway.example/v1")
+    );
+    let openrouter = found.providers.iter().find(|p| p.id == "openrouter").unwrap();
+    assert_eq!(
+        openrouter.settings.api_key_env.as_deref(),
+        Some("OPENROUTER_API_KEY")
+    );
+    // The access token of a sign-in is not taken for a key.
+    let keys: Vec<&str> = found.keys.iter().map(|k| k.provider.as_str()).collect();
+    assert_eq!(keys, ["team"]);
+    assert_eq!(found.logins[0].provider, "anthropic");
+
+    let files = found.servers.iter().find(|s| s.name == "files").unwrap();
+    assert_eq!(files.entry["args"][1], "${FILES_ROOT}");
+    assert_eq!(files.timeout, Some(30));
+    let docs = found.servers.iter().find(|s| s.name == "docs").unwrap();
+    assert!(docs.entry.get("headers").is_none());
+    assert!(found.servers.iter().any(|s| s.name == "tickets"));
+
+    assert_eq!(
+        strings(setting(&found, "permissions.allow").unwrap()),
+        ["read", "glob", "edit"]
+    );
+    assert_eq!(
+        setting(&found, "permissions.mode").unwrap().as_str(),
+        Some("auto")
+    );
+    assert!(lossy(&found, "crushrc"));
+    assert!(lossy(&found, "mcp_docs_search"));
+    assert!(lossy(&found, "options.debug"));
+
+    assert!(text_of(&found, "commands/triage.md").contains("Triage issue $1 in $2 ($1)."));
+    assert!(text_of(&found, "commands/git/commit.md").contains("message $ARGUMENTS"));
+    file_to(&found, "commands/check.md");
+    file_to(&found, "skills/release");
+    file_to(&found, "rules/crush-crush.md");
+    file_to(&found, "rules/crush-agents.md");
+    file_to(&found, "rules/crush-conventions.md");
+    assert!(found.in_place.iter().any(|item| item.path.ends_with("AGENTS.md")));
+    assert_eq!(found.chats.len(), 1, "{:?}", found.chats);
+    assert_eq!(found.chats[0].cwd.as_deref(), Some(sandbox.project().as_path()));
+}
+
+#[tokio::test]
+async fn a_crush_conversation_comes_back_once_with_its_last_compaction() {
+    let sandbox = crush_sandbox();
+    crush_database(&sandbox);
+    let found = sandbox.found(Source::Crush);
+    let chat = read_chat(&found, &found.chats[0]).unwrap();
+    let spoken = spoken(&chat.turns);
+    assert!(
+        spoken.iter().all(|line| !line.contains("an old summary")),
+        "{spoken:?}"
+    );
+    // The answer and its result were kept in front of the summary.
+    assert!(
+        spoken[3].starts_with("compaction keeping 2: There is one file."),
+        "{spoken:?}"
+    );
+    assert_eq!(chat.agents.len(), 1);
+    assert_eq!(chat.dropped.len(), 1, "{:?}", chat.dropped);
+
+    let report = migrate(&sandbox.paths(), &[found], &everything()).await;
+    assert_eq!(report.count(Status::Failed), 0, "{}", report.render());
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+    let project = sandbox.project();
+    let sessions = sandbox.sessions(&project.to_string_lossy());
+    assert_eq!(sessions.len(), 1);
+    let text = std::fs::read_to_string(&sessions[0].path).unwrap();
+    assert!(text.contains(r#""name":"shell""#), "{text}");
+    assert!(text.contains(r#""name":"read""#), "{text}");
+
+    let again = sandbox.migrate(Source::Crush, &everything()).await;
+    assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
+}
+
+#[test]
+fn a_broken_crush_file_or_database_does_not_stop_the_rest() {
+    let sandbox = crush_sandbox();
+    std::fs::write(sandbox.path("home/.config/crush/crush.json"), "{").unwrap();
+    std::fs::create_dir_all(sandbox.path("project/.crush")).unwrap();
+    std::fs::write(sandbox.path("project/.crush/crush.db"), "not a database").unwrap();
+    let found = sandbox.found(Source::Crush);
+    assert_eq!(found.problems.len(), 2, "{:?}", found.problems);
+    file_to(&found, "commands/check.md");
+    assert!(found.servers.iter().any(|s| s.name == "tickets"));
+}
+
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.

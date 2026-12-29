@@ -18,6 +18,7 @@ GitHub are its section here.
   servers, the persona and project files, memories and conversations.
 - `azazel migrate --from opencode` does the same for OpenCode, its custom agents and commands included.
 - `azazel migrate --from continue` brings over Continue's models, keys, prompts, rules, MCP servers and chats.
+- `azazel migrate --from crush` brings over Crush's providers, keys, commands, context files, MCP servers and chats.
 
 ### Fixed
 

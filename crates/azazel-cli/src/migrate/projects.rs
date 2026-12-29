@@ -8,7 +8,7 @@ use azazel_core::Paths;
 use azazel_core::paths::canonical;
 
 use super::model::{Found, Kind, Note};
-use super::{Env, claude, codex, deepseek, described, gemini, kimi, scan_project, vibe};
+use super::{Env, claude, codex, crush, deepseek, described, gemini, kimi, scan_project, vibe};
 
 /// A project and what the sources hold for it alone.
 pub struct Project {
@@ -73,6 +73,7 @@ pub fn known_projects(env: &Env, paths: &Paths, found: &[Found]) -> Vec<Project>
             super::Source::Kimi => kimi::known_dirs(env),
             super::Source::Vibe => vibe::known_dirs(env),
             super::Source::Deepseek => deepseek::known_dirs(env),
+            super::Source::Crush => crush::known_dirs(env),
             _ => Vec::new(),
         });
     }

@@ -1,0 +1,65 @@
+{
+ "models": {
+  "large": {
+   "provider": "anthropic",
+   "model": "claude-example",
+   "reasoning_effort": "high"
+  },
+  "small": {
+   "provider": "team",
+   "model": "small-model"
+  }
+ },
+ "providers": {
+  "team": {
+   "type": "openai-compat",
+   "base_url": "https://gateway.example/v1/",
+   "api_key": "test-key-crush-team",
+   "models": [
+    {
+     "id": "small-model",
+     "context_window": 32000
+    }
+   ]
+  },
+  "openrouter": {
+   "api_key": "$OPENROUTER_API_KEY"
+  },
+  "openai": {
+   "api_key": "$(pass show openai)"
+  }
+ },
+ "mcp": {
+  "files": {
+   "type": "stdio",
+   "command": "files-server",
+   "args": [
+    "--root",
+    "$FILES_ROOT"
+   ],
+   "env": {
+    "FILES_TOKEN": "test-key-crush-files"
+   },
+   "timeout": 30
+  },
+  "docs": {
+   "type": "http",
+   "url": "https://docs.example/mcp",
+   "headers": {
+    "Authorization": "Bearer $(get-token)"
+   }
+  }
+ },
+ "permissions": {
+  "allowed_tools": [
+   "view",
+   "ls",
+   "edit:write",
+   "mcp_docs_search"
+  ]
+ },
+ "options": {
+  "default_mode": "yolo",
+  "debug": true
+ }
+}

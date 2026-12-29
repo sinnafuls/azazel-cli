@@ -1294,6 +1294,20 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
             "Checklist" => "todo",
             _ => return None,
         },
+        Source::Crush => match name {
+            "view" => "read",
+            "write" => "write",
+            "edit" | "multiedit" => "edit",
+            "grep" => "grep",
+            "glob" | "ls" => "glob",
+            "bash" => "shell",
+            "fetch" | "web_fetch" | "agentic_fetch" => "web_fetch",
+            "web_search" => "web_search",
+            "todos" => "todo",
+            "agent" => "task",
+            "question" => "ask_user",
+            _ => return None,
+        },
     };
     Some(azazel)
 }

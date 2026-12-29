@@ -22,10 +22,11 @@ pub enum Source {
     Vibe,
     Deepseek,
     Continue,
+    Crush,
 }
 
 impl Source {
-    pub const ALL: [Source; 13] = [
+    pub const ALL: [Source; 14] = [
         Source::Pi,
         Source::Omp,
         Source::Jcode,
@@ -39,6 +40,7 @@ impl Source {
         Source::Vibe,
         Source::Deepseek,
         Source::Continue,
+        Source::Crush,
     ];
 
     /// The name on the command line, in file names and in what an imported session records.
@@ -57,6 +59,7 @@ impl Source {
             Source::Vibe => "vibe",
             Source::Deepseek => "deepseek",
             Source::Continue => "continue",
+            Source::Crush => "crush",
         }
     }
 
@@ -76,6 +79,7 @@ impl Source {
             Source::Vibe => "Mistral Vibe",
             Source::Deepseek => "DeepSeek TUI (CodeWhale)",
             Source::Continue => "Continue",
+            Source::Crush => "Crush",
         }
     }
 
