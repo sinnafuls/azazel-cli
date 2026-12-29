@@ -14,6 +14,7 @@ mod hermes;
 mod jcode;
 mod model;
 mod omp;
+mod opencode;
 mod pi;
 mod projects;
 #[cfg(test)]
@@ -63,6 +64,7 @@ pub fn root_of(source: Source, env: &Env) -> PathBuf {
         Source::Claude => claude::root(env),
         Source::Codex => codex::root(env),
         Source::Hermes => hermes::root(env),
+        Source::Opencode => opencode::root(env),
     }
 }
 
@@ -78,6 +80,7 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
             Source::Claude => claude::scan(env, project),
             Source::Codex => codex::scan(env, project),
             Source::Hermes => hermes::scan(env, project),
+            Source::Opencode => opencode::scan(env, project),
         })
         .collect()
 }
@@ -108,6 +111,7 @@ fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
         Source::Claude => claude::read_chat(reference),
         Source::Codex => codex::read_chat(reference),
         Source::Hermes => hermes::read_chat(reference),
+        Source::Opencode => opencode::read_chat(reference),
     }
 }
 

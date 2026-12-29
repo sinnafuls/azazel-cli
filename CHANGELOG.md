@@ -13,6 +13,7 @@ GitHub are its section here.
 - A new azazel home that finds another harness asks once whether to bring it over: with the agent, with `/migrate`, or later.
 - `azazel migrate --from hermes` brings over the setup of Hermes Agent: providers and roles, keys, skills, MCP
   servers, the persona and project files, memories and conversations.
+- `azazel migrate --from opencode` does the same for OpenCode, its custom agents and commands included.
 
 ### Fixed
 

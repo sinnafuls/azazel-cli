@@ -1688,6 +1688,167 @@ fn a_broken_hermes_config_does_not_stop_the_rest() {
     assert!(!found.keys.is_empty() && !found.memories.is_empty());
 }
 
+fn opencode_found(sandbox: &Sandbox) -> Found {
+    scan(&sandbox.env(), &sandbox.project(), &[Source::Opencode]).remove(0)
+}
+
+#[test]
+fn opencode_is_found_in_its_two_directories_and_converted() {
+    let sandbox = Sandbox::new("opencode");
+    let found = opencode_found(&sandbox);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+
+    assert_eq!(found.providers.len(), 1, "{:?}", found.providers);
+    assert_eq!(found.providers[0].models[0].0, "big-model");
+    assert_eq!(found.roles[0].chain, ["team-gateway/big-model:high"]);
+    assert_eq!(found.roles[1].name, "smol");
+    let mut keys: Vec<&str> = found.keys.iter().map(|k| k.provider.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["anthropic", "openrouter"]);
+    assert_eq!(found.logins.len(), 1);
+
+    let mut files: Vec<String> = found
+        .files
+        .iter()
+        .map(|file| file.to.to_string_lossy().replace('\\', "/"))
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "agents/reviewer.md",
+            "commands/changes.md",
+            "commands/deploy.md",
+            "commands/explain.md",
+            "rules/opencode-agents.md",
+            "rules/opencode-style.md",
+            "skills/release-notes"
+        ]
+    );
+    assert_eq!(
+        setting(&found, "permissions.mode").and_then(toml::Value::as_str),
+        Some("auto")
+    );
+    let notes = &found.servers[..];
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    let local = notes.iter().find(|s| s.name == "notes").unwrap();
+    assert_eq!(local.entry["env"]["TOKEN"], "${NOTES_TOKEN}");
+    assert_eq!(local.timeout, Some(30));
+    for needle in [
+        "built-in agent",
+        "permission rules",
+        "theme",
+        "docs/*.md",
+        "the project's model",
+    ] {
+        assert!(lossy(&found, needle), "{needle}: {:?}", found.lossy);
+    }
+}
+
+#[tokio::test]
+async fn opencode_json_files_become_a_session_once() {
+    let sandbox = Sandbox::new("opencode");
+    let found = opencode_found(&sandbox);
+    assert_eq!(found.chats.len(), 1, "{:?}", found.chats);
+    let chat = read_chat(&found, &found.chats[0]).unwrap();
+    assert_eq!(spoken(&chat.turns).len(), 3, "{:?}", spoken(&chat.turns));
+
+    let report = migrate(&sandbox.paths(), &[found], &everything()).await;
+    assert_eq!(report.count(Status::Failed), 0, "{}", report.render());
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+    let sessions = sandbox.sessions("/work/old");
+    let text = std::fs::read_to_string(&sessions[0].path).unwrap();
+    assert!(text.contains(r#""name":"shell""#), "{text}");
+
+    let again = migrate(&sandbox.paths(), &[opencode_found(&sandbox)], &everything()).await;
+    assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
+}
+
+/// A database holding one session in the older tables, with a sub-agent, and one in the newer
+/// ones, beside the table of credentials.
+#[cfg(feature = "memory")]
+fn opencode_database(data: &Path) {
+    let conn = rusqlite::Connection::open(data.join("opencode.db")).unwrap();
+    conn.execute_batch(
+        r#"CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
+            revert TEXT, time_created INTEGER);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
+            revert TEXT, time_created INTEGER);
+        CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, data TEXT);
+        CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, data TEXT);
+        CREATE TABLE credential (id TEXT, integration_id TEXT, value TEXT);
+
+        INSERT INTO credential VALUES ('c1', 'deepseek', '{"type":"key","key":"test-key-deepseek"}');
+
+        INSERT INTO session VALUES ('ses_a', NULL, '/work/a', 'New session - 2026-01-01T00:00:00.000Z',
+            '{"messageID":"msg_9"}', 1767225600000);
+        INSERT INTO session VALUES ('ses_sub', 'ses_a', '/work/a', 'look around (@general subagent)', NULL, 1767225601000);
+        INSERT INTO message VALUES ('msg_1', 'ses_a', 1, '{"role":"user","time":{"created":1767225601000}}');
+        INSERT INTO part VALUES ('prt_1', 'msg_1', 'ses_a', '{"type":"text","text":"count the files"}');
+        INSERT INTO message VALUES ('msg_2', 'ses_a', 2, '{"role":"assistant","providerID":"anthropic","modelID":"m"}');
+        INSERT INTO part VALUES ('prt_2', 'msg_2', 'ses_a',
+            '{"type":"tool","callID":"call_1","tool":"task","state":{"status":"error","input":{},"error":"no"}}');
+        INSERT INTO message VALUES ('msg_3', 'ses_a', 3, '{"role":"user"}');
+        INSERT INTO part VALUES ('prt_3', 'msg_3', 'ses_a', '{"type":"compaction","auto":true,"tail_start_id":"msg_2"}');
+        INSERT INTO message VALUES ('msg_4', 'ses_a', 4, '{"role":"assistant","summary":true}');
+        INSERT INTO part VALUES ('prt_4', 'msg_4', 'ses_a', '{"type":"text","text":"Counting was asked for."}');
+        INSERT INTO message VALUES ('msg_9', 'ses_a', 9, '{"role":"user"}');
+        INSERT INTO part VALUES ('prt_9', 'msg_9', 'ses_a', '{"type":"text","text":"taken back"}');
+        INSERT INTO message VALUES ('msg_s', 'ses_sub', 1, '{"role":"user"}');
+        INSERT INTO part VALUES ('prt_s', 'msg_s', 'ses_sub', '{"type":"text","text":"look in src"}');
+
+        INSERT INTO session_v2 VALUES ('ses_b', NULL, '/work/b', 'Read it', NULL, 1767225700000);
+        INSERT INTO session_message VALUES ('m1', 'ses_b', 'user', 1, '{"text":"read a.txt","time":{"created":1767225701000}}');
+        INSERT INTO session_message VALUES ('m2', 'ses_b', 'assistant', 2,
+            '{"model":{"providerID":"anthropic","id":"m"},"content":[],"time":{"created":1767225702000}}');
+        INSERT INTO session_part VALUES ('m2', 'ses_b', 0,
+            '{"type":"tool","id":"call_2","name":"bash","state":{"status":"completed","input":{"command":"cat a.txt"},"content":[{"type":"text","text":"hello"}]}}');
+        INSERT INTO session_part VALUES ('m2', 'ses_b', 1, '{"type":"text","text":"It says hello."}');"#,
+    )
+    .unwrap();
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn opencode_database_sessions_of_both_generations_come_back() {
+    let sandbox = Sandbox::new("opencode");
+    let data = sandbox.path("home/.local/share/opencode");
+    opencode_database(&data);
+    let found = opencode_found(&sandbox);
+    let ids: Vec<&str> = found.chats.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["ses_b", "ses_a"], "the database replaces the JSON files");
+    assert!(found.keys.iter().any(|k| k.provider == "deepseek"));
+    assert!(!data.join("opencode.db-wal").exists());
+
+    let newer = read_chat(&found, &found.chats[0]).unwrap();
+    assert_eq!(spoken(&newer.turns).len(), 3, "{:?}", spoken(&newer.turns));
+    let older = read_chat(&found, &found.chats[1]).unwrap();
+    assert_eq!(older.title.as_deref(), Some("count the files"));
+    let said = spoken(&older.turns);
+    assert!(
+        said.last().unwrap().starts_with("compaction keeping 2:"),
+        "{said:?}"
+    );
+    assert_eq!(older.agents.len(), 1);
+
+    let report = migrate(&sandbox.paths(), &[found], &everything()).await;
+    assert_eq!(report.count(Status::Failed), 0, "{}", report.render());
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+    let text = std::fs::read_to_string(&sandbox.sessions("/work/b")[0].path).unwrap();
+    assert!(text.contains(r#""name":"shell""#), "{text}");
+}
+
+#[test]
+fn a_broken_opencode_file_does_not_stop_the_rest() {
+    let sandbox = Sandbox::new("opencode");
+    std::fs::write(sandbox.path("home/.config/opencode/opencode.jsonc"), "{ unclosed").unwrap();
+    let found = opencode_found(&sandbox);
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    assert!(!found.keys.is_empty() && !found.files.is_empty() && !found.chats.is_empty());
+}
+
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.

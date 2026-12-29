@@ -12,7 +12,7 @@ below are grouped in the order most people need them.
 | [Models and logins](models-and-logins.md) | Choose providers and models, set roles and fallbacks, and sign in with keys, subscriptions or cloud accounts. |
 | [Permissions](permissions.md) | Control what agents may do: modes, rules, approvals and the guards against destructive commands. |
 | [Sessions and checkpoints](sessions-and-checkpoints.md) | Resume, fork, export and share sessions, file bug reports, compact context and rewind. |
-| [Migrating from another harness](migrating.md) | Bring your setup over from pi, omp, jcode, Claude Code, Codex CLI or Hermes with `azazel migrate` or `/migrate`. |
+| [Migrating from another harness](migrating.md) | Bring your setup over from pi, omp, jcode, Claude Code, Codex CLI, Hermes or OpenCode with `azazel migrate` or `/migrate`. |
 
 ## Configure
 

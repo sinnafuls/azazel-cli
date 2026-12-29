@@ -1,0 +1,1 @@
+{ "model": "anthropic/other", "mcp": { "tracker": { "type": "local", "command": ["tracker-mcp"] } } }

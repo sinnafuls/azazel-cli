@@ -1201,6 +1201,17 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
             "web_extract" => "web_fetch",
             _ => return None,
         },
+        Source::Opencode => match name {
+            "bash" => "shell",
+            "apply_patch" => "patch",
+            "list" => "read",
+            "todowrite" | "todoread" => "todo",
+            "subagent" => "task",
+            "question" => "ask_user",
+            "webfetch" => "web_fetch",
+            "websearch" => "web_search",
+            _ => return None,
+        },
     };
     Some(azazel)
 }

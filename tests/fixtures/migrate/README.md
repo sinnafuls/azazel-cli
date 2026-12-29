@@ -15,3 +15,5 @@ The shapes follow each harness's own description of its files:
 | jcode | The serde types of `jcode-session-types`, `jcode-message-types`, `jcode-config-types` and `jcode-memory-types`, and `docs/SYSTEM_PROMPT_CONFIG.md` (github.com/1jehuang/jcode) |
 | Claude Code | The settings, memory, sub-agent, slash-command and MCP pages of code.claude.com/docs, and the transcript lines Claude Code writes under `~/.claude/projects` |
 | Codex CLI | `docs/config.md` and the `RolloutLine`, `SessionMeta`, `ResponseItem` and `EventMsg` types of `codex-rs/protocol` (github.com/openai/codex), and the custom-prompts and config-reference pages of its documentation |
+| Hermes | `persistence/sqlite/_schema_ddl.py`, `hermes_cli/config_defaults.py` and the memory and MCP tools of Hermes Agent (github.com/NousResearch/hermes-agent); its `state.db` is created by the test that needs it |
+| OpenCode | The config, credential and session schemas of `packages/core` and `packages/schema` (github.com/anomalyco/opencode), the JSON storage of its earlier releases included; its database is created by the test that needs it |

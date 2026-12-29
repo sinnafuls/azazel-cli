@@ -16,6 +16,7 @@ pub mod curator;
 pub mod ext;
 pub mod frontmatter;
 pub mod hooks;
+pub mod jsonc;
 pub mod ledger;
 pub mod limits;
 pub mod media;

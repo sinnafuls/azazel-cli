@@ -155,58 +155,6 @@ pub struct Scan {
     pub looked: Vec<PathBuf>,
 }
 
-/// JSON with `//` and `/* */` comments and trailing commas removed (VS Code writes both).
-fn strip_jsonc(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut in_string = false;
-    while let Some(c) = chars.next() {
-        if in_string {
-            out.push(c);
-            match c {
-                '\\' => out.extend(chars.next()),
-                '"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
-        match (c, chars.peek()) {
-            ('"', _) => {
-                in_string = true;
-                out.push(c);
-            }
-            ('/', Some('/')) => {
-                for skipped in chars.by_ref() {
-                    if skipped == '\n' {
-                        out.push('\n');
-                        break;
-                    }
-                }
-            }
-            ('/', Some('*')) => {
-                chars.next();
-                let mut previous = ' ';
-                for skipped in chars.by_ref() {
-                    if previous == '*' && skipped == '/' {
-                        break;
-                    }
-                    previous = skipped;
-                }
-            }
-            (',', _) => {
-                // A comma followed only by white space and a closing bracket is a trailing one.
-                let mut ahead = chars.clone();
-                let next = ahead.find(|c| !c.is_whitespace());
-                if !matches!(next, Some('}' | ']')) {
-                    out.push(c);
-                }
-            }
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 /// `${env:NAME}` as azazel writes it, `${NAME}`; and what else in `text` azazel does not fill in.
 fn variables(text: &str, unfilled: &mut Vec<String>) -> String {
     let text = text.replace("${env:", "${");
@@ -353,7 +301,7 @@ pub fn scan(clients: &[Client], dirs: &Dirs) -> Scan {
                     continue;
                 }
             };
-            let root: Value = match serde_json::from_str(&strip_jsonc(&text)) {
+            let root: Value = match serde_json::from_str(&azazel_core::jsonc::strip(&text)) {
                 Ok(root) => root,
                 Err(e) => {
                     scan.problems.push((file, format!("not valid JSON: {e}")));
@@ -542,7 +490,7 @@ mod tests {
     fn comments_and_trailing_commas_are_removed_but_strings_are_kept() {
         let text =
             "{ \"a\": \"// not a comment, \", // gone\n \"b\": [1, 2, ], /* gone */ \"c\": \"x\\\"/*y\", }";
-        let value: Value = serde_json::from_str(&strip_jsonc(text)).unwrap();
+        let value: Value = serde_json::from_str(&azazel_core::jsonc::strip(text)).unwrap();
         assert_eq!(value["a"], "// not a comment, ");
         assert_eq!(value["b"], serde_json::json!([1, 2]));
         assert_eq!(value["c"], "x\"/*y");

@@ -1,6 +1,6 @@
 # Migrating from another harness
 
-`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI or Hermes into azazel: providers,
+`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes or OpenCode into azazel: providers,
 models and roles, API keys, skills, custom commands, agent definitions, MCP servers, rule files, settings,
 conversations and memories.
 
@@ -22,7 +22,7 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes` or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode` or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
@@ -85,13 +85,14 @@ a session attached from elsewhere.
 | Claude Code | `~/.claude` and `~/.claude.json` | `CLAUDE_CONFIG_DIR` (the state file is then `.claude.json` inside it) |
 | Codex CLI | `~/.codex` | `CODEX_HOME` |
 | Hermes | `%LOCALAPPDATA%\hermes` on Windows, `~/.hermes` on macOS and Linux | `HERMES_HOME`, `HERMES_DATA_DIR_SUFFIX`; a profile picked with `hermes profile use` (`profiles/<name>`) |
+| OpenCode | `~/.config/opencode` and `~/.local/share/opencode`, on Windows too | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG`, `OPENCODE_DB` |
 
 A harness that is not installed is left out without a word; when none is found the command says where it
 looked.
 
 ## What is brought over
 
-Hermes is described [below](#hermes); the table covers the others.
+Hermes and OpenCode are described [below](#hermes); the table covers the others.
 
 | Kind | From | To |
 |---|---|---|
@@ -312,6 +313,26 @@ skipped.
 
 Hermes's `terminal` is `shell`, `process` is `job`, `read_file` and `write_file` are `read` and `write`,
 `search_files` is `grep`, `patch` is `edit`, `delegate_task` is `task`, `clarify` is `ask_user`.
+
+## OpenCode
+
+| Kind | From | To, and what is left |
+|---|---|---|
+| `models` | `opencode.json` and `.jsonc`: `provider`/`providers`, `model`, `small_model` | Providers, the `default` and `smol` roles |
+| `keys` | `auth.json`, the database's `credential` table, `options.apiKey` (also `{file:…}`) | `{env:NAME}` becomes the provider's `api_key_env` |
+| sign-ins | `auth.json`, `credential` | Listed, never copied |
+| `skills` | `skill/`, `skills/`, listed paths, the project's `.opencode/` | Addresses are named |
+| `commands` | `command/`, `commands/`, `command` in the configuration | A command no longer picks an agent; ``!`shell` `` is left as written |
+| `agents` | `agent/`, `agents/`, `mode/`, `modes/`, `agent` in the configuration | Denied tools become `disallowed-tools`; other permissions and changes to built-in agents are named |
+| `rules` | the global `AGENTS.md`, files in `instructions` | Patterns and addresses are named; a project's `AGENTS.md` or `CLAUDE.md` is read where it is |
+| `mcp` | `mcp`, `mcp.servers` | `{env:NAME}` becomes `${NAME}`; `oauth` is named |
+| `settings` | `permission` for everything (`allow`, `ask`) | `auto` or `manual`; other rules, themes, keybinds, plugins, formatters and language servers are named |
+| `chats` | `opencode.db` and `opencode-<channel>.db`; without a database the JSON files under `storage/` and `project/` | With sub-agents, without what a revert took back |
+| `memory` | none | OpenCode keeps none |
+
+Its `bash` is `shell`, `apply_patch` is `patch`, `list` is `read`, `todowrite` is `todo`, `subagent` is
+`task`, `question` is `ask_user`, `webfetch` and `websearch` are `web_fetch` and `web_search`. A project's
+own models and permissions are named and not carried over.
 
 ## The report
 

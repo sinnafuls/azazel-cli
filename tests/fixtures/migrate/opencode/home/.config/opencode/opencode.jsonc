@@ -1,0 +1,21 @@
+{
+  // the user's own
+  "model": "team-gateway/fast#high",
+  "small_model": "openrouter/example/small",
+  "permission": { "*": "allow", "bash": { "rm *": "deny" } },
+  "theme": "dark",
+  "provider": {
+    "team-gateway": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "https://llm.example.com/v1", "apiKey": "{env:TEAM_KEY}" },
+      "models": { "fast": { "id": "big-model", "limit": { "context": 200000, "output": 8000 } } },
+    },
+    "anthropic": { "options": { "apiKey": "test-key-anthropic" } },
+  },
+  "mcp": {
+    "notes": { "type": "local", "command": ["notes-mcp", "--stdio"], "environment": { "TOKEN": "{env:NOTES_TOKEN}" }, "timeout": 30000 },
+    "docs": { "type": "remote", "url": "https://docs.example.com/mcp", "enabled": false }
+  },
+  "command": { "explain": { "template": "Explain $ARGUMENTS", "description": "Explain something" } },
+  "instructions": ["style.md", "docs/*.md"]
+}
