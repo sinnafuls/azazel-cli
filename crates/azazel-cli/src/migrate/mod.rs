@@ -14,6 +14,7 @@ mod jcode;
 mod model;
 mod omp;
 mod pi;
+mod projects;
 #[cfg(test)]
 mod tests;
 mod write;
@@ -26,6 +27,7 @@ use azazel_core::Paths;
 
 pub use self::convert::Env;
 pub use self::model::{Chat, ChatRef, Found, Kind, MemoryItem, Report, Scope, Source, Status};
+pub use self::projects::{Project, choose, known_projects};
 use crate::print::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
 
 /// What to bring over, and how.
@@ -75,6 +77,17 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
             Source::Codex => codex::scan(env, project),
         })
         .collect()
+}
+
+/// Adds what the source of `found` holds for `project` alone.
+fn scan_project(env: &Env, project: &Path, found: &mut Found) {
+    match found.source {
+        Source::Pi => pi::scan_project(env, project, found),
+        Source::Omp => omp::scan_project(env, project, found),
+        Source::Jcode => jcode::scan_project(env, project, found),
+        Source::Claude => claude::scan_project(env, project, found),
+        Source::Codex => codex::scan_project(env, project, found),
+    }
 }
 
 /// Reads one conversation of the source `found` came from.
@@ -171,9 +184,13 @@ pub fn parse_kinds(names: &[String]) -> Result<Vec<Kind>, String> {
 
 /// What a source holds, in a line: `16 models and roles, 3 keys, 240 chats`.
 pub fn counts(found: &Found) -> String {
+    described(|kind| found.count(kind))
+}
+
+fn described(count: impl Fn(Kind) -> usize) -> String {
     let parts: Vec<String> = Kind::ALL
         .into_iter()
-        .filter_map(|kind| match found.count(kind) {
+        .filter_map(|kind| match count(kind) {
             0 => None,
             count => Some(kind.counted(count)),
         })
@@ -234,7 +251,9 @@ pub struct Args<'a> {
     pub only: &'a [String],
     pub dry_run: bool,
     pub overwrite: bool,
-    pub project: Option<&'a Path>,
+    /// The projects named; the current one when empty.
+    pub projects: &'a [PathBuf],
+    pub all_projects: bool,
 }
 
 /// `azazel migrate`: reads the sources, brings their data over and prints the report. The exit
@@ -251,15 +270,19 @@ pub async fn run(args: &Args<'_>, paths: &Paths) -> u8 {
         eprintln!("azazel: cannot find your home directory");
         return EXIT_FAILED;
     };
-    let project = match args.project {
-        Some(dir) if !dir.is_dir() => {
+    let mut named: Vec<PathBuf> = Vec::new();
+    for dir in args.projects {
+        if !dir.is_dir() {
             eprintln!("azazel: {} is not a directory", dir.display());
             return EXIT_USAGE;
         }
-        Some(dir) => azazel_core::paths::canonical(dir),
-        None => paths.project_root.clone(),
-    };
-    let found = scan(&env, &project, &sources);
+        let dir = azazel_core::paths::canonical(dir);
+        if !named.contains(&dir) {
+            named.push(dir);
+        }
+    }
+    let project = named.first().unwrap_or(&paths.project_root).clone();
+    let mut found = scan(&env, &project, &sources);
     if found.is_empty() {
         let looked: Vec<String> = sources
             .iter()
@@ -272,6 +295,23 @@ pub async fn run(args: &Args<'_>, paths: &Paths) -> u8 {
             false => EXIT_FAILED,
         };
     }
+    let here = Project::read(&env, &project, &found);
+    // The projects brought over besides `here`, and the ones only named to the user.
+    let (mut others, mut left) = (Vec::new(), Vec::new());
+    if args.all_projects || named.is_empty() {
+        let mut known = known_projects(&env, paths, &found);
+        known.retain(|other| other.dir != here.dir);
+        match args.all_projects {
+            true => others = known,
+            false => left = known,
+        }
+    } else {
+        others = named[1..]
+            .iter()
+            .map(|dir| Project::read(&env, dir, &found))
+            .collect();
+    }
+    choose(&mut found, &here, true, &others.iter().collect::<Vec<_>>());
     let chatty = std::io::stderr().is_terminal();
     for found in &found {
         eprintln!("{}: {}", found.source.label(), counts(found));
@@ -282,6 +322,17 @@ pub async fn run(args: &Args<'_>, paths: &Paths) -> u8 {
     }
     let report = migrate(paths, &found, &options).await;
     println!("{}", report.render());
+    left.retain(|other| other.has(&options.kinds));
+    if !left.is_empty() {
+        println!("\nother projects have things of their own, which are not brought over:");
+        for other in &left {
+            println!("  {}: {}", other.dir.display(), other.counts(&options.kinds));
+        }
+        println!(
+            "name the ones to include with --project <DIR> (once for each, this one too), or take them all with \
+             --all-projects"
+        );
+    }
     match report.count(Status::Failed) {
         0 => EXIT_OK,
         _ => EXIT_FAILED,

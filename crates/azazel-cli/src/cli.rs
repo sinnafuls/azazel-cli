@@ -585,11 +585,15 @@ pub enum Sub {
         /// Replace what is already there instead of leaving it
         #[arg(long)]
         overwrite: bool,
-        /// The project whose own files (skills, commands, MCP servers) are brought over; this one when left out
+        /// A project whose own files (skills, commands, MCP servers) are brought over, instead of this one; may be
+        /// given several times
         #[arg(long, value_name = "DIR")]
-        project: Option<PathBuf>,
+        project: Vec<PathBuf>,
+        /// Bring over the own files of every project the sources know of
+        #[arg(long, conflicts_with = "project")]
+        all_projects: bool,
         /// Rename the tool calls of conversations imported earlier to azazel's tools, keeping a copy of each file it changes
-        #[arg(long, conflicts_with_all = ["from", "only", "dry_run", "overwrite", "project"])]
+        #[arg(long, conflicts_with_all = ["from", "only", "dry_run", "overwrite", "project", "all_projects"])]
         fix_chats: bool,
     },
     /// Install and manage packages of skills, agents, commands and extensions

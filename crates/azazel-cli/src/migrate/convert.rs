@@ -19,6 +19,8 @@ pub struct Env {
     /// Where programs keep per-user configuration: `%APPDATA%` on Windows,
     /// `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME` or `~/.config` elsewhere.
     pub config: PathBuf,
+    /// The directory for temporary files: nothing below it is taken for a project on its own.
+    pub temp: PathBuf,
     vars: HashMap<String, String>,
 }
 
@@ -40,7 +42,13 @@ impl Env {
         } else {
             set("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"))
         };
-        Some(Env { home, config, vars })
+        let temp = std::env::temp_dir();
+        Some(Env {
+            home,
+            config,
+            temp,
+            vars,
+        })
     }
 
     /// A home directory with nothing set in the environment.
@@ -48,6 +56,7 @@ impl Env {
         Env {
             home: home.to_path_buf(),
             config: home.join(".config"),
+            temp: home.join("tmp"),
             vars: HashMap::new(),
         }
     }

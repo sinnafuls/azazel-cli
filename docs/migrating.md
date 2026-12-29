@@ -27,9 +27,29 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
 | `--fix-chats` | Repair conversations imported by an earlier version; takes no other flag (see [Conversations](#conversations)) |
-| `--project <DIR>` | The project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`) are read and whose `.azazel/` they go to. Default: the project you are in |
+| `--project <DIR>` | A project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`) are read and whose `.azazel/` they go to; may be given several times. Default: the project you are in |
+| `--all-projects` | The own files of every project the sources know of, instead of naming them; not with `--project` |
 
 The exit code is 1 when something failed, and when a source named with `--from` is not installed.
+
+## Several projects
+
+Chats and memories of every project always come over. A project's own files are written into its
+`.azazel/` directory, so only the project you are in gets them unless you say otherwise. The report, a dry
+run's too, ends by naming the other projects that have something, with what each has. Include them with
+`--project <DIR>` once for each (then list the one you are in too, if you want it), or with `--all-projects`.
+
+```sh
+azazel migrate --all-projects --dry-run
+azazel migrate --project ~/code/site --project ~/code/shop
+```
+
+The projects known are the directories conversations were held in and those Claude Code and Codex list,
+each taken to its project root. One that no longer exists, your home directory, a drive root and anything
+in the temporary directory are left out; the disk is not searched. Name such a directory with `--project` to
+take it anyway. In `/migrate` a third list appears when other projects have something, with only the current
+project ticked. A project's MCP servers wait for your approval as before, and bringing files into a project
+does not trust it. When writing into one project fails, the report says so and the others are still done.
 
 ## Where each harness is looked for
 

@@ -244,6 +244,20 @@ impl Form {
         self
     }
 
+    /// Only the first `rows` options of question `at` ticked, a list that takes several.
+    pub fn first_picked(mut self, at: usize, rows: usize) -> Form {
+        let other = self.other.clone();
+        if let Some(field) = self.fields.get_mut(at) {
+            let cursor = field.list.selected().unwrap_or(0);
+            for (row, on) in field.picked.iter_mut().enumerate() {
+                *on = row < rows;
+            }
+            field.list.set_items(field.items(&other));
+            field.list.set_cursor(cursor);
+        }
+        self
+    }
+
     /// Whether the form has more than one question, and with them tabs and a tab to send from.
     fn several(&self) -> bool {
         self.fields.len() > 1

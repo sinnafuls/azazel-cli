@@ -146,6 +146,14 @@ fn base(paths: &Paths, scope: &Scope) -> PathBuf {
     }
 }
 
+/// What a line about something of a project's ends in, so that it says which project.
+fn in_project(scope: &Scope) -> String {
+    match scope {
+        Scope::Home => String::new(),
+        Scope::Project(dir) => format!(" (in {})", dir.display()),
+    }
+}
+
 // ---------------------------------------------------------------- models and settings
 
 /// `text` of a `models.yml` with `entries` added to its providers. Comments and layout of what
@@ -597,7 +605,11 @@ fn file(run: &mut Run<'_>, item: &FileItem, root: &Path, builtins: &Builtins) {
         return run.say(
             item.kind,
             Status::Skipped,
-            format!("{}: built-in, azazel has its own", from.display()),
+            format!(
+                "{}: built-in, azazel has its own{}",
+                from.display(),
+                in_project(&item.scope)
+            ),
         );
     }
     if (to.exists() || run.planned.files.contains(&to)) && !run.options.overwrite {
@@ -622,7 +634,12 @@ fn file(run: &mut Run<'_>, item: &FileItem, root: &Path, builtins: &Builtins) {
             }
             run.say(item.kind, Status::Imported, what);
             for note in &item.notes {
-                run.say(item.kind, Status::Lossy, format!("{}: {note}", item.to.display()));
+                let about = in_project(&item.scope);
+                run.say(
+                    item.kind,
+                    Status::Lossy,
+                    format!("{}: {note}{about}", item.to.display()),
+                );
             }
         }
         Err(e) => run.say(item.kind, Status::Failed, format!("{what}: {e}")),
@@ -646,7 +663,7 @@ fn servers(run: &mut Run<'_>, found: &Found) {
                 run.say(
                     Kind::Mcp,
                     Status::Lossy,
-                    format!("server {name} is left out: {why}"),
+                    format!("server {name} is left out: {why}{}", in_project(&server.scope)),
                 );
                 continue;
             }
@@ -685,7 +702,8 @@ fn servers(run: &mut Run<'_>, found: &Found) {
                 }
                 run.say(Kind::Mcp, Status::Imported, what);
                 if let Some(note) = note {
-                    run.say(Kind::Mcp, Status::Lossy, format!("server {name}: {note}"));
+                    let about = in_project(&server.scope);
+                    run.say(Kind::Mcp, Status::Lossy, format!("server {name}: {note}{about}"));
                 }
             }
             Err(e) => run.say(Kind::Mcp, Status::Failed, format!("{what}: {e}")),

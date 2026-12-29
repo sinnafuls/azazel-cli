@@ -580,6 +580,7 @@ async fn run(cli: Cli, extensions: Vec<Box<dyn Extension>>) -> u8 {
             dry_run,
             overwrite,
             project,
+            all_projects,
             fix_chats,
         }) => {
             if *fix_chats {
@@ -590,7 +591,8 @@ async fn run(cli: Cli, extensions: Vec<Box<dyn Extension>>) -> u8 {
                 only,
                 dry_run: *dry_run,
                 overwrite: *overwrite,
-                project: project.as_deref(),
+                projects: project,
+                all_projects: *all_projects,
             };
             return migrate::run(&args, &paths).await;
         }

@@ -23,6 +23,20 @@ pub fn root(env: &Env) -> PathBuf {
     env.dir("CODEX_HOME", ".codex")
 }
 
+/// The directories `config.toml` lists as projects.
+pub fn known_dirs(env: &Env) -> Vec<PathBuf> {
+    let root = root(env);
+    let config = read_toml(&mut Found::new(Source::Codex, &root), &root.join("config.toml"));
+    let projects = config
+        .as_ref()
+        .and_then(|config| config.get("projects")?.as_table());
+    projects
+        .into_iter()
+        .flatten()
+        .map(|(path, _)| PathBuf::from(path))
+        .collect()
+}
+
 fn providers(found: &mut Found, config: &toml::Table) -> Providers {
     let mut known = Providers::default();
     let tables = config.get("model_providers").and_then(toml::Value::as_table);

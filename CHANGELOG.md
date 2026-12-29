@@ -8,6 +8,7 @@ GitHub are its section here.
 ### Added
 
 - `/usage`, `azazel usage` and the status line show what an OpenCode Go subscription has left of its 5-hour, weekly and monthly limits, for a key stored with `azazel login opencode-go`.
+- `azazel migrate` can bring the own skills, commands, agents, rules and MCP servers of several projects in one run: give `--project` more than once, or `--all-projects`. A run that leaves other projects out names them, and `/migrate` offers them in a list of their own.
 
 ### Fixed
 

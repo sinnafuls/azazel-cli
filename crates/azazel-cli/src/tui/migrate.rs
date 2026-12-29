@@ -10,15 +10,24 @@ use super::form::Form;
 use super::overlay::{Action, Overlay};
 use super::pager::{self, Source as Shown, Start};
 use super::{Internal, Tui};
-use crate::migrate::{self, Env, Found, Kind, Options, Report, Status};
+use crate::migrate::{self, Env, Found, Kind, Options, Project, Report, Status};
 
-/// What was found, and the rows of the two lists it is chosen from.
+/// What was found, and the rows of the lists it is chosen from.
 pub(super) struct Offer {
     found: Vec<Found>,
     /// The rows of the sources, in the order of `found`.
     sources: Vec<String>,
     /// The kinds that have something to bring over, each with its row.
     kinds: Vec<(Kind, String)>,
+    projects: Option<Projects>,
+}
+
+/// The third list, offered when other projects than this one have something.
+struct Projects {
+    here: Project,
+    others: Vec<Project>,
+    /// The row of this project, then those of the others.
+    rows: Vec<String>,
 }
 
 /// What the user ticked.
@@ -30,7 +39,7 @@ pub(super) struct Pick {
 /// What came of work done beside the UI loop.
 pub(super) enum Step {
     /// The sources were read.
-    Found(Result<Vec<Found>, String>),
+    Found(Result<Box<Offer>, String>),
     /// What is being worked on, for the line above the input.
     Progress(String),
     /// The dry run of what was ticked.
@@ -55,7 +64,37 @@ impl Offer {
             found,
             sources,
             kinds,
+            projects: None,
         }
+    }
+
+    /// Adds the list of projects, when `others` has any; `here` is the one the sources were
+    /// scanned for.
+    fn with_projects(mut self, here: Project, others: Vec<Project>) -> Offer {
+        if others.is_empty() {
+            return self;
+        }
+        // A kind only another project has is one to choose too.
+        self.kinds = Kind::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                let total: usize = self.found.iter().map(|found| found.count(kind)).sum::<usize>()
+                    + others.iter().map(|other| other.count(kind)).sum::<usize>();
+                (total > 0).then(|| (kind, format!("{}: {}", kind.counted(total), kind.about())))
+            })
+            .collect();
+        let mut rows = vec![format!(
+            "{} (this project): {}",
+            here.dir.display(),
+            here.counts(&Kind::ALL)
+        )];
+        rows.extend(
+            others
+                .iter()
+                .map(|other| format!("{}: {}", other.dir.display(), other.counts(&Kind::ALL))),
+        );
+        self.projects = Some(Projects { here, others, rows });
+        self
     }
 
     fn form(&self, other: &str) -> Form {
@@ -66,18 +105,24 @@ impl Offer {
             ..Question::text(text)
         };
         let kinds = self.kinds.iter().map(|(_, row)| row.clone()).collect();
-        Form::new(
-            vec![
-                list("From", "Bring over from which of these?", self.sources.clone()),
-                list("What", "What of theirs?", kinds),
-            ],
-            other,
-        )
-        .all_picked()
+        let mut questions = vec![
+            list("From", "Bring over from which of these?", self.sources.clone()),
+            list("What", "What of theirs?", kinds),
+        ];
+        if let Some(projects) = &self.projects {
+            let text = "Whose own skills, commands and MCP servers? They are written into each project.";
+            questions.push(list("Projects", text, projects.rows.clone()));
+        }
+        let form = Form::new(questions, other).all_picked();
+        // Writing into another repository is for the user to ask for.
+        match self.projects {
+            Some(_) => form.first_picked(2, 1),
+            None => form,
+        }
     }
 
-    /// The sources and kinds the answers of the form name.
-    fn picked(self, answers: &[Vec<String>]) -> Pick {
+    /// The sources, kinds and projects the answers of the form name.
+    fn picked(mut self, answers: &[Vec<String>]) -> Pick {
         let ticked =
             |question: usize, row: &String| answers.get(question).is_some_and(|rows| rows.contains(row));
         let kinds = self
@@ -86,6 +131,17 @@ impl Offer {
             .filter(|(_, row)| ticked(1, row))
             .map(|(kind, _)| *kind)
             .collect();
+        if let Some(projects) = &self.projects {
+            let others: Vec<&Project> = projects
+                .others
+                .iter()
+                .zip(&projects.rows[1..])
+                .filter(|(_, row)| ticked(2, row))
+                .map(|(other, _)| other)
+                .collect();
+            let keep = ticked(2, &projects.rows[0]);
+            migrate::choose(&mut self.found, &projects.here, keep, &others);
+        }
         let found = self
             .found
             .into_iter()
@@ -103,13 +159,18 @@ impl Tui {
         let Some(env) = Env::detect() else {
             return self.fail("cannot find your home directory");
         };
-        let project = self.env.paths.project_root.clone();
+        let paths = self.env.paths.clone();
         let done = self.internal_tx.clone();
         self.notice = Some("looking for other harnesses…".to_string());
         tokio::task::spawn_blocking(move || {
-            let found = migrate::scan(&env, &project, &migrate::Source::ALL);
+            let found = migrate::scan(&env, &paths.project_root, &migrate::Source::ALL);
             let found = match found.is_empty() {
-                false => Ok(found),
+                false => {
+                    let here = Project::read(&env, &paths.project_root, &found);
+                    let mut others = migrate::known_projects(&env, &paths, &found);
+                    others.retain(|other| other.dir != here.dir);
+                    Ok(Box::new(Offer::of(found).with_projects(here, others)))
+                }
                 true => Err(migrate::Source::ALL
                     .iter()
                     .map(|source| {
@@ -153,15 +214,14 @@ impl Tui {
                 self.notice = None;
                 self.info(&format!("nothing to migrate. Looked in:\n{looked}"));
             }
-            Step::Found(Ok(found)) => {
+            Step::Found(Ok(offer)) => {
                 self.notice = None;
-                let offer = Offer::of(found);
                 if offer.kinds.is_empty() {
                     return self
                         .info("the harnesses found hold nothing azazel does not already read where it is");
                 }
                 let form = offer.form(&format!("Other{}", self.theme.glyph(Glyph::Ellipsis)));
-                let mut overlay = Overlay::form(form, Action::Migrate(Box::new(offer)));
+                let mut overlay = Overlay::form(form, Action::Migrate(offer));
                 overlay.title = "Migrate".to_string();
                 self.overlay = Some(overlay);
             }
@@ -283,5 +343,39 @@ mod tests {
         assert!(answers[0].is_empty(), "{answers:?}");
         let pick = offer.picked(&answers);
         assert!(pick.found.is_empty());
+    }
+
+    #[test]
+    fn the_projects_other_than_this_one_start_unticked_and_are_left_out() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        use super::super::form::Step;
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::at(&dir.path().join("home"));
+        std::fs::create_dir_all(env.home.join(".pi/agent")).unwrap();
+        for name in ["here", "there"] {
+            let prompts = dir.path().join(name).join(".pi/prompts");
+            std::fs::create_dir_all(&prompts).unwrap();
+            std::fs::write(prompts.join(format!("{name}.md")), "Do it.\n").unwrap();
+        }
+        let found = migrate::scan(&env, &dir.path().join("here"), &[Source::Pi]);
+        let here = Project::read(&env, &dir.path().join("here"), &found);
+        let there = Project::read(&env, &dir.path().join("there"), &found);
+        let offer = Offer::of(found).with_projects(here, vec![there]);
+
+        let mut form = offer.form("Other");
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        // The sources and kinds are confirmed as they are; so is the list of projects.
+        for _ in 0..3 {
+            assert!(matches!(form.on_key(&enter), Step::Pending));
+        }
+        let Step::Done(answers) = form.on_key(&enter) else {
+            panic!("the form is sent");
+        };
+        let rows = &offer.projects.as_ref().unwrap().rows;
+        assert_eq!(answers[2], rows[..1], "{rows:?}");
+        let pick = offer.picked(&answers);
+        let to: Vec<_> = pick.found[0].files.iter().map(|file| file.to.clone()).collect();
+        assert_eq!(to, [Path::new("commands").join("here.md")]);
     }
 }

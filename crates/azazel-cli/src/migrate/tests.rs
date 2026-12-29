@@ -1529,3 +1529,87 @@ async fn claude_rules_join_those_that_are_there_and_project_servers_go_to_the_pr
             .any(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
     );
 }
+
+// ---------------------------------------------------------------- several projects
+
+/// A project with a command of its own for pi.
+fn project_with_command(dir: &Path, name: &str) {
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::create_dir_all(dir.join(".pi/prompts")).unwrap();
+    std::fs::write(dir.join(".pi/prompts").join(format!("{name}.md")), "Do it.\n").unwrap();
+}
+
+/// A conversation of Codex held in `cwd`, which is all that makes it a project Codex knows.
+fn codex_knows(home: &Path, cwds: &[&Path]) {
+    let sessions = home.join(".codex/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    for (n, cwd) in cwds.iter().enumerate() {
+        let meta = serde_json::json!({"type": "session_meta", "payload": {"id": n.to_string(), "cwd": cwd}});
+        std::fs::write(sessions.join(format!("rollout-{n}.jsonl")), format!("{meta}\n")).unwrap();
+    }
+}
+
+#[test]
+fn known_projects_are_the_roots_that_exist_and_have_something() {
+    let sandbox = Sandbox::new("pi");
+    let env = sandbox.env();
+    let listed = sandbox.path("listed");
+    let held = sandbox.path("held");
+    let temporary = env.temp.join("scratch");
+    for (dir, name) in [(&listed, "a"), (&held, "b"), (&temporary, "c"), (&env.home, "d")] {
+        project_with_command(dir, name);
+    }
+    let bare = sandbox.path("bare");
+    std::fs::create_dir_all(bare.join(".git")).unwrap();
+    std::fs::create_dir_all(held.join("src")).unwrap();
+    // Twice in one project, once below its root; then what is not to be taken.
+    codex_knows(
+        &env.home,
+        &[
+            &held,
+            &held.join("src"),
+            &temporary,
+            &env.home,
+            &bare,
+            &sandbox.path("gone"),
+        ],
+    );
+    let state = serde_json::json!({"projects": {listed.to_string_lossy(): {}}});
+    std::fs::write(env.home.join(".claude.json"), state.to_string()).unwrap();
+
+    let found = scan(&env, &sandbox.project(), &Source::ALL);
+    let dirs: Vec<PathBuf> = known_projects(&env, &sandbox.paths(), &found)
+        .into_iter()
+        .map(|project| project.dir)
+        .collect();
+    let canonical = azazel_core::paths::canonical;
+    assert_eq!(dirs, [canonical(&held), canonical(&listed)]);
+}
+
+#[tokio::test]
+async fn several_projects_are_brought_over_and_one_that_fails_stops_nothing() {
+    let sandbox = Sandbox::new("pi");
+    let env = sandbox.env();
+    let broken = sandbox.path("broken");
+    let fine = sandbox.path("fine");
+    project_with_command(&broken, "one");
+    project_with_command(&fine, "two");
+    // A file where its `.azazel` directory would go.
+    std::fs::write(broken.join(".azazel"), "").unwrap();
+
+    let mut found = scan(&env, &sandbox.project(), &[Source::Pi]);
+    let here = Project::read(&env, &sandbox.project(), &found);
+    let others = [
+        Project::read(&env, &broken, &found),
+        Project::read(&env, &fine, &found),
+    ];
+    choose(&mut found, &here, false, &[&others[0], &others[1]]);
+    let report = migrate(&sandbox.paths(), &found, &everything()).await;
+
+    assert_eq!(report.count(Status::Failed), 1, "{}", report.render());
+    let failed = report.of(Source::Pi, Kind::Commands, Status::Failed)[0];
+    assert!(failed.contains("broken"), "{failed}");
+    assert!(fine.join(".azazel/commands/two.md").is_file());
+    // The project that was left out gets nothing.
+    assert!(!sandbox.path("project/.azazel/commands").exists());
+}

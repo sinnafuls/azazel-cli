@@ -34,6 +34,19 @@ fn state_file(env: &Env) -> PathBuf {
     }
 }
 
+/// The directories the state file lists as projects.
+pub fn known_dirs(env: &Env) -> Vec<PathBuf> {
+    let state = read_json(&mut Found::new(Source::Claude, &root(env)), &state_file(env));
+    let projects = state
+        .as_ref()
+        .and_then(|state| state.get("projects")?.as_object());
+    projects
+        .into_iter()
+        .flatten()
+        .map(|(path, _)| PathBuf::from(path))
+        .collect()
+}
+
 /// The name Claude Code gives a project's directory under `projects/`.
 fn sanitized(path: &str) -> String {
     path.chars()

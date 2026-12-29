@@ -40,6 +40,19 @@ impl Sandbox {
 
     /// `azazel migrate` as the user whose home the sandbox is.
     fn migrate(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    /// The same, for a process whose temporary files go to `temp`.
+    fn migrate_with_temp(&self, temp: &Path, args: &[&str]) -> Output {
+        let mut command = self.command(args);
+        for variable in ["TMPDIR", "TMP", "TEMP"] {
+            command.env(variable, temp);
+        }
+        command.output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::cargo_bin("azazel").unwrap();
         command
             .env("AZAZEL_HOME", self.path("azazel"))
@@ -63,9 +76,8 @@ impl Sandbox {
             .arg("--cwd")
             .arg(self.path("project"))
             .arg("migrate")
-            .args(args)
-            .output()
-            .unwrap()
+            .args(args);
+        command
     }
 
     fn json(&self, relative: &str) -> Value {
@@ -157,4 +169,101 @@ fn a_dry_run_prints_the_plan_and_a_run_brings_it_over() {
     assert!(stdout.starts_with("pi ("), "{stdout}");
     assert!(stdout.contains("\n0 imported, "), "{stdout}");
     assert!(!stdout.contains("  models\n"), "{stdout}");
+}
+
+/// A project directory with a command of its own for pi.
+fn project_with_command(dir: &Path, name: &str) {
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::create_dir_all(dir.join(".pi/prompts")).unwrap();
+    std::fs::write(dir.join(".pi/prompts").join(format!("{name}.md")), "Do it.\n").unwrap();
+}
+
+#[test]
+fn other_projects_are_named_and_written_into_only_when_asked_for() {
+    let sandbox = Sandbox::new(&["pi"]);
+    for name in ["project", "one", "two"] {
+        project_with_command(&sandbox.path(name), name);
+    }
+    std::fs::write(
+        sandbox.path("two/.pi/mcp.json"),
+        r#"{"mcpServers": {"notes": {"command": "notes-server"}}}"#,
+    )
+    .unwrap();
+    // Claude Code lists them, with one that is gone and the home directory.
+    let listed: serde_json::Map<String, Value> = ["one", "two", "gone", "user"]
+        .iter()
+        .map(|name| {
+            (
+                sandbox.path(name).to_string_lossy().into_owned(),
+                Value::Object(Default::default()),
+            )
+        })
+        .collect();
+    std::fs::write(
+        sandbox.path("user/.claude.json"),
+        serde_json::json!({ "projects": listed }).to_string(),
+    )
+    .unwrap();
+    project_with_command(&sandbox.path("user"), "home");
+    let written = |name: &str| {
+        sandbox
+            .path(name)
+            .join(".azazel/commands")
+            .join(format!("{name}.md"))
+    };
+    // The sandbox is below the temporary directory, which is never taken for a project: the
+    // process is told its temporary files are elsewhere.
+    let temp = sandbox.path("temp");
+    std::fs::create_dir_all(&temp).unwrap();
+    let run = |args: &[&str]| {
+        let output = sandbox.migrate_with_temp(&temp, args);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        text(&output.stdout)
+    };
+
+    let stdout = run(&["--from", "pi,claude"]);
+    assert!(written("project").is_file());
+    assert!(!sandbox.path("one/.azazel").exists() && !sandbox.path("two/.azazel").exists());
+    let named = stdout
+        .split("other projects have things of their own")
+        .nth(1)
+        .expect(&stdout);
+    assert!(named.contains("one: 1 command\n"), "{stdout}");
+    assert!(named.contains("two: 1 command, 1 MCP server\n"), "{stdout}");
+    assert!(named.contains("--all-projects"), "{stdout}");
+    assert!(!named.contains("gone") && !named.contains("user"), "{stdout}");
+
+    let stdout = run(&["--from", "pi,claude", "--all-projects"]);
+    assert!(written("one").is_file() && written("two").is_file());
+    assert!(!sandbox.path("user/.azazel").exists(), "{stdout}");
+    assert!(sandbox.path("two/.azazel/mcp.json").is_file());
+    // Nothing was trusted on the way.
+    assert!(!sandbox.path("azazel/trust.json").exists());
+    assert!(!stdout.contains("other projects have"), "{stdout}");
+
+    let stdout = run(&["--from", "pi,claude", "--all-projects"]);
+    assert!(stdout.contains("\n0 imported, "), "{stdout}");
+}
+
+#[test]
+fn two_projects_named_are_brought_over_in_one_run() {
+    let sandbox = Sandbox::new(&["pi"]);
+    for name in ["project", "one", "two"] {
+        project_with_command(&sandbox.path(name), name);
+    }
+    let (one, two) = (sandbox.path("one"), sandbox.path("two"));
+    let run = sandbox.migrate(&[
+        "--only",
+        "commands",
+        "--project",
+        one.to_str().unwrap(),
+        "--project",
+        two.to_str().unwrap(),
+    ]);
+    let stdout = text(&run.stdout);
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    assert!(one.join(".azazel/commands/one.md").is_file(), "{stdout}");
+    assert!(two.join(".azazel/commands/two.md").is_file(), "{stdout}");
+    // The one stood in is not one of those named.
+    assert!(!sandbox.path("project/.azazel").exists(), "{stdout}");
 }

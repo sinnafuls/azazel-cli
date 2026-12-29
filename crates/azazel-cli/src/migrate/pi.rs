@@ -174,7 +174,7 @@ pub fn mcp_servers(found: &mut Found, file: &Path, scope: &Scope, millis: bool) 
 }
 
 /// What pi holds for `project` alone.
-pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
+pub fn scan_project(_env: &Env, project: &Path, found: &mut Found) {
     let here = Scope::Project(project.to_path_buf());
     let ours = project.join(".pi");
     // A command's model is named as the user's providers name it; what is wrong with their
