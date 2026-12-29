@@ -361,7 +361,7 @@ skipped.
 
 | Kind | From | To, and what is left |
 |---|---|---|
-| `models` | `config.yaml`: `providers`, `custom_providers`, `model`, `fallback_providers`, `agent.reasoning_effort` | Providers and the `default` role with its fallbacks. An address written under `model` becomes the provider `hermes-custom`. Models picked for `delegation` and `auxiliary` jobs are named |
+| `models` | `config.yaml`: `providers`, `custom_providers`, `model`, `fallback_providers`, `agent.reasoning_effort` | Providers and the `default` role with its fallbacks. Each address written under `model` or a fallback becomes a provider `hermes-custom`, `hermes-custom-2`, … Models picked for `delegation` and `auxiliary` jobs are named |
 | `keys` | `.env`, `auth.json` (`credential_pool`), `api_key` in `config.yaml` | Keys of providers azazel knows or the config defines; other variables are counted |
 | sign-ins | `auth.json`, `.anthropic_oauth.json` | Listed, never copied |
 | `skills` | `skills/`, `skills.external_dirs`, the project's `.hermes/skills` | Skills that ship with Hermes (`.bundled_manifest`) are left out, edited ones among them |
@@ -384,10 +384,10 @@ Hermes's `terminal` is `shell`, `process` is `job`, `read_file` and `write_file`
 | sign-ins | `auth.json`, `credential` | Listed, never copied |
 | `skills` | `skill/`, `skills/`, listed paths, the project's `.opencode/` | Addresses are named |
 | `commands` | `command/`, `commands/`, `command` in the configuration | A command no longer picks an agent; ``!`shell` `` is left as written |
-| `agents` | `agent/`, `agents/`, `mode/`, `modes/`, `agent` in the configuration | Denied tools become `disallowed-tools`; other permissions and changes to built-in agents are named |
+| `agents` | `agent/`, `agents/`, `mode/`, `modes/`, `agent` in the configuration | An agent gets no more tools than it had (`tools` or `disallowed-tools`); one whose limits azazel cannot express is left out and named, as are changes to built-in agents |
 | `rules` | the global `AGENTS.md`, files in `instructions` | Patterns and addresses are named; a project's `AGENTS.md` or `CLAUDE.md` is read where it is |
 | `mcp` | `mcp`, `mcp.servers` | `{env:NAME}` becomes `${NAME}`; `oauth` is named |
-| `settings` | `permission` for everything (`allow`, `ask`) | `auto` or `manual`; other rules, themes, keybinds, plugins, formatters and language servers are named |
+| `settings` | `permission` for everything (`allow`, `ask`) | `ask` for everything is `manual`; `allow` is `auto` only when no rule asks or denies; other rules, themes, keybinds, plugins, formatters and language servers are named |
 | `chats` | `opencode.db` and `opencode-<channel>.db`; without a database the JSON files under `storage/` and `project/` | With sub-agents, without what a revert took back |
 | `memory` | none | OpenCode keeps none |
 

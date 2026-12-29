@@ -870,13 +870,13 @@ mod db {
     use rusqlite::Connection;
 
     use super::super::convert::{provider_id, time_of, title_of};
-    use super::super::hermes::{column, columns, open_database};
     use super::super::model::{Chat, ChatRef, Found, Turn, TurnKind};
+    use super::super::sqlite::{column, columns, open_database};
     use super::*;
 
     pub fn list(found: &mut Found, file: &Path, project: &Path) {
         let read = || -> Result<Vec<(String, Option<String>)>, String> {
-            let (conn, _copy) = open_database(file)?;
+            let conn = open_database(file)?;
             let have = columns(&conn, "sessions");
             let sql = format!(
                 "SELECT id, {}, {} FROM sessions ORDER BY rowid",
@@ -927,7 +927,7 @@ mod db {
     }
 
     pub fn read_chat(reference: &ChatRef) -> Result<Chat, String> {
-        let (conn, _copy) = open_database(&reference.file)?;
+        let conn = open_database(&reference.file)?;
         let mut chat = session(&conn, &reference.id)?;
         chat.title = reference.title.clone();
         chat.cwd = reference.cwd.clone();

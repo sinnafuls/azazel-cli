@@ -1737,10 +1737,8 @@ fn opencode_is_found_in_its_two_directories_and_converted() {
             "skills/release-notes"
         ]
     );
-    assert_eq!(
-        setting(&found, "permissions.mode").and_then(toml::Value::as_str),
-        Some("auto")
-    );
+    // Everything is allowed but `rm`, which `auto` would not keep.
+    assert!(setting(&found, "permissions.mode").is_none());
     let notes = &found.servers[..];
     assert_eq!(notes.len(), 3, "{notes:?}");
     let local = notes.iter().find(|s| s.name == "notes").unwrap();
@@ -2308,6 +2306,210 @@ fn older_goose_sessions_are_read_and_broken_files_do_not_stop_the_rest() {
     let chat = read_chat(&found, &found.chats[0]).unwrap();
     assert_eq!(spoken(&chat.turns).len(), 1);
     assert_eq!(chat.dropped.len(), 1);
+}
+
+/// Writes `config` as the user's own OpenCode configuration and reads it all again.
+fn opencode_with(sandbox: &Sandbox, config: &str) -> Found {
+    std::fs::write(sandbox.path("home/.config/opencode/opencode.jsonc"), config).unwrap();
+    opencode_found(sandbox)
+}
+
+fn imported_agent<'a>(found: &'a Found, name: &str) -> Option<&'a str> {
+    let file = format!("{name}.md");
+    let item = found.files.iter().find(|item| item.to.ends_with(&file))?;
+    match &item.body {
+        Body::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
+#[test]
+fn an_opencode_agent_never_gets_more_tools_than_it_had() {
+    let sandbox = Sandbox::new("opencode");
+    let found = opencode_with(
+        &sandbox,
+        r#"{ "agent": {
+            "reader": { "prompt": "Read.", "tools": { "*": false, "read": true } },
+            "searcher": { "prompt": "Search.", "permission": { "*": "deny", "grep": "allow", "read": { "*": "allow", "*.env": "deny" } } },
+            "mute": { "prompt": "Nothing.", "permission": "deny" },
+            "careful": { "prompt": "Look.", "permission": { "bash": "deny" } },
+            "picky": { "prompt": "No trackers.", "tools": { "tracker_*": false } }
+        } }"#,
+    );
+    let reader = imported_agent(&found, "reader").unwrap();
+    assert!(reader.contains("tools:") && reader.contains("read"), "{reader}");
+    assert!(!reader.contains("shell") && !reader.contains("edit"), "{reader}");
+    let searcher = imported_agent(&found, "searcher").unwrap();
+    assert!(
+        searcher.contains("grep") && !searcher.contains("read\n"),
+        "{searcher}"
+    );
+    let careful = imported_agent(&found, "careful").unwrap();
+    for tool in ["disallowed-tools", "shell", "eval", "pty"] {
+        assert!(careful.contains(tool), "{tool}: {careful}");
+    }
+    for left_out in ["mute", "picky"] {
+        assert!(imported_agent(&found, left_out).is_none(), "{left_out}");
+        assert!(
+            lossy(&found, &format!("agent {left_out}: left out")),
+            "{:?}",
+            found.lossy
+        );
+    }
+}
+
+#[test]
+fn a_rule_that_denies_keeps_opencodes_allow_from_becoming_auto() {
+    let sandbox = Sandbox::new("opencode");
+    for config in [
+        r#"{ "permission": { "*": "allow", "bash": "deny" } }"#,
+        r#"{ "permission": { "*": "allow", "bash": { "rm *": "ask" } } }"#,
+    ] {
+        let found = opencode_with(&sandbox, config);
+        assert!(setting(&found, "permissions.mode").is_none(), "{config}");
+    }
+    let found = opencode_with(&sandbox, r#"{ "permission": "allow" }"#);
+    assert_eq!(
+        setting(&found, "permissions.mode").and_then(toml::Value::as_str),
+        Some("auto")
+    );
+}
+
+#[test]
+fn opencode_names_and_paths_stay_where_they_belong() {
+    let sandbox = Sandbox::new("opencode");
+    std::fs::write(sandbox.path("outside.md"), "Not the project's.\n").unwrap();
+    std::fs::write(
+        sandbox.project().join("opencode.json"),
+        r#"{ "command": { "../x": { "template": "t" }, "mine": { "template": "t" } },
+             "agent": { "../x": { "prompt": "p" } },
+             "instructions": ["../outside.md"], "theme": "dark", "unheard_of": 1 }"#,
+    )
+    .unwrap();
+    let found = opencode_found(&sandbox);
+    assert!(
+        found.files.iter().all(|f| !f.to.to_string_lossy().contains("..")),
+        "{:?}",
+        found.files
+    );
+    assert!(imported_agent(&found, "outside").is_none());
+    assert!(!found.files.iter().any(|f| f.from.ends_with("outside.md")));
+    let mine = found.files.iter().find(|f| f.to.ends_with("mine.md")).unwrap();
+    assert_eq!(mine.from, sandbox.project().join("opencode.json"));
+    for needle in [
+        "command `../x`",
+        "agent `../x`",
+        "../outside.md",
+        "theme, unheard_of",
+    ] {
+        assert!(lossy(&found, needle), "{needle}: {:?}", found.lossy);
+    }
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn opencode_sessions_that_go_wrong_do_not_hide_the_others() {
+    let sandbox = Sandbox::new("opencode");
+    let data = sandbox.path("home/.local/share/opencode");
+    let conn = rusqlite::Connection::open(data.join("opencode.db")).unwrap();
+    conn.execute_batch(
+        r#"CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
+            revert TEXT, time_created INTEGER);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);
+        INSERT INTO session VALUES ('top', NULL, NULL, 'Top', '{"messageID":"m2","partID":"p"}', 1);
+        INSERT INTO session VALUES ('one', 'two', NULL, 'One', NULL, 2);
+        INSERT INTO session VALUES ('two', 'one', NULL, 'Two', NULL, 3);
+        INSERT INTO session VALUES ('child', 'top', NULL, 'Child', NULL, 4);
+        INSERT INTO session VALUES ('back', 'child', NULL, 'Back', NULL, 5);
+        INSERT INTO session VALUES ('bad', NULL, NULL, x'ff00', NULL, 'soon');
+        INSERT INTO message VALUES ('m1', 'top', 1, '{"role":"user"}');
+        INSERT INTO part VALUES ('p1', 'm1', 'top', '{"type":"text","text":"kept"}');
+        INSERT INTO message VALUES ('m2', 'top', 2, '{"role":"user"}');
+        INSERT INTO part VALUES ('p2', 'm2', 'top', '{"type":"text","text":"reverted"}');"#,
+    )
+    .unwrap();
+    drop(conn);
+    let found = opencode_found(&sandbox);
+    let ids: Vec<&str> = found.chats.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["top"]);
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    let chat = read_chat(&found, &found.chats[0]).unwrap();
+    assert_eq!(spoken(&chat.turns), ["user: kept"]);
+    assert!(
+        chat.dropped.iter().any(|d| d.contains("partly reverted")),
+        "{:?}",
+        chat.dropped
+    );
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn a_hermes_branch_or_delegation_that_was_compacted_stays_one_conversation() {
+    let sandbox = Sandbox::new("hermes");
+    hermes_database(&sandbox.path("home/.hermes"));
+    let conn = rusqlite::Connection::open(sandbox.path("home/.hermes/state.db")).unwrap();
+    // A continuation inherits the marker of the session it continues.
+    conn.execute_batch(
+        r#"UPDATE sessions SET end_reason = 'compression' WHERE id IN ('second', 'helper');
+        INSERT INTO sessions VALUES ('branch', 'cli', NULL, '{"_branched_from":"second"}', 'second',
+            1767226000, NULL, 'compression', NULL, NULL, 'Branch');
+        INSERT INTO sessions VALUES ('branch2', 'cli', NULL, '{"_branched_from":"second"}', 'branch',
+            1767226100, NULL, NULL, NULL, NULL, 'Branch #2');
+        INSERT INTO sessions VALUES ('helper2', 'subagent', NULL, '{"_delegate_from":"second"}', 'helper',
+            1767226200, NULL, NULL, NULL, NULL, 'look around #2');
+        INSERT INTO messages (session_id, role, content, timestamp) VALUES ('branch', 'user', 'another way', 1767226001);
+        INSERT INTO messages (session_id, role, content, timestamp) VALUES ('branch2', 'user', 'and on', 1767226101);
+        INSERT INTO messages (session_id, role, content, timestamp) VALUES ('helper2', 'user', 'and more', 1767226201);"#,
+    )
+    .unwrap();
+    drop(conn);
+    let found = hermes_found(&sandbox);
+    let ids: Vec<&str> = found.chats.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["second", "branch2"]);
+    let branch = read_chat(&found, &found.chats[1]).unwrap();
+    assert_eq!(spoken(&branch.turns), ["user: another way", "user: and on"]);
+    let main = read_chat(&found, &found.chats[0]).unwrap();
+    assert_eq!(main.agents.len(), 1);
+    assert_eq!(
+        spoken(&main.agents[0].1.turns),
+        ["user: look in src", "user: and more"]
+    );
+}
+
+#[test]
+fn each_hermes_endpoint_keeps_its_own_provider_and_the_rest_is_named() {
+    let sandbox = Sandbox::new("hermes");
+    std::fs::write(
+        sandbox.path("home/.hermes/config.yaml"),
+        r#"model: { provider: custom, base_url: "http://one.example/v1", default: a }
+fallback_providers:
+  - { provider: custom, base_url: "http://two.example/v1", model: b }
+  - { provider: custom, base_url: "http://one.example/v1", model: c }
+skills: { external_dirs: ["relative/skills"] }
+mcp_servers:
+  odd: just-a-string
+  auth: { url: "https://x.example/mcp", auth: oauth, sampling: { enabled: true } }
+terminal: { backend: local }
+"#,
+    )
+    .unwrap();
+    let found = hermes_found(&sandbox);
+    let providers: Vec<&str> = found.providers.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(providers, ["hermes-custom", "hermes-custom-2"]);
+    assert_eq!(
+        found.roles[0].chain,
+        ["hermes-custom/a", "hermes-custom-2/b", "hermes-custom/c"]
+    );
+    assert_eq!(found.servers.len(), 1);
+    let entry = &found.servers[0].entry;
+    assert!(
+        entry.get("auth").is_none() && entry.get("sampling").is_none(),
+        "{entry}"
+    );
+    for needle in ["server odd", "relative/skills", "not carried over: terminal"] {
+        assert!(lossy(&found, needle), "{needle}: {:?}", found.lossy);
+    }
 }
 
 // ---------------------------------------------------------------- several projects

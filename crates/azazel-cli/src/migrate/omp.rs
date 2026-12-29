@@ -14,6 +14,8 @@ use super::model::{
     Body, Chat, ChatRef, FileItem, Found, InPlace, Key, Kind, Role, Scope, Secret, Setting, Source,
 };
 use super::pi;
+#[cfg(feature = "memory")]
+use super::sqlite::open_database;
 
 /// Where omp keeps its data: `PI_CODING_AGENT_DIR` when that is an omp directory, else the
 /// `agent` directory of `~/.omp` (`PI_CONFIG_DIR` renames it) or of the selected profile.
@@ -247,34 +249,6 @@ fn rules(found: &mut Found, dir: &Path, scope: &Scope) {
     }
 }
 
-/// Opens a SQLite file of another program without changing it. A database another process
-/// left mid-write cannot be read in place; a copy can.
-#[cfg(feature = "memory")]
-fn open_database(path: &Path) -> Result<(rusqlite::Connection, Option<tempfile::TempDir>), String> {
-    use rusqlite::{Connection, OpenFlags};
-    let readable = |conn: &Connection| conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()));
-    if let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        && readable(&conn).is_ok()
-    {
-        return Ok((conn, None));
-    }
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let name = path
-        .file_name()
-        .ok_or("not a file")?
-        .to_string_lossy()
-        .into_owned();
-    for suffix in ["", "-wal", "-shm"] {
-        let from = path.with_file_name(format!("{name}{suffix}"));
-        if from.is_file() {
-            std::fs::copy(&from, dir.path().join(format!("{name}{suffix}"))).map_err(|e| e.to_string())?;
-        }
-    }
-    let conn = Connection::open(dir.path().join(&name)).map_err(|e| e.to_string())?;
-    readable(&conn).map_err(|e| e.to_string())?;
-    Ok((conn, Some(dir)))
-}
-
 /// The credentials in `agent.db`: API keys to copy, sign-ins to repeat.
 #[cfg(feature = "memory")]
 fn credentials(found: &mut Found, database: &Path) {
@@ -283,7 +257,7 @@ fn credentials(found: &mut Found, database: &Path) {
     if !database.is_file() {
         return;
     }
-    let rows = open_database(database).and_then(|(conn, _copy)| {
+    let rows = open_database(database).and_then(|conn| {
         let mut statement = conn
             .prepare(
                 "SELECT provider, credential_type, data FROM auth_credentials
@@ -352,7 +326,7 @@ fn memories(found: &mut Found, dir: &Path) {
     databases.sort();
     let mut episodes = 0u64;
     for database in databases {
-        let rows = open_database(&database).and_then(|(conn, _copy)| {
+        let rows = open_database(&database).and_then(|conn| {
             let mut statement = conn
                 .prepare(
                     "SELECT content, memory_type, metadata_json FROM working_memory

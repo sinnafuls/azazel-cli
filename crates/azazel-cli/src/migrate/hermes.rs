@@ -357,39 +357,77 @@ fn models(found: &mut Found, config: &Map<String, Value>, file: &Path) -> HashMa
             // An address written beside the model is an endpoint of its own.
             None if matches!(asked, "custom" | "auto") && !openrouter => {
                 let base_url = base_url?;
-                let id = "hermes-custom".to_string();
-                if !found.providers.iter().any(|known| known.id == id) {
-                    let api = api_of(text(entry, "api_mode"), base_url)?;
-                    let mut settings = ProviderSettings {
-                        api: Some(api),
-                        base_url: Some(base_url.to_string()),
-                        ..ProviderSettings::default()
-                    };
-                    if let Some(key) = text(entry, "api_key") {
-                        match variable_of(key) {
-                            Some(variable) => settings.api_key_env = Some(variable.to_string()),
-                            None => found.keys.push(Key {
-                                provider: id.clone(),
-                                key: Secret::new(key),
-                                origin: "config.yaml (model)".to_string(),
-                            }),
+                let Some(api) = api_of(text(entry, "api_mode"), base_url) else {
+                    found.lossy(
+                        Kind::Models,
+                        format!("model {model}: azazel does not speak its `api_mode`; it is left out"),
+                    );
+                    return None;
+                };
+                let written = text(entry, "api_key");
+                let window = entry.get("context_length").and_then(Value::as_u64);
+                let entry_of = |window| ModelOverride {
+                    context_window: window,
+                    ..ModelOverride::default()
+                };
+                let same = found.providers.iter_mut().find(|known| {
+                    known.id.starts_with("hermes-custom")
+                        && known.settings.base_url.as_deref() == Some(base_url)
+                        && known.settings.api == Some(api)
+                });
+                match same {
+                    Some(provider) => {
+                        if !provider.models.iter().any(|(known, _)| known == model) {
+                            provider.models.push((model.to_string(), entry_of(window)));
                         }
+                        let id = provider.id.clone();
+                        let other = written
+                            .filter(|key| variable_of(key).is_none())
+                            .is_some_and(|key| {
+                                !found
+                                    .keys
+                                    .iter()
+                                    .any(|k| k.provider == id && k.key.expose() == key)
+                            });
+                        if other {
+                            found.lossy(
+                                Kind::Keys,
+                                format!("model {model}: a second key for the address of {id} is left out"),
+                            );
+                        }
+                        id
                     }
-                    let window = entry.get("context_length").and_then(Value::as_u64);
-                    known.add_custom(&id);
-                    found.providers.push(Provider {
-                        id: id.clone(),
-                        settings,
-                        models: vec![(
-                            model.to_string(),
-                            ModelOverride {
-                                context_window: window,
-                                ..ModelOverride::default()
-                            },
-                        )],
-                    });
+                    None => {
+                        let mut id = "hermes-custom".to_string();
+                        let mut n = 1;
+                        while found.providers.iter().any(|known| known.id == id) {
+                            n += 1;
+                            id = format!("hermes-custom-{n}");
+                        }
+                        let mut settings = ProviderSettings {
+                            api: Some(api),
+                            base_url: Some(base_url.to_string()),
+                            ..ProviderSettings::default()
+                        };
+                        if let Some(key) = written {
+                            match variable_of(key) {
+                                Some(variable) => settings.api_key_env = Some(variable.to_string()),
+                                None => found.keys.push(Key {
+                                    provider: id.clone(),
+                                    key: Secret::new(key),
+                                    origin: "config.yaml (model)".to_string(),
+                                }),
+                            }
+                        }
+                        known.add_custom(&id);
+                        found.providers.push(Provider {
+                            id: id.clone(),
+                            settings,
+                            models: vec![(model.to_string(), entry_of(window))],
+                        });
+                        id
+                    }
                 }
-                id
             }
             None if asked == "auto" => "openrouter".to_string(),
             None => {
@@ -592,17 +630,34 @@ fn external_skills(found: &mut Found, env: &Env, config: &Map<String, Value>) {
     let dirs = config
         .get("skills")
         .and_then(|skills| skills.get("external_dirs"));
-    let dirs: Vec<&str> = match dirs {
-        Some(Value::String(dir)) => vec![dir],
-        Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).collect(),
-        _ => Vec::new(),
+    let dirs: Vec<&Value> = match dirs {
+        Some(Value::Array(list)) => list.iter().collect(),
+        Some(Value::Null) | None => Vec::new(),
+        Some(one) => vec![one],
     };
     for dir in dirs {
-        let dir = expand(env, dir);
-        // azazel reads the shared directory where it is.
-        if dir.is_absolute() && dir != env.home.join(".agents").join("skills") {
+        let Some(written) = dir.as_str() else {
+            found.lossy(
+                Kind::Skills,
+                "skills.external_dirs: an entry that is not a path is skipped",
+            );
+            continue;
+        };
+        let dir = expand(env, written);
+        let why = if !dir.is_absolute() {
+            "it is not an absolute path"
+        } else if dir == env.home.join(".agents").join("skills") {
+            "azazel reads it where it is"
+        } else if !dir.is_dir() {
+            "there is no such directory"
+        } else {
             add_skills(found, &dir, &Scope::Home);
-        }
+            continue;
+        };
+        found.lossy(
+            Kind::Skills,
+            format!("skills.external_dirs: `{written}` is skipped: {why}"),
+        );
     }
 }
 
@@ -657,6 +712,13 @@ fn memories(found: &mut Found, dir: &Path) {
 fn servers(found: &mut Found, config: &Map<String, Value>) {
     let servers = config.get("mcp_servers").and_then(Value::as_object);
     for (name, entry) in servers.into_iter().flatten() {
+        if !entry.is_object() {
+            found.lossy(
+                Kind::Mcp,
+                format!("server {name}: it is not a table; it is left out"),
+            );
+            continue;
+        }
         let mut entry = entry.clone();
         let timeout = entry
             .get("timeout")
@@ -681,7 +743,7 @@ fn servers(found: &mut Found, config: &Map<String, Value>) {
                 "ssl_verify",
                 "client_cert",
             ] {
-                if fields.contains_key(dropped) {
+                if fields.remove(dropped).is_some() {
                     found.lossy(
                         Kind::Mcp,
                         format!("server {name}: `{dropped}` is not carried over"),
@@ -776,83 +838,43 @@ fn leftovers(found: &mut Found, config: &Map<String, Value>) {
             found.lossy(kind, format!("{key} are not carried over"));
         }
     }
+    const READ: [&str; 11] = [
+        "model",
+        "providers",
+        "custom_providers",
+        "fallback_providers",
+        "fallback_model",
+        "agent",
+        "approvals",
+        "delegation",
+        "mcp_servers",
+        "skills",
+        "_config_version",
+    ];
+    // Those with a note of their own above, when they hold something.
+    const NOTED: [&str; 5] = [
+        "auxiliary",
+        "command_allowlist",
+        "quick_commands",
+        "personalities",
+        "hooks",
+    ];
+    let others: Vec<&str> = config
+        .iter()
+        .filter(|(key, value)| {
+            !READ.contains(&key.as_str()) && !(NOTED.contains(&key.as_str()) && filled(Some(value)))
+        })
+        .map(|(key, _)| key.as_str())
+        .collect();
+    if !others.is_empty() {
+        found.lossy(
+            Kind::Settings,
+            format!("config.yaml: not carried over: {}", others.join(", ")),
+        );
+    }
 }
 
 // ---------------------------------------------------------------- chats
-
-/// Opens another program's database for reading without creating a file beside it. The copy,
-/// when one was needed, lives as long as the returned directory.
-#[cfg(feature = "memory")]
-pub(super) fn open_database(
-    path: &Path,
-) -> Result<(rusqlite::Connection, Option<tempfile::TempDir>), String> {
-    use rusqlite::{Connection, OpenFlags};
-    let beside = |suffix: &str| {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(suffix);
-        PathBuf::from(name)
-    };
-    let readable = |conn: &Connection| conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()));
-    let wal = beside("-wal").is_file();
-    let opened = if wal && beside("-shm").is_file() {
-        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
-    } else if !wal && !beside("-journal").is_file() {
-        // Nobody has it open: read the file as it is, which makes no `-wal` and no `-shm`.
-        let mut uri = String::from("file:");
-        let plain = path.to_string_lossy().replace('\\', "/");
-        if !plain.starts_with('/') {
-            uri.push('/');
-        }
-        for c in plain.chars() {
-            match c {
-                '%' => uri.push_str("%25"),
-                '?' => uri.push_str("%3f"),
-                '#' => uri.push_str("%23"),
-                other => uri.push(other),
-            }
-        }
-        uri.push_str("?immutable=1");
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
-        Connection::open_with_flags(uri, flags).ok()
-    } else {
-        None
-    };
-    if let Some(conn) = opened
-        && readable(&conn).is_ok()
-    {
-        return Ok((conn, None));
-    }
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let copy = dir.path().join("copy.db");
-    for suffix in ["", "-wal", "-journal"] {
-        let from = beside(suffix);
-        if from.is_file() {
-            std::fs::copy(&from, dir.path().join(format!("copy.db{suffix}"))).map_err(|e| e.to_string())?;
-        }
-    }
-    let conn = Connection::open(copy).map_err(|e| e.to_string())?;
-    readable(&conn).map_err(|e| e.to_string())?;
-    Ok((conn, Some(dir)))
-}
-
-/// The columns a table has: older stores lack some.
-#[cfg(feature = "memory")]
-pub(super) fn columns(conn: &rusqlite::Connection, table: &str) -> HashSet<String> {
-    let names = |conn: &rusqlite::Connection| -> rusqlite::Result<HashSet<String>> {
-        let mut statement = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
-        statement.query_map([table], |row| row.get(0))?.collect()
-    };
-    names(conn).unwrap_or_default()
-}
-
-/// `name`, or `NULL` under that name when the table has no such column.
-#[cfg(feature = "memory")]
-pub(super) fn column(columns: &HashSet<String>, name: &str) -> String {
-    match columns.contains(name) {
-        true => name.to_string(),
-        false => format!("NULL AS {name}"),
-    }
-}
 
 #[cfg(not(feature = "memory"))]
 fn chats(found: &mut Found, root: &Path) {
@@ -879,6 +901,7 @@ use db::chats;
 mod db {
     use super::super::convert::title_of;
     use super::super::model::{Turn, TurnKind};
+    use super::super::sqlite::{column, columns, open_database};
     use super::*;
     use azazel_ai::{Block, Usage};
     use rusqlite::Connection;
@@ -893,19 +916,21 @@ mod db {
         cwd: Option<String>,
         model: Option<String>,
         provider: Option<String>,
-        /// Spawned by `delegate_task`: it belongs to its parent's conversation.
-        delegated: bool,
-        /// Its own marker says it is a branch, not the continuation of its parent.
-        branched: bool,
+        source: Option<String>,
+        /// The markers in `model_config`, each naming the session this one was made from.
+        delegate_from: Option<String>,
+        branched_from: Option<String>,
+        reset_from: Option<String>,
         compressed: bool,
         started: f64,
     }
 
-    fn sessions(conn: &Connection) -> rusqlite::Result<Vec<(String, Session)>> {
+    /// Every session that could be read, and how many rows could not.
+    fn sessions(conn: &Connection) -> rusqlite::Result<(Vec<(String, Session)>, usize)> {
         let have = columns(conn, "sessions");
         let want = |name: &str| column(&have, name);
         let mut statement = conn.prepare(&format!(
-            "SELECT id, {}, {}, {}, {}, {}, {}, {}, {} FROM sessions ORDER BY rowid",
+            "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM sessions ORDER BY rowid",
             want("parent_session_id"),
             want("title"),
             want("cwd"),
@@ -914,12 +939,14 @@ mod db {
             want("model_config"),
             want("end_reason"),
             want("started_at"),
+            want("source"),
         ))?;
         let rows = statement.query_map([], |row| {
             let config: Option<String> = row.get(6)?;
             let config: Value = config
                 .and_then(|config| serde_json::from_str(&config).ok())
                 .unwrap_or(Value::Null);
+            let marker = |key: &str| config[key].as_str().map(str::to_string);
             let reason: Option<String> = row.get(7)?;
             Ok((
                 row.get::<_, String>(0)?,
@@ -929,21 +956,59 @@ mod db {
                     cwd: row.get(3)?,
                     model: row.get(4)?,
                     provider: row.get(5)?,
-                    delegated: !config["_delegate_from"].is_null(),
-                    branched: !config["_branched_from"].is_null(),
+                    delegate_from: marker("_delegate_from"),
+                    branched_from: marker("_branched_from"),
+                    reset_from: marker("_reset_from"),
                     compressed: reason.as_deref() == Some("compression"),
                     started: row.get::<_, Option<f64>>(8)?.unwrap_or(0.0),
+                    source: row.get(9)?,
                 },
             ))
         })?;
-        rows.collect()
+        let mut out = Vec::new();
+        let mut unread = 0;
+        for row in rows {
+            match row {
+                Ok(row) => out.push(row),
+                Err(_) => unread += 1,
+            }
+        }
+        Ok((out, unread))
     }
 
-    /// The session `id` continues, when a compaction moved it into a new one.
+    /// The session this one continues, when a compaction moved it into a new one. A branch,
+    /// a delegation or a reset names its parent in a marker; a continuation only inherits them.
     fn continued<'a>(all: &'a HashMap<String, Session>, session: &Session) -> Option<&'a str> {
         let parent = session.parent.as_deref()?;
         let (id, older) = all.get_key_value(parent)?;
-        (older.compressed && !session.delegated && !session.branched).then_some(id.as_str())
+        let marked = [
+            &session.delegate_from,
+            &session.branched_from,
+            &session.reset_from,
+        ]
+        .iter()
+        .any(|marker| marker.as_deref() == Some(parent));
+        (older.compressed && !marked && session.source.as_deref() != Some("tool")).then_some(id.as_str())
+    }
+
+    /// The sessions of one conversation that ends in `id`, the oldest first.
+    fn lineage<'a>(all: &'a HashMap<String, Session>, id: &'a str) -> Vec<&'a str> {
+        let mut lineage = vec![id];
+        let mut at = id;
+        while let Some(older) = all.get(at).and_then(|session| continued(all, session)) {
+            if lineage.contains(&older) {
+                break;
+            }
+            lineage.push(older);
+            at = older;
+        }
+        lineage.reverse();
+        lineage
+    }
+
+    /// Whether the conversation that starts with this session was spawned by `delegate_task`.
+    fn delegated(first: &Session) -> bool {
+        first.delegate_from.is_some() && (first.parent.is_none() || first.delegate_from == first.parent)
     }
 
     pub(super) fn chats(found: &mut Found, root: &Path) {
@@ -966,11 +1031,14 @@ mod db {
         if !database.is_file() {
             return;
         }
-        let listed = open_database(&database).and_then(|(conn, _copy)| {
-            let rows = sessions(&conn).map_err(|e| e.to_string())?;
+        let listed = open_database(&database).and_then(|conn| {
+            let (rows, unread) = sessions(&conn).map_err(|e| e.to_string())?;
             let with_messages: HashSet<String> = conn
                 .prepare("SELECT DISTINCT session_id FROM messages")
-                .and_then(|mut s| s.query_map([], |row| row.get(0))?.collect())
+                .and_then(|mut s| {
+                    let ids = s.query_map([], |row| row.get(0))?;
+                    Ok(ids.filter_map(Result::ok).collect())
+                })
                 .map_err(|e| e.to_string())?;
             let order: Vec<String> = rows.iter().map(|(id, _)| id.clone()).collect();
             let all: HashMap<String, Session> = rows.into_iter().collect();
@@ -978,7 +1046,11 @@ mod db {
             let mut out = Vec::new();
             for id in &order {
                 let Some(session) = all.get(id) else { continue };
-                if session.delegated || replaced.contains(id.as_str()) || !with_messages.contains(id) {
+                let spawned = lineage(&all, id)
+                    .first()
+                    .and_then(|first| all.get(*first))
+                    .is_some_and(delegated);
+                if spawned || replaced.contains(id.as_str()) || !with_messages.contains(id) {
                     continue;
                 }
                 let title = match session.title.as_deref().and_then(title_of) {
@@ -996,10 +1068,15 @@ mod db {
                     title,
                 });
             }
-            Ok(out)
+            Ok((out, unread))
         });
         match listed {
-            Ok(chats) => found.chats = chats,
+            Ok((chats, unread)) => {
+                found.chats = chats;
+                if unread > 0 {
+                    found.problem(&database, format!("{unread} sessions could not be read"));
+                }
+            }
             Err(why) => found.problem(&database, why),
         }
     }
@@ -1194,6 +1271,13 @@ mod db {
                     _ => continue,
                 }
             };
+            let empty = match &kind {
+                TurnKind::User(blocks) | TurnKind::Assistant { blocks, .. } => blocks.is_empty(),
+                _ => false,
+            };
+            if empty {
+                continue;
+            }
             // A new message ends the copies.
             summed = matches!(kind, TurnKind::Compaction { .. }).then_some(chat.turns.len());
             chat.turns.push(Turn { at, kind });
@@ -1203,53 +1287,66 @@ mod db {
 
     /// A conversation with the sessions compaction split it into, and its sub-agents'.
     pub fn read_chat(reference: &ChatRef) -> Result<Chat, String> {
-        let (conn, _copy) = open_database(&reference.file)?;
-        let all: HashMap<String, Session> = sessions(&conn).map_err(|e| e.to_string())?.into_iter().collect();
-        let tip = all.get(&reference.id).ok_or("the session is gone")?;
-        let mut lineage = vec![reference.id.as_str()];
-        let mut session = tip;
-        while let Some(older) = continued(&all, session) {
-            if lineage.contains(&older) {
-                break;
-            }
-            lineage.push(older);
-            let Some(next) = all.get(older) else { break };
-            session = next;
-        }
-        lineage.reverse();
+        let conn = open_database(&reference.file)?;
+        let (rows, _) = sessions(&conn).map_err(|e| e.to_string())?;
+        let all: HashMap<String, Session> = rows.into_iter().collect();
+        let (id, _) = all.get_key_value(&reference.id).ok_or("the session is gone")?;
+        let own = lineage(&all, id);
 
         let mut chat = Chat {
             id: reference.id.clone(),
             title: reference.title.clone(),
             cwd: reference.cwd.clone(),
-            created: timestamp(session.started),
+            created: own
+                .first()
+                .and_then(|first| all.get(*first))
+                .and_then(|first| timestamp(first.started)),
             ..Chat::default()
         };
         let mut seen = HashSet::new();
-        for id in &lineage {
+        for id in &own {
             let Some(session) = all.get(*id) else { continue };
             turns(&conn, id, session, &mut seen, &mut chat).map_err(|e| e.to_string())?;
         }
 
         // Sub-agents, their own sub-agents among them.
-        let mut parents: HashSet<&str> = lineage.iter().copied().collect();
-        let mut children: Vec<(&String, &Session)> = all.iter().filter(|(_, s)| s.delegated).collect();
-        children.sort_by(|a, b| a.1.started.total_cmp(&b.1.started).then(a.0.cmp(b.0)));
-        while let Some(at) = children
-            .iter()
-            .position(|(_, s)| s.parent.as_deref().is_some_and(|parent| parents.contains(parent)))
-        {
-            let (id, session) = children.remove(at);
-            parents.insert(id);
+        let replaced: HashSet<&str> = all.values().filter_map(|s| continued(&all, s)).collect();
+        let mut children: Vec<(&Session, Vec<&str>)> = all
+            .keys()
+            .filter(|id| !replaced.contains(id.as_str()))
+            .filter_map(|id| {
+                let lineage = lineage(&all, id);
+                let first = all.get(*lineage.first()?)?;
+                delegated(first).then_some((first, lineage))
+            })
+            .collect();
+        children.sort_by(|a, b| a.0.started.total_cmp(&b.0.started).then(a.1.cmp(&b.1)));
+        let mut parents: HashSet<&str> = own.iter().copied().collect();
+        while let Some(at) = children.iter().position(|(first, _)| {
+            first
+                .parent
+                .as_deref()
+                .is_some_and(|parent| parents.contains(parent))
+        }) {
+            let (first, sessions) = children.remove(at);
+            parents.extend(sessions.iter().copied());
+            let Some(tip) = sessions.last().and_then(|id| all.get(*id)) else {
+                continue;
+            };
             let mut agent = Chat {
-                id: id.clone(),
-                title: session.title.clone(),
-                created: timestamp(session.started),
+                id: sessions.last().map(|id| (*id).to_string()).unwrap_or_default(),
+                title: tip.title.clone(),
+                created: timestamp(first.started),
                 ..Chat::default()
             };
-            match turns(&conn, id, session, &mut HashSet::new(), &mut agent) {
+            let mut seen = HashSet::new();
+            let read = sessions.iter().try_for_each(|id| match all.get(*id) {
+                Some(session) => turns(&conn, id, session, &mut seen, &mut agent),
+                None => Ok(()),
+            });
+            match read {
                 Ok(()) if !agent.turns.is_empty() => {
-                    let name = session.title.clone().unwrap_or_else(|| "delegate".to_string());
+                    let name = tip.title.clone().unwrap_or_else(|| "delegate".to_string());
                     chat.agents.push((name, agent));
                 }
                 Ok(()) => {}

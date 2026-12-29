@@ -88,18 +88,18 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     }
     let mut found = Found::new(Source::Opencode, &data);
 
-    let mut config = Map::new();
-    for file in global_files(env) {
-        if let Some(part) = read_config(&mut found, &file) {
-            merge(&mut config, part);
-        }
-    }
+    let (config, files) = read_configs(&mut found, global_files(env));
     let catalog = models(&mut found, env, &config);
     keys(&mut found, &data, &databases);
     servers(&mut found, &config, &Scope::Home);
     settings(&mut found, &config);
-    leftovers(&mut found, &config);
-    definitions(&mut found, env, &config_dir, &config, &Scope::Home, &catalog);
+    leftovers(&mut found, &config, None);
+    let layers = Layers {
+        config: &config,
+        files: &files,
+        rules: rules_of(&config),
+    };
+    definitions(&mut found, env, &config_dir, &layers, &Scope::Home, &catalog);
 
     let rules = config_dir.join("AGENTS.md");
     if rules.is_file() {
@@ -134,50 +134,30 @@ pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
             path: shared,
         });
     }
-    let mut config = Map::new();
-    for dir in [project, ours.as_path()] {
-        for name in ["opencode.json", "opencode.jsonc"] {
-            if let Some(part) = read_config(found, &dir.join(name)) {
-                merge(&mut config, part);
-            }
-        }
-    }
+    let candidates = [project, ours.as_path()]
+        .iter()
+        .flat_map(|dir| ["opencode.json", "opencode.jsonc"].map(|name| dir.join(name)))
+        .collect();
+    let (config, files) = read_configs(found, candidates);
     if config.is_empty() && !ours.is_dir() {
         return;
     }
-    // The user's own providers, so that a model of theirs keeps its name.
+    // The user's own providers, so that a model of theirs keeps its name, and their rules,
+    // which hold for the project's agents too.
     let mut scratch = Found::new(Source::Opencode, &root(env));
-    let mut global = Map::new();
-    for file in global_files(env) {
-        if let Some(part) = read_config(&mut scratch, &file) {
-            merge(&mut global, part);
-        }
-    }
+    let (global, _) = read_configs(&mut scratch, global_files(env));
     let catalog = models(&mut scratch, env, &global);
+    let mut rules = rules_of(&global);
+    rules.extend(rules_of(&config));
     servers(found, &config, &here);
-    definitions(found, env, &ours, &config, &here, &catalog);
+    let layers = Layers {
+        config: &config,
+        files: &files,
+        rules,
+    };
+    definitions(found, env, &ours, &layers, &here, &catalog);
     instructions(found, env, project, &config, &here);
-    let elsewhere: Vec<&str> = [
-        "provider",
-        "providers",
-        "model",
-        "small_model",
-        "permission",
-        "permissions",
-    ]
-    .into_iter()
-    .filter(|key| config.contains_key(*key))
-    .collect();
-    if !elsewhere.is_empty() {
-        found.lossy(
-            Kind::Settings,
-            format!(
-                "{}: the project's {} are not carried over; set them in azazel's configuration",
-                project.display(),
-                elsewhere.join(", ")
-            ),
-        );
-    }
+    leftovers(found, &config, Some(project));
 }
 
 // ---------------------------------------------------------------- configuration
@@ -211,6 +191,230 @@ fn read_config(found: &mut Found, file: &Path) -> Option<Map<String, Value>> {
             None
         }
     }
+}
+
+/// The files merged, and each one's own content, to say where something came from.
+fn read_configs(
+    found: &mut Found,
+    files: Vec<PathBuf>,
+) -> (Map<String, Value>, Vec<(PathBuf, Map<String, Value>)>) {
+    let mut merged = Map::new();
+    let mut each = Vec::new();
+    for file in files {
+        if let Some(part) = read_config(found, &file) {
+            merge(&mut merged, part.clone());
+            each.push((file, part));
+        }
+    }
+    (merged, each)
+}
+
+/// One scope's configuration.
+struct Layers<'a> {
+    config: &'a Map<String, Value>,
+    files: &'a [(PathBuf, Map<String, Value>)],
+    /// The permission rules that hold for every agent of the scope.
+    rules: Vec<Rule>,
+}
+
+impl Layers<'_> {
+    /// The last file that defines `name` under one of `keys`.
+    fn origin(&self, keys: &[&str], name: &str) -> PathBuf {
+        self.files
+            .iter()
+            .rev()
+            .find(|(_, part)| {
+                keys.iter()
+                    .any(|key| part.get(*key).and_then(|t| t.get(name)).is_some())
+            })
+            .map(|(file, _)| file.clone())
+            .unwrap_or_default()
+    }
+}
+
+// ---------------------------------------------------------------- permissions
+
+/// One permission rule, in the newer shape; the last that matches decides.
+#[derive(Clone)]
+struct Rule {
+    action: String,
+    resource: String,
+    effect: String,
+}
+
+impl Rule {
+    fn new(action: &str, resource: &str, effect: Option<&str>) -> Rule {
+        let action = match action {
+            "write" | "patch" | "apply_patch" => "edit",
+            "task" => "subagent",
+            "bash" => "shell",
+            "todoread" => "todowrite",
+            other => other,
+        };
+        Rule {
+            action: action.to_string(),
+            resource: resource.to_string(),
+            // What cannot be read is not taken for an `allow`.
+            effect: effect.unwrap_or("ask").to_string(),
+        }
+    }
+
+    fn allows(&self) -> bool {
+        self.effect == "allow"
+    }
+
+    fn everything(&self) -> bool {
+        self.action == "*" && self.resource == "*"
+    }
+}
+
+/// The rules of a configuration or an agent: `tools`, `permission` and `permissions`.
+fn rules_of(map: &Map<String, Value>) -> Vec<Rule> {
+    let mut rules = Vec::new();
+    for (tool, on) in object(map, "tools").into_iter().flatten() {
+        let effect = if on == &Value::Bool(true) { "allow" } else { "deny" };
+        rules.push(Rule::new(tool, "*", Some(effect)));
+    }
+    match map.get("permission") {
+        Some(Value::String(effect)) => rules.push(Rule::new("*", "*", Some(effect))),
+        Some(Value::Object(table)) => {
+            for (action, value) in table {
+                match value.as_object() {
+                    Some(patterns) => rules.extend(
+                        patterns
+                            .iter()
+                            .map(|(pattern, effect)| Rule::new(action, pattern, effect.as_str())),
+                    ),
+                    None => rules.push(Rule::new(action, "*", value.as_str())),
+                }
+            }
+        }
+        _ => {}
+    }
+    for rule in map
+        .get("permissions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        rules.push(Rule::new(
+            rule["action"].as_str().unwrap_or("*"),
+            rule["resource"].as_str().unwrap_or("*"),
+            rule["effect"].as_str(),
+        ));
+    }
+    rules
+}
+
+/// Whether the `*` pattern matches the whole name.
+fn matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(mut rest) = name.strip_prefix(parts.next().unwrap_or("")) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = parts.collect();
+    let Some(last) = parts.pop() else {
+        return rest.is_empty();
+    };
+    for part in parts {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+/// Whether an action is allowed whatever its argument.
+fn allowed(rules: &[Rule], action: &str) -> bool {
+    let mut whole = true;
+    let mut partly = false;
+    for rule in rules.iter().filter(|rule| matches(&rule.action, action)) {
+        if rule.resource == "*" {
+            whole = rule.allows();
+            partly = false;
+        } else if !rule.allows() {
+            partly = true;
+        }
+    }
+    whole && !partly
+}
+
+/// OpenCode's actions and the azazel tools each one is. Running programs can write files, and
+/// so can `eval`.
+const ACTIONS: [(&str, &[&str]); 12] = [
+    ("read", &["read"]),
+    ("glob", &["glob"]),
+    ("grep", &["grep"]),
+    ("edit", &["edit", "write", "patch"]),
+    ("shell", &["shell"]),
+    ("webfetch", &["web_fetch"]),
+    ("websearch", &["web_search"]),
+    ("subagent", &["task"]),
+    ("todowrite", &["todo"]),
+    ("question", &["ask_user"]),
+    ("skill", &["skill"]),
+    ("lsp", &["lsp"]),
+];
+
+/// Actions that are no tool of azazel's.
+const NO_TOOL: [&str; 7] = [
+    "list",
+    "codesearch",
+    "external_directory",
+    "doom_loop",
+    "plan_enter",
+    "plan_exit",
+    "invalid",
+];
+
+enum Access {
+    All,
+    Only(Vec<&'static str>),
+    Without(Vec<&'static str>),
+}
+
+/// What an agent under `rules` may use, never more than OpenCode gave it; the error says why
+/// azazel cannot put that into an agent file.
+fn access(rules: &[Rule]) -> Result<Access, String> {
+    if rules.iter().any(|rule| rule.action == "*" && !rule.allows()) {
+        let only: Vec<&str> = ACTIONS
+            .iter()
+            .filter(|(action, _)| allowed(rules, action))
+            .flat_map(|(_, tools)| tools.iter().copied())
+            .collect();
+        return match only.is_empty() {
+            true => Err("it may use no tool without asking".to_string()),
+            false => Ok(Access::Only(only)),
+        };
+    }
+    if let Some(rule) = rules.iter().find(|rule| {
+        !rule.allows()
+            && !NO_TOOL.contains(&rule.action.as_str())
+            && !ACTIONS.iter().any(|(action, _)| *action == rule.action)
+    }) {
+        return Err(format!("azazel cannot say that it may not use `{}`", rule.action));
+    }
+    let mut without: Vec<&str> = Vec::new();
+    for (action, tools) in ACTIONS {
+        if allowed(rules, action) {
+            continue;
+        }
+        let also: &[&str] = match action {
+            "shell" => &["eval", "pty"],
+            "edit" => &["eval"],
+            _ => &[],
+        };
+        for tool in tools.iter().chain(also) {
+            if !without.contains(tool) {
+                without.push(tool);
+            }
+        }
+    }
+    Ok(match without.is_empty() {
+        true => Access::All,
+        false => Access::Without(without),
+    })
 }
 
 /// Later files win, table by table.
@@ -649,27 +853,12 @@ fn servers(found: &mut Found, config: &Map<String, Value>, scope: &Scope) {
     }
 }
 
-/// The permission the configuration gives everything, when it gives one.
-fn blanket(config: &Map<String, Value>) -> Option<&str> {
-    if let Some(word) = config.get("permission").and_then(Value::as_str) {
-        return Some(word);
-    }
-    if let Some(word) = object(config, "permission").and_then(|p| text(p, "*")) {
-        return Some(word);
-    }
-    config
-        .get("permissions")
-        .and_then(Value::as_array)?
-        .iter()
-        .rev()
-        .find(|rule| rule["action"] == "*" && rule["resource"] == "*")?["effect"]
-        .as_str()
-}
-
+/// The mode of azazel that asks no less than these rules do.
 fn settings(found: &mut Found, config: &Map<String, Value>) {
-    let mode = match blanket(config) {
-        Some("allow") => "auto",
-        Some("ask") => "manual",
+    let rules = rules_of(config);
+    let mode = match rules.iter().rev().find(|rule| rule.everything()) {
+        Some(rule) if rule.effect == "ask" => "manual",
+        Some(rule) if rule.allows() && rules.iter().all(Rule::allows) => "auto",
         _ => return,
     };
     if let Some(value) = toml_of(&Value::String(mode.to_string())) {
@@ -681,38 +870,52 @@ fn settings(found: &mut Found, config: &Map<String, Value>) {
     }
 }
 
-fn leftovers(found: &mut Found, config: &Map<String, Value>) {
-    let rules = match (config.get("permission"), config.get("permissions")) {
-        (Some(Value::Object(map)), _) => map.keys().any(|key| key != "*"),
-        (_, Some(Value::Array(list))) => list
-            .iter()
-            .any(|rule| rule["action"] != "*" || rule["resource"] != "*"),
-        _ => false,
-    };
-    if rules {
+/// Names every key that was not read, never its value.
+fn leftovers(found: &mut Found, config: &Map<String, Value>, project: Option<&Path>) {
+    const READ: [&str; 9] = [
+        "$schema",
+        "mcp",
+        "agent",
+        "agents",
+        "mode",
+        "command",
+        "commands",
+        "skills",
+        "instructions",
+    ];
+    // Of a project these have no place to go.
+    const OF_THE_USER: [&str; 7] = [
+        "provider",
+        "providers",
+        "model",
+        "small_model",
+        "permission",
+        "permissions",
+        "tools",
+    ];
+    let others: Vec<&str> = config
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !READ.contains(key) && (project.is_some() || !OF_THE_USER.contains(key)))
+        .collect();
+    if project.is_none() && rules_of(config).iter().any(|rule| !rule.everything()) {
         found.lossy(
             Kind::Settings,
             "permission rules are not carried over: add azazel's permission rules yourself",
         );
     }
-    let others: Vec<&str> = [
-        "theme",
-        "keybinds",
-        "plugin",
-        "plugins",
-        "formatter",
-        "lsp",
-        "disabled_providers",
-        "enabled_providers",
-        "compaction",
-        "references",
-    ]
-    .into_iter()
-    .filter(|key| config.contains_key(*key))
-    .collect();
-    if !others.is_empty() {
-        found.lossy(Kind::Settings, format!("not carried over: {}", others.join(", ")));
+    if others.is_empty() {
+        return;
     }
+    let what = match project {
+        Some(project) => format!(
+            "{}: the project's {} are not carried over; set them in azazel's configuration",
+            project.display(),
+            others.join(", ")
+        ),
+        None => format!("not carried over: {}", others.join(", ")),
+    };
+    found.lossy(Kind::Settings, what);
 }
 
 // ---------------------------------------------------------------- agents, commands, skills
@@ -732,10 +935,11 @@ fn definitions(
     found: &mut Found,
     env: &Env,
     dir: &Path,
-    config: &Map<String, Value>,
+    layers: &Layers<'_>,
     scope: &Scope,
     catalog: &Models,
 ) {
+    let config = layers.config;
     for name in ["skill", "skills"] {
         add_skills(found, &dir.join(name), scope);
     }
@@ -798,7 +1002,7 @@ fn definitions(
         found.files.push(FileItem {
             kind: Kind::Commands,
             scope: scope.clone(),
-            from: dir.join("opencode.json"),
+            from: layers.origin(&["command", "commands"], name),
             to: Path::new("commands").join(format!("{name}.md")),
             body: Body::Text(with_frontmatter(&meta, &body)),
             notes,
@@ -826,7 +1030,7 @@ fn definitions(
             };
             let stem = relative.with_extension("").to_string_lossy().replace('\\', "/");
             let name = text(&meta, "name").unwrap_or(&stem).to_string();
-            agent(found, scope, catalog, &name, &meta, body, &file);
+            agent(found, scope, catalog, &layers.rules, &name, &meta, body, &file);
         }
     }
     for (name, meta) in ["agent", "agents", "mode"]
@@ -838,31 +1042,9 @@ fn definitions(
             let body = text(meta, "prompt")
                 .or_else(|| text(meta, "system"))
                 .unwrap_or("");
-            agent(
-                found,
-                scope,
-                catalog,
-                name,
-                meta,
-                body,
-                &dir.join("opencode.json"),
-            );
+            let from = layers.origin(&["agent", "agents", "mode"], name);
+            agent(found, scope, catalog, &layers.rules, name, meta, body, &from);
         }
-    }
-}
-
-/// OpenCode's tools as azazel names them; its `edit` permission covers writing too.
-fn denied_tools(name: &str) -> Vec<&str> {
-    match name {
-        "edit" => vec!["edit", "write", "patch"],
-        "bash" | "shell" => vec!["shell"],
-        "apply_patch" | "patch" => vec!["patch"],
-        "task" | "subagent" => vec!["task"],
-        "todowrite" | "todoread" => vec!["todo"],
-        "webfetch" => vec!["web_fetch"],
-        "websearch" => vec!["web_search"],
-        "question" => vec!["ask_user"],
-        other => vec![other],
     }
 }
 
@@ -870,6 +1052,7 @@ fn agent(
     found: &mut Found,
     scope: &Scope,
     catalog: &Models,
+    shared: &[Rule],
     name: &str,
     meta: &Map<String, Value>,
     body: &str,
@@ -920,50 +1103,31 @@ fn agent(
     if let Some(steps) = meta.get("steps").or_else(|| meta.get("maxSteps")) {
         kept.insert("max-turns".into(), steps.clone());
     }
-    let mut denied: Vec<String> = Vec::new();
-    let mut unread = false;
-    let mut deny = |tool: &str| {
-        for ours in denied_tools(tool) {
-            if !denied.iter().any(|known| known == ours) {
-                denied.push(ours.to_string());
-            }
-        }
-    };
-    for (tool, on) in object(meta, "tools").into_iter().flatten() {
-        match (on.as_bool(), tool.contains('*')) {
-            (Some(false), false) => deny(tool),
-            (Some(false), true) => unread = true,
-            _ => {}
-        }
+    // The configuration's rules come first, so the agent's own override them. Its `ask` is
+    // left to azazel's permission mode.
+    let mut rules: Vec<Rule> = shared
+        .iter()
+        .filter(|rule| rule.effect != "ask")
+        .cloned()
+        .collect();
+    let own = rules_of(meta);
+    if own.iter().any(|rule| !rule.allows()) {
+        notes
+            .push("a tool it had to ask for, or could use only on some arguments, is taken away".to_string());
     }
-    for (tool, effect) in object(meta, "permission").into_iter().flatten() {
-        match effect.as_str() {
-            Some("deny") if !tool.contains('*') => deny(tool),
-            Some("allow") => {}
-            _ => unread = true,
+    rules.extend(own);
+    match access(&rules) {
+        Ok(Access::All) => {}
+        Ok(Access::Only(tools)) => {
+            kept.insert("tools".into(), tools.into());
         }
-    }
-    for rule in meta
-        .get("permissions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        match (
-            rule["action"].as_str(),
-            rule["effect"].as_str(),
-            rule["resource"].as_str(),
-        ) {
-            (Some(tool), Some("deny"), Some("*")) if !tool.contains('*') => deny(tool),
-            (_, Some("allow"), _) => {}
-            _ => unread = true,
+        Ok(Access::Without(tools)) => {
+            kept.insert("disallowed-tools".into(), tools.into());
         }
-    }
-    if !denied.is_empty() {
-        kept.insert("disallowed-tools".into(), denied.into());
-    }
-    if unread {
-        notes.push("some of its permissions are not carried over".to_string());
+        Err(why) => {
+            found.lossy(Kind::Agents, format!("agent {name}: left out: {why}"));
+            return;
+        }
     }
     if text(meta, "mode") == Some("primary") {
         notes.push("it was a primary agent; azazel runs it as a sub-agent".to_string());
@@ -1045,9 +1209,14 @@ fn chats(found: &mut Found, data: &Path, databases: &[PathBuf]) {
         let mut seen = HashSet::new();
         for database in databases {
             match db::list(database) {
-                Ok(listed) => found
-                    .chats
-                    .extend(listed.into_iter().filter(|chat| seen.insert(chat.id.clone()))),
+                Ok((listed, unread)) => {
+                    found
+                        .chats
+                        .extend(listed.into_iter().filter(|chat| seen.insert(chat.id.clone())));
+                    if unread > 0 {
+                        found.problem(database, format!("{unread} sessions could not be read"));
+                    }
+                }
                 Err(why) => found.problem(database, why),
             }
         }
@@ -1123,6 +1292,16 @@ fn spoken(blocks: &[Block]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The first message a revert took back.
+fn reverted_from(revert: &Value, chat: &mut Chat) -> Option<String> {
+    let message = revert["messageID"].as_str()?;
+    if revert["partID"].is_string() {
+        chat.dropped
+            .push("a reply that was only partly reverted is left out whole".to_string());
+    }
+    Some(message.to_string())
 }
 
 /// The messages of the older shape: what they are (`info`) and their parts.
@@ -1344,12 +1523,12 @@ mod files {
         chat.id = id;
         let mut old = Old::default();
         let mut unread = 0usize;
-        let reverted = info["revert"]["messageID"].as_str();
+        let reverted = reverted_from(&info["revert"], &mut chat);
         for message in below(&messages) {
             let Some(id) = message.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
                 continue;
             };
-            if reverted.is_some_and(|from| id.as_str() >= from) {
+            if reverted.as_ref().is_some_and(|from| id >= *from) {
                 break;
             }
             let Ok(info) = json(&message) else {
@@ -1402,7 +1581,7 @@ mod files {
 mod db {
     use rusqlite::Connection;
 
-    use super::super::hermes::{column, columns, open_database};
+    use super::super::sqlite::{column, columns, open_database};
     use super::*;
 
     struct Session {
@@ -1414,10 +1593,12 @@ mod db {
         created: i64,
     }
 
-    /// The sessions of both generations of tables; the newer one wins.
-    fn sessions(conn: &Connection) -> rusqlite::Result<Vec<(String, Session)>> {
+    /// The sessions of both generations of tables, the newer one winning, and how many rows
+    /// could not be read.
+    fn sessions(conn: &Connection) -> rusqlite::Result<(Vec<(String, Session)>, usize)> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
+        let mut unread = 0;
         for table in ["session_v2", "session"] {
             let have = columns(conn, table);
             if have.is_empty() {
@@ -1431,14 +1612,9 @@ mod db {
                 column(&have, "revert"),
                 column(&have, "time_created"),
             ))?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let id: String = row.get(0)?;
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                out.push((
-                    id,
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
                     Session {
                         table,
                         parent: row.get(1)?,
@@ -1447,10 +1623,17 @@ mod db {
                         revert: row.get(4)?,
                         created: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
                     },
-                ));
+                ))
+            })?;
+            for row in rows {
+                match row {
+                    Ok((id, session)) if seen.insert(id.clone()) => out.push((id, session)),
+                    Ok(_) => {}
+                    Err(_) => unread += 1,
+                }
             }
         }
-        Ok(out)
+        Ok((out, unread))
     }
 
     /// The table that holds a session's messages.
@@ -1486,10 +1669,11 @@ mod db {
         title_of(&text)
     }
 
-    pub(super) fn list(path: &Path) -> Result<Vec<ChatRef>, String> {
-        let (conn, _copy) = open_database(path)?;
+    pub(super) fn list(path: &Path) -> Result<(Vec<ChatRef>, usize), String> {
+        let conn = open_database(path)?;
         let mut out = Vec::new();
-        for (id, session) in sessions(&conn).map_err(|e| e.to_string())? {
+        let (rows, unread) = sessions(&conn).map_err(|e| e.to_string())?;
+        for (id, session) in rows {
             if session.parent.is_some() {
                 continue;
             }
@@ -1507,12 +1691,12 @@ mod db {
                 id,
             });
         }
-        Ok(out)
+        Ok((out, unread))
     }
 
     /// `(provider, credential)` rows of the credential table.
     pub(super) fn credentials(path: &Path) -> Result<Vec<(String, Value)>, String> {
-        let (conn, _copy) = open_database(path)?;
+        let conn = open_database(path)?;
         let have = columns(&conn, "credential");
         if !have.contains("integration_id") || !have.contains("value") {
             return Ok(Vec::new());
@@ -1526,7 +1710,8 @@ mod db {
                 let value: String = row.get(1)?;
                 Ok((row.get(0)?, serde_json::from_str(&value).unwrap_or(Value::Null)))
             })?;
-            rows.collect()
+            // A row that cannot be read is one credential less, not none.
+            Ok(rows.filter_map(Result::ok).collect())
         };
         read().map_err(|e| e.to_string())
     }
@@ -1552,11 +1737,12 @@ mod db {
                 .or_default()
                 .push(parsed(&data, &mut unread));
         }
-        let reverted = session
+        let revert = session
             .revert
             .as_deref()
             .and_then(|revert| serde_json::from_str::<Value>(revert).ok())
-            .and_then(|revert| revert["messageID"].as_str().map(str::to_string));
+            .unwrap_or_default();
+        let reverted = reverted_from(&revert, chat);
         let mut old = Old::default();
         let mut statement =
             conn.prepare("SELECT id, data FROM message WHERE session_id = ?1 ORDER BY time_created, id")?;
@@ -1704,11 +1890,12 @@ mod db {
                     .push(parsed(&data, &mut unread));
             }
         }
-        let reverted = session
+        let revert = session
             .revert
             .as_deref()
             .and_then(|revert| serde_json::from_str::<Value>(revert).ok())
-            .and_then(|revert| revert["messageID"].as_str().map(str::to_string));
+            .unwrap_or_default();
+        let reverted = reverted_from(&revert, chat);
         let mut statement =
             conn.prepare("SELECT id, type, data FROM session_message WHERE session_id = ?1 ORDER BY seq")?;
         let mut rows = statement.query([id])?;
@@ -1749,8 +1936,8 @@ mod db {
     }
 
     pub(super) fn read(reference: &ChatRef) -> Result<Chat, String> {
-        let (conn, _copy) = open_database(&reference.file)?;
-        let mut all = sessions(&conn).map_err(|e| e.to_string())?;
+        let conn = open_database(&reference.file)?;
+        let (mut all, _) = sessions(&conn).map_err(|e| e.to_string())?;
         let at = all
             .iter()
             .position(|(id, _)| *id == reference.id)

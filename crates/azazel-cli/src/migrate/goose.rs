@@ -893,7 +893,7 @@ mod db {
 
     use rusqlite::Connection;
 
-    use super::super::hermes::{column, columns, open_database};
+    use super::super::sqlite::{column, columns, open_database};
     use super::*;
 
     struct Session {
@@ -934,7 +934,7 @@ mod db {
     }
 
     pub fn list(found: &mut Found, file: &Path) {
-        let read = open_database(file).and_then(|(conn, _copy)| sessions(&conn));
+        let read = open_database(file).and_then(|conn| sessions(&conn));
         let all = match read {
             Ok(all) => all,
             Err(why) => return found.problem(file, why),
@@ -961,7 +961,7 @@ mod db {
     }
 
     pub fn read_chat(reference: &ChatRef) -> Result<Chat, String> {
-        let (conn, _copy) = open_database(&reference.file)?;
+        let conn = open_database(&reference.file)?;
         let mut chat = session(&conn, &reference.id)?;
         chat.title = reference.title.clone();
         chat.cwd = reference.cwd.clone();

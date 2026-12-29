@@ -24,6 +24,8 @@ mod opencode;
 mod pi;
 mod projects;
 mod qwen;
+#[cfg(feature = "memory")]
+mod sqlite;
 #[cfg(test)]
 mod tests;
 mod vibe;
