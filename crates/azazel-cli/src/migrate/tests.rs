@@ -2544,3 +2544,42 @@ async fn a_deepseek_migration_renames_the_tools_keeps_secrets_and_runs_once() {
     let again = sandbox.migrate(Source::Deepseek, &everything()).await;
     assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
 }
+#[test]
+fn a_vibe_session_kept_as_a_log_is_read_from_its_newest_checkpoint() {
+    let sandbox = Sandbox::new("vibe");
+    let dir = "home/.vibe/logs/session/unified/s-log";
+    let put = |name: &str, body: String| {
+        let path = sandbox.path(&format!("{dir}/{name}"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    let message = |id: &str, role: &str, text: &str| {
+        serde_json::json!({ "type": "message", "id": id, "role": role,
+                            "content": [{ "type": "text", "text": text }] })
+    };
+    put("CURRENT", r#"{"session_id":"s-log","layout":"log"}"#.to_string());
+    put(
+        "documents/runtime.json",
+        r#"{"session_metadata":{"session_id":"s-log","root_session_id":"s-log","cwd":"/work/log"}}"#
+            .to_string(),
+    );
+    let history =
+        serde_json::json!({ "snapshot": { "history": { "entries": [message("m1", "user", "Ship it")] } } });
+    put("documents/projection.json", history.to_string());
+    let checkpoint = serde_json::json!({ "type": "checkpoint", "payload": {
+        "runtime_state": { "path": "runtime.json" }, "projection_state": { "path": "projection.json" } } });
+    let stale = serde_json::json!({ "type": "projection_delta", "payload": { "delta": [
+        { "op": "append_entry", "entry": message("m0", "user", "before the checkpoint") } ] } });
+    let after = serde_json::json!({ "type": "projection_delta", "payload": { "delta": [
+        { "op": "append_entry", "entry": message("m2", "assistant", "Shipped.") } ] } });
+    put(
+        "logs/0000000000000001-00000000000000000000000000000000.jsonl",
+        format!("{stale}\n{checkpoint}\n{after}\n"),
+    );
+
+    let found = sandbox.found(Source::Vibe);
+    let listed = found.chats.iter().find(|chat| chat.id == "s-log").unwrap();
+    assert_eq!(listed.cwd.as_deref(), Some(Path::new("/work/log")));
+    let chat = read_chat(&found, listed).unwrap();
+    assert_eq!(spoken(&chat.turns), ["user: Ship it", "assistant: Shipped."]);
+}
