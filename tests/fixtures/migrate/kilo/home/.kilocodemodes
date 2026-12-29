@@ -1,0 +1,15 @@
+customModes:
+  - slug: docs-writer
+    name: Docs writer
+    roleDefinition: You write documentation.
+    customInstructions: Keep it short.
+    groups:
+      - read
+      - - edit
+        - fileRegex: \.md$
+      - browser
+  - slug: architect
+    name: Architect
+    roleDefinition: Changed.
+    groups: [read]
+  - name: nameless

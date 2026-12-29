@@ -1,6 +1,6 @@
 # Migrating from another harness
 
-`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale), Continue, Crush, Goose, Cline or Roo Code into azazel: providers,
+`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale), Continue, Crush, Goose, Cline, Roo Code or Kilo Code into azazel: providers,
 models and roles, API keys, skills, custom commands, agent definitions, MCP servers, rule files, settings,
 conversations and memories.
 
@@ -22,12 +22,12 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush`, `goose`, `cline`, `roo` (or `roo-code`), `editors` or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `kilo` (or `kilo-code`), `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush`, `goose`, `cline`, `roo` (or `roo-code`), `editors` or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
 | `--fix-chats` | Repair conversations imported by an earlier version; takes no other flag (see [Conversations](#conversations)) |
-| `--project <DIR>` | A project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.kimi/`, `.vibe/`, `.codewhale/`) are read and whose `.azazel/` they go to; may be given several times. Default: the project you are in |
+| `--project <DIR>` | A project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.kimi/`, `.vibe/`, `.codewhale/`, `.kilo/`, `.kilocode/`) are read and whose `.azazel/` they go to; may be given several times. Default: the project you are in |
 | `--all-projects` | The own files of every project the sources know of, instead of naming them; not with `--project` |
 
 The exit code is 1 when something failed, and when a source named with `--from` is not installed.
@@ -86,6 +86,7 @@ a session attached from elsewhere.
 | Codex CLI | `~/.codex` | `CODEX_HOME` |
 | Hermes | `%LOCALAPPDATA%\hermes` on Windows, `~/.hermes` on macOS and Linux | `HERMES_HOME`, `HERMES_DATA_DIR_SUFFIX`; a profile picked with `hermes profile use` (`profiles/<name>`) |
 | OpenCode | `~/.config/opencode` and `~/.local/share/opencode`, on Windows too | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG`, `OPENCODE_DB` |
+| Kilo Code | `~/.config/kilo` and `~/.local/share/kilo`, on Windows too, with `~/.kilo` and `~/.kilocode` | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `KILO_CONFIG_DIR` (a directory read besides these), `KILO_CONFIG`, `KILO_DB` |
 | Gemini CLI | `~/.gemini` | `GEMINI_CLI_HOME` (the directory `.gemini` is in) |
 | Qwen Code | `~/.qwen` | `QWEN_HOME`; `QWEN_RUNTIME_DIR` or `advanced.runtimeOutputDir` for chats and memories |
 | Kimi CLI | `~/.kimi`, and the skills in `~/.config/agents/skills` | `KIMI_SHARE_DIR` |
@@ -103,7 +104,7 @@ looked.
 
 ## What is brought over
 
-Hermes, OpenCode, Continue, Crush, Goose, Cline and Roo Code are described [below](#hermes); the table covers the others.
+Hermes, OpenCode, Continue, Crush, Goose, Cline, Roo Code and Kilo Code are described [below](#hermes); the table covers the others.
 
 | Kind | From | To |
 |---|---|---|
@@ -425,6 +426,27 @@ own models and permissions are named and not carried over.
   migration in; others are left out and counted. Team memory is not read.
 - The Qwen sign-in is listed; its file is not opened.
 - A provider's `customHeaders` may hold a key, so they are not copied; each is named in the report.
+
+## Kilo Code
+
+Kilo Code is built on OpenCode, so what [OpenCode](#opencode) brings over, and what it leaves, holds here too.
+Its own files are these:
+
+| Kind | From | To, and what is left |
+|---|---|---|
+| `models`, `keys`, `mcp`, `settings` | `config.json`, `kilo.json` and `.jsonc`, `opencode.json` and `.jsonc` of `~/.config/kilo`, `~/.kilo`, `~/.kilocode` and the project; `auth.json` | Sign-ins, the Kilo Gateway one among them, are listed (a `kilocodeToken` in the configuration is named); `mcp-auth.json` is named |
+| `mcp` | `.kilo/mcp.json` and `.kilocode/mcp.json` of the project | A server the configuration also names comes from the configuration; `alwaysAllow` is named |
+| `agents` | `agent/`, `agents/`, `mode/`, `modes/` of those directories, and the custom modes of `.kilocodemodes` and `~/.kilocode/cli/global/settings/custom_modes.yaml` | A mode gets only what its groups give in full: one limited to some files is taken away. `browser` and `mcp` groups and changes to built-in modes are named |
+| `commands` | `command/`, `commands/`, `workflows/` | |
+| `skills` | `skill/`, `skills/` of those directories | |
+| `rules` | `rules/*.md` of `.kilo` and `.kilocode`, `.kilocoderules`, the global `AGENTS.md`, files in `instructions` | `rules/kilo/`, `rules/kilocoderules.md`, `rules/kilo-agents.md`. Rules of one mode (`rules-<mode>/`, `.kilocoderules-<mode>`) are named |
+| `settings` | `permission` for everything, as for OpenCode | `.kilocodeignore` is named; with one in `~/.kilocode`, `permissions.mode` is not set to `auto` |
+| `chats` | `kilo.db` (and the databases of development channels); without one the JSON files under `storage/` and `project/` | As for OpenCode |
+
+`.opencode/` directories are not read: Kilo Code no longer reads them (`--from opencode` does). The tasks and
+settings the older VS Code extension keeps in the editor's `globalStorage` (`kilocode.kilo-code`) are not
+read; the report names the directory. With OpenCode installed too, what both read (a project's
+`opencode.json`) comes over once, and the second is reported as `skipped`.
 
 ## Continue
 

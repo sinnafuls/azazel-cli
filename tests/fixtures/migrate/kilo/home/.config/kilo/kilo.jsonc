@@ -1,0 +1,10 @@
+{
+  // Invented: the user's configuration.
+  "model": "kilo/anthropic/claude-example",
+  "permission": { "*": "allow" },
+  "theme": "dusk",
+  "agent": { "code": { "temperature": 0.2 } },
+  "mcp": {
+    "notes": { "type": "local", "command": ["notes-server"], "environment": { "TOKEN": "{env:NOTES_TOKEN}" } }
+  }
+}

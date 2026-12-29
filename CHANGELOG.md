@@ -7,6 +7,7 @@ GitHub are its section here.
 
 ### Added
 
+- `azazel migrate` brings over Kilo Code too (`--from kilo`): its providers and models, API keys, skills, commands and workflows, agents and custom modes, rules, MCP servers, approval mode and chats.
 - `azazel migrate` also reads Kimi CLI (`--from kimi`), Mistral Vibe (`--from vibe`) and DeepSeek TUI, now called CodeWhale (`--from deepseek`).
 - `azazel migrate` brings over Gemini CLI too (`--from gemini`): its model, API key, skills, commands, agents, MCP servers, context files, approval mode, chats and memories.
 - `azazel migrate` brings over Qwen Code too (`--from qwen`): its providers and default model, API keys, skills, commands, agents, rules, MCP servers, approval mode, chats and memories.

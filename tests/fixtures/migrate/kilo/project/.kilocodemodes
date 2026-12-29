@@ -1,0 +1,5 @@
+customModes:
+  - slug: auditor
+    name: Auditor
+    roleDefinition: You audit.
+    groups: [read, command]

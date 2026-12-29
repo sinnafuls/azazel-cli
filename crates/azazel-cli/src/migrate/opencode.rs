@@ -18,25 +18,109 @@ use super::model::{
     Setting, Source, Turn, TurnKind,
 };
 
-/// Where OpenCode keeps its data, on every system: `$XDG_DATA_HOME/opencode`, else
-/// `~/.local/share/opencode`.
-pub fn root(env: &Env) -> PathBuf {
-    xdg(env, "XDG_DATA_HOME", &[".local", "share"])
+/// What tells OpenCode apart from the forks of it that keep its formats.
+pub(super) struct Flavor {
+    pub source: Source,
+    /// The directory below the XDG ones, and what its own files are called.
+    pub name: &'static str,
+    /// The variable that moves the configuration directory, where one does.
+    pub config_dir_var: Option<&'static str>,
+    /// The variable that names one more configuration file.
+    pub config_var: &'static str,
+    /// The variable that names the database.
+    pub db_var: &'static str,
+    /// What the names of its databases begin with.
+    pub db_prefixes: &'static [&'static str],
+    /// The files of the configuration directory, the one that wins last.
+    pub global_files: &'static [&'static str],
+    /// The agents it comes with.
+    pub agents: &'static [&'static str],
 }
 
-fn xdg(env: &Env, variable: &str, fallback: &[&str]) -> PathBuf {
-    let base = match env.var(variable) {
-        Some(dir) => PathBuf::from(dir),
-        None => fallback.iter().fold(env.home.clone(), |dir, part| dir.join(part)),
-    };
-    base.join("opencode")
-}
+const FLAVOR: Flavor = Flavor {
+    source: Source::Opencode,
+    name: "opencode",
+    config_dir_var: Some("OPENCODE_CONFIG_DIR"),
+    config_var: "OPENCODE_CONFIG",
+    db_var: "OPENCODE_DB",
+    db_prefixes: &["opencode"],
+    global_files: &["config.json", "opencode.json", "opencode.jsonc"],
+    agents: &[
+        "build",
+        "plan",
+        "general",
+        "explore",
+        "compaction",
+        "title",
+        "summary",
+    ],
+};
 
-fn config_dir(env: &Env) -> PathBuf {
-    match env.var("OPENCODE_CONFIG_DIR") {
-        Some(dir) => PathBuf::from(dir),
-        None => xdg(env, "XDG_CONFIG_HOME", &[".config"]),
+impl Flavor {
+    fn xdg(&self, env: &Env, variable: &str, fallback: &[&str]) -> PathBuf {
+        let base = match env.var(variable) {
+            Some(dir) => PathBuf::from(dir),
+            None => fallback.iter().fold(env.home.clone(), |dir, part| dir.join(part)),
+        };
+        base.join(self.name)
     }
+
+    /// Where it keeps its data, on every system: `$XDG_DATA_HOME/<name>`, else
+    /// `~/.local/share/<name>`.
+    pub(super) fn data(&self, env: &Env) -> PathBuf {
+        self.xdg(env, "XDG_DATA_HOME", &[".local", "share"])
+    }
+
+    pub(super) fn config_dir(&self, env: &Env) -> PathBuf {
+        match self.config_dir_var.and_then(|variable| env.var(variable)) {
+            Some(dir) => PathBuf::from(dir),
+            None => self.xdg(env, "XDG_CONFIG_HOME", &[".config"]),
+        }
+    }
+
+    /// The files of the user's configuration, the one that wins last.
+    pub(super) fn files(&self, env: &Env) -> Vec<PathBuf> {
+        let dir = self.config_dir(env);
+        let mut out: Vec<PathBuf> = self.global_files.iter().map(|name| dir.join(name)).collect();
+        if let Some(file) = env.var(self.config_var) {
+            out.push(expand(env, file));
+        }
+        out
+    }
+
+    /// The databases: the one the variable names, else `<name>.db` and those of other channels.
+    pub(super) fn databases(&self, env: &Env) -> Vec<PathBuf> {
+        let data = self.data(env);
+        if let Some(named) = env.var(self.db_var) {
+            return Some(data.join(named))
+                .filter(|path| path.is_file())
+                .into_iter()
+                .collect();
+        }
+        let mut out: Vec<PathBuf> = std::fs::read_dir(&data)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                path.is_file()
+                    && self.db_prefixes.iter().any(|prefix| name.starts_with(prefix))
+                    && name.ends_with(".db")
+            })
+            .collect();
+        // The main one first: the same session in two files is taken from it.
+        let main = format!("{}.db", self.name);
+        out.sort_by_key(|path| (path.file_name() != Some(main.as_ref()), path.clone()));
+        out
+    }
+}
+
+pub fn root(env: &Env) -> PathBuf {
+    FLAVOR.data(env)
 }
 
 fn expand(env: &Env, path: &str) -> PathBuf {
@@ -46,38 +130,11 @@ fn expand(env: &Env, path: &str) -> PathBuf {
     }
 }
 
-/// The databases: the one `OPENCODE_DB` names, else `opencode.db` and those of other channels.
-fn databases(env: &Env) -> Vec<PathBuf> {
-    let data = root(env);
-    if let Some(named) = env.var("OPENCODE_DB") {
-        return Some(data.join(named))
-            .filter(|path| path.is_file())
-            .into_iter()
-            .collect();
-    }
-    let mut out: Vec<PathBuf> = std::fs::read_dir(&data)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            path.is_file() && name.starts_with("opencode") && name.ends_with(".db")
-        })
-        .collect();
-    // `opencode.db` first: the same session in two files is taken from it.
-    out.sort_by_key(|path| (path.file_name() != Some("opencode.db".as_ref()), path.clone()));
-    out
-}
-
 /// Everything OpenCode holds for the user and for `project`.
 pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     let data = root(env);
-    let config_dir = config_dir(env);
-    let databases = databases(env);
+    let config_dir = FLAVOR.config_dir(env);
+    let databases = FLAVOR.databases(env);
     let installed = config_dir.is_dir()
         || !databases.is_empty()
         || data.join("auth.json").is_file()
@@ -88,8 +145,8 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     }
     let mut found = Found::new(Source::Opencode, &data);
 
-    let (config, files) = read_configs(&mut found, global_files(env));
-    let catalog = models(&mut found, env, &config);
+    let (config, files) = read_configs(&mut found, FLAVOR.files(env));
+    let catalog = models(&mut found, env, &config, &FLAVOR);
     keys(&mut found, &data, &databases);
     servers(&mut found, &config, &Scope::Home);
     settings(&mut found, &config);
@@ -99,13 +156,29 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
         files: &files,
         rules: rules_of(&config),
     };
-    definitions(&mut found, env, &config_dir, &layers, &Scope::Home, &catalog);
+    definitions(
+        &mut found,
+        env,
+        &config_dir,
+        &layers,
+        &Scope::Home,
+        &catalog,
+        &FLAVOR,
+    );
 
     let rules = config_dir.join("AGENTS.md");
     if rules.is_file() {
         add_context_file(&mut found, &rules, &Scope::Home, "opencode-agents.md", env);
     }
-    instructions(&mut found, env, &config_dir, &config, &Scope::Home);
+    instructions(
+        &mut found,
+        env,
+        &config_dir,
+        &config,
+        &Scope::Home,
+        FLAVOR.name,
+        &mut HashSet::new(),
+    );
 
     chats(&mut found, &data, &databases);
     super::scan_project(env, project, &mut found);
@@ -116,6 +189,43 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
 pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
     let here = Scope::Project(project.to_path_buf());
     let ours = project.join(".opencode");
+    in_place(project, found);
+    let candidates = [project, ours.as_path()]
+        .iter()
+        .flat_map(|dir| ["opencode.json", "opencode.jsonc"].map(|name| dir.join(name)))
+        .collect();
+    let (config, files) = read_configs(found, candidates);
+    if config.is_empty() && !ours.is_dir() {
+        return;
+    }
+    // The user's own providers, so that a model of theirs keeps its name, and their rules,
+    // which hold for the project's agents too.
+    let mut scratch = Found::new(Source::Opencode, &root(env));
+    let (global, _) = read_configs(&mut scratch, FLAVOR.files(env));
+    let catalog = models(&mut scratch, env, &global, &FLAVOR);
+    let mut rules = rules_of(&global);
+    rules.extend(rules_of(&config));
+    servers(found, &config, &here);
+    let layers = Layers {
+        config: &config,
+        files: &files,
+        rules,
+    };
+    definitions(found, env, &ours, &layers, &here, &catalog, &FLAVOR);
+    instructions(
+        found,
+        env,
+        project,
+        &config,
+        &here,
+        FLAVOR.name,
+        &mut HashSet::new(),
+    );
+    leftovers(found, &config, Some(project));
+}
+
+/// What of a project's azazel reads where it is.
+pub(super) fn in_place(project: &Path, found: &mut Found) {
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let path = project.join(name);
         if path.is_file() {
@@ -134,45 +244,9 @@ pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
             path: shared,
         });
     }
-    let candidates = [project, ours.as_path()]
-        .iter()
-        .flat_map(|dir| ["opencode.json", "opencode.jsonc"].map(|name| dir.join(name)))
-        .collect();
-    let (config, files) = read_configs(found, candidates);
-    if config.is_empty() && !ours.is_dir() {
-        return;
-    }
-    // The user's own providers, so that a model of theirs keeps its name, and their rules,
-    // which hold for the project's agents too.
-    let mut scratch = Found::new(Source::Opencode, &root(env));
-    let (global, _) = read_configs(&mut scratch, global_files(env));
-    let catalog = models(&mut scratch, env, &global);
-    let mut rules = rules_of(&global);
-    rules.extend(rules_of(&config));
-    servers(found, &config, &here);
-    let layers = Layers {
-        config: &config,
-        files: &files,
-        rules,
-    };
-    definitions(found, env, &ours, &layers, &here, &catalog);
-    instructions(found, env, project, &config, &here);
-    leftovers(found, &config, Some(project));
 }
 
 // ---------------------------------------------------------------- configuration
-
-fn global_files(env: &Env) -> Vec<PathBuf> {
-    let dir = config_dir(env);
-    let mut out: Vec<PathBuf> = ["config.json", "opencode.json", "opencode.jsonc"]
-        .iter()
-        .map(|name| dir.join(name))
-        .collect();
-    if let Some(file) = env.var("OPENCODE_CONFIG") {
-        out.push(expand(env, file));
-    }
-    out
-}
 
 fn read_config(found: &mut Found, file: &Path) -> Option<Map<String, Value>> {
     if !file.is_file() {
@@ -194,7 +268,7 @@ fn read_config(found: &mut Found, file: &Path) -> Option<Map<String, Value>> {
 }
 
 /// The files merged, and each one's own content, to say where something came from.
-fn read_configs(
+pub(super) fn read_configs(
     found: &mut Found,
     files: Vec<PathBuf>,
 ) -> (Map<String, Value>, Vec<(PathBuf, Map<String, Value>)>) {
@@ -210,11 +284,11 @@ fn read_configs(
 }
 
 /// One scope's configuration.
-struct Layers<'a> {
-    config: &'a Map<String, Value>,
-    files: &'a [(PathBuf, Map<String, Value>)],
+pub(super) struct Layers<'a> {
+    pub(super) config: &'a Map<String, Value>,
+    pub(super) files: &'a [(PathBuf, Map<String, Value>)],
     /// The permission rules that hold for every agent of the scope.
-    rules: Vec<Rule>,
+    pub(super) rules: Vec<Rule>,
 }
 
 impl Layers<'_> {
@@ -236,7 +310,7 @@ impl Layers<'_> {
 
 /// One permission rule, in the newer shape; the last that matches decides.
 #[derive(Clone)]
-struct Rule {
+pub(super) struct Rule {
     action: String,
     resource: String,
     effect: String,
@@ -269,7 +343,7 @@ impl Rule {
 }
 
 /// The rules of a configuration or an agent: `tools`, `permission` and `permissions`.
-fn rules_of(map: &Map<String, Value>) -> Vec<Rule> {
+pub(super) fn rules_of(map: &Map<String, Value>) -> Vec<Rule> {
     let mut rules = Vec::new();
     for (tool, on) in object(map, "tools").into_iter().flatten() {
         let effect = if on == &Value::Bool(true) { "allow" } else { "deny" };
@@ -429,7 +503,7 @@ fn merge(into: &mut Map<String, Value>, from: Map<String, Value>) {
     }
 }
 
-fn text<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     map.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -465,8 +539,8 @@ fn variables(text: &str) -> String {
 
 /// What the models of a configuration are called.
 #[derive(Default)]
-struct Models {
-    providers: Providers,
+pub(super) struct Models {
+    pub(super) providers: Providers,
     /// A model's name in the configuration, where the provider knows it by another.
     aliases: HashMap<String, String>,
 }
@@ -578,12 +652,17 @@ fn model_override(model: &Map<String, Value>) -> ModelOverride {
 }
 
 /// A key written into the configuration: itself, a variable, or a file to read.
-fn config_key(found: &mut Found, env: &Env, value: &str) -> (Option<String>, Option<Secret>) {
+fn config_key(
+    found: &mut Found,
+    env: &Env,
+    flavor: &Flavor,
+    value: &str,
+) -> (Option<String>, Option<Secret>) {
     if let Some(variable) = value.strip_prefix("{env:").and_then(|v| v.strip_suffix('}')) {
         return (Some(variable.to_string()), None);
     }
     if let Some(file) = value.strip_prefix("{file:").and_then(|v| v.strip_suffix('}')) {
-        let path = config_dir(env).join(expand(env, file));
+        let path = flavor.config_dir(env).join(expand(env, file));
         return match read_text(found, &path) {
             Some(key) if !key.trim().is_empty() => (None, Some(Secret::new(key.trim()))),
             _ => {
@@ -602,7 +681,7 @@ fn config_key(found: &mut Found, env: &Env, value: &str) -> (Option<String>, Opt
 }
 
 /// The providers a configuration defines and its default models.
-fn models(found: &mut Found, env: &Env, config: &Map<String, Value>) -> Models {
+pub(super) fn models(found: &mut Found, env: &Env, config: &Map<String, Value>, flavor: &Flavor) -> Models {
     let mut catalog = Models::default();
     for (name, entry) in entries(config, "provider", "providers") {
         let Some(entry) = entry.as_object() else { continue };
@@ -635,13 +714,13 @@ fn models(found: &mut Found, env: &Env, config: &Map<String, Value>) -> Models {
             .and_then(Value::as_str)
             .map(str::to_string);
         if let Some(value) = option("apiKey") {
-            let (variable, key) = config_key(found, env, value);
+            let (variable, key) = config_key(found, env, flavor, value);
             key_env = variable.or(key_env);
             if let Some(key) = key {
                 found.keys.push(Key {
                     provider: id.clone(),
                     key,
-                    origin: format!("opencode.json ({what})"),
+                    origin: format!("{}.json ({what})", flavor.name),
                 });
             }
         }
@@ -737,7 +816,7 @@ fn models(found: &mut Found, env: &Env, config: &Map<String, Value>) -> Models {
 }
 
 /// `auth.json` and the credential table that replaced it: keys travel, sign-ins are listed.
-fn keys(found: &mut Found, data: &Path, databases: &[PathBuf]) {
+pub(super) fn keys(found: &mut Found, data: &Path, databases: &[PathBuf]) {
     let mut credentials: Vec<(String, Value, &'static str)> = Vec::new();
     #[cfg(feature = "memory")]
     for database in databases {
@@ -778,7 +857,7 @@ fn keys(found: &mut Found, data: &Path, databases: &[PathBuf]) {
     }
 }
 
-fn servers(found: &mut Found, config: &Map<String, Value>, scope: &Scope) {
+pub(super) fn servers(found: &mut Found, config: &Map<String, Value>, scope: &Scope) {
     let Some(mcp) = object(config, "mcp") else { return };
     // The newer shape keeps them one level down.
     let table = match object(mcp, "servers").filter(|servers| !servers.contains_key("type")) {
@@ -854,7 +933,7 @@ fn servers(found: &mut Found, config: &Map<String, Value>, scope: &Scope) {
 }
 
 /// The mode of azazel that asks no less than these rules do.
-fn settings(found: &mut Found, config: &Map<String, Value>) {
+pub(super) fn settings(found: &mut Found, config: &Map<String, Value>) {
     let rules = rules_of(config);
     let mode = match rules.iter().rev().find(|rule| rule.everything()) {
         Some(rule) if rule.effect == "ask" => "manual",
@@ -871,7 +950,7 @@ fn settings(found: &mut Found, config: &Map<String, Value>) {
 }
 
 /// Names every key that was not read, never its value.
-fn leftovers(found: &mut Found, config: &Map<String, Value>, project: Option<&Path>) {
+pub(super) fn leftovers(found: &mut Found, config: &Map<String, Value>, project: Option<&Path>) {
     const READ: [&str; 9] = [
         "$schema",
         "mcp",
@@ -931,13 +1010,14 @@ fn safe_name(name: &str) -> bool {
 }
 
 /// The agents, commands and skills of one configuration directory and its configuration.
-fn definitions(
+pub(super) fn definitions(
     found: &mut Found,
     env: &Env,
     dir: &Path,
     layers: &Layers<'_>,
     scope: &Scope,
     catalog: &Models,
+    flavor: &Flavor,
 ) {
     let config = layers.config;
     for name in ["skill", "skills"] {
@@ -1033,7 +1113,17 @@ fn definitions(
             };
             let stem = relative.with_extension("").to_string_lossy().replace('\\', "/");
             let name = text(&meta, "name").unwrap_or(&stem).to_string();
-            agent(found, scope, catalog, &layers.rules, &name, &meta, body, &file);
+            agent(
+                found,
+                scope,
+                catalog,
+                &layers.rules,
+                &name,
+                &meta,
+                body,
+                &file,
+                flavor,
+            );
         }
     }
     for (name, meta) in ["agent", "agents", "mode"]
@@ -1046,12 +1136,27 @@ fn definitions(
                 .or_else(|| text(meta, "system"))
                 .unwrap_or("");
             let from = layers.origin(&["agent", "agents", "mode"], name);
-            agent(found, scope, catalog, &layers.rules, name, meta, body, &from);
+            agent(
+                found,
+                scope,
+                catalog,
+                &layers.rules,
+                name,
+                meta,
+                body,
+                &from,
+                flavor,
+            );
         }
     }
 }
 
-fn agent(
+/// The note on an agent that loses what it had only in part.
+pub(super) const TAKEN_AWAY: &str =
+    "a tool it had to ask for, or could use only on some arguments, is taken away";
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn agent(
     found: &mut Found,
     scope: &Scope,
     catalog: &Models,
@@ -1060,23 +1165,18 @@ fn agent(
     meta: &Map<String, Value>,
     body: &str,
     from: &Path,
+    flavor: &Flavor,
 ) {
-    const BUILT_IN: [&str; 7] = [
-        "build",
-        "plan",
-        "general",
-        "explore",
-        "compaction",
-        "title",
-        "summary",
-    ];
     if meta.get("disable") == Some(&Value::Bool(true)) || meta.get("disabled") == Some(&Value::Bool(true)) {
         return;
     }
-    if BUILT_IN.contains(&name) {
+    if flavor.agents.contains(&name) {
         found.lossy(
             Kind::Agents,
-            format!("agent {name}: changes to a built-in agent of OpenCode are not carried over"),
+            format!(
+                "agent {name}: changes to a built-in agent of {} are not carried over",
+                flavor.source.label()
+            ),
         );
         return;
     }
@@ -1115,8 +1215,7 @@ fn agent(
         .collect();
     let own = rules_of(meta);
     if own.iter().any(|rule| !rule.allows()) {
-        notes
-            .push("a tool it had to ask for, or could use only on some arguments, is taken away".to_string());
+        notes.push(TAKEN_AWAY.to_string());
     }
     rules.extend(own);
     match access(&rules) {
@@ -1150,9 +1249,16 @@ fn agent(
     });
 }
 
-/// The files `instructions` names.
-fn instructions(found: &mut Found, env: &Env, base: &Path, config: &Map<String, Value>, scope: &Scope) {
-    let mut used = HashSet::new();
+/// The files `instructions` names, as rules called `<prefix>-<name>.md`.
+pub(super) fn instructions(
+    found: &mut Found,
+    env: &Env,
+    base: &Path,
+    config: &Map<String, Value>,
+    scope: &Scope,
+    prefix: &str,
+    used: &mut HashSet<String>,
+) {
     let listed = config.get("instructions").and_then(Value::as_array);
     for entry in listed.into_iter().flatten().filter_map(Value::as_str) {
         if entry.contains("://") || entry.contains(['*', '?', '[', '{']) {
@@ -1187,11 +1293,11 @@ fn instructions(found: &mut Found, env: &Env, base: &Path, config: &Map<String, 
                 false => '-',
             })
             .collect();
-        let mut name = format!("opencode-{stem}.md");
+        let mut name = format!("{prefix}-{stem}.md");
         let mut n = 1;
         while !used.insert(name.clone()) {
             n += 1;
-            name = format!("opencode-{stem}-{n}.md");
+            name = format!("{prefix}-{stem}-{n}.md");
         }
         add_context_file(found, &path, scope, &name, env);
     }
@@ -1206,7 +1312,7 @@ fn own_title(title: Option<&str>) -> Option<String> {
         .and_then(title_of)
 }
 
-fn chats(found: &mut Found, data: &Path, databases: &[PathBuf]) {
+pub(super) fn chats(found: &mut Found, data: &Path, databases: &[PathBuf]) {
     #[cfg(feature = "memory")]
     if !databases.is_empty() {
         let mut seen = HashSet::new();

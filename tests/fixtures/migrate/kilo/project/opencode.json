@@ -1,0 +1,4 @@
+{
+  "instructions": ["docs/style.md"],
+  "command": { "deploy": { "template": "Deploy $ARGUMENTS", "description": "Deploy" } }
+}

@@ -1,0 +1,4 @@
+{
+  "mcp": { "tickets": { "type": "remote", "url": "https://tickets.example/mcp" } },
+  "model": "openrouter/some/model"
+}

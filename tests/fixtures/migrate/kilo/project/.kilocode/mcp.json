@@ -1,0 +1,3 @@
+{
+  "mcpServers": { "legacy": { "command": "legacy-server", "alwaysAllow": ["search"] } }
+}

@@ -16,6 +16,7 @@ pub enum Source {
     Codex,
     Hermes,
     Opencode,
+    Kilo,
     Gemini,
     Qwen,
     Kimi,
@@ -30,7 +31,7 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Source; 18] = [
+    pub const ALL: [Source; 19] = [
         Source::Pi,
         Source::Omp,
         Source::Jcode,
@@ -38,6 +39,7 @@ impl Source {
         Source::Codex,
         Source::Hermes,
         Source::Opencode,
+        Source::Kilo,
         Source::Gemini,
         Source::Qwen,
         Source::Kimi,
@@ -61,6 +63,7 @@ impl Source {
             Source::Codex => "codex",
             Source::Hermes => "hermes",
             Source::Opencode => "opencode",
+            Source::Kilo => "kilo",
             Source::Gemini => "gemini",
             Source::Qwen => "qwen",
             Source::Kimi => "kimi",
@@ -85,6 +88,7 @@ impl Source {
             Source::Codex => "Codex CLI",
             Source::Hermes => "Hermes",
             Source::Opencode => "OpenCode",
+            Source::Kilo => "Kilo Code",
             Source::Gemini => "Gemini CLI",
             Source::Qwen => "Qwen Code",
             Source::Kimi => "Kimi CLI",
@@ -110,6 +114,7 @@ impl Source {
                 "codex-cli" => Some(Source::Codex),
                 "hermes-agent" => Some(Source::Hermes),
                 "open-code" => Some(Source::Opencode),
+                "kilo-code" => Some(Source::Kilo),
                 "gemini-cli" => Some(Source::Gemini),
                 "qwen-code" => Some(Source::Qwen),
                 "kimi-cli" => Some(Source::Kimi),

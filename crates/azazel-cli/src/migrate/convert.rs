@@ -1287,7 +1287,7 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
             "web_extract" => "web_fetch",
             _ => return None,
         },
-        Source::Opencode => match name {
+        Source::Opencode | Source::Kilo => match name {
             "bash" => "shell",
             "apply_patch" => "patch",
             "list" => "read",

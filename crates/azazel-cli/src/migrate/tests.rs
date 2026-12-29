@@ -3595,6 +3595,197 @@ fn an_editors_servers_are_read_once_in_the_home_directory_and_not_at_all_without
     assert!(scan(&Env::at(empty.path()), empty.path(), &[Source::Editors]).is_empty());
 }
 
+// ---------------------------------------------------------------- Kilo Code
+
+fn targets(found: &Found) -> Vec<String> {
+    let mut files: Vec<String> = found
+        .files
+        .iter()
+        .map(|file| file.to.to_string_lossy().replace('\\', "/"))
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn kilo_is_found_in_its_directories_and_converted() {
+    let sandbox = Sandbox::new("kilo");
+    let found = sandbox.found(Source::Kilo);
+    // The one mode without a slug.
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+
+    assert_eq!(found.roles[0].chain, ["kilo/anthropic/claude-example"]);
+    assert_eq!(found.keys.len(), 1, "{:?}", found.keys);
+    assert_eq!(found.keys[0].provider, "openrouter");
+    let mut logins: Vec<&str> = found.logins.iter().map(|l| l.provider.as_str()).collect();
+    logins.sort_unstable();
+    assert_eq!(logins, ["https://sso.example", "kilo"]);
+    assert_eq!(
+        targets(&found),
+        [
+            "agents/auditor.md",
+            "agents/docs-writer.md",
+            "agents/reviewer.md",
+            "commands/changes.md",
+            "commands/check.md",
+            "commands/deploy.md",
+            "commands/release.md",
+            "rules/kilo-agents.md",
+            "rules/kilo/api.md",
+            "rules/kilo/tone.md",
+            "rules/kilocoderules.md",
+            "rules/opencode-style.md",
+            "skills/release-notes"
+        ]
+    );
+    let mut servers: Vec<&str> = found.servers.iter().map(|s| s.name.as_str()).collect();
+    servers.sort_unstable();
+    assert_eq!(servers, ["legacy", "notes", "tickets"]);
+    assert_eq!(
+        setting(&found, "permissions.mode").and_then(toml::Value::as_str),
+        Some("auto")
+    );
+
+    // A mode never gets what was limited to some files, nor what it did not have.
+    let writer = text_of(&found, "agents/docs-writer.md");
+    assert!(
+        writer.contains("read") && !writer.contains("edit") && !writer.contains("shell"),
+        "{writer}"
+    );
+    assert!(
+        writer.contains("You write documentation.\n\nKeep it short."),
+        "{writer}"
+    );
+    let auditor = text_of(&found, "agents/auditor.md");
+    assert!(
+        auditor.contains("shell") && !auditor.contains("write"),
+        "{auditor}"
+    );
+    let notes = &found
+        .files
+        .iter()
+        .find(|f| f.to.ends_with("docs-writer.md"))
+        .unwrap()
+        .notes;
+    assert!(
+        notes.iter().any(|n| n.contains("only on some files")),
+        "{notes:?}"
+    );
+    assert!(notes.iter().any(|n| n.contains("browser")), "{notes:?}");
+
+    for needle in [
+        "mode architect",
+        "agent code: changes to a built-in agent of Kilo Code",
+        "theme",
+        "the project's model",
+        "mcp-auth.json",
+        "kilocode.kilo-code",
+        ".kilocode/rules-code",
+        ".kilocodeignore",
+        "`alwaysAllow`",
+    ] {
+        assert!(lossy(&found, needle), "{needle}: {:?}", found.lossy);
+    }
+}
+
+#[test]
+fn kilo_takes_no_mode_that_keeps_less_than_it_had() {
+    let sandbox = Sandbox::new("kilo");
+    std::fs::write(sandbox.path("home/.kilocode/.kilocodeignore"), "private/\n").unwrap();
+    let found = sandbox.found(Source::Kilo);
+    assert!(setting(&found, "permissions.mode").is_none());
+}
+
+#[test]
+fn kilo_variables_add_a_directory_and_a_file() {
+    let sandbox = Sandbox::new("kilo");
+    let extra = sandbox.path("extra");
+    std::fs::create_dir_all(extra.join("command")).unwrap();
+    std::fs::write(extra.join("command/extra.md"), "Extra.\n").unwrap();
+    let file = sandbox.path("one.json");
+    std::fs::write(
+        &file,
+        r#"{ "mcp": { "more": { "type": "local", "command": ["more"] } } }"#,
+    )
+    .unwrap();
+    let env = sandbox
+        .env()
+        .with_var("KILO_CONFIG_DIR", &extra.to_string_lossy())
+        .with_var("KILO_CONFIG", &file.to_string_lossy());
+    let found = scan(&env, &sandbox.project(), &[Source::Kilo]).remove(0);
+    let files = targets(&found);
+    for name in ["commands/extra.md", "commands/changes.md"] {
+        assert!(files.iter().any(|file| file == name), "{name}: {files:?}");
+    }
+    assert!(found.servers.iter().any(|server| server.name == "more"));
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn kilo_conversations_and_setup_come_over_once() {
+    let sandbox = Sandbox::new("kilo");
+    let data = sandbox.path("home/.local/share/kilo");
+    let conn = rusqlite::Connection::open(data.join("kilo.db")).unwrap();
+    conn.execute_batch(
+        r#"CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
+            revert TEXT, time_created INTEGER);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);
+        CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, data TEXT);
+        INSERT INTO session VALUES ('ses_k', NULL, '/work/k', 'New session - 2026-01-01T00:00:00.000Z',
+            NULL, 1767225600000);
+        INSERT INTO message VALUES ('msg_1', 'ses_k', 1, '{"role":"user"}');
+        INSERT INTO part VALUES ('prt_1', 'msg_1', 'ses_k', '{"type":"text","text":"read a.txt"}');
+        INSERT INTO message VALUES ('msg_2', 'ses_k', 2, '{"role":"assistant","providerID":"kilo","modelID":"m"}');
+        INSERT INTO part VALUES ('prt_2', 'msg_2', 'ses_k',
+            '{"type":"tool","callID":"call_1","tool":"bash","state":{"status":"completed","input":{"command":"cat a.txt"},"output":"hello"}}');"#,
+    )
+    .unwrap();
+    drop(conn);
+
+    let found = sandbox.found(Source::Kilo);
+    assert_eq!(found.chats.len(), 1, "{:?}", found.chats);
+    assert_eq!(found.chats[0].title.as_deref(), Some("read a.txt"));
+    let chat = read_chat(&found, &found.chats[0]).unwrap();
+    assert_eq!(spoken(&chat.turns).len(), 3, "{:?}", spoken(&chat.turns));
+
+    let report = migrate(&sandbox.paths(), &[found], &everything()).await;
+    assert_eq!(report.count(Status::Failed), 1, "{}", report.render());
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+    let text = std::fs::read_to_string(&sandbox.sessions("/work/k")[0].path).unwrap();
+    assert!(text.contains(r#""name":"shell""#), "{text}");
+
+    let again = sandbox.migrate(Source::Kilo, &everything()).await;
+    assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
+    assert_eq!(again.count(Status::Failed), 1, "{}", again.render());
+}
+
+#[tokio::test]
+async fn kilo_and_opencode_bring_over_what_both_read_once() {
+    let sandbox = Sandbox::new("kilo");
+    std::fs::create_dir_all(sandbox.path("home/.config/opencode")).unwrap();
+    let found = scan(
+        &sandbox.env(),
+        &sandbox.project(),
+        &[Source::Opencode, Source::Kilo],
+    );
+    assert_eq!(found.len(), 2);
+    for name in ["commands/deploy.md", "rules/opencode-style.md"] {
+        for one in &found {
+            assert!(
+                targets(one).iter().any(|file| file == name),
+                "{:?}: {name}",
+                one.source
+            );
+        }
+    }
+    let report = migrate(&sandbox.paths(), &found, &everything()).await;
+    assert_eq!(report.count(Status::Failed), 1, "{}", report.render());
+    let rules = sandbox.path("project/.azazel/rules");
+    assert!(rules.join("opencode-style.md").is_file());
+    assert!(!rules.join("kilo-style.md").exists());
+}
+
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.
