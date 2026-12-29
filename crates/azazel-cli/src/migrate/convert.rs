@@ -1188,6 +1188,19 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
             "grep_files" => "grep",
             _ => return None,
         },
+        Source::Hermes => match name {
+            "terminal" => "shell",
+            "process" => "job",
+            "read_file" => "read",
+            "write_file" => "write",
+            "search_files" => "grep",
+            "patch" => "edit",
+            "todo" | "todo_list" => "todo",
+            "delegate_task" => "task",
+            "clarify" => "ask_user",
+            "web_extract" => "web_fetch",
+            _ => return None,
+        },
     };
     Some(azazel)
 }

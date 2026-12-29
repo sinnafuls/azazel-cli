@@ -1,6 +1,6 @@
 # Migrating from another harness
 
-`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code or Codex CLI into azazel: providers,
+`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI or Hermes into azazel: providers,
 models and roles, API keys, skills, custom commands, agent definitions, MCP servers, rule files, settings,
 conversations and memories.
 
@@ -22,7 +22,7 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex` or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes` or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
@@ -84,11 +84,14 @@ a session attached from elsewhere.
 | jcode | `~/.jcode`, and its key files in the application config directory (`%APPDATA%\jcode`, `~/Library/Application Support/jcode`, `~/.config/jcode`) | `JCODE_HOME` (keys then in `$JCODE_HOME/config/jcode`) |
 | Claude Code | `~/.claude` and `~/.claude.json` | `CLAUDE_CONFIG_DIR` (the state file is then `.claude.json` inside it) |
 | Codex CLI | `~/.codex` | `CODEX_HOME` |
+| Hermes | `%LOCALAPPDATA%\hermes` on Windows, `~/.hermes` on macOS and Linux | `HERMES_HOME`, `HERMES_DATA_DIR_SUFFIX`; a profile picked with `hermes profile use` (`profiles/<name>`) |
 
 A harness that is not installed is left out without a word; when none is found the command says where it
 looked.
 
 ## What is brought over
+
+Hermes is described [below](#hermes); the table covers the others.
 
 | Kind | From | To |
 |---|---|---|
@@ -291,6 +294,24 @@ times of the original (it sorts by when it was last used there), and the origina
 
 Imported memories carry the tags `imported` and the source's name. One whose text is already remembered is
 skipped.
+
+## Hermes
+
+| Kind | From | To, and what is left |
+|---|---|---|
+| `models` | `config.yaml`: `providers`, `custom_providers`, `model`, `fallback_providers`, `agent.reasoning_effort` | Providers and the `default` role with its fallbacks. An address written under `model` becomes the provider `hermes-custom`. Models picked for `delegation` and `auxiliary` jobs are named |
+| `keys` | `.env`, `auth.json` (`credential_pool`), `api_key` in `config.yaml` | Keys of providers azazel knows or the config defines; other variables are counted |
+| sign-ins | `auth.json`, `.anthropic_oauth.json` | Listed, never copied |
+| `skills` | `skills/`, `skills.external_dirs`, the project's `.hermes/skills` | Skills that ship with Hermes (`.bundled_manifest`) are left out, edited ones among them |
+| `rules` | `SOUL.md` (unless it is Hermes's own default), the project's `.hermes.md` or `HERMES.md` | `rules/hermes-soul.md`, `rules/hermes-project.md`; `AGENTS.md`, `CLAUDE.md` and `.cursorrules` are read where they are |
+| `mcp` | `mcp_servers` | `tools.include` and `exclude` become `includeTools` and `excludeTools`; `auth`, sampling and TLS settings are named |
+| `settings` | `approvals.mode`, `delegation.max_concurrent_children` | `manual` and `smart` are `manual`, `off` is `auto`; deny rules, the command allowlist, hooks, personalities, plugins and scheduled jobs are named |
+| `commands`, `agents` | none: `quick_commands` run without the model and are named | |
+| `chats` | `state.db` | Sessions that compaction split are one conversation, `delegate_task` children its sub-agents; a reply has its output tokens only. JSON files under `sessions/` of old versions are counted and not read |
+| `memory` | `memories/MEMORY.md` (facts), `memories/USER.md` (preferences) | The memory of every project |
+
+Hermes's `terminal` is `shell`, `process` is `job`, `read_file` and `write_file` are `read` and `write`,
+`search_files` is `grep`, `patch` is `edit`, `delegate_task` is `task`, `clarify` is `ask_user`.
 
 ## The report
 

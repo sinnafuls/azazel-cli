@@ -1,0 +1,42 @@
+model:
+  default: big-model
+  provider: custom:team-gateway
+providers:
+  team-gateway:
+    base_url: https://llm.example.com/v1
+    key_env: TEAM_KEY
+    context_length: 200000
+    models: [big-model, small-model]
+custom_providers:
+  - name: Local Box
+    base_url: http://127.0.0.1:8080/v1
+    api_key: test-key-local
+    api_mode: chat_completions
+fallback_providers:
+  - provider: openrouter
+    model: example/fallback
+agent:
+  reasoning_effort: high
+approvals:
+  mode: off
+  deny: ["rm -rf*"]
+delegation:
+  max_concurrent_children: 3
+  model: small-model
+quick_commands:
+  status:
+    type: exec
+    command: git status
+mcp_servers:
+  notes:
+    command: notes-mcp
+    args: ["--stdio"]
+    env:
+      NOTES_DIR: /work/notes
+    timeout: 30
+    tools:
+      include: [search]
+  docs:
+    url: https://docs.example.com/mcp
+    enabled: "false"
+    auth: oauth

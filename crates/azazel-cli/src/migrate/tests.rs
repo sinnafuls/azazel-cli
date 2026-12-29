@@ -1530,6 +1530,164 @@ async fn claude_rules_join_those_that_are_there_and_project_servers_go_to_the_pr
     );
 }
 
+/// The fixture's Hermes home, wherever this system would look for it by default.
+fn hermes_env(sandbox: &Sandbox) -> Env {
+    let root = sandbox.path("home/.hermes");
+    sandbox.env().with_var("HERMES_HOME", &root.to_string_lossy())
+}
+
+fn hermes_found(sandbox: &Sandbox) -> Found {
+    scan(&hermes_env(sandbox), &sandbox.project(), &[Source::Hermes]).remove(0)
+}
+
+/// A `state.db` with a conversation that compaction moved into a second session, a sub-agent
+/// of it, and a row that was taken back.
+#[cfg(feature = "memory")]
+fn hermes_database(root: &Path) {
+    let conn = rusqlite::Connection::open(root.join("state.db")).unwrap();
+    conn.execute_batch(
+        r#"CREATE TABLE sessions (
+            id TEXT PRIMARY KEY, source TEXT NOT NULL, model TEXT, model_config TEXT,
+            parent_session_id TEXT, started_at REAL NOT NULL, ended_at REAL, end_reason TEXT,
+            cwd TEXT, billing_provider TEXT, title TEXT);
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL,
+            content TEXT, tool_call_id TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL NOT NULL,
+            token_count INTEGER, reasoning TEXT, reasoning_content TEXT,
+            _compressed_summary INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
+            compacted INTEGER NOT NULL DEFAULT 0, message_uid TEXT);
+
+        INSERT INTO sessions VALUES ('first', 'cli', 'example/model', NULL, NULL, 1767225600, 1767225700,
+            'compression', '/work/app', 'openrouter', 'Count the files');
+        INSERT INTO sessions VALUES ('second', 'cli', 'example/model', NULL, 'first', 1767225700, NULL,
+            NULL, '/work/app', 'openrouter', 'Count the files #2');
+        INSERT INTO sessions VALUES ('helper', 'subagent', 'example/model', '{"_delegate_from":"second"}',
+            'second', 1767225800, NULL, NULL, NULL, NULL, 'look around');
+        INSERT INTO sessions VALUES ('empty', 'cli', NULL, NULL, NULL, 1767225900, NULL, NULL, NULL, NULL, NULL);
+
+        INSERT INTO messages (session_id, role, content, timestamp, message_uid, active, compacted)
+            VALUES ('first', 'user', 'how many files are there', 1767225601, 'u1', 0, 1);
+        INSERT INTO messages (session_id, role, content, tool_calls, timestamp, reasoning, message_uid, active, compacted)
+            VALUES ('first', 'assistant', '',
+            '[{"id":"call_1","type":"function","function":{"name":"terminal","arguments":"{\"command\":\"ls\"}"}}]',
+            1767225602, 'I should list them.', 'a1', 0, 1);
+        INSERT INTO messages (session_id, role, content, tool_call_id, timestamp, message_uid, active, compacted)
+            VALUES ('first', 'tool', '{"output":"a.txt","exit_code":0,"error":null}', 'call_1', 1767225603, 't1', 0, 1);
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted)
+            VALUES ('first', 'user', 'taken back', 1767225604, 0, 0);
+        INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary)
+            VALUES ('second', 'user', '[CONTEXT COMPACTION — REFERENCE ONLY] One file was listed.', 1767225701, 1);
+        INSERT INTO messages (session_id, role, content, timestamp, message_uid)
+            VALUES ('second', 'tool', '{"output":"a.txt"}', 1767225702, 't1');
+        INSERT INTO messages (session_id, role, content, timestamp)
+            VALUES ('second', 'assistant', char(0) || 'json:[{"type":"text","text":"There is one file."}]', 1767225703);
+        INSERT INTO messages (session_id, role, content, timestamp)
+            VALUES ('helper', 'user', 'look in src', 1767225801);"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn hermes_is_found_in_its_home_and_converted() {
+    let sandbox = Sandbox::new("hermes");
+    let found = hermes_found(&sandbox);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+
+    let providers: Vec<&str> = found.providers.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(providers, ["team-gateway", "local-box"]);
+    assert_eq!(
+        found.roles[0].chain,
+        ["team-gateway/big-model:high", "openrouter/example/fallback"]
+    );
+    let mut keys: Vec<&str> = found.keys.iter().map(|k| k.provider.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["deepseek", "local-box", "openrouter", "team-gateway"]);
+    let logins: Vec<&str> = found.logins.iter().map(|l| l.provider.as_str()).collect();
+    assert_eq!(logins.len(), 2, "{logins:?}");
+
+    let mut files: Vec<String> = found
+        .files
+        .iter()
+        .map(|file| file.to.to_string_lossy().replace('\\', "/"))
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "rules/hermes-project.md",
+            "rules/hermes-soul.md",
+            "skills/deploy",
+            "skills/release-notes"
+        ]
+    );
+    let memories: Vec<&str> = found.memories.iter().map(|m| m.kind).collect();
+    assert_eq!(memories, ["fact", "fact", "preference"]);
+    assert_eq!(
+        setting(&found, "permissions.mode").and_then(toml::Value::as_str),
+        Some("auto")
+    );
+    assert_eq!(found.servers.len(), 2);
+    for needle in [
+        "quick_commands",
+        "approvals.deny",
+        "ship with Hermes",
+        "scheduled jobs",
+        "session files under sessions/",
+    ] {
+        assert!(lossy(&found, needle), "{needle}: {:?}", found.lossy);
+    }
+}
+
+#[test]
+fn hermes_has_its_home_where_each_system_puts_it() {
+    let env = Env::at(Path::new("/h"));
+    let default = match cfg!(windows) {
+        true => Path::new("/h").join("AppData/Local/hermes"),
+        false => Path::new("/h").join(".hermes"),
+    };
+    assert_eq!(super::hermes::root(&env), default);
+    let moved = env.with_var("HERMES_HOME", "~/elsewhere");
+    assert_eq!(super::hermes::root(&moved), Path::new("/h").join("elsewhere"));
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn a_hermes_conversation_comes_back_once_with_its_tools_renamed() {
+    let sandbox = Sandbox::new("hermes");
+    hermes_database(&sandbox.path("home/.hermes"));
+    let found = hermes_found(&sandbox);
+    assert_eq!(found.chats.len(), 1, "{:?}", found.chats);
+    assert_eq!(found.chats[0].id, "second");
+    let chat = read_chat(&found, &found.chats[0]).unwrap();
+    let spoken = spoken(&chat.turns);
+    assert_eq!(spoken.len(), 5, "{spoken:?}");
+    assert!(spoken[1].contains("<call terminal>"), "{spoken:?}");
+    assert!(spoken[3].starts_with("compaction keeping 1:"), "{spoken:?}");
+    assert_eq!(chat.agents.len(), 1);
+    assert!(!sandbox.path("home/.hermes/state.db-wal").exists());
+
+    let report = migrate(&sandbox.paths(), &[found], &everything()).await;
+    assert_eq!(report.count(Status::Failed), 0, "{}", report.render());
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+    let sessions = sandbox.sessions("/work/app");
+    assert_eq!(sessions.len(), 1);
+    let text = std::fs::read_to_string(&sessions[0].path).unwrap();
+    assert!(text.contains(r#""name":"shell""#), "{text}");
+    assert!(!text.contains("taken back"), "{text}");
+
+    let again = migrate(&sandbox.paths(), &[hermes_found(&sandbox)], &everything()).await;
+    assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
+}
+
+#[test]
+fn a_broken_hermes_config_does_not_stop_the_rest() {
+    let sandbox = Sandbox::new("hermes");
+    std::fs::write(sandbox.path("home/.hermes/config.yaml"), "model: [unclosed").unwrap();
+    let found = hermes_found(&sandbox);
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    assert!(!found.keys.is_empty() && !found.memories.is_empty());
+}
+
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.

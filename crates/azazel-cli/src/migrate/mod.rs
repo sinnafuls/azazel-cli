@@ -10,6 +10,7 @@ mod chat;
 mod claude;
 mod codex;
 mod convert;
+mod hermes;
 mod jcode;
 mod model;
 mod omp;
@@ -61,6 +62,7 @@ pub fn root_of(source: Source, env: &Env) -> PathBuf {
         Source::Jcode => jcode::root(env),
         Source::Claude => claude::root(env),
         Source::Codex => codex::root(env),
+        Source::Hermes => hermes::root(env),
     }
 }
 
@@ -75,6 +77,7 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
             Source::Jcode => jcode::scan(env, project),
             Source::Claude => claude::scan(env, project),
             Source::Codex => codex::scan(env, project),
+            Source::Hermes => hermes::scan(env, project),
         })
         .collect()
 }
@@ -104,6 +107,7 @@ fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
         Source::Jcode => jcode::read_chat(reference),
         Source::Claude => claude::read_chat(reference),
         Source::Codex => codex::read_chat(reference),
+        Source::Hermes => hermes::read_chat(reference),
     }
 }
 

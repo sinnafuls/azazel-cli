@@ -181,7 +181,7 @@ an earlier checkpoint. Every key and command is in [the terminal UI](docs/tui.md
 
 ### Coming from another harness
 
-`azazel migrate` brings over what pi, omp, jcode, Claude Code and Codex CLI hold: models, keys, skills, commands,
+`azazel migrate` brings over what pi, omp, jcode, Claude Code, Codex CLI and Hermes hold: models, keys, skills, commands,
 agents, MCP servers, rules, settings, conversations and memory. Run it with `--dry-run` first to see what it would
 change. `azazel convert` lets the agent do it with you, including what `migrate` leaves out. See
 [migrating](docs/migrating.md).

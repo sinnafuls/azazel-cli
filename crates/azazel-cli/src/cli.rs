@@ -570,10 +570,10 @@ pub enum Sub {
         #[command(subcommand)]
         action: McpAction,
     },
-    /// Bring over what pi, omp, jcode, Claude Code and Codex CLI hold: models, keys, skills,
+    /// Bring over what pi, omp, jcode, Claude Code, Codex CLI and Hermes hold: models, keys, skills,
     /// commands, agents, MCP servers, rules, settings, chats and memory
     Migrate {
-        /// Where from: pi, omp, jcode, claude, codex or all; several separated by commas
+        /// Where from: pi, omp, jcode, claude, codex, hermes or all; several separated by commas
         #[arg(long, value_name = "SOURCE", value_delimiter = ',')]
         from: Vec<String>,
         /// Only these kinds: models, keys, skills, commands, agents, mcp, rules, settings, chats, memory

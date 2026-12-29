@@ -11,6 +11,8 @@ GitHub are its section here.
 - `azazel migrate` can bring the own skills, commands, agents, rules and MCP servers of several projects in one run: give `--project` more than once, or `--all-projects`. A run that leaves other projects out names them, and `/migrate` offers them in a list of their own.
 - `azazel convert` moves you over from another coding agent with the agent's help: it runs `azazel migrate`, asks what to bring, and then deals with what that leaves out. In a session, `/skill:convert` does the same.
 - A new azazel home that finds another harness asks once whether to bring it over: with the agent, with `/migrate`, or later.
+- `azazel migrate --from hermes` brings over the setup of Hermes Agent: providers and roles, keys, skills, MCP
+  servers, the persona and project files, memories and conversations.
 
 ### Fixed
 
