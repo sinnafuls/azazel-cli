@@ -336,7 +336,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
         });
     }
     mcp_servers(&mut found, &root.join("mcp.json"), &home, false);
-    scan_project(env, project, &mut found);
+    super::scan_project(env, project, &mut found);
 
     let sessions = env
         .var("PI_CODING_AGENT_SESSION_DIR")

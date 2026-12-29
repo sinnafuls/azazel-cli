@@ -79,8 +79,10 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
         .collect()
 }
 
-/// Adds what the source of `found` holds for `project` alone.
+/// Adds what the source of `found` holds for `project` alone. Its notes name the project, so
+/// that they stay apart from the same words about something of the user's.
 fn scan_project(env: &Env, project: &Path, found: &mut Found) {
+    let users = std::mem::take(&mut found.lossy);
     match found.source {
         Source::Pi => pi::scan_project(env, project, found),
         Source::Omp => omp::scan_project(env, project, found),
@@ -88,6 +90,10 @@ fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         Source::Claude => claude::scan_project(env, project, found),
         Source::Codex => codex::scan_project(env, project, found),
     }
+    for note in &mut found.lossy {
+        note.project = Some(project.to_path_buf());
+    }
+    found.lossy.splice(0..0, users);
 }
 
 /// Reads one conversation of the source `found` came from.

@@ -278,6 +278,8 @@ pub struct MemoryItem {
 /// Something that cannot be carried over, or only in part.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
+    /// The project it is about; `None` for what is the user's.
+    pub project: Option<PathBuf>,
     pub kind: Kind,
     pub text: String,
 }
@@ -344,6 +346,7 @@ impl Found {
 
     pub fn lossy(&mut self, kind: Kind, text: impl Into<String>) {
         let note = Note {
+            project: None,
             kind,
             text: text.into(),
         };

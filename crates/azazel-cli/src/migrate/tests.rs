@@ -1640,3 +1640,40 @@ async fn several_projects_are_brought_over_and_one_that_fails_stops_nothing() {
     // The project that was left out gets nothing.
     assert!(!sandbox.path("project/.azazel/commands").exists());
 }
+
+#[test]
+fn a_note_about_the_user_stays_when_the_same_note_about_a_project_goes() {
+    let sandbox = Sandbox::new("pi");
+    let env = sandbox.env();
+    let server = r#"{"mcpServers": {"same": {"command": "x", "auth": "oauth"}}}"#;
+    for dir in [env.home.join(".pi/agent"), sandbox.path("project/.pi")] {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mcp.json"), server).unwrap();
+    }
+    let about = |found: &[Found]| -> Vec<Option<PathBuf>> {
+        let notes = found[0]
+            .lossy
+            .iter()
+            .filter(|note| note.text.contains("server same"));
+        notes.map(|note| note.project.clone()).collect()
+    };
+    let mut found = scan(&env, &sandbox.project(), &[Source::Pi]);
+    assert_eq!(about(&found), [None, Some(sandbox.project())]);
+    let here = Project::read(&env, &sandbox.project(), &found);
+    choose(&mut found, &here, false, &[]);
+    assert_eq!(about(&found), [None]);
+}
+
+#[test]
+fn claude_servers_kept_for_a_project_are_found_under_its_other_name() {
+    let sandbox = Sandbox::new("claude");
+    let env = sandbox.env();
+    let project = sandbox.path("linked");
+    std::fs::create_dir_all(&project).unwrap();
+    let state = serde_json::json!({"projects": {
+        other_name(&project).to_string_lossy(): {"mcpServers": {"linked-one": {"command": "x"}}}
+    }});
+    std::fs::write(env.home.join(".claude.json"), state.to_string()).unwrap();
+    let found = scan(&env, &project, &[Source::Claude]);
+    assert!(found[0].servers.iter().any(|server| server.name == "linked-one"));
+}

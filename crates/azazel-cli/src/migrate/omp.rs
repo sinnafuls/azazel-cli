@@ -523,7 +523,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
 
     pi::session_files(&mut found, &root.join("sessions"));
     memories(&mut found, &root.join("memories").join("mnemopi"));
-    scan_project(env, project, &mut found);
+    super::scan_project(env, project, &mut found);
     Some(found)
 }
 

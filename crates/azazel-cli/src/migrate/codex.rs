@@ -336,7 +336,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     }
 
     found.chats = rollouts(&root);
-    scan_project(env, project, &mut found);
+    super::scan_project(env, project, &mut found);
     Some(found)
 }
 

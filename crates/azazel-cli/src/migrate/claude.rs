@@ -362,11 +362,15 @@ pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
     // reported with the user's things.
     let state =
         read_json(&mut Found::new(Source::Claude, &found.root), &state_file(env)).unwrap_or(Value::Null);
-    let same = |written: &str| {
-        let written = written.replace('\\', "/");
+    let real = azazel_core::paths::canonical(project);
+    let same = |path: &str| {
+        let written = path.replace('\\', "/");
         let wanted = project.to_string_lossy().replace('\\', "/");
         let (written, wanted) = (written.trim_end_matches('/'), wanted.trim_end_matches('/'));
-        written == wanted || (cfg!(windows) && written.eq_ignore_ascii_case(wanted))
+        written == wanted
+            || (cfg!(windows) && written.eq_ignore_ascii_case(wanted))
+            // Claude Code may have been started through a link to the project.
+            || (Path::new(path).is_absolute() && azazel_core::paths::canonical(Path::new(path)) == real)
     };
     let registered = state.get("projects").and_then(Value::as_object);
     for (_, kept) in registered.into_iter().flatten().filter(|(path, _)| same(path)) {
@@ -496,7 +500,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
         }
     }
     found.chats = transcripts(&projects);
-    scan_project(env, project, &mut found);
+    super::scan_project(env, project, &mut found);
     Some(found)
 }
 
