@@ -397,7 +397,8 @@ own models and permissions are named and not carried over.
 
 ### Gemini CLI
 
-- Settings files may have comments. A server's `timeout` is in milliseconds there; `trust`, its OAuth
+- Settings files may have comments. A server's `timeout` is in milliseconds there; one that `mcp.excluded` names, or that a
+  non-empty `mcp.allowed` does not, comes over disabled (in Qwen Code an empty `mcp.allowed` disables all); `trust`, its OAuth
   settings and hooks are named and not carried over, and so are extensions and policy files.
 - A command's `{{args}}` becomes `$ARGUMENTS`; a command without it gets `$ARGUMENTS` after its prompt.
   `!{...}` and `@{...}` stay as written and are named: azazel runs and includes nothing for them.
@@ -405,7 +406,8 @@ own models and permissions are named and not carried over.
   of the model's context is imported before its summary. Token counts of a compaction are not recorded.
 - Gemini CLI keeps a project's chats and memories under `~/.gemini/tmp/`. The directories of older versions
   are named by a hash of the project's path, which is recovered from the paths Gemini CLI lists and the
-  project you run the migration in; chats that cannot be placed are left out and counted.
+  project you run the migration in; the chats and memories of those that cannot be placed are left
+  out and counted.
 - A key kept in the system's keychain or in the encrypted `gemini-credentials.json` is not read. A Google
   sign-in is listed; its files are not opened for their tokens.
 
@@ -417,8 +419,9 @@ own models and permissions are named and not carried over.
 - A chat is read along the branch it ended on; rewound messages are left out and counted. Its titles,
   compactions and sub-agent transcripts come along.
 - The memories of a project are matched to it by the directories of its chats and the project you run the
-  migration in; others become memories of every project. Team memory is not read.
+  migration in; others are left out and counted. Team memory is not read.
 - The Qwen sign-in is listed; its file is not opened.
+- A provider's `customHeaders` may hold a key, so they are not copied; each is named in the report.
 
 ## Continue
 

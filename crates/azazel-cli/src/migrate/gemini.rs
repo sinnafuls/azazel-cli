@@ -133,6 +133,12 @@ pub(super) fn add_servers(found: &mut Found, settings: &Value, scope: &Scope) {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
+    let allowed: Vec<&str> = settings["mcp"]["allowed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     for (name, entry) in settings["mcpServers"].as_object().into_iter().flatten() {
         let mut entry = entry.clone();
         let mut timeout = None;
@@ -148,7 +154,8 @@ pub(super) fn add_servers(found: &mut Found, settings: &Value, scope: &Scope) {
                 .and_then(|value| value.as_u64())
                 .filter(|millis| *millis > 0)
                 .map(|millis| millis.div_ceil(1000));
-            if excluded.contains(&name.as_str()) {
+            if excluded.contains(&name.as_str()) || (!allowed.is_empty() && !allowed.contains(&name.as_str()))
+            {
                 fields.insert("enabled".to_string(), json!(false));
             }
             if fields.get("trust").and_then(Value::as_bool) == Some(true) {
@@ -400,7 +407,6 @@ pub(super) fn add_memories(found: &mut Found, dir: &Path, scope: &Scope) {
     let (index, topics): (Vec<PathBuf>, Vec<PathBuf>) = markdown_files(dir, true)
         .into_iter()
         // What was put away is no longer remembered.
-        .into_iter()
         .filter(|file| {
             !file
                 .strip_prefix(dir)
@@ -579,14 +585,18 @@ fn title_in_head(file: &Path) -> Option<String> {
         return None;
     }
     let reader = BufReader::new(std::fs::File::open(file).ok()?);
-    reader.lines().map_while(Result::ok).take(40).find_map(|line| {
-        let record: Value = serde_json::from_str(&line).ok()?;
-        if record["type"] != "user" {
-            return record["summary"].as_str().and_then(title_of);
-        }
-        let text = text_of_parts(&parts_of(&record["content"]));
-        (!ignored_prompt(&text)).then(|| title_of(&text)).flatten()
-    })
+    reader
+        .split(b'\n')
+        .map_while(Result::ok)
+        .take(40)
+        .find_map(|line| {
+            let record: Value = serde_json::from_slice(&line).ok()?;
+            if record["type"] != "user" {
+                return record["summary"].as_str().and_then(title_of);
+            }
+            let text = text_of_parts(&parts_of(&record["content"]));
+            (!ignored_prompt(&text)).then(|| title_of(&text)).flatten()
+        })
 }
 
 /// The chats of one project: `session-*.jsonl`, or `.json` of older versions.
@@ -764,9 +774,10 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
             unknown += 1;
         }
         found.chats.extend(chats);
-        if memory.is_dir() {
-            let scope = cwd.map_or(Scope::Home, Scope::Project);
-            add_memories(&mut found, &memory, &scope);
+        if let Some(cwd) = cwd
+            && memory.is_dir()
+        {
+            add_memories(&mut found, &memory, &Scope::Project(cwd));
         }
     }
     if unknown > 0 {
@@ -774,7 +785,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
             Kind::Chats,
             format!(
                 "{unknown} directories under tmp/ are named by a hash of a path that could not be recovered; \
-                 their chats are left out and their memories become memories of every project. Run the \
+                 their chats and memories are left out. Run the \
                  migration from such a project to recover it"
             ),
         );
@@ -843,11 +854,28 @@ fn ignored_prompt(text: &str) -> bool {
         .any(|start| text.starts_with(start))
 }
 
-fn is_summary(message: &Value) -> bool {
-    message["type"] == "user"
-        && text_of_parts(&parts_of(&message["content"]))
-            .trim_start()
-            .starts_with("<state_snapshot>")
+/// The reply Gemini CLI writes itself to a compaction's summary.
+const SUMMARY_ACK: &str = "Got it. Thanks for the additional context";
+
+fn said_in(message: &Value) -> String {
+    text_of_parts(&parts_of(&message["content"]))
+}
+
+/// A user message with a snapshot in it; the model's scratchpad may come before it.
+fn holds_snapshot(message: &Value) -> bool {
+    message["type"] == "user" && said_in(message).contains("<state_snapshot>")
+}
+
+/// A compaction's summary, and not a prompt that quotes one.
+fn is_summary(message: &Value, next: Option<&Value>) -> bool {
+    if !holds_snapshot(message) {
+        return false;
+    }
+    let text = said_in(message);
+    let text = text.trim_start();
+    text.starts_with("<state_snapshot>")
+        || text.starts_with("<scratchpad>")
+        || next.is_some_and(|next| said_in(next).starts_with(SUMMARY_ACK))
 }
 
 /// The messages of a chat as its records leave them.
@@ -855,6 +883,8 @@ fn is_summary(message: &Value) -> bool {
 struct History {
     /// Messages a compaction took out of the model's context.
     compacted: Vec<Value>,
+    /// Messages taken out with no summary to stand for them.
+    lost: usize,
     order: Vec<String>,
     messages: HashMap<String, Value>,
     meta: Map<String, Value>,
@@ -879,11 +909,15 @@ impl History {
             return;
         };
         for change in patch["toolCalls"].as_array().into_iter().flatten() {
-            if let (Some(call), Some(result)) = (
-                calls.iter_mut().find(|call| call["id"] == change["id"]),
-                change.get("result"),
-            ) {
-                call["result"] = result.clone();
+            let (Some(id), Some(result)) = (change["id"].as_str(), change.get("result")) else {
+                continue;
+            };
+            if let Some(call) = calls
+                .iter_mut()
+                .filter_map(Value::as_object_mut)
+                .find(|call| call.get("id").and_then(Value::as_str) == Some(id))
+            {
+                call.insert("result".to_string(), result.clone());
             }
         }
     }
@@ -922,8 +956,16 @@ impl History {
                 self.order.retain(|id| !removed.contains(&id.as_str()));
                 // A compaction writes its summary and what it keeps anew and removes what was
                 // there: the removed messages were said all the same.
-                if self.messages.values().any(is_summary) {
+                if self.messages.values().any(holds_snapshot) {
                     self.compacted.extend(gone);
+                } else {
+                    self.lost += gone
+                        .iter()
+                        .filter(|message| match message["type"].as_str() {
+                            Some("user") => !ignored_prompt(&said_in(message)),
+                            kind => kind == Some("gemini"),
+                        })
+                        .count();
                 }
             }
             if let Some(order) = patch["orderIds"].as_array() {
@@ -946,10 +988,10 @@ impl History {
         }
     }
 
-    fn into_messages(mut self) -> (Vec<Value>, Map<String, Value>) {
+    fn into_messages(mut self) -> (Vec<Value>, Map<String, Value>, usize) {
         let mut messages = self.compacted;
         messages.extend(self.order.iter().filter_map(|id| self.messages.remove(id)));
-        (messages, self.meta)
+        (messages, self.meta, self.lost)
     }
 }
 
@@ -959,8 +1001,9 @@ fn history_of(file: &Path) -> Result<(History, usize), String> {
     let mut unread = 0usize;
     if file.extension().is_some_and(|ext| ext == "jsonl") {
         let reader = BufReader::new(std::fs::File::open(file).map_err(|e| e.to_string())?);
-        for line in reader.lines() {
+        for line in reader.split(b'\n') {
             let line = line.map_err(|e| e.to_string())?;
+            let line = String::from_utf8_lossy(&line);
             if line.trim().is_empty() {
                 continue;
             }
@@ -970,8 +1013,9 @@ fn history_of(file: &Path) -> Result<(History, usize), String> {
             }
         }
     } else {
-        let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
-        let record: Value = serde_json::from_str(&text).map_err(|e| format!("not valid JSON: {e}"))?;
+        let text = std::fs::read(file).map_err(|e| e.to_string())?;
+        let record: Value = serde_json::from_str(&String::from_utf8_lossy(&text))
+            .map_err(|e| format!("not valid JSON: {e}"))?;
         history.apply(&record);
     }
     Ok((history, unread))
@@ -1014,10 +1058,10 @@ fn add_turns(chat: &mut Chat, messages: &[Value], provider: &str) {
 
     let mut called: HashSet<String> = HashSet::new();
     let mut after_summary = false;
-    for (message, parts) in messages.iter().zip(&listed) {
+    for (index, (message, parts)) in messages.iter().zip(&listed).enumerate() {
         let at = time_of(message.get("timestamp"));
         match message["type"].as_str() {
-            Some("user") if is_summary(message) => {
+            Some("user") if is_summary(message, messages.get(index + 1)) => {
                 // What was kept is written again after this, under the same call ids.
                 called.clear();
                 after_summary = true;
@@ -1045,9 +1089,7 @@ fn add_turns(chat: &mut Chat, messages: &[Value], provider: &str) {
             }
             Some("gemini") => {
                 // The reply Gemini CLI writes itself to the summary.
-                if std::mem::take(&mut after_summary)
-                    && text_of_parts(parts).starts_with("Got it. Thanks for the additional context")
-                {
+                if std::mem::take(&mut after_summary) && text_of_parts(parts).starts_with(SUMMARY_ACK) {
                     continue;
                 }
                 let mut blocks: Vec<Block> = message["thoughts"]
@@ -1130,7 +1172,7 @@ fn add_turns(chat: &mut Chat, messages: &[Value], provider: &str) {
 
 fn read_file_chat(file: &Path, id: &str) -> Result<(Chat, Map<String, Value>), String> {
     let (history, unread) = history_of(file)?;
-    let (messages, meta) = history.into_messages();
+    let (messages, meta, lost) = history.into_messages();
     if messages.is_empty() && unread > 0 {
         return Err(format!("none of its {unread} lines could be read"));
     }
@@ -1141,6 +1183,11 @@ fn read_file_chat(file: &Path, id: &str) -> Result<(Chat, Map<String, Value>), S
         ..Chat::default()
     };
     add_turns(&mut chat, &messages, "google");
+    if lost > 0 {
+        chat.dropped.push(format!(
+            "{lost} messages taken out of the conversation without a summary are not imported"
+        ));
+    }
     if unread > 0 {
         chat.dropped.push(format!("{unread} lines could not be read"));
     }
@@ -1151,7 +1198,11 @@ fn read_file_chat(file: &Path, id: &str) -> Result<(Chat, Map<String, Value>), S
 pub fn read_chat(reference: &ChatRef) -> Result<Chat, String> {
     let (mut chat, meta) = read_file_chat(&reference.file, &reference.id)?;
     chat.cwd = reference.cwd.clone();
-    let Some(session) = meta.get("sessionId").and_then(Value::as_str) else {
+    let Some(session) = meta
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
         return Ok(chat);
     };
     // The directory is named by the session's id with everything odd replaced.

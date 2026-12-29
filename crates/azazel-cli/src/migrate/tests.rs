@@ -2512,6 +2512,234 @@ terminal: { backend: local }
     }
 }
 
+/// The chat in `lines`, read by `source` from a file of the sandbox.
+fn chat_of(source: Source, sandbox: &Sandbox, file: &str, lines: &[String]) -> Chat {
+    let file = sandbox.path(file);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, lines.join("\n")).unwrap();
+    let found = sandbox.found(source);
+    let reference = ChatRef {
+        id: "made".to_string(),
+        cwd: None,
+        title: None,
+        file,
+    };
+    read_chat(&found, &reference).unwrap()
+}
+
+/// Qwen Code records, each the child of the one before it.
+fn qwen_records(records: &[serde_json::Value]) -> Vec<String> {
+    let mut parent = serde_json::Value::Null;
+    records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| {
+            let mut record = record.clone();
+            record["uuid"] = serde_json::json!(index.to_string());
+            record["parentUuid"] = std::mem::replace(&mut parent, record["uuid"].clone());
+            record.to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn a_qwen_compaction_is_read_in_each_of_its_shapes() {
+    use serde_json::json;
+    let sandbox = Sandbox::new("qwen");
+    let said = |kind: &str, parts: serde_json::Value| json!({"type": kind, "message": {"parts": parts}});
+    let text = |kind: &str, text: &str| said(kind, json!([{ "text": text }]));
+    let entry = |role: &str, text: &str| json!({"role": role, "parts": [{ "text": text }]});
+    let compression = |history: serde_json::Value| {
+        json!({"type": "system", "subtype": "chat_compression",
+               "systemPayload": {"compressedHistory": history, "contextPrefixLength": 2}})
+    };
+    let call = json!({"functionCall": {"id": "k", "name": "edit", "args": {}}});
+    let result = json!({"functionResponse": {"id": "k", "response": {"output": "ok"}}});
+    let summary = entry("user", "Summed up.");
+    let ack = entry("model", "Got it. Thanks for the additional context!");
+    let read = |records: &[serde_json::Value]| {
+        let chat = chat_of(Source::Qwen, &sandbox, "chats/made.jsonl", &qwen_records(records));
+        (spoken(&chat.turns), chat.dropped)
+    };
+    let before = [text("user", "one"), text("assistant", "two")];
+
+    // The summary and its acknowledgement alone, after the startup context.
+    let history = json!([
+        entry("user", "<system-reminder>env</system-reminder>"),
+        summary.clone(),
+        ack.clone(),
+    ]);
+    let (turns, _) = read(&[before[0].clone(), before[1].clone(), compression(history)]);
+    assert_eq!(turns[2], "compaction keeping 0: Summed up.");
+
+    // The last call and its result are kept as they were.
+    let history = json!([
+        summary.clone(),
+        ack.clone(),
+        entry("user", "These happened later."),
+        {"role": "model", "parts": [call.clone()]},
+        {"role": "user", "parts": [result.clone()]},
+    ]);
+    let (turns, _) = read(&[
+        before[0].clone(),
+        before[1].clone(),
+        said("assistant", json!([call])),
+        said("tool_result", json!([result])),
+        compression(history),
+    ]);
+    assert_eq!(turns[4], "compaction keeping 2: Summed up.");
+
+    // A prompt is recorded before the compaction it sets off, and follows the summary.
+    let history = json!([summary.clone(), ack.clone()]);
+    let (turns, _) = read(&[
+        before[0].clone(),
+        before[1].clone(),
+        text("user", "three"),
+        compression(history),
+    ]);
+    assert_eq!(turns[3], "compaction keeping 1: Summed up.");
+
+    // Old results were cleared and nothing was summed up.
+    let history = json!([entry("user", "one"), entry("model", "two")]);
+    let (turns, dropped) = read(&[before[0].clone(), before[1].clone(), compression(history)]);
+    assert_eq!(turns, ["user: one", "assistant: two"]);
+    assert!(dropped[0].contains("no summary"), "{dropped:?}");
+}
+
+#[test]
+fn a_gemini_summary_may_follow_a_scratchpad_and_lost_messages_are_counted() {
+    use serde_json::json;
+    let sandbox = Sandbox::new("gemini");
+    let message =
+        |id: &str, kind: &str, text: &str| json!({"id": id, "type": kind, "content": text}).to_string();
+    let start = [message("a", "user", "one"), message("b", "gemini", "two")];
+    let removed = json!({"$patch": {"removeIds": ["a", "b"]}}).to_string();
+    let read = |lines: &[String]| chat_of(Source::Gemini, &sandbox, "made.jsonl", lines);
+
+    let summary = "<scratchpad>hm</scratchpad>\n<state_snapshot>Counted.</state_snapshot>";
+    let mut lines = start.to_vec();
+    lines.extend([message("s", "user", summary), removed.clone()]);
+    let turns = spoken(&read(&lines).turns);
+    assert_eq!(turns[..2], ["user: one", "assistant: two"]);
+    assert!(turns[2].starts_with("compaction keeping 0"), "{turns:?}");
+
+    let mut lines = start.to_vec();
+    lines.extend([removed, message("c", "user", "three")]);
+    let chat = read(&lines);
+    assert_eq!(spoken(&chat.turns), ["user: three"]);
+    assert!(chat.dropped[0].starts_with("2 messages"), "{:?}", chat.dropped);
+}
+
+#[test]
+fn malformed_records_and_an_empty_session_id_do_not_break_a_chat() {
+    use serde_json::json;
+    let sandbox = Sandbox::new("gemini");
+    std::fs::create_dir_all(sandbox.path("odd")).unwrap();
+    std::fs::write(
+        sandbox.path("odd/session-other.jsonl"),
+        json!({"id": "x", "type": "user", "content": "someone else's"}).to_string(),
+    )
+    .unwrap();
+    let lines = [
+        json!({"sessionId": ""}).to_string(),
+        json!({"id": "a", "type": "gemini", "content": "hi", "toolCalls": ["odd"]}).to_string(),
+        json!({"$patch": {"id": "a", "toolCalls": [{"result": "r"}]}}).to_string(),
+    ];
+    let chat = chat_of(Source::Gemini, &sandbox, "odd/made.jsonl", &lines);
+    assert_eq!(spoken(&chat.turns), ["assistant: hi"]);
+    assert!(chat.agents.is_empty());
+
+    let sandbox = Sandbox::new("qwen");
+    let file = sandbox.path("made.jsonl");
+    let mut bytes = b"\xff\xfe not text\n".to_vec();
+    bytes.extend_from_slice(
+        [
+            json!({"uuid": "a", "type": "user", "message": "odd"}).to_string(),
+            json!({"uuid": "a", "type": "user", "message": {"parts": [{"text": "hello"}]}}).to_string(),
+        ]
+        .join("\n")
+        .as_bytes(),
+    );
+    std::fs::write(&file, bytes).unwrap();
+    let found = sandbox.found(Source::Qwen);
+    let reference = ChatRef {
+        id: "made".to_string(),
+        cwd: None,
+        title: None,
+        file,
+    };
+    let chat = read_chat(&found, &reference).unwrap();
+    assert_eq!(spoken(&chat.turns), ["user: hello"]);
+}
+
+#[test]
+fn a_renamed_provider_keeps_its_key_and_only_allowed_servers_are_enabled() {
+    let settings = |base: Option<&str>| {
+        let mut model = serde_json::json!({"id": "g1", "apiKey": "test-key-g",
+            "generationConfig": {"customHeaders": {"X-Secret": "test-key-header"}}});
+        if let Some(url) = base {
+            model["baseUrl"] = serde_json::json!(url);
+        }
+        serde_json::json!({
+            "modelProviders": {"gemini": [model]},
+            "mcp": {"allowed": ["a"]},
+            "mcpServers": {"a": {"command": "a"}, "b": {"command": "b"}},
+        })
+        .to_string()
+    };
+    let sandbox = Sandbox::new("qwen");
+    for (base, id) in [
+        (None, "google"),
+        (Some("https://gate.example.com"), "qwen-google"),
+    ] {
+        std::fs::write(sandbox.path("home/.qwen/settings.json"), settings(base)).unwrap();
+        let found = sandbox.found(Source::Qwen);
+        assert_eq!(found.keys[0].provider, id);
+        // The built-in provider is never sent to another address.
+        assert!(
+            found
+                .providers
+                .iter()
+                .all(|p| p.id != "google" || p.settings.base_url.is_none())
+        );
+        assert!(found.providers.iter().all(|p| p.settings.headers.is_empty()));
+        assert!(lossy(&found, "X-Secret"), "{:?}", found.lossy);
+        assert!(!format!("{:?}", found.lossy).contains("test-key"));
+        let enabled = |name: &str| {
+            found
+                .servers
+                .iter()
+                .find(|server| server.name == name)
+                .unwrap()
+                .entry
+                .get("enabled")
+                != Some(&serde_json::json!(false))
+        };
+        assert!(enabled("a") && !enabled("b"));
+    }
+}
+
+#[test]
+fn memories_of_an_unidentified_project_are_left_out() {
+    let sandbox = Sandbox::new("gemini");
+    let dir = sandbox.path(&format!("home/.gemini/tmp/{}/memory", "1".repeat(64)));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("MEMORY.md"), "- from nowhere\n").unwrap();
+    let qwen = Sandbox::new("qwen");
+    let dir = qwen.path("home/.qwen/projects/-nowhere-0000/memory");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.md"), "from nowhere\n").unwrap();
+
+    for (sandbox, source) in [(&sandbox, Source::Gemini), (&qwen, Source::Qwen)] {
+        let found = sandbox.found(source);
+        assert!(
+            found.memories.iter().all(|m| !m.text.contains("nowhere")),
+            "{source:?}"
+        );
+        assert!(lossy(&found, "left out"), "{:?}", found.lossy);
+    }
+}
+
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.

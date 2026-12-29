@@ -2,7 +2,7 @@
 //! and the chats and memories of each project under `projects/`. It grew out of Gemini CLI;
 //! what the two lay out the same way is read by [`super::gemini`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -12,7 +12,7 @@ use azazel_core::paths::canonical;
 use serde_json::{Map, Value, json};
 
 use super::convert::{
-    Env, Providers, add_agents, add_rules, add_skills, api_of_provider, env_lines, pi_providers,
+    Env, Providers, add_agents, add_rules, add_skills, api_of_provider, env_lines, pi_providers, provider_id,
     provider_of_variable, read_text, time_of, title_of,
 };
 use super::gemini::{
@@ -143,7 +143,6 @@ struct Group {
     base_url: Option<String>,
     env_key: Option<String>,
     key: Option<(Secret, String)>,
-    headers: Map<String, Value>,
     models: Vec<Value>,
 }
 
@@ -153,6 +152,8 @@ fn groups(
     vars: &BTreeMap<String, (String, &'static str)>,
 ) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
+    // Headers may hold a key, so none is copied; each is named once.
+    let mut headers: BTreeSet<String> = BTreeSet::new();
     for (id, models) in settings["modelProviders"].as_object().into_iter().flatten() {
         let protocol = settings["providerProtocol"][id].as_str().unwrap_or(id);
         for model in models.as_array().into_iter().flatten() {
@@ -192,10 +193,15 @@ fn groups(
             if generation["modalities"]["image"] == true {
                 entry.insert("input".to_string(), json!(["text", "image"]));
             }
-            let headers = generation["customHeaders"]
+            for name in generation["customHeaders"]
                 .as_object()
-                .cloned()
-                .unwrap_or_default();
+                .into_iter()
+                .flat_map(Map::keys)
+            {
+                headers.insert(format!(
+                    "provider {id}: the header `{name}` is not carried over (a header may hold a key)"
+                ));
+            }
             let env_key = env_key.map(str::to_string);
             let base_url = base_url.map(str::to_string);
             let same = groups.iter_mut().find(|group| {
@@ -203,7 +209,6 @@ fn groups(
                     && group.api == api
                     && group.base_url == base_url
                     && group.env_key == env_key
-                    && group.headers == headers
             });
             match same {
                 Some(group) => group.models.push(Value::Object(entry)),
@@ -213,11 +218,13 @@ fn groups(
                     base_url,
                     env_key,
                     key,
-                    headers,
                     models: vec![Value::Object(entry)],
                 }),
             }
         }
+    }
+    for note in headers {
+        found.lossy(Kind::Models, note);
     }
     groups
 }
@@ -229,7 +236,8 @@ fn add_providers(found: &mut Found, file: &Path, groups: &[Group]) -> (Providers
     let mut entries = Map::new();
     for group in groups {
         // An address of its own makes it another provider than the built-in of that name.
-        let mut base = group.theirs.clone();
+        // Under azazel's name for it, which is what the key and the default model go by.
+        let mut base = provider_id(&group.theirs);
         if group.base_url.is_some() && presets::is_builtin(&base) {
             base = format!("qwen-{base}");
         }
@@ -248,9 +256,7 @@ fn add_providers(found: &mut Found, file: &Path, groups: &[Group]) -> (Providers
         if let Some(url) = &group.base_url {
             entry.insert("baseUrl".to_string(), json!(url));
         }
-        if !group.headers.is_empty() {
-            entry.insert("headers".to_string(), Value::Object(group.headers.clone()));
-        }
+
         match &group.env_key {
             // The key is added below; only the name of a variable goes into the settings.
             Some(name) if group.key.is_none() && is_variable(name) => {
@@ -311,7 +317,7 @@ fn models_and_keys(found: &mut Found, env: &Env, root: &Path, settings: &Value) 
             base_url: Some(url.to_string()),
             env_key: Some("OPENAI_API_KEY".to_string()),
             key,
-            headers: Map::new(),
+
             models: name.into_iter().map(|name| json!({ "id": name })).collect(),
         });
     }
@@ -400,11 +406,15 @@ fn models_and_keys(found: &mut Found, env: &Env, root: &Path, settings: &Value) 
 /// The settings with what Qwen Code means by a server's address spelled out.
 fn servers_of(settings: &Value) -> Value {
     let mut settings = settings.clone();
+    let none_allowed = settings["mcp"]["allowed"].as_array().is_some_and(Vec::is_empty);
     if let Some(servers) = settings.get_mut("mcpServers").and_then(Value::as_object_mut) {
         for entry in servers.values_mut().filter_map(Value::as_object_mut) {
             // A bare `url` is a server-sent events endpoint there.
             if entry.contains_key("url") && !entry.contains_key("httpUrl") && !entry.contains_key("type") {
                 entry.insert("type".to_string(), json!("sse"));
+            }
+            if none_allowed {
+                entry.insert("enabled".to_string(), json!(false));
             }
         }
     }
@@ -519,21 +529,18 @@ fn memories(found: &mut Found, env: &Env, runtime: &Path, project: &Path) {
     let mut unknown = 0usize;
     for dir in dirs {
         let name = dir.file_name().map(|name| name.to_string_lossy().into_owned());
-        let scope = match name.and_then(|name| by_name.get(&name)) {
-            Some(cwd) => Scope::Project(cwd.clone()),
-            None => {
-                unknown += 1;
-                Scope::Home
-            }
+        let Some(cwd) = name.and_then(|name| by_name.get(&name)) else {
+            unknown += 1;
+            continue;
         };
-        add_memories(found, &dir.join("memory"), &scope);
+        add_memories(found, &dir.join("memory"), &Scope::Project(cwd.clone()));
     }
     if unknown > 0 {
         found.lossy(
             Kind::Memory,
             format!(
                 "the memories of {unknown} directories under projects/ belong to projects that could not be \
-                 told; they become memories of every project"
+                 told; they are left out"
             ),
         );
     }
@@ -580,8 +587,12 @@ fn head_and_tail(file: &Path) -> (Option<PathBuf>, Option<String>) {
     let Ok(mut handle) = std::fs::File::open(file) else {
         return (None, None);
     };
-    for line in BufReader::new(&handle).lines().map_while(Result::ok).take(40) {
-        look(&line);
+    for line in BufReader::new(&handle)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .take(40)
+    {
+        look(&String::from_utf8_lossy(&line));
     }
     let length = handle.metadata().map_or(0, |meta| meta.len());
     let mut tail = Vec::new();
@@ -630,7 +641,11 @@ fn chats_under(runtime: &Path) -> Vec<ChatRef> {
 fn merge(into: &mut Value, more: Value) {
     let parts = more["message"]["parts"].as_array().cloned();
     if let Some(parts) = parts {
-        match into["message"]["parts"].as_array_mut() {
+        let known = into
+            .get_mut("message")
+            .and_then(|message| message.get_mut("parts"))
+            .and_then(Value::as_array_mut);
+        match known {
             Some(known) => known.extend(parts),
             None => into["message"] = more["message"].clone(),
         }
@@ -651,8 +666,9 @@ fn branch_of(file: &Path) -> Result<(Vec<Value>, usize, usize), String> {
     let mut records: HashMap<String, Value> = HashMap::new();
     let mut leaf = None;
     let mut unread = 0usize;
-    for line in reader.lines() {
+    for line in reader.split(b'\n') {
         let line = line.map_err(|e| e.to_string())?;
+        let line = String::from_utf8_lossy(&line);
         if line.trim().is_empty() {
             continue;
         }
@@ -686,47 +702,95 @@ fn branch_of(file: &Path) -> Result<(Vec<Value>, usize, usize), String> {
     Ok((branch, left, unread))
 }
 
-/// A `chat_compression` record as azazel's compaction.
-fn compaction(payload: &Value) -> Option<TurnKind> {
+/// The reply Qwen Code writes itself to a compaction's summary.
+const SUMMARY_ACK: &str = "Got it. Thanks for the additional context!";
+
+/// The summary of a `chat_compression` record, and whether the model's last turn was kept
+/// beside it. A compaction that only cleared old results has no summary.
+fn compressed(payload: &Value) -> Option<(String, bool)> {
     let history = payload["compressedHistory"].as_array()?;
-    let start = payload["contextPrefixLength"].as_u64().unwrap_or(0) as usize;
-    let summary = history
-        .iter()
-        .skip(start)
-        .find(|content| content["role"] == "user")
-        .map(|content| text_of_parts(&parts_of(&content["parts"])))?;
-    // What was retained as it was, counted as azazel's turns: a result is a turn of its own.
-    let retained = payload["summaryPrefixLength"].as_u64().map_or(0, |prefix| {
+    let text = |content: &Value| text_of_parts(&parts_of(&content["parts"]));
+    let start = usize::from(
         history
-            .iter()
-            .skip(prefix as usize)
-            .map(|content| {
-                let results = parts_of(&content["parts"])
-                    .iter()
-                    .filter(|part| part.get("functionResponse").is_some())
-                    .count();
-                results.max(1)
-            })
-            .sum()
+            .first()
+            .is_some_and(|content| text(content).trim_start().starts_with("<system-reminder>")),
+    );
+    let summary = history.get(start).filter(|content| content["role"] == "user")?;
+    history.get(start + 1).filter(|content| {
+        content["role"] == "model"
+            && parts_of(&content["parts"])
+                .first()
+                .is_some_and(|part| part["text"] == SUMMARY_ACK)
+    })?;
+    // What is kept is the model's last turn and what answered it: a turn of its own after the
+    // acknowledgement, or a call folded into it.
+    let kept = history.iter().skip(start + 1).enumerate().any(|(at, content)| {
+        (at > 0 && content["role"] == "model")
+            || parts_of(&content["parts"])
+                .iter()
+                .any(|part| part.get("functionCall").is_some())
     });
-    Some(TurnKind::Compaction {
-        summary,
-        tokens_before: payload["info"]["originalTokenCount"].as_u64().unwrap_or(0),
-        kept: retained,
-    })
+    Some((text(summary), kept))
+}
+
+/// The prompts no reply has followed yet. Qwen Code records one before the compaction it sets
+/// off, and sends it after the summary.
+fn pending_prompts(turns: &[Turn]) -> usize {
+    turns
+        .iter()
+        .rev()
+        .take_while(|turn| matches!(turn.kind, TurnKind::User(_)))
+        .count()
+}
+
+/// How many turns there are from the model's last one to the end.
+fn since_last_reply(turns: &[Turn]) -> usize {
+    turns
+        .iter()
+        .rposition(|turn| matches!(turn.kind, TurnKind::Assistant { .. }))
+        .map_or(0, |at| turns.len() - at)
 }
 
 fn turns_of(chat: &mut Chat, records: &[Value]) {
-    let provider = "qwen-portal";
+    // The provider is named only where the chat says which one it was.
+    let mut provider = "qwen";
+    let mut unsummarised = 0usize;
     let mut called: HashSet<String> = HashSet::new();
     for record in records {
         let at = time_of(record.get("timestamp"));
         match record["type"].as_str() {
             Some("system") => match record["subtype"].as_str() {
                 Some("chat_compression") => {
-                    if let Some(kind) = compaction(&record["systemPayload"]) {
-                        chat.turns.push(Turn { at, kind });
+                    let payload = &record["systemPayload"];
+                    match compressed(payload) {
+                        Some((summary, kept)) => {
+                            let kept = match kept {
+                                true => since_last_reply(&chat.turns),
+                                false => pending_prompts(&chat.turns),
+                            };
+                            chat.turns.push(Turn {
+                                at,
+                                kind: TurnKind::Compaction {
+                                    summary,
+                                    tokens_before: payload["info"]["originalTokenCount"]
+                                        .as_u64()
+                                        .unwrap_or(0),
+                                    kept,
+                                },
+                            });
+                        }
+                        None => unsummarised += 1,
                     }
+                }
+                Some("session_model") => {
+                    let chosen = &record["systemPayload"];
+                    let own = chosen["baseUrl"].as_str().is_some_and(|url| !url.is_empty());
+                    provider = match (chosen["authType"].as_str(), own) {
+                        (Some("qwen-oauth"), _) => "qwen-portal",
+                        (Some("anthropic"), false) => "anthropic",
+                        (Some("gemini"), false) => "google",
+                        _ => "qwen",
+                    };
                 }
                 Some("custom_title") => {
                     if let Some(title) = record["systemPayload"]["customTitle"].as_str().and_then(title_of) {
@@ -774,9 +838,19 @@ fn turns_of(chat: &mut Chat, records: &[Value]) {
                 }
                 let count = |key: &str| record["usageMetadata"][key].as_u64().unwrap_or(0);
                 let cached = count("cachedContentTokenCount");
+                // Some providers count thoughts in the candidates and some beside them;
+                // the total says which, as Qwen Code reads it.
+                let answer = count("candidatesTokenCount");
+                let thoughts = count("thoughtsTokenCount");
+                let total = count("totalTokenCount");
+                let rest = total.saturating_sub(count("promptTokenCount"));
+                let output = match total > 0 && (answer..=answer + thoughts).contains(&rest) {
+                    true => rest,
+                    false => answer + thoughts,
+                };
                 let usage = Usage {
                     input: count("promptTokenCount").saturating_sub(cached),
-                    output: count("candidatesTokenCount"),
+                    output,
                     cache_read: cached,
                     reasoning: count("thoughtsTokenCount"),
                     ..Usage::default()
@@ -813,6 +887,11 @@ fn turns_of(chat: &mut Chat, records: &[Value]) {
             }
             _ => {}
         }
+    }
+    if unsummarised > 0 {
+        chat.dropped.push(format!(
+            "{unsummarised} compactions have no summary; the messages before them stay in the context"
+        ));
     }
 }
 
@@ -854,7 +933,7 @@ fn read_file_chat(file: &Path, id: &str) -> Result<(Chat, Option<String>), Strin
 pub fn read_chat(reference: &ChatRef) -> Result<Chat, String> {
     let (mut chat, session) = read_file_chat(&reference.file, &reference.id)?;
     chat.cwd = reference.cwd.clone();
-    let Some(session) = session else {
+    let Some(session) = session.filter(|id| !id.is_empty()) else {
         return Ok(chat);
     };
     // `subagents/` is beside `chats/`; the session's id names a directory in it.

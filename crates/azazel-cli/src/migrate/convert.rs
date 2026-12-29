@@ -944,8 +944,15 @@ pub fn add_agents(found: &mut Found, dir: &Path, scope: &Scope, providers: &Prov
         let mut notes = Vec::new();
         let mut kept = Map::new();
         let mut dropped = Vec::new();
+        let gemini = matches!(found.source, Source::Gemini | Source::Qwen);
         for (key, value) in &meta {
-            match key.as_str() {
+            // Names only Gemini CLI and Qwen Code give these two.
+            let named = match key.as_str() {
+                "max_turns" if gemini => "maxTurns",
+                "approvalMode" if gemini => "permissionMode",
+                other => other,
+            };
+            match named {
                 "name" | "description" | "skills" | "spawns" => {
                     kept.insert(key.clone(), value.clone());
                 }
@@ -974,10 +981,10 @@ pub fn add_agents(found: &mut Found, dir: &Path, scope: &Scope, providers: &Prov
                         None => dropped.push(key.clone()),
                     }
                 }
-                "maxTurns" | "max-turns" | "max_turns" => {
+                "maxTurns" | "max-turns" => {
                     kept.insert("max-turns".to_string(), value.clone());
                 }
-                "permissionMode" | "permission-mode" | "mode" | "approvalMode" => match value.as_str() {
+                "permissionMode" | "permission-mode" | "mode" => match value.as_str() {
                     Some("plan") => {
                         kept.insert("permission-mode".to_string(), Value::String("plan".to_string()));
                     }
