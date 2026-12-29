@@ -95,6 +95,8 @@ fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         Source::Jcode => jcode::scan_project(env, project, found),
         Source::Claude => claude::scan_project(env, project, found),
         Source::Codex => codex::scan_project(env, project, found),
+        Source::Hermes => hermes::scan_project(env, project, found),
+        Source::Opencode => opencode::scan_project(env, project, found),
     }
     for note in &mut found.lossy {
         note.project = Some(project.to_path_buf());
