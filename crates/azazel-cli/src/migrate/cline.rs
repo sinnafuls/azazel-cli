@@ -1175,7 +1175,7 @@ mod db {
 
 #[cfg(feature = "memory")]
 mod db {
-    use super::super::hermes::{column, columns, open_database};
+    use super::super::sqlite::{column, columns, open_database};
     use super::*;
 
     struct Row {
@@ -1189,7 +1189,7 @@ mod db {
     /// Every row of `sessions`; a row that cannot be read is an error of its own. The
     /// transcript of a row that names none is looked for in `sessions`.
     fn rows(file: &Path, sessions: &Path) -> Result<Vec<Result<Row, String>>, String> {
-        let (conn, _copy) = open_database(file)?;
+        let conn = open_database(file)?;
         let known = columns(&conn, "sessions");
         let fields = [
             "session_id",
