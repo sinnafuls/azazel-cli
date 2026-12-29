@@ -1,0 +1,124 @@
+{
+ "sessionId": "s-one",
+ "title": "Count the files",
+ "workspaceDirectory": "file:///work/my%20app",
+ "history": [
+  {
+   "message": {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Count the files"
+     }
+    ]
+   },
+   "contextItems": []
+  },
+  {
+   "message": {
+    "role": "thinking",
+    "content": "A listing will do."
+   },
+   "contextItems": []
+  },
+  {
+   "message": {
+    "role": "assistant",
+    "content": "Looking.",
+    "toolCalls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "run_terminal_command",
+       "arguments": "{\"command\": \"ls\"}"
+      }
+     }
+    ],
+    "usage": {
+     "promptTokens": 100,
+     "completionTokens": 20
+    }
+   },
+   "toolCallStates": [
+    {
+     "toolCallId": "c1",
+     "status": "done",
+     "output": [
+      {
+       "content": "a.txt"
+      }
+     ]
+    }
+   ],
+   "contextItems": []
+  },
+  {
+   "message": {
+    "role": "tool",
+    "content": "a.txt",
+    "toolCallId": "c1"
+   },
+   "contextItems": []
+  },
+  {
+   "message": {
+    "role": "assistant",
+    "content": "One file."
+   },
+   "contextItems": [],
+   "conversationSummary": "The user asked for a count; there is one file."
+  },
+  {
+   "message": {
+    "role": "user",
+    "content": "Read it"
+   },
+   "contextItems": []
+  },
+  {
+   "message": {
+    "role": "assistant",
+    "content": "",
+    "toolCalls": [
+     {
+      "id": "c2",
+      "type": "function",
+      "function": {
+       "name": "Read",
+       "arguments": "{\"filepath\": \"a.txt\"}"
+      }
+     }
+    ]
+   },
+   "toolCallStates": [
+    {
+     "toolCallId": "c2",
+     "toolCall": {
+      "id": "c2",
+      "type": "function",
+      "function": {
+       "name": "Read",
+       "arguments": "{\"filepath\": \"a.txt\"}"
+      }
+     },
+     "status": "done",
+     "output": [
+      {
+       "content": "hello"
+      }
+     ]
+    }
+   ],
+   "contextItems": []
+  },
+  {
+   "message": {
+    "role": "assistant",
+    "content": "It says hello."
+   },
+   "contextItems": []
+  }
+ ]
+}

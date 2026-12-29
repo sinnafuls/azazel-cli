@@ -1,0 +1,4 @@
+name: commit
+description: Write a commit message
+---
+Write a commit message for {{{ input }}} using {{{ diff }}}

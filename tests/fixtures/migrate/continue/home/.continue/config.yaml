@@ -1,0 +1,37 @@
+name: My Assistant
+version: 1.0.0
+schema: v1
+models:
+  - name: Sonnet
+    provider: anthropic
+    model: claude-example
+    apiKey: ${{ secrets.ANTHROPIC_API_KEY }}
+    roles: [chat, edit]
+  - name: Team
+    provider: openai
+    model: big-model
+    apiBase: https://gateway.example/v1/
+    apiKey: test-key-continue-gateway
+    contextLength: 64000
+  - uses: ollama/qwen
+mcpServers:
+  - name: files
+    command: files-server
+    args: ["--root", "${{ secrets.FILES_ROOT }}"]
+    env:
+      FILES_TOKEN: test-key-continue-files
+  - name: docs
+    type: streamable-http
+    url: https://docs.example/mcp
+    apiKey: test-key-continue-docs
+rules:
+  - Always answer in short sentences.
+  - name: Rust Style
+    rule: Prefer iterators.
+    globs: "**/*.rs"
+prompts:
+  - name: Explain Code
+    description: Explain the selection
+    prompt: "Explain {{{ input }}}"
+context:
+  - provider: diff

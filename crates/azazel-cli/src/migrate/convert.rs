@@ -1280,6 +1280,20 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
             "AskUserQuestion" => "ask_user",
             _ => return None,
         },
+        // The editor extension's names, then the command line's.
+        Source::Continue => match name {
+            "read_file" | "read_file_range" | "Read" => "read",
+            "create_new_file" | "Write" => "write",
+            "edit_existing_file" | "single_find_and_replace" | "multi_edit" | "Edit" | "MultiEdit" => "edit",
+            "grep_search" | "Search" => "grep",
+            "file_glob_search" | "ls" | "List" => "glob",
+            "run_terminal_command" | "Bash" => "shell",
+            "search_web" => "web_search",
+            "fetch_url_content" | "Fetch" => "web_fetch",
+            "AskQuestion" => "ask_user",
+            "Checklist" => "todo",
+            _ => return None,
+        },
     };
     Some(azazel)
 }

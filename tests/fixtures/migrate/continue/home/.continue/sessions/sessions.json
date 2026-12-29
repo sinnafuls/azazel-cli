@@ -1,0 +1,20 @@
+[
+ {
+  "sessionId": "s-one",
+  "title": "Count the files",
+  "dateCreated": "1767225600000",
+  "workspaceDirectory": "file:///work/my%20app"
+ },
+ {
+  "sessionId": "../escape",
+  "title": "Bad",
+  "dateCreated": "1767225600000",
+  "workspaceDirectory": "/work/app"
+ },
+ {
+  "sessionId": "gone",
+  "title": "Deleted",
+  "dateCreated": "1767225600000",
+  "workspaceDirectory": "/work/app"
+ }
+]

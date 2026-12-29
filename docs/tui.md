@@ -1094,7 +1094,7 @@ Models, permissions and setup:
 | `/terminals` | Programs agents run in [terminals](#terminals); choose one to watch it, type into it or stop it |
 | `/todo [add <text> \| done <n> \| clear]` | Show the agent's task list, or change it |
 | `/init` | Have the agent explore the repository and write `AGENTS.md` |
-| `/migrate` | Bring over what pi, omp, jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe and DeepSeek TUI hold: tick the harnesses and the kinds (models, keys, skills, commands, agents, MCP servers, rules, settings, chats, memory) and, when other projects have files of their own, which projects; read the plan, confirm; see [migrating](migrating.md) |
+| `/migrate` | Bring over what pi, omp, jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI and Continue hold: tick the harnesses and the kinds (models, keys, skills, commands, agents, MCP servers, rules, settings, chats, memory) and, when other projects have files of their own, which projects; read the plan, confirm; see [migrating](migrating.md) |
 | `/doctor` | Check the installation and this project's setup |
 | `/rules` | List the rule files, when each applies and whether it has in this session; see [rules](rules.md) |
 | `/script save <name> [description] \| list \| show <name> \| delete <name>` | Save the last successful foreground Luau `eval` of this session as a script that later `eval` scripts run with `tools.run`; see [saved scripts](skills-and-commands.md#saved-scripts) |

@@ -1,6 +1,6 @@
 # Migrating from another harness
 
-`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe or DeepSeek TUI (CodeWhale) into azazel: providers,
+`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale) or Continue into azazel: providers,
 models and roles, API keys, skills, custom commands, agent definitions, MCP servers, rule files, settings,
 conversations and memories.
 
@@ -22,7 +22,7 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`) or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue` or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
@@ -91,13 +91,14 @@ a session attached from elsewhere.
 | Kimi CLI | `~/.kimi`, and the skills in `~/.config/agents/skills` | `KIMI_SHARE_DIR` |
 | Mistral Vibe | `~/.vibe` | `VIBE_HOME` |
 | DeepSeek TUI (CodeWhale) | `~/.codewhale`, and the older `~/.deepseek` | `CODEWHALE_HOME` (then `~/.deepseek` is not read), `CODEWHALE_CONFIG_PATH` |
+| Continue | `~/.continue` | `CONTINUE_GLOBAL_DIR` |
 
 A harness that is not installed is left out without a word; when none is found the command says where it
 looked.
 
 ## What is brought over
 
-Hermes and OpenCode are described [below](#hermes); the table covers the others.
+Hermes, OpenCode and Continue are described [below](#hermes); the table covers the others.
 
 | Kind | From | To |
 |---|---|---|
@@ -416,6 +417,27 @@ own models and permissions are named and not carried over.
 - The memories of a project are matched to it by the directories of its chats and the project you run the
   migration in; others become memories of every project. Team memory is not read.
 - The Qwen sign-in is listed; its file is not opened.
+
+## Continue
+
+| Kind | From | To, and what is left |
+|---|---|---|
+| `models` | `config.yaml` (or, without it, `config.json`) and the blocks under `models/` | Providers and the `default` role (the first model that chats). `apiBase` of an OpenAI-format model becomes the provider `continue-openai`. Other roles and `requestOptions` are named; blocks from the hub (`uses:`) are not downloaded |
+| `keys` | `apiKey`, `.env` | A `${{ secrets.NAME }}` that `.env` does not hold becomes `api_key_env`; other variables are counted |
+| sign-ins | `auth.json` (Continue's own service) | Named, never copied |
+| `skills` | `skills/`, the project's `.continue/skills` | |
+| `commands` | `prompts/`, `prompts` and `customCommands` in the configuration, the project's `.continue/prompts` and `.prompts/` | `{{{ input }}}` becomes `$ARGUMENTS`; other `{{ … }}` references stay as written and are named |
+| `agents` | Markdown files in `agents/`, `assistants/`, `configs/` | The YAML files there are whole alternative configurations and are named, not imported |
+| `rules` | `rules/`, `rules` and `systemMessage` in the configuration, `.continuerules` | `rules/continue/`, `rules/continuerules.md`; `regex` conditions are named. A project's `AGENTS.md` or `CLAUDE.md` is read where it is |
+| `mcp` | `mcpServers` in the configuration and in `mcpServers/` | `${{ secrets.NAME }}` becomes `${NAME}` and is named |
+| `settings` | none | `permissions.yaml`, `config.ts`, context providers, documentation sites and autocomplete settings are named |
+| `chats` | `sessions/` | A compaction stays one; a session records neither times of messages nor its model |
+| `memory` | none | Continue keeps none |
+
+Its `read_file` and `read_file_range` are `read`, `create_new_file` is `write`, `edit_existing_file`,
+`single_find_and_replace` and `multi_edit` are `edit`, `grep_search` is `grep`, `file_glob_search` and `ls` are
+`glob`, `run_terminal_command` is `shell`, `search_web` is `web_search`, `fetch_url_content` is `web_fetch`; the
+command line's `Read`, `Write`, `Edit`, `Bash` and their like are renamed the same way.
 
 ## The report
 

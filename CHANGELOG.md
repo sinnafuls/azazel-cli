@@ -17,6 +17,7 @@ GitHub are its section here.
 - `azazel migrate --from hermes` brings over the setup of Hermes Agent: providers and roles, keys, skills, MCP
   servers, the persona and project files, memories and conversations.
 - `azazel migrate --from opencode` does the same for OpenCode, its custom agents and commands included.
+- `azazel migrate --from continue` brings over Continue's models, keys, prompts, rules, MCP servers and chats.
 
 ### Fixed
 

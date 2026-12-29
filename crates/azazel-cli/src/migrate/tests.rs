@@ -1861,6 +1861,92 @@ fn a_broken_opencode_file_does_not_stop_the_rest() {
     assert!(!found.keys.is_empty() && !found.files.is_empty() && !found.chats.is_empty());
 }
 
+#[test]
+fn continue_is_found_in_its_directory_and_converted() {
+    let sandbox = Sandbox::new("continue");
+    let found = sandbox.found(Source::Continue);
+    // The one session id that would lead out of the directory.
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+
+    assert_eq!(found.roles[0].chain, ["anthropic/claude-example"]);
+    let providers: Vec<&str> = found.providers.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(providers, ["continue-openai"]);
+    assert_eq!(
+        found.providers[0].settings.base_url.as_deref(),
+        Some("https://gateway.example/v1")
+    );
+    let mut keys: Vec<&str> = found.keys.iter().map(|k| k.provider.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["anthropic", "continue-openai", "openrouter"]);
+    let mut servers: Vec<&str> = found.servers.iter().map(|s| s.name.as_str()).collect();
+    servers.sort_unstable();
+    assert_eq!(servers, ["docs", "files", "tickets"]);
+    let files = found.servers.iter().find(|s| s.name == "files").unwrap();
+    assert_eq!(files.entry["args"][1], "${FILES_ROOT}");
+
+    assert!(text_of(&found, "commands/commit.md").contains("$ARGUMENTS"));
+    assert!(text_of(&found, "commands/explain-code.md").contains("Explain $ARGUMENTS"));
+    file_to(&found, "commands/review.md");
+    file_to(&found, "commands/fix.md");
+    assert!(text_of(&found, "rules/continue/rule-1.md").contains("always: true"));
+    assert!(text_of(&found, "rules/continue/rust-style.md").contains("**/*.rs"));
+    file_to(&found, "rules/continue/tone.md");
+    file_to(&found, "rules/continue/api.md");
+    file_to(&found, "rules/continuerules.md");
+    file_to(&found, "skills/deploy");
+    assert!(lossy(&found, "not agents"));
+    assert!(lossy(&found, "from Continue's hub"));
+    assert!(lossy(&found, "permissions.yaml"));
+    assert!(lossy(&found, "FILES_ROOT"));
+    assert_eq!(found.chats.len(), 1, "{:?}", found.chats);
+    assert_eq!(found.chats[0].cwd.as_deref(), Some(Path::new("/work/my app")));
+}
+
+#[tokio::test]
+async fn a_continue_conversation_comes_back_once_through_its_compaction() {
+    let sandbox = Sandbox::new("continue");
+    let found = sandbox.found(Source::Continue);
+    let chat = read_chat(&found, &found.chats[0]).unwrap();
+    let spoken = spoken(&chat.turns);
+    assert_eq!(spoken.len(), 9, "{spoken:?}");
+    assert!(spoken[1].contains("<call run_terminal_command>"), "{spoken:?}");
+    assert!(spoken[4].starts_with("compaction keeping 0:"), "{spoken:?}");
+    assert!(spoken[7].contains("hello"), "{spoken:?}");
+
+    let report = migrate(&sandbox.paths(), &[found], &everything()).await;
+    // The session id that leads out of the directory.
+    assert_eq!(report.count(Status::Failed), 1, "{}", report.render());
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+    let sessions = sandbox.sessions("/work/my app");
+    assert_eq!(sessions.len(), 1);
+    let text = std::fs::read_to_string(&sessions[0].path).unwrap();
+    assert!(text.contains(r#""name":"shell""#), "{text}");
+    assert!(text.contains(r#""name":"read""#), "{text}");
+
+    let again = sandbox.migrate(Source::Continue, &everything()).await;
+    assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
+}
+
+#[test]
+fn continue_reads_the_older_json_and_a_broken_file_does_not_stop_the_rest() {
+    let sandbox = Sandbox::new("continue");
+    let home = sandbox.path("home/.continue");
+    std::fs::remove_file(home.join("config.yaml")).unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        r#"{ // comments are allowed
+            "models": [{ "title": "Local", "provider": "ollama", "model": "qwen" }],
+            "customCommands": [{ "name": "tidy", "prompt": "Tidy up" }], }"#,
+    )
+    .unwrap();
+    std::fs::write(home.join("sessions/sessions.json"), "[{").unwrap();
+    let found = sandbox.found(Source::Continue);
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    assert_eq!(found.roles[0].chain, ["ollama/qwen"]);
+    file_to(&found, "commands/tidy.md");
+    file_to(&found, "rules/continue/tone.md");
+}
+
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.

@@ -20,3 +20,4 @@ The shapes follow each harness's own description of its files:
 | Codex CLI | `docs/config.md` and the `RolloutLine`, `SessionMeta`, `ResponseItem` and `EventMsg` types of `codex-rs/protocol` (github.com/openai/codex), and the custom-prompts and config-reference pages of its documentation |
 | Hermes | `persistence/sqlite/_schema_ddl.py`, `hermes_cli/config_defaults.py` and the memory and MCP tools of Hermes Agent (github.com/NousResearch/hermes-agent); its `state.db` is created by the test that needs it |
 | OpenCode | The config, credential and session schemas of `packages/core` and `packages/schema` (github.com/anomalyco/opencode), the JSON storage of its earlier releases included; its database is created by the test that needs it |
+| Continue | The YAML schemas of `packages/config-yaml`, and the paths, session types and prompt and rule loaders of `core` and `extensions/cli` (github.com/continuedev/continue) |

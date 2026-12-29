@@ -9,6 +9,7 @@
 mod chat;
 mod claude;
 mod codex;
+mod continue_dev;
 mod convert;
 mod deepseek;
 mod gemini;
@@ -75,6 +76,7 @@ pub fn root_of(source: Source, env: &Env) -> PathBuf {
         Source::Kimi => kimi::root(env),
         Source::Vibe => vibe::root(env),
         Source::Deepseek => deepseek::root(env),
+        Source::Continue => continue_dev::root(env),
     }
 }
 
@@ -96,6 +98,7 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
             Source::Kimi => kimi::scan(env, project),
             Source::Vibe => vibe::scan(env, project),
             Source::Deepseek => deepseek::scan(env, project),
+            Source::Continue => continue_dev::scan(env, project),
         })
         .collect()
 }
@@ -117,6 +120,7 @@ fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         Source::Kimi => kimi::scan_project(env, project, found),
         Source::Vibe => vibe::scan_project(env, project, found),
         Source::Deepseek => deepseek::scan_project(env, project, found),
+        Source::Continue => continue_dev::scan_project(env, project, found),
     }
     for note in &mut found.lossy {
         note.project = Some(project.to_path_buf());
@@ -139,6 +143,7 @@ fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
         Source::Kimi => kimi::read_chat(reference),
         Source::Vibe => vibe::read_chat(reference),
         Source::Deepseek => deepseek::read_chat(reference),
+        Source::Continue => continue_dev::read_chat(reference),
     }
 }
 
