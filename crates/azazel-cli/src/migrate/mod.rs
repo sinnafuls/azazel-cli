@@ -24,6 +24,7 @@ mod kilo;
 mod kimi;
 mod model;
 mod omp;
+mod openclaw;
 mod opencode;
 mod pi;
 mod projects;
@@ -93,6 +94,7 @@ pub fn root_of(source: Source, env: &Env) -> PathBuf {
         Source::Roo => roo::root(env),
         Source::Editors => editors::root(env),
         Source::Aider => aider::root(env),
+        Source::Openclaw => openclaw::root(env),
     }
 }
 
@@ -122,6 +124,7 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
             Source::Roo => roo::scan(env, project),
             Source::Editors => editors::scan(env, project),
             Source::Aider => aider::scan(env, project),
+            Source::Openclaw => openclaw::scan(env, project),
         })
         .collect()
 }
@@ -151,6 +154,7 @@ fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         Source::Roo => roo::scan_project(env, project, found),
         Source::Editors => editors::scan_project(env, project, found),
         Source::Aider => aider::scan_project(env, project, found),
+        Source::Openclaw => openclaw::scan_project(env, project, found),
     }
     for note in &mut found.lossy {
         note.project = Some(project.to_path_buf());
@@ -179,6 +183,7 @@ fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
         Source::Cline | Source::Roo => cline::read_chat(found, reference),
         Source::Editors => Err("the chats of these programs are not read".to_string()),
         Source::Aider => aider::read_chat(reference),
+        Source::Openclaw => openclaw::read_chat(reference),
     }
 }
 

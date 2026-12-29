@@ -1,6 +1,6 @@
 # Migrating from another harness
 
-`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale), Continue, Crush, Goose, Cline, Roo Code, Kilo Code or Aider into azazel: providers,
+`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale), Continue, Crush, Goose, Cline, Roo Code, Kilo Code, Aider or OpenClaw into azazel: providers,
 models and roles, API keys, skills, custom commands, agent definitions, MCP servers, rule files, settings,
 conversations and memories.
 
@@ -22,7 +22,7 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `kilo` (or `kilo-code`), `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush`, `goose`, `cline`, `roo` (or `roo-code`), `editors`, `aider` or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `kilo` (or `kilo-code`), `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush`, `goose`, `cline`, `roo` (or `roo-code`), `editors`, `aider`, `openclaw` or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
@@ -99,13 +99,14 @@ a session attached from elsewhere.
 | Roo Code | `~/.roo`, and the storage of the extension in VS Code, VS Code Insiders, Cursor, VSCodium and Windsurf | `roo-cline.customStoragePath` in the editor's settings |
 | Cursor, VS Code, Windsurf and Claude Desktop (`editors`) | The files [`azazel mcp import`](mcp.md#importing-from-other-clients) reads | |
 | Aider | `~/.aider`, `.aider.conf.yml` in the home directory and in a project, a project's `.aider.chat.history.md` | `chat-history-file` in `.aider.conf.yml` (the history) |
+| OpenClaw | `~/.openclaw`, else `~/.clawdbot`; its workspace, `workspace` below it | `OPENCLAW_STATE_DIR`, `OPENCLAW_CONFIG_PATH` (the config file), `OPENCLAW_WORKSPACE_DIR`, `agents.defaults.workspace` |
 
 A harness that is not installed is left out without a word; when none is found the command says where it
 looked.
 
 ## What is brought over
 
-Hermes, OpenCode, Continue, Crush, Goose, Cline, Roo Code, Kilo Code and Aider are described [below](#hermes); the table covers the others.
+Hermes, OpenCode, Continue, Crush, Goose, Cline, Roo Code, Kilo Code, Aider and OpenClaw are described [below](#hermes); the table covers the others.
 
 | Kind | From | To |
 |---|---|---|
@@ -567,6 +568,22 @@ are read where they are ([rules](rules.md)). The chats, settings and sign-ins of
 Aider keeps no list of the projects it was used in, so chats are read from the project you are in and from
 those you name with `--project`; `--all-projects` reaches only the projects another harness knows of. A later
 run imports the sessions the history has gained.
+
+## OpenClaw
+
+`openclaw.json` is read as JSON with comments and trailing commas; a file that uses more of JSON5 is
+reported and left unread.
+
+| Kind | From | To, and what is left |
+|---|---|---|
+| `models` | `models.providers`, `agents.defaults.model` | Providers, and the `default` role with its fallbacks. `headers` that name a variable are left out, and a `!command` key is not run |
+| `keys` | `apiKey` of a provider, `.env`, `env` | Keys of providers azazel knows or that come over |
+| sign-ins | `auth.profiles` | Listed. The keys and tokens in each agent's SQLite file are not read |
+| `mcp` | `mcp.servers` | With `toolFilter` and `requestTimeoutMs`; a server that excludes a tool as `server__tool` is left out. Other fields of a server are named |
+| `rules` | The workspace's `AGENTS.md`, `SOUL.md`, `TOOLS.md`, `IDENTITY.md` | `rules/openclaw-*.md`, applied to every project |
+| `memory` | The workspace's `USER.md`, `MEMORY.md`, `memory/` | One memory for each list item and paragraph |
+| `skills` | `skills/` of the state directory and of the workspace, the workspace's `.agents/skills` | `~/.agents/skills` is read where it is |
+| `agents`, `chats`, `settings` | none | Its other agents, its chats, channels and every other setting are named |
 
 ## The report
 

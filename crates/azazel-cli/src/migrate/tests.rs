@@ -3877,6 +3877,65 @@ fn a_chosen_project_brings_its_aider_chats_and_one_left_out_takes_them_along() {
     file_to(&found[0], "rules/aider-style.md");
 }
 
+// ---------------------------------------------------------------- OpenClaw
+
+#[tokio::test]
+async fn openclaw_brings_its_setup_and_workspace_without_printing_a_secret() {
+    let sandbox = Sandbox::new("openclaw");
+    let found = sandbox.found(Source::Openclaw);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    assert_eq!(
+        found.roles[0].chain,
+        ["anthropic/claude-sonnet-4-5", "local/small"]
+    );
+    let keys: Vec<(&str, &str)> = found
+        .keys
+        .iter()
+        .map(|k| (k.provider.as_str(), k.key.expose()))
+        .collect();
+    assert_eq!(
+        keys,
+        [("anthropic", "test-key-anthropic"), ("local", "test-key-local")]
+    );
+    // A `!` value is no command to run.
+    assert!(
+        found
+            .providers
+            .iter()
+            .all(|p| p.settings.api_key_command.is_none())
+    );
+    for rule in ["rules/openclaw-agents.md", "rules/openclaw-soul.md"] {
+        file_to(&found, rule);
+    }
+    file_to(&found, "skills/brew");
+    let memories: Vec<&str> = found.memories.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(
+        memories,
+        ["Writes Rust.", "The server is called tern.", "Moved the docs."]
+    );
+    let docs = found.servers.iter().find(|s| s.name == "docs").unwrap();
+    assert_eq!(docs.timeout, Some(2));
+    assert_eq!(docs.entry["includeTools"][0], "search_*");
+    // An exclusion azazel could not keep leaves the server out.
+    assert!(!found.servers.iter().any(|s| s.name == "guarded"));
+    assert!(lossy(&found, "server__tool"), "{:?}", found.lossy);
+    assert_eq!(found.logins[0].provider, "openai-codex");
+    assert!(found.chats.is_empty());
+    for named in [
+        "channels",
+        "thinkingDefault",
+        "helper",
+        "sslVerify",
+        "auth_profile_store",
+        "chats",
+    ] {
+        assert!(lossy(&found, named), "{named}: {:?}", found.lossy);
+    }
+    let report = sandbox.migrate(Source::Openclaw, &everything()).await;
+    assert_eq!(report.count(Status::Failed), 0, "{}", report.render());
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+}
+
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.

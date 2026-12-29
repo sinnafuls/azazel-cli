@@ -1419,6 +1419,8 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
         Source::Editors => return None,
         // Aider records no tool calls.
         Source::Aider => return None,
+        // Its chats are not read.
+        Source::Openclaw => return None,
         Source::Roo => match name {
             "read_file" => "read",
             "write_to_file" | "write_file" => "write",

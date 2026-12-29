@@ -1,0 +1,42 @@
+// Made up for the tests.
+{
+  "agents": {
+    "defaults": {
+      "model": { "primary": "anthropic/claude-sonnet-4-5", "fallbacks": ["local/small"] },
+      "thinkingDefault": "high",
+    },
+    "entries": { "helper": {} },
+  },
+  "models": {
+    "providers": {
+      "local": {
+        "baseUrl": "http://localhost:8080/v1",
+        "api": "openai-completions",
+        "apiKey": "${LOCAL_KEY}",
+        "models": [{ "id": "small", "contextWindow": 8000 }]
+      },
+      "shell": {
+        "baseUrl": "http://localhost:8081/v1",
+        "api": "openai-completions",
+        "apiKey": "!test-key-command",
+        "models": [{ "id": "m" }]
+      }
+    }
+  },
+  "mcp": {
+    "servers": {
+      "docs": {
+        "command": "docs-server",
+        "args": ["--stdio"],
+        "env": { "DOCS_TOKEN": "test-key-mcp" },
+        "toolFilter": { "include": ["search_*"] },
+        "requestTimeoutMs": 1500,
+        "sslVerify": false
+      },
+      "guarded": { "command": "guarded-server", "toolFilter": { "exclude": ["guarded__delete"] } },
+      "off": { "url": "https://example.invalid/mcp", "transport": "streamable-http", "enabled": false }
+    }
+  },
+  "auth": { "profiles": { "work": { "provider": "openai-codex", "mode": "oauth", "email": "someone@example.invalid" } } },
+  "channels": { "telegram": { "botToken": "test-key-bot" } }
+}

@@ -29,10 +29,11 @@ pub enum Source {
     Roo,
     Editors,
     Aider,
+    Openclaw,
 }
 
 impl Source {
-    pub const ALL: [Source; 20] = [
+    pub const ALL: [Source; 21] = [
         Source::Pi,
         Source::Omp,
         Source::Jcode,
@@ -53,6 +54,7 @@ impl Source {
         Source::Roo,
         Source::Editors,
         Source::Aider,
+        Source::Openclaw,
     ];
 
     /// The name on the command line, in file names and in what an imported session records.
@@ -78,6 +80,7 @@ impl Source {
             Source::Roo => "roo",
             Source::Editors => "editors",
             Source::Aider => "aider",
+            Source::Openclaw => "openclaw",
         }
     }
 
@@ -104,6 +107,7 @@ impl Source {
             Source::Roo => "Roo Code",
             Source::Editors => "Cursor, VS Code, Windsurf and Claude Desktop",
             Source::Aider => "Aider",
+            Source::Openclaw => "OpenClaw",
         }
     }
 

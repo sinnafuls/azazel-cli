@@ -25,6 +25,7 @@ GitHub are its section here.
 - `azazel migrate --from roo` brings over Roo Code's modes (as agents), MCP servers, rules, commands, skills and chats.
 - `azazel migrate --from editors` brings over the MCP servers of Cursor, VS Code, Windsurf and Claude Desktop.
 - `azazel migrate --from aider` brings over Aider's default model, keys, `read:` files and the chat history of a project.
+- `azazel migrate --from openclaw` brings over OpenClaw's providers, default model, keys, MCP servers, workspace instructions, memories and skills. Its chats and sign-ins are not copied.
 
 ### Fixed
 
