@@ -267,8 +267,8 @@ const BUILTIN: &[(&str, &str)] = &[
     ("init", "Have the agent write AGENTS.md for this project"),
     (
         "migrate",
-        "Bring over models, keys, skills, commands, MCP servers, chats and memory from pi, omp, jcode, Claude Code \
-         and Codex CLI",
+        "Bring over models, keys, skills, commands, MCP servers, chats and memory from other coding agents, \
+         such as Claude Code and Codex CLI",
     ),
     ("doctor", "Check the installation and this project's setup"),
     (
