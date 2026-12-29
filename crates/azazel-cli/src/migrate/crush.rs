@@ -96,7 +96,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
         context_path(&mut found, env, &path, &Scope::Home);
     }
     chats(&mut found, env, project);
-    scan_project(env, project, &mut found);
+    super::scan_project(env, project, &mut found);
     Some(found)
 }
 

@@ -146,7 +146,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     // The memory extension does not follow `GOOSE_PATH_ROOT`.
     memories(&mut found, &default_dir(env, "config").join("memory"), home);
     chats(&mut found, &sessions);
-    scan_project(env, project, &mut found);
+    super::scan_project(env, project, &mut found);
     Some(found)
 }
 
