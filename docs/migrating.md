@@ -22,12 +22,12 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi` or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe` or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
 | `--fix-chats` | Repair conversations imported by an earlier version; takes no other flag (see [Conversations](#conversations)) |
-| `--project <DIR>` | A project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.kimi/`) are read and whose `.azazel/` they go to; may be given several times. Default: the project you are in |
+| `--project <DIR>` | A project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.kimi/`, `.vibe/`) are read and whose `.azazel/` they go to; may be given several times. Default: the project you are in |
 | `--all-projects` | The own files of every project the sources know of, instead of naming them; not with `--project` |
 
 The exit code is 1 when something failed, and when a source named with `--from` is not installed.
@@ -89,6 +89,7 @@ a session attached from elsewhere.
 | Gemini CLI | `~/.gemini` | `GEMINI_CLI_HOME` (the directory `.gemini` is in) |
 | Qwen Code | `~/.qwen` | `QWEN_HOME`; `QWEN_RUNTIME_DIR` or `advanced.runtimeOutputDir` for chats and memories |
 | Kimi CLI | `~/.kimi`, and the skills in `~/.config/agents/skills` | `KIMI_SHARE_DIR` |
+| Mistral Vibe | `~/.vibe` | `VIBE_HOME` |
 
 A harness that is not installed is left out without a word; when none is found the command says where it
 looked.
@@ -124,6 +125,21 @@ Hermes and OpenCode are described [below](#hermes); the table covers the others.
 Kimi's `Shell`, `ReadFile`, `WriteFile`, `StrReplaceFile`, `Glob`, `Grep`, `FetchURL`, `SearchWeb`, `Agent` and
 `SetTodoList` are renamed to `shell`, `read`, `write`, `edit`, `glob`, `grep`, `web_fetch`, `web_search`, `task`
 and `todo`.
+
+### Mistral Vibe
+
+| Kind | From | Not carried over |
+|---|---|---|
+| `models`, `keys` | `config.toml`: `[[providers]]`, `[[models]]`, `active_model`; `.env` | Keys in the system keyring, variables no provider names, `credential_command`; sign-ins (`oidc_tokens.json`, `mcp_oauth_tokens.json`) are only listed |
+| `settings` | Automatic approval, which becomes `permissions.mode = "auto"` | The other settings, `hooks.toml` |
+| `mcp` | `[[mcp_servers]]` of `config.toml` and of the project's `.vibe/config.toml` | Sign-ins of servers |
+| `skills` | `skills/` of `~/.vibe` and of the project's `.vibe` | |
+| `agents` | `agents/<name>.toml` with `prompts/<system_prompt_id>.md` | Their other settings; prompts no agent uses |
+| `rules` | `~/.vibe/AGENTS.md`, to `rules/vibe-agents.md` | |
+| `chats` | `logs/session/unified/<id>/` (the current layout) and `logs/session/session_*/` (the older one), with their sub-agents | Token counts and the model of a reply; all compaction summaries but the newest; sub-agents whose session Vibe has deleted |
+
+Vibe's `bash`, `read_file`, `write_file` and `ask_user_question` are renamed to `shell`, `read`, `write` and
+`ask_user`; its other tools have azazel's names.
 
 ### Models and roles
 

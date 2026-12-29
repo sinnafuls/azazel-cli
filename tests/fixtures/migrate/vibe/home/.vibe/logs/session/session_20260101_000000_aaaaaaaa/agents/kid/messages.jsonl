@@ -1,0 +1,2 @@
+{"role": "user", "content": "Find the tests"}
+{"role": "assistant", "content": "tests/empty.rs"}

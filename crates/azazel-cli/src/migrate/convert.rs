@@ -1245,6 +1245,13 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
             "ask_user_question" => "ask_user",
             _ => return None,
         },
+        Source::Vibe => match name {
+            "bash" => "shell",
+            "read_file" => "read",
+            "write_file" => "write",
+            "ask_user_question" => "ask_user",
+            _ => return None,
+        },
         Source::Kimi => match name {
             "Shell" => "shell",
             "TaskList" | "TaskOutput" | "TaskStop" => "job",

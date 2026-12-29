@@ -1,0 +1,1 @@
+{"session_id": "s-unified", "generation": "g1", "checkpoint": {"path": "checkpoint.json"}, "runtime_state": {"path": "runtime-state.json"}, "projection_state": {"path": "projection-state.json", "chunks": ["1b587901c79a663d78507f4ee470a17f684f7786b549671e6c9a8c7365cf160c"]}, "recovery_journal_segment": {"path": "journal/0000000000000001.jsonl", "first_sequence": 1}}

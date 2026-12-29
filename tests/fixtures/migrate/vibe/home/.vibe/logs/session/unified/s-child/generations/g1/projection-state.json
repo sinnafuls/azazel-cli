@@ -1,0 +1,1 @@
+{"snapshot": {"session": {"preview": "Add paging"}, "history": {"entries": [{"type": "message", "id": "c1", "role": "user", "content": [{"type": "text", "text": "test it"}], "createdAt": 1767312000000}, {"type": "message", "id": "c2", "role": "assistant", "content": [{"type": "text", "text": "Tests pass."}], "createdAt": 1767312000000}]}}}

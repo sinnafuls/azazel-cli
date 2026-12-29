@@ -1,0 +1,1 @@
+{"checkpoint_version": 1, "context": {"messages": [{"message": {"role": "user", "content": [{"type": "text", "text": "Before\n<compaction_summary>\nThe list endpoint exists.\n</compaction_summary>"}]}}]}}

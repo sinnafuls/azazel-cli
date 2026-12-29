@@ -1,0 +1,1 @@
+{"session_id": "s-child", "generation": "g1", "checkpoint": {"path": "checkpoint.json"}, "runtime_state": {"path": "runtime-state.json"}, "projection_state": {"path": "projection-state.json", "chunks": []}, "recovery_journal_segment": {"path": "journal/0000000000000001.jsonl", "first_sequence": 1}}

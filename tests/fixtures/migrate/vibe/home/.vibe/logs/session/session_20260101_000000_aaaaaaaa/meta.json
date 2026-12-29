@@ -1,0 +1,1 @@
+{"session_id": "aaaaaaaa-1", "start_time": "2026-01-01T00:00:00Z", "environment": {"working_directory": "/work/api"}, "title": null, "child_sessions": [{"session_id": "kid", "relative_path": "agents/kid"}, {"session_id": "out", "relative_path": "../../.."}]}

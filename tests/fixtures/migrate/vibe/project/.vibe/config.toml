@@ -1,0 +1,4 @@
+[[mcp_servers]]
+name = "local"
+transport = "stdio"
+command = "local-mcp"

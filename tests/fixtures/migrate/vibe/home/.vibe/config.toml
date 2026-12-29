@@ -1,0 +1,34 @@
+active_model = "big"
+bypass_tool_permissions = true
+theme = "dark"
+
+[[providers]]
+name = "corp"
+api_base = "https://llm.corp.example/v1"
+api_key_env_var = "CORP_KEY"
+api_style = "openai-responses"
+extra_headers = { "X-Org" = "eng" }
+
+[[providers]]
+name = "mistral"
+api_base = "https://api.mistral.ai/v1"
+api_key_env_var = "MISTRAL_API_KEY"
+
+[[models]]
+name = "big-1"
+provider = "corp"
+alias = "big"
+max_context_length = 200000
+thinking = "high"
+
+[[mcp_servers]]
+name = "docs"
+transport = "http"
+url = "https://docs.example/mcp"
+api_key_env = "DOCS_TOKEN"
+
+[[mcp_servers]]
+name = "files"
+transport = "stdio"
+command = "files-mcp --root /data"
+tool_timeout_sec = 90

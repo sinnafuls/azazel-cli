@@ -2343,3 +2343,120 @@ async fn a_kimi_migration_renames_the_tools_keeps_secrets_and_runs_once() {
     let again = sandbox.migrate(Source::Kimi, &everything()).await;
     assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
 }
+// ---------------------------------------------------------------- Mistral Vibe
+
+#[test]
+fn vibe_config_resources_and_sign_ins_are_found() {
+    let sandbox = Sandbox::new("vibe");
+    let found = sandbox.found(Source::Vibe);
+    // Only the damaged session store.
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+
+    assert_eq!(found.roles[0].chain, ["corp/big-1"]);
+    let corp = &found.providers[0];
+    assert_eq!(corp.settings.api, Some(WireApi::OpenAiResponses));
+    assert_eq!(corp.settings.headers["X-Org"], "eng");
+    assert_eq!(corp.models[0].1.context_window, Some(200_000));
+    assert_eq!(found.providers.len(), 1, "Mistral is azazel's own");
+    assert_eq!(found.keys[0].provider, "corp");
+    assert!(lossy(&found, "OTHER_SECRET"));
+    assert!(lossy(&found, "MISTRAL_API_KEY not in .env"));
+    assert_eq!(found.logins[0].provider, "mistral");
+    assert_eq!(
+        setting(&found, "permissions.mode").unwrap().as_str(),
+        Some("auto")
+    );
+    let names: Vec<&str> = found.servers.iter().map(|server| server.name.as_str()).collect();
+    assert_eq!(names, ["docs", "files", "local"]);
+    assert_eq!(
+        found.servers[0].entry["headers"]["Authorization"],
+        "Bearer ${DOCS_TOKEN}"
+    );
+    assert_eq!(found.servers[1].entry["args"][1], "/data");
+    let reviewer = text_of(&found, "agents/reviewer.md");
+    assert!(
+        reviewer.contains("Review what changed.") && reviewer.contains("shell"),
+        "{reviewer}"
+    );
+    // A prompt id that leaves the prompts directory reads nothing.
+    assert!(!text_of(&found, "agents/escape.md").contains("test-key"));
+    assert_eq!(
+        file_to(&found, "skills/release").scope,
+        Scope::Project(sandbox.project())
+    );
+    assert!(text_of(&found, "rules/vibe-agents.md").contains("Keep answers short"));
+
+    let chats: Vec<(&str, Option<&str>)> = found
+        .chats
+        .iter()
+        .map(|chat| (chat.id.as_str(), chat.title.as_deref()))
+        .collect();
+    assert_eq!(
+        chats,
+        [
+            ("s-unified", Some("Add paging")),
+            ("aaaaaaaa-1", Some("Fix the parser"))
+        ]
+    );
+}
+
+#[test]
+fn vibe_sessions_are_read_in_both_layouts() {
+    let sandbox = Sandbox::new("vibe");
+    let found = sandbox.found(Source::Vibe);
+    let unified = read_chat(&found, &found.chats[0]).unwrap();
+    assert_eq!(
+        spoken(&unified.turns),
+        [
+            "user: Add paging",
+            "assistant: <thinking> | <call read_file>",
+            "result t1: fn list() {}",
+            "compaction keeping 0: The list endpoint exists.",
+            "assistant: Paging is in.",
+            "user: delegate the tests",
+            "assistant: <call task>",
+            "result t2: done",
+        ]
+    );
+    assert!(unified.dropped.is_empty(), "{:?}", unified.dropped);
+    assert_eq!(spoken(&unified.agents[0].1.turns)[1], "assistant: Tests pass.");
+
+    let old = read_chat(&found, &found.chats[1]).unwrap();
+    assert_eq!(
+        spoken(&old.turns),
+        [
+            "user: Fix the parser",
+            "assistant: <thinking> | <call read_file>",
+            "result c1: fn parse() {}",
+            "compaction keeping 0: The parser was fixed.",
+            "user: and test it",
+            "assistant: <call bash>",
+            "result c2 (failed): <tool_error>failed</tool_error>",
+        ]
+    );
+    assert_eq!(spoken(&old.agents[0].1.turns)[1], "assistant: tests/empty.rs");
+    assert!(
+        old.dropped.iter().any(|note| note.starts_with("sub-agent out")),
+        "{:?}",
+        old.dropped
+    );
+}
+
+#[tokio::test]
+async fn a_vibe_migration_renames_the_tools_keeps_secrets_and_runs_once() {
+    let sandbox = Sandbox::new("vibe");
+    let report = sandbox.migrate(Source::Vibe, &everything()).await;
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+    assert_eq!(sandbox.keys().keys().collect::<Vec<_>>(), ["corp"]);
+
+    let text: String = ["/work/web", "/work/api"]
+        .iter()
+        .flat_map(|cwd| sandbox.sessions(cwd))
+        .map(|session| std::fs::read_to_string(&session.path).unwrap())
+        .collect();
+    assert!(text.contains("\"name\":\"read\"") && text.contains("\"name\":\"shell\""));
+    assert!(!text.contains("read_file"));
+
+    let again = sandbox.migrate(Source::Vibe, &everything()).await;
+    assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
+}

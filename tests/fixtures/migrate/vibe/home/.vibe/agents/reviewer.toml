@@ -1,0 +1,4 @@
+description = "Reviews a change."
+system_prompt_id = "review"
+active_model = "big"
+enabled_tools = ["read_file", "bash"]
