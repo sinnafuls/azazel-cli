@@ -685,6 +685,10 @@ ends.
 A background Luau script (`eval` with `background: true`) is a job too: `job output` shows what it printed and its
 state, `job kill` stops it, and it is stopped when the agent that started it ends. See [`eval`](#eval).
 
+These commands see `AZAZEL_EXE`, the full path of the azazel that runs the session (`"$AZAZEL_EXE" --version`, in
+PowerShell `& $env:AZAZEL_EXE --version`), and, when the session was given another home with `--home`, that
+directory in `AZAZEL_HOME`.
+
 Processes started for a sub-agent can never push to a git remote; the lead's can. See
 [permissions](permissions.md#sub-agents-never-push).
 

@@ -43,6 +43,10 @@ static BINARY: OnceLock<Option<PathBuf>> = OnceLock::new();
 /// so this is the one thing that is the process's and not a session's.
 static REQUESTED: Mutex<Option<Request>> = Mutex::new(None);
 
+/// Set once `azazel convert` has moved the process to its scratch directory, with the home to
+/// name when it was given as a relative path, which means another place from there.
+static MOVED: OnceLock<Option<PathBuf>> = OnceLock::new();
+
 /// A session that goes into the sessions of another project as azazel starts again. It moves
 /// once this run has closed its file, so that nothing written at the end is lost.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +79,11 @@ pub(crate) struct Request {
 /// Notes where the binary is, before anything can move it.
 pub(crate) fn remember_binary() {
     BINARY.get_or_init(|| std::env::current_exe().ok());
+}
+
+/// Notes that the process works in another directory than it was started in (see [`MOVED`]).
+pub(crate) fn moved(home: Option<PathBuf>) {
+    MOVED.get_or_init(|| home);
 }
 
 /// Asks for azazel to start again with `args` once this run has ended; `moving`, when the
@@ -129,6 +138,9 @@ pub(crate) fn arguments(
         .try_get_matches_from(std::iter::once(OsString::from("azazel")).chain(original.iter().cloned()))
         .ok()
         .and_then(|matches| matches.subcommand_name().map(str::to_string));
+    // After `convert`, the directory azazel was started for is not where the session is.
+    let moved = MOVED.get();
+    let home = moved.and_then(Option::as_ref);
     let mut options = &command;
     let mut in_subcommand = false;
     let mut kept = Vec::new();
@@ -174,6 +186,8 @@ pub(crate) fn arguments(
             let id = option.get_id().as_str();
             !SESSION_OPTIONS.contains(&id)
                 && !without.contains(&id)
+                && !(id == "cwd" && moved.is_some())
+                && !(id == "home" && home.is_some())
                 && !(live && LIVE_OPTIONS.contains(&id))
                 && (!in_subcommand || option.is_global_set())
         });
@@ -183,6 +197,9 @@ pub(crate) fn arguments(
         }
     }
     kept.extend(reopen.iter().cloned());
+    if let Some(home) = home {
+        kept.extend([OsString::from("--home"), home.clone().into_os_string()]);
+    }
     kept
 }
 

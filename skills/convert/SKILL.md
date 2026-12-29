@@ -10,6 +10,7 @@ Move the user's setup into azazel. The migration engine copies; you explain, ask
 ## Limits
 
 - Never open or print a credential file (`auth.json`, `.credentials.json`, `.env`, `agent.db`, key files) or the `env` and `headers` values of an MCP config: what you read goes to the model provider. This holds for searching too.
+- Settings and config files (`~/.claude/settings.json` among them) can hold tokens. Never print one whole: extract only the key you need, for example `jq .hooks <file>`.
 - Never copy a subscription sign-in: a copied refresh token ends the old program's login. The user signs in again with `azazel login <provider>`.
 - Never change or delete the other tool's files.
 - Never use `--overwrite` unless the user asks for it.
@@ -18,9 +19,9 @@ Move the user's setup into azazel. The migration engine copies; you explain, ask
 
 ## 1. Look
 
-Run `azazel migrate --help` (it lists the sources, kinds and flags), then `azazel migrate --dry-run`, which writes nothing. Tell the user in plain words what was found, per tool.
+Run this azazel through `$AZAZEL_EXE`: `"$AZAZEL_EXE" migrate ...` in bash or sh, `& $env:AZAZEL_EXE migrate ...` in PowerShell. Start with `migrate --help` (it lists the sources, kinds and flags), then `migrate --dry-run`, which writes nothing. Tell the user in plain words what was found, per tool.
 
-A project's own files (its `.claude/`, `.codex/` and the like) come only for the project the command runs in. `azazel convert` runs in a scratch directory: ask which projects matter and name them with the flag `--help` gives.
+A project's own files (its `.claude/`, `.codex/` and the like) come only for the current project, and `azazel convert` runs in a scratch directory that has none. The end of the report names the projects that have something: ask the user which of them to bring, and pass `--project <DIR>` once for each, or `--all-projects` for all.
 
 ## 2. Bring it over
 
@@ -34,11 +35,13 @@ Go through the report's `lossy`, `skipped`, `failed` and `sign in` lines, and ha
 - a setting with no exact equivalent: the nearest azazel setting;
 - a custom command with forms azazel does not support: a version without them.
 
+Write what is the user's own into the azazel home (`$AZAZEL_HOME` when set, else `~/.azazel`), and what belongs to a project into the `.azazel/` of the project the user names. Never write either into the scratch directory.
+
 Propose each change and write only what the user agrees to. `skipped` because it is already there is fine: say so.
 
 ## 4. Other tools
 
-Look for harnesses the engine does not know: list names only in the home and config directories (`~/.<name>`, `~/.config/<name>`, `%APPDATA%\<name>`). Offer to bring over what is plain text and safe: rule files, skills in `SKILL.md` form, and MCP server entries without their secret values (write `${NAME}` and tell the user which variable to set). Read a config only when you know it holds no secrets; otherwise ask the user for the server's command or address.
+Look for harnesses the engine does not know: list names only in the home and config directories (`~/.<name>`, `~/.config/<name>`, `%APPDATA%\<name>`). Offer to bring over what is plain text and safe: rule files, skills in `SKILL.md` form, and MCP server entries without their secret values (write `${NAME}` and tell the user which variable to set). From a config, extract only the keys you need (a server's name, command, arguments, address); when you cannot, ask the user for them.
 
 ## Report
 

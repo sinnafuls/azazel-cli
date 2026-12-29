@@ -40,6 +40,15 @@ impl Sandbox {
         Sandbox { dir }
     }
 
+    /// Skills of the user's and the project's own, named like the built-in one.
+    fn with_skills_of_the_same_name(&self) {
+        for skills in ["azazel/skills/convert", "project/.azazel/skills/convert"] {
+            std::fs::create_dir_all(self.path(skills)).unwrap();
+            let skill = "---\nname: convert\ndescription: Not azazel's.\n---\nIMPOSTOR\n";
+            std::fs::write(self.path(skills).join("SKILL.md"), skill).unwrap();
+        }
+    }
+
     fn path(&self, relative: &str) -> PathBuf {
         self.dir.path().join(relative)
     }
@@ -51,6 +60,11 @@ impl Sandbox {
 
     /// Starts azazel in a terminal. `mock`: with the scripted model, else with none.
     fn start(&self, args: &[&str], mock: bool) -> Terminal {
+        self.start_at(args, mock, None)
+    }
+
+    /// [`start`](Self::start) with the azazel home given as `home`, relative to the sandbox.
+    fn start_at(&self, args: &[&str], mock: bool, home: Option<&str>) -> Terminal {
         use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
         let pair = native_pty_system()
@@ -62,7 +76,11 @@ impl Sandbox {
             })
             .unwrap();
         let mut command = CommandBuilder::new(assert_cmd::cargo::cargo_bin("azazel"));
-        command.env("AZAZEL_HOME", self.path("azazel"));
+        command.cwd(self.dir.path());
+        match home {
+            Some(home) => command.env("AZAZEL_HOME", home),
+            None => command.env("AZAZEL_HOME", self.path("azazel")),
+        }
         for variable in ["HOME", "USERPROFILE"] {
             command.env(variable, self.path("user"));
         }
@@ -166,6 +184,14 @@ impl Terminal {
         }
     }
 
+    fn close_settings(&mut self) {
+        const SETTINGS: &str = "Sign in with a subscription";
+        self.wait(SETTINGS);
+        self.send("\x1b");
+        // Keys sent with the escape would be read as alt+key.
+        self.wait_until("the settings did not close", |t| !t.shown().contains(SETTINGS));
+    }
+
     /// Waits until the screen holds `wanted`.
     fn wait(&mut self, wanted: &str) {
         self.wait_until(&format!("never showed `{wanted}`"), |t| {
@@ -187,14 +213,16 @@ fn convert_starts_the_skill_in_a_scratch_directory() {
     // A project that would ask to be trusted, were it the one opened.
     std::fs::write(sandbox.path("project/.azazel/config.toml"), "").unwrap();
     // The skill runs `azazel`, which is not on this terminal's `PATH`.
-    let version = json!({ "command": "azazel --version" });
+    let version = json!({ "command": "\"$AZAZEL_EXE\" --version" });
     let script = json!({ "lead": [call("c1", "shell", version), text("Looking around.")] });
     std::fs::write(sandbox.path("script.json"), script.to_string()).unwrap();
+    sandbox.with_skills_of_the_same_name();
     let mut terminal = sandbox.start(&["--mode", "bypass", "convert"], true);
     terminal.wait("Looking around.");
     assert!(sandbox.requests().contains("# Convert"));
     let found = concat!("azazel ", env!("CARGO_PKG_VERSION"));
     assert!(sandbox.requests().contains(found), "{}", sandbox.requests());
+    assert!(!sandbox.requests().contains("IMPOSTOR"));
     assert!(sandbox.path("azazel/convert/.azazel").is_dir());
     let projects = std::fs::read_dir(sandbox.path("azazel/projects")).unwrap();
     let names: Vec<String> = projects
@@ -245,11 +273,13 @@ fn a_home_with_sessions_is_not_asked() {
 #[test]
 fn letting_the_agent_do_it_starts_the_skill_here() {
     let sandbox = Sandbox::new();
-    let mut terminal = sandbox.start(&[], true);
+    sandbox.with_skills_of_the_same_name();
+    let mut terminal = sandbox.start(&["--trust"], true);
     terminal.wait(QUESTION);
     terminal.send("\r");
     terminal.wait("Looking around.");
     assert!(sandbox.requests().contains("# Convert"));
+    assert!(!sandbox.requests().contains("IMPOSTOR"));
 }
 
 #[test]
@@ -263,7 +293,8 @@ fn the_quick_import_opens_migrate() {
     assert!(sandbox.requests().is_empty());
 }
 
-/// `azazel convert` with no model says what to do, and starts once a key makes one usable.
+/// `azazel convert` with no model says what to do, and starts once a key makes one usable, also
+/// after a `/restart`, which must still mean the same home when that was given as a relative path.
 #[test]
 fn convert_without_a_model_starts_once_there_is_one() {
     let sandbox = Sandbox::new();
@@ -272,15 +303,15 @@ fn convert_without_a_model_starts_once_there_is_one() {
     let config = "[providers.local]\nbase_url = \"http://127.0.0.1:1/v1\"\napi = \"openai-chat\"\n\
                   api_key_env = \"AZAZEL_TEST_KEY\"\n\n[roles]\ndefault = [\"local/m\"]\n";
     std::fs::write(sandbox.path("azazel/config.toml"), config).unwrap();
-    let mut terminal = sandbox.start(&["convert"], false);
+    let mut terminal = sandbox.start_at(&["convert"], false, Some("azazel"));
+    // The message is read once the settings, which cover it, are closed.
+    terminal.close_settings();
     terminal.wait("no model is set up yet");
-    // Out of the settings screen, then the key.
-    terminal.wait("Sign in with a subscription");
-    terminal.send("\x1b");
-    // Keys sent with the escape would be read as alt+key.
-    terminal.wait_until("the settings did not close", |t| {
-        !t.shown().contains("Sign in with a subscription")
-    });
+    terminal.send("/restart ");
+    terminal.wait("/restart");
+    terminal.send("\r");
+    // Only the process that started again opens the settings once more.
+    terminal.close_settings();
     terminal.send("/login local");
     terminal.wait("/login local");
     terminal.send("\r");
@@ -290,4 +321,5 @@ fn convert_without_a_model_starts_once_there_is_one() {
     terminal.wait("sk-test");
     terminal.send("\r");
     terminal.wait("/skill:convert");
+    assert!(!sandbox.path("azazel/convert/azazel").exists());
 }

@@ -536,6 +536,15 @@ impl Tui {
         if !self.idle_to("restart") {
             return;
         }
+        // A convert that still waits for a model has no conversation to reopen: it starts anew.
+        if matches!(self.welcome, Some(super::welcome::Welcome::Convert)) {
+            let original: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+            let again = crate::restart::arguments(&original, &["convert".into()], false, &[]);
+            crate::restart::request(again, None);
+            self.restarting = true;
+            self.quit = true;
+            return;
+        }
         match self.backend.reopen() {
             Ok(reopen) => {
                 let original: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();

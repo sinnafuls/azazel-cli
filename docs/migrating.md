@@ -58,7 +58,8 @@ azazel convert
 ```
 
 This opens the terminal UI on a new session in azazel's own scratch directory (`~/.azazel/convert`), not in your
-project, with the built-in [`convert` skill](skills-and-commands.md#built-in-skills) started. The agent runs
+project, with the built-in [`convert` skill](skills-and-commands.md#built-in-skills) started (the built-in one, also when you
+have a skill of the same name). The agent runs
 `azazel migrate` for you: it shows what a dry run found, asks what to bring over, and only then copies it. It
 then goes through what was left out (hooks, settings with no exact equivalent, commands in forms azazel does not
 support) and looks for harnesses `azazel migrate` does not know, proposing each change before making it. It does

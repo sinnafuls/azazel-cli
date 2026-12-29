@@ -340,7 +340,9 @@ pub struct Tui {
     backend: Box<dyn Backend>,
     /// What waits for a usable model (see [`welcome`]).
     welcome: Option<welcome::Welcome>,
-    /// Commands started by [`Tui::other_command`] whose outcome has not come back.
+    /// Whether a prompt was sent since the UI opened.
+    prompted: bool,
+    /// Commands started beside the UI loop whose outcome has not come back.
     commands_running: usize,
     /// What the open session holds, to read: the live store of a local session, a copy of a
     /// remote one that [`Tui::sync`] brings up to date.
@@ -568,16 +570,17 @@ pub(crate) fn named_theme(paths: &Paths, name: &str, light: Option<bool>) -> (Th
 }
 
 /// The UI on a session in this process.
-pub async fn run(app: Arc<App>, active: Active, first_prompt: Option<String>) -> u8 {
+/// `convert`: this is `azazel convert`, so the built-in skill is started.
+pub async fn run(app: Arc<App>, active: Active, first_prompt: Option<String>, convert: bool) -> u8 {
     let local = Local::new(app, active);
     let env = local.env();
-    run_on(Box::new(local), env, first_prompt).await
+    run_on(Box::new(local), env, first_prompt, convert).await
 }
 
 /// The UI on a session in another process: a background session, or azazel on another machine.
 /// `env` is this machine's, for the UI's own settings.
 pub(crate) async fn run_remote(remote: Remote, env: Env, first_prompt: Option<String>) -> u8 {
-    run_on(Box::new(remote), env, first_prompt).await
+    run_on(Box::new(remote), env, first_prompt, false).await
 }
 
 /// This machine's settings for a UI whose session is elsewhere. The project here is not the
@@ -611,7 +614,7 @@ pub(crate) fn env_here(cli: &crate::cli::Cli, paths: Paths) -> anyhow::Result<En
     })
 }
 
-async fn run_on(mut backend: Box<dyn Backend>, env: Env, first_prompt: Option<String>) -> u8 {
+async fn run_on(mut backend: Box<dyn Backend>, env: Env, first_prompt: Option<String>, convert: bool) -> u8 {
     let guard = match TerminalGuard::enter() {
         Ok(guard) => guard,
         Err(e) => {
@@ -697,6 +700,7 @@ async fn run_on(mut backend: Box<dyn Backend>, env: Env, first_prompt: Option<St
     let mut tui = Tui {
         backend,
         welcome: None,
+        prompted: false,
         commands_running: 0,
         session,
         env,
@@ -815,13 +819,12 @@ async fn run_on(mut backend: Box<dyn Backend>, env: Env, first_prompt: Option<St
         }
         crate::update::check_in_background(&tui.env.paths, tui.env.config.update.auto);
     }
-    // `true` when it has said what to do and opened the settings itself.
-    let waits = tui.welcome_start(first_prompt.as_deref());
-    if let Some(prompt) = first_prompt.filter(|_| !waits) {
+    tui.welcome_start(convert, first_prompt.is_some());
+    if let Some(prompt) = first_prompt {
         // Sent as if typed: without a model it is kept in the editor while settings open.
         tui.editor.set_text(&prompt);
         tui.submit(false).await;
-    } else if !waits && !tui.backend.has_model() {
+    } else if !convert && !tui.backend.has_model() {
         // A first run has nothing to answer with: go straight to signing in or adding a key.
         tui.info(
             "Welcome! azazel needs a model before it can work. Sign in with a Claude or ChatGPT \
@@ -2301,6 +2304,7 @@ impl Tui {
             };
             let (services, note) = (local.app.registry.services.clone(), note.to_string());
             let done = self.internal_tx.clone();
+            self.commands_running += 1;
             tokio::spawn(async move {
                 let _ = done.send(Internal::Command(quick::remember(&services, &note).await));
             });
@@ -2337,6 +2341,7 @@ impl Tui {
     }
 
     async fn send_prompt(&mut self, prompt: String, images: Vec<Block>) {
+        self.prompted = true;
         if let Err(reason) = self.backend.prompt(prompt, images).await {
             self.fail(&format!("prompt rejected: {reason}"));
             if let Some(chain) = self.restore_chain.take() {

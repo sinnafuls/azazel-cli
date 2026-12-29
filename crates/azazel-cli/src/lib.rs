@@ -832,10 +832,9 @@ async fn run(cli: Cli, extensions: Vec<Box<dyn Extension>>) -> u8 {
         let first = match (cli.continue_run, open_picker) {
             (true, _) => Some("/continue".to_string()),
             (false, true) => Some("/open".to_string()),
-            (false, false) if converting => Some(convert::COMMAND.to_string()),
             (false, false) => (!prompt.trim().is_empty()).then_some(prompt),
         };
-        tui::run(Arc::new(app), active, first).await
+        tui::run(Arc::new(app), active, first, converting).await
     }
 }
 
