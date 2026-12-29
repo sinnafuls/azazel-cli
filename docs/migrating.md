@@ -1,6 +1,6 @@
 # Migrating from another harness
 
-`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale), Continue, Crush, Goose, Cline, Roo Code or Kilo Code into azazel: providers,
+`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale), Continue, Crush, Goose, Cline, Roo Code, Kilo Code or Aider into azazel: providers,
 models and roles, API keys, skills, custom commands, agent definitions, MCP servers, rule files, settings,
 conversations and memories.
 
@@ -22,19 +22,19 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `kilo` (or `kilo-code`), `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush`, `goose`, `cline`, `roo` (or `roo-code`), `editors` or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `kilo` (or `kilo-code`), `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush`, `goose`, `cline`, `roo` (or `roo-code`), `editors`, `aider` or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
 | `--fix-chats` | Repair conversations imported by an earlier version; takes no other flag (see [Conversations](#conversations)) |
-| `--project <DIR>` | A project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.kimi/`, `.vibe/`, `.codewhale/`, `.kilo/`, `.kilocode/`) are read and whose `.azazel/` they go to; may be given several times. Default: the project you are in |
+| `--project <DIR>` | A project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.kimi/`, `.vibe/`, `.codewhale/`, `.kilo/`, `.kilocode/`, Aider's files) are read and whose `.azazel/` they go to; may be given several times. Default: the project you are in |
 | `--all-projects` | The own files of every project the sources know of, instead of naming them; not with `--project` |
 
 The exit code is 1 when something failed, and when a source named with `--from` is not installed.
 
 ## Several projects
 
-Chats and memories of every project always come over. A project's own files are written into its
+Chats and memories of every project always come over, except [Aider's](#aider). A project's own files are written into its
 `.azazel/` directory, so only the project you are in gets them unless you say otherwise. The report, a dry
 run's too, ends by naming the other projects that have something, with what each has. Include them with
 `--project <DIR>` once for each (then list the one you are in too, if you want it), or with `--all-projects`.
@@ -98,13 +98,14 @@ a session attached from elsewhere.
 | Cline | `~/.cline`, its data in `~/.cline/data`, `Documents/Cline`, and the storage of the extension in VS Code, VS Code Insiders, Cursor, VSCodium and Windsurf | `CLINE_DIR`, `CLINE_DATA_DIR`, `CLINE_DB_DATA_DIR`, `CLINE_SESSION_DATA_DIR`, `CLINE_PROVIDER_SETTINGS_PATH`, `CLINE_MCP_SETTINGS_PATH` |
 | Roo Code | `~/.roo`, and the storage of the extension in VS Code, VS Code Insiders, Cursor, VSCodium and Windsurf | `roo-cline.customStoragePath` in the editor's settings |
 | Cursor, VS Code, Windsurf and Claude Desktop (`editors`) | The files [`azazel mcp import`](mcp.md#importing-from-other-clients) reads | |
+| Aider | `~/.aider`, `.aider.conf.yml` in the home directory and in a project, a project's `.aider.chat.history.md` | `chat-history-file` in `.aider.conf.yml` (the history) |
 
 A harness that is not installed is left out without a word; when none is found the command says where it
 looked.
 
 ## What is brought over
 
-Hermes, OpenCode, Continue, Crush, Goose, Cline, Roo Code and Kilo Code are described [below](#hermes); the table covers the others.
+Hermes, OpenCode, Continue, Crush, Goose, Cline, Roo Code, Kilo Code and Aider are described [below](#hermes); the table covers the others.
 
 | Kind | From | To |
 |---|---|---|
@@ -551,6 +552,21 @@ are `edit`, `apply_patch` is `patch`, `search_files` is `grep`, `list_files` is 
 `--from editors` brings over the MCP servers of these four programs. Those of a project's `.cursor/mcp.json` and
 `.vscode/mcp.json` go into that project's `.azazel/mcp.json`. The rule files of Cursor and Windsurf in a project
 are read where they are ([rules](rules.md)). The chats, settings and sign-ins of these programs are not read.
+
+## Aider
+
+| Kind | From | To, and what is left |
+|---|---|---|
+| `models` | `model` of `~/.aider.conf.yml` | The `default` role, when it is `provider/model`, or a `claude-`, `gpt-` or `o` model. Short names (`sonnet`), a project's `model`, `.aider.model.settings.yml` and `.aider.model.metadata.json` are named |
+| `keys` | `api-key`, `set-env`, `openai-api-key`, `anthropic-api-key` of `~/.aider.conf.yml`; `~/.env` and the project's `.env` | Only keys of providers azazel knows. From a project's `.env` only those named `AIDER_…`; its other variables are the project's |
+| sign-ins | `~/.aider/oauth-keys.env` (OpenRouter) | Listed; the file is not opened |
+| `rules` | The files of `read:` | `rules/aider-*.md`. A project's `AGENTS.md` and `CLAUDE.md` are read where they are. A project cannot name a file outside itself |
+| `chats` | `.aider.chat.history.md` of a project | One conversation for each start of Aider that something was typed in. What Aider printed is kept beside it. A history holds no model, tool calls or token counts |
+| `settings` | none | Every other setting is named |
+
+Aider keeps no list of the projects it was used in, so chats are read from the project you are in and from
+those you name with `--project`; `--all-projects` reaches only the projects another harness knows of. A later
+run imports the sessions the history has gained.
 
 ## The report
 

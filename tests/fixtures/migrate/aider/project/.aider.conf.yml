@@ -1,0 +1,3 @@
+model: gpt-4o
+auto-commits: false
+read: ../home/notes/style.md

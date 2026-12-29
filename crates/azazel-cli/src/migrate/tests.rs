@@ -3786,6 +3786,97 @@ async fn kilo_and_opencode_bring_over_what_both_read_once() {
     assert!(!rules.join("kilo-style.md").exists());
 }
 
+// ---------------------------------------------------------------- Aider
+
+#[test]
+fn aider_is_found_in_the_home_and_the_project() {
+    let sandbox = Sandbox::new("aider");
+    let found = sandbox.found(Source::Aider);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    assert_eq!(found.roles[0].chain, ["anthropic/claude-sonnet-4-5"]);
+    let mut keys: Vec<&str> = found.keys.iter().map(|k| k.provider.as_str()).collect();
+    keys.sort_unstable();
+    // The project's own `OPENAI_API_KEY` is not taken, only the one named for Aider.
+    assert_eq!(keys, ["anthropic", "deepseek", "openai"]);
+    assert_eq!(found.logins[0].provider, "openrouter");
+    assert!(text_of(&found, "rules/aider-style.md").contains("Use short names."));
+    // Aider follows no includes.
+    assert!(text_of(&found, "rules/aider-CONVENTIONS.md").contains("@~/notes/style.md"));
+    for named in [
+        "dark-mode",
+        "auto-commits",
+        "the project's `model`",
+        "outside the project",
+        ".aider.model.settings.yml",
+    ] {
+        assert!(lossy(&found, named), "{named}: {:?}", found.lossy);
+    }
+}
+
+#[tokio::test]
+async fn aider_sessions_come_over_once_also_after_the_history_has_grown() {
+    let sandbox = Sandbox::new("aider");
+    let found = sandbox.found(Source::Aider);
+    // The session nobody typed in is no conversation.
+    assert_eq!(found.chats.len(), 2);
+    let chat = read_chat(&found, &found.chats[0]).unwrap();
+    assert_eq!(
+        spoken(&chat.turns),
+        [
+            // What Aider printed is kept, apart from what was said.
+            "note: aider_output",
+            "user: add a greeting\nto the readme",
+            "assistant: Done.\n\n#### A heading of the reply\n\nIt says hello.",
+            "note: aider_output"
+        ]
+    );
+    let second = read_chat(&found, &found.chats[1]).unwrap();
+    assert_eq!(
+        spoken(&second.turns),
+        ["user: what changed?", "assistant: Only the readme."]
+    );
+
+    let first = sandbox.migrate(Source::Aider, &everything()).await;
+    assert_eq!(
+        first.of(Source::Aider, Kind::Chats, Status::Imported).len(),
+        2,
+        "{}",
+        first.render()
+    );
+    assert!(!first.render().contains("test-key-"), "{}", first.render());
+
+    let history = sandbox.path("project/.aider.chat.history.md");
+    let mut text = std::fs::read_to_string(&history).unwrap();
+    text.push_str("\n# aider chat started at 2024-05-03 08:00:00\n\n#### again  \n\nYes.\n");
+    std::fs::write(&history, text).unwrap();
+    let again = sandbox.migrate(Source::Aider, &everything()).await;
+    let imported = again.of(Source::Aider, Kind::Chats, Status::Imported);
+    assert_eq!(imported.len(), 1, "{}", again.render());
+    assert!(imported[0].starts_with("again"), "{imported:?}");
+}
+
+#[test]
+fn a_chosen_project_brings_its_aider_chats_and_one_left_out_takes_them_along() {
+    let sandbox = Sandbox::new("aider");
+    let other = sandbox.path("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(
+        other.join(".aider.chat.history.md"),
+        "# aider chat started at 2024-06-01 08:00:00\n\n#### there  \n\nHere.\n",
+    )
+    .unwrap();
+    let env = sandbox.env();
+    let mut found = vec![sandbox.found(Source::Aider)];
+    let here = Project::read(&env, &sandbox.project(), &found);
+    let there = Project::read(&env, &other, &found);
+    assert_eq!(there.count(Kind::Chats), 1);
+    choose(&mut found, &here, false, &[&there]);
+    let titles: Vec<_> = found[0].chats.iter().filter_map(|c| c.title.as_deref()).collect();
+    assert_eq!(titles, ["there"]);
+    // The file the user's settings name by its full path stays theirs.
+    file_to(&found[0], "rules/aider-style.md");
+}
+
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.

@@ -6,6 +6,7 @@
 //! files into one shape ([`model::Found`]); [`write`] brings that into azazel's own files and
 //! reports on every thing. The sources are only ever read.
 
+mod aider;
 mod chat;
 mod claude;
 mod cline;
@@ -91,6 +92,7 @@ pub fn root_of(source: Source, env: &Env) -> PathBuf {
         Source::Cline => cline::root(env),
         Source::Roo => roo::root(env),
         Source::Editors => editors::root(env),
+        Source::Aider => aider::root(env),
     }
 }
 
@@ -119,6 +121,7 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
             Source::Cline => cline::scan(env, project),
             Source::Roo => roo::scan(env, project),
             Source::Editors => editors::scan(env, project),
+            Source::Aider => aider::scan(env, project),
         })
         .collect()
 }
@@ -147,6 +150,7 @@ fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         Source::Cline => cline::scan_project(env, project, found),
         Source::Roo => roo::scan_project(env, project, found),
         Source::Editors => editors::scan_project(env, project, found),
+        Source::Aider => aider::scan_project(env, project, found),
     }
     for note in &mut found.lossy {
         note.project = Some(project.to_path_buf());
@@ -174,6 +178,7 @@ fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
         Source::Goose => goose::read_chat(reference),
         Source::Cline | Source::Roo => cline::read_chat(found, reference),
         Source::Editors => Err("the chats of these programs are not read".to_string()),
+        Source::Aider => aider::read_chat(reference),
     }
 }
 

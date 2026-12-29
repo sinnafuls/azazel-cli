@@ -1417,6 +1417,8 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
         },
         // Their conversations are not read.
         Source::Editors => return None,
+        // Aider records no tool calls.
+        Source::Aider => return None,
         Source::Roo => match name {
             "read_file" => "read",
             "write_to_file" | "write_file" => "write",

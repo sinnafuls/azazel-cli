@@ -102,6 +102,7 @@ pub fn choose(found: &mut [Found], here: &Project, keep: bool, others: &[&Projec
             found.files.retain(|item| !part.files.contains(item));
             found.in_place.retain(|item| !part.in_place.contains(item));
             found.servers.retain(|item| !part.servers.contains(item));
+            found.chats.retain(|item| !part.chats.contains(item));
             found.lossy.retain(|note| !part.lossy.contains(note));
             found.problems.retain(|item| !part.problems.contains(item));
         } else if several {
@@ -115,6 +116,7 @@ pub fn choose(found: &mut [Found], here: &Project, keep: bool, others: &[&Projec
             found.files.extend(part.files.iter().cloned());
             found.in_place.extend(part.in_place.iter().cloned());
             found.servers.extend(part.servers.iter().cloned());
+            found.chats.extend(part.chats.iter().cloned());
             found.problems.extend(part.problems.iter().cloned());
             for note in &part.lossy {
                 found.lossy(note.kind, about(note, &other.dir));

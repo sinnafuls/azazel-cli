@@ -1,0 +1,10 @@
+# Made up for the tests.
+model: anthropic/claude-sonnet-4-5
+read:
+  - CONVENTIONS.md
+  - ~/notes/style.md
+api-key:
+  - deepseek=test-key-deepseek
+set-env:
+  - HTTP_PROXY=http://proxy.invalid
+dark-mode: true
