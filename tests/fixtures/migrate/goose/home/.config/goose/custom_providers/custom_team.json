@@ -1,0 +1,13 @@
+{
+ "name": "custom_team",
+ "engine": "openai",
+ "display_name": "Team",
+ "api_key_env": "CUSTOM_TEAM_API_KEY",
+ "base_url": "https://gateway.example/v1/chat/completions",
+ "models": [
+  {
+   "name": "big-model",
+   "context_limit": 64000
+  }
+ ]
+}

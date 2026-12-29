@@ -625,7 +625,7 @@ A bad flag value exits with status 2: an unknown tool, a model name that matches
 | `azazel context` | | What the last request of a session was made of |
 | `azazel stats` | | Requests, tokens and cost over time and per provider, model, project and agent, from the usage log; see [usage statistics](sessions-and-checkpoints.md#usage-statistics) |
 | `azazel convert` | | Move over from another coding agent: open the terminal UI in azazel's scratch directory with the `convert` skill started; needs a terminal; see [migrating](migrating.md#let-the-agent-do-it) |
-| `azazel migrate` | | Bring models, keys, skills, commands, agents, MCP servers, rules, settings, chats and memory over from pi, omp, jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI, Continue or Crush; see [migrating](migrating.md) |
+| `azazel migrate` | | Bring models, keys, skills, commands, agents, MCP servers, rules, settings, chats and memory over from pi, omp, jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI, Continue, Crush or Goose; see [migrating](migrating.md) |
 | `azazel goal` | | Work on an objective until it is verified; see [goals](goals.md) |
 | `azazel bg` | | Run a prompt in a background session; see [background sessions](background-and-remote.md) |
 | `azazel ps` | | List the background sessions |

@@ -2127,6 +2127,189 @@ fn a_broken_crush_file_or_database_does_not_stop_the_rest() {
     assert!(found.servers.iter().any(|s| s.name == "tickets"));
 }
 
+/// Goose's fixture with its configuration directory where this system keeps it.
+fn goose_sandbox() -> Sandbox {
+    let sandbox = Sandbox::new("goose");
+    if cfg!(windows) {
+        std::fs::create_dir_all(sandbox.path("home/AppData/Roaming/Block/goose")).unwrap();
+        std::fs::rename(
+            sandbox.path("home/.config/goose"),
+            sandbox.path("home/AppData/Roaming/Block/goose/config"),
+        )
+        .unwrap();
+    }
+    sandbox
+}
+
+fn goose_dir(sandbox: &Sandbox, which: &str) -> PathBuf {
+    sandbox.path(&match (cfg!(windows), which) {
+        (true, _) => format!("home/AppData/Roaming/Block/goose/{which}"),
+        (false, "config") => "home/.config/goose".to_string(),
+        (false, _) => "home/.local/share/goose".to_string(),
+    })
+}
+
+/// One compacted conversation with a sub-agent, beside a hidden and a scheduled session.
+fn goose_database(sandbox: &Sandbox) {
+    let dir = goose_dir(sandbox, "data").join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let conn = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    conn.execute_batch(
+        r#"CREATE TABLE sessions (id TEXT PRIMARY KEY, name TEXT, description TEXT,
+            session_type TEXT, working_dir TEXT, created_at TIMESTAMP, provider_name TEXT,
+            model_config_json TEXT, parent_session_id TEXT);
+        CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT,
+            content_json TEXT, created_timestamp INTEGER, metadata_json TEXT);
+
+        INSERT INTO sessions VALUES ('main', 'Count the files', '', 'user', '/work/app',
+            '2026-01-01 10:00:00', 'custom_team', '{"model_name":"big-model"}', NULL);
+        INSERT INTO sessions VALUES ('sub', 'look around', '', 'sub_agent', '/work/app',
+            '2026-01-01 10:00:01', NULL, NULL, 'main');
+        INSERT INTO sessions VALUES ('quiet', 'title', '', 'hidden', '/work/app',
+            '2026-01-01 10:00:00', NULL, NULL, NULL);
+        INSERT INTO sessions VALUES ('cron', 'nightly', '', 'scheduled', '/work/app',
+            '2026-01-01 10:00:00', NULL, NULL, NULL);
+
+        INSERT INTO messages (session_id, role, content_json, created_timestamp, metadata_json) VALUES
+        ('main', 'user', '[{"type":"text","text":"how many files"}]', 1767225601,
+            '{"userVisible":true,"agentVisible":false}'),
+        ('main', 'assistant', '[{"type":"thinking","thinking":"List them.","signature":""},
+            {"type":"toolRequest","id":"c1","toolCall":{"status":"success",
+             "value":{"name":"developer__shell","arguments":{"command":"ls"}}}}]', 1767225602,
+            '{"userVisible":true,"agentVisible":false}'),
+        ('main', 'user', '[{"type":"toolResponse","id":"c1","toolResult":{"status":"success",
+             "value":{"content":[{"type":"text","text":"a.txt"}],"isError":false}}}]', 1767225603,
+            '{"userVisible":true,"agentVisible":false}'),
+        ('main', 'user', '[{"type":"text","text":"There is one file."}]', 1767225604,
+            '{"userVisible":false,"agentVisible":true,"compactionSummary":true}'),
+        ('main', 'assistant', '[{"type":"text","text":"Your context was compacted. Go on."}]',
+            1767225604, '{"userVisible":false,"agentVisible":true}'),
+        ('main', 'user', '[{"type":"text","text":"read it"}]', 1767225605,
+            '{"userVisible":true,"agentVisible":true}'),
+        ('main', 'assistant', '[{"type":"toolRequest","id":"c2","toolCall":{"status":"success",
+             "value":{"name":"tree","arguments":{"path":"."}}}}]', 1767225606,
+            '{"userVisible":true,"agentVisible":true}'),
+        ('main', 'user', '[{"type":"toolResponse","id":"c2","toolResult":{"status":"error",
+             "error":"no such directory"}}]', 1767225607, '{"userVisible":true,"agentVisible":true}'),
+        ('main', 'user', '[{', 1767225608, NULL),
+        ('sub', 'user', '[{"type":"text","text":"look around"}]', 1767225602, NULL);
+        "#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn goose_is_found_in_its_directories_and_converted() {
+    let sandbox = goose_sandbox();
+    goose_database(&sandbox);
+    let found = sandbox.found(Source::Goose);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+
+    assert_eq!(found.roles[0].chain, ["custom_team/big-model"]);
+    let team = found.providers.iter().find(|p| p.id == "custom_team").unwrap();
+    assert_eq!(
+        team.settings.base_url.as_deref(),
+        Some("https://gateway.example/v1")
+    );
+    let ollama = found.providers.iter().find(|p| p.id == "ollama").unwrap();
+    assert_eq!(
+        ollama.settings.base_url.as_deref(),
+        Some("http://localhost:11434/v1")
+    );
+    let mut keys: Vec<&str> = found.keys.iter().map(|k| k.provider.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["anthropic", "custom_team"]);
+
+    let mut servers: Vec<&str> = found.servers.iter().map(|s| s.name.as_str()).collect();
+    servers.sort_unstable();
+    assert_eq!(servers, ["docs", "files"]);
+    let files = found.servers.iter().find(|s| s.name == "files").unwrap();
+    assert_eq!(files.entry["env"]["FILES_SECRET"], "${FILES_SECRET}");
+    assert_eq!(files.timeout, Some(120));
+    let docs = found.servers.iter().find(|s| s.name == "docs").unwrap();
+    assert_eq!(docs.entry["disabled"], true);
+
+    assert_eq!(
+        setting(&found, "permissions.mode").unwrap().as_str(),
+        Some("auto")
+    );
+    assert!(text_of(&found, "commands/explain.md").contains("Explain $ARGUMENTS simply."));
+    assert!(lossy(&found, "sub_recipes"));
+    assert!(lossy(&found, "scheduled"));
+    file_to(&found, "skills/release");
+    file_to(&found, "agents/reviewer.md");
+    file_to(&found, "rules/goose-hints.md");
+    let memories: Vec<&str> = found.memories.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(
+        memories,
+        [
+            "workflow: Build with cargo.",
+            "workflow: Tests run on Linux.",
+            "layout: Handlers are in src/handlers.",
+        ]
+    );
+    assert_eq!(found.chats.len(), 1, "{:?}", found.chats);
+}
+
+#[tokio::test]
+async fn a_goose_conversation_comes_back_once_through_its_compaction() {
+    let sandbox = goose_sandbox();
+    goose_database(&sandbox);
+    let found = sandbox.found(Source::Goose);
+    let chat = read_chat(&found, &found.chats[0]).unwrap();
+    let spoken = spoken(&chat.turns);
+    // What was compacted away stays in front; what only the model saw does not show.
+    assert_eq!(spoken.len(), 7, "{spoken:?}");
+    assert!(
+        spoken[3].starts_with("compaction keeping 0: There is one file."),
+        "{spoken:?}"
+    );
+    assert!(spoken[6].contains("no such directory"), "{spoken:?}");
+    assert_eq!(chat.agents.len(), 1);
+    assert_eq!(chat.dropped.len(), 1, "{:?}", chat.dropped);
+
+    let report = migrate(&sandbox.paths(), &[found], &everything()).await;
+    assert_eq!(report.count(Status::Failed), 0, "{}", report.render());
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+    let sessions = sandbox.sessions("/work/app");
+    assert_eq!(sessions.len(), 1);
+    let text = std::fs::read_to_string(&sessions[0].path).unwrap();
+    assert!(text.contains(r#""name":"shell""#), "{text}");
+    assert!(text.contains(r#""name":"glob""#), "{text}");
+
+    let again = sandbox.migrate(Source::Goose, &everything()).await;
+    assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
+}
+
+#[test]
+fn older_goose_sessions_are_read_and_broken_files_do_not_stop_the_rest() {
+    let sandbox = goose_sandbox();
+    let secrets = goose_dir(&sandbox, "config").join("secrets.yaml");
+    std::fs::write(secrets, "A: [test-key-goose-broken").unwrap();
+    let dir = goose_dir(&sandbox, "data").join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("20240101_120000.jsonl"),
+        concat!(
+            r#"{"description":"Old one","working_dir":"/work/app"}"#,
+            "\n",
+            r#"{"role":"user","created":1704110400,"content":[{"type":"text","text":"hello"}]}"#,
+            "\n{\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("bad.jsonl"), "nonsense\n").unwrap();
+    let found = sandbox.found(Source::Goose);
+    assert_eq!(found.problems.len(), 2, "{:?}", found.problems);
+    let shown = format!("{:?}", found.problems);
+    assert!(!shown.contains("test-key-"), "{shown}");
+    file_to(&found, "rules/goose-hints.md");
+    assert_eq!(found.chats.len(), 1);
+    let chat = read_chat(&found, &found.chats[0]).unwrap();
+    assert_eq!(spoken(&chat.turns).len(), 1);
+    assert_eq!(chat.dropped.len(), 1);
+}
+
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.

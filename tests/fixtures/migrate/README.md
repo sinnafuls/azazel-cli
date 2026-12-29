@@ -22,3 +22,4 @@ The shapes follow each harness's own description of its files:
 | OpenCode | The config, credential and session schemas of `packages/core` and `packages/schema` (github.com/anomalyco/opencode), the JSON storage of its earlier releases included; its database is created by the test that needs it |
 | Continue | The YAML schemas of `packages/config-yaml`, and the paths, session types and prompt and rule loaders of `core` and `extensions/cli` (github.com/continuedev/continue) |
 | Crush | The configuration loader, the database migrations and the message types of `internal/config`, `internal/db` and `internal/message` (github.com/charmbracelet/crush); its database is created by the test that needs it |
+| Goose | The paths, configuration, recipe, memory and session code of `crates/goose` and its message types (github.com/block/goose); its database is created by the test that needs it |

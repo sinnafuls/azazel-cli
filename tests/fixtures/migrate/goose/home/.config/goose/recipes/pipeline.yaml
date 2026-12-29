@@ -1,0 +1,7 @@
+version: 1.0.0
+title: Pipeline
+description: Runs others
+prompt: Go
+sub_recipes:
+  - name: one
+    path: one.yaml

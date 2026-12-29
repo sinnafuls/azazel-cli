@@ -1,0 +1,8 @@
+version: 1.0.0
+title: Explain
+description: Explain a file
+instructions: "Explain {{ file }} simply."
+parameters:
+  - key: file
+    input_type: string
+    requirement: required

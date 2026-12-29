@@ -19,6 +19,7 @@ GitHub are its section here.
 - `azazel migrate --from opencode` does the same for OpenCode, its custom agents and commands included.
 - `azazel migrate --from continue` brings over Continue's models, keys, prompts, rules, MCP servers and chats.
 - `azazel migrate --from crush` brings over Crush's providers, keys, commands, context files, MCP servers and chats.
+- `azazel migrate --from goose` brings over Goose's providers, keys, extensions, hints, recipes, memories and chats.
 
 ### Fixed
 

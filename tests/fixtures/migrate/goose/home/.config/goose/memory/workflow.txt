@@ -1,0 +1,5 @@
+# build rust
+Build with cargo.
+
+Tests run on Linux.
+

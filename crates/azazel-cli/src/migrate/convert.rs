@@ -1308,6 +1308,20 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
             "question" => "ask_user",
             _ => return None,
         },
+        // Only the prefixes of Goose's own extensions: another server's `shell` is not ours.
+        Source::Goose => match ["developer__", "summon__", "todo__"]
+            .iter()
+            .find_map(|prefix| name.strip_prefix(prefix))
+            .unwrap_or(name)
+        {
+            "shell" => "shell",
+            "write" => "write",
+            "edit" => "edit",
+            "tree" => "glob",
+            "delegate" => "task",
+            "todo_write" => "todo",
+            _ => return None,
+        },
     };
     Some(azazel)
 }

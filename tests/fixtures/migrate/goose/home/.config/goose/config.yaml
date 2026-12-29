@@ -1,0 +1,30 @@
+active_provider: custom_team
+providers:
+  custom_team:
+    enabled: true
+    model: big-model
+    configured: true
+GOOSE_MODE: auto
+OLLAMA_HOST: localhost:11434
+extensions:
+  developer:
+    type: builtin
+    name: developer
+    enabled: true
+  files:
+    type: stdio
+    name: files
+    enabled: true
+    cmd: files-server
+    args: ["--all"]
+    envs:
+      FILES_TOKEN: test-key-goose-files
+    env_keys: [FILES_SECRET]
+    timeout: 120
+  docs:
+    type: streamable_http
+    name: docs
+    enabled: false
+    uri: https://docs.example/mcp
+    headers:
+      Authorization: Bearer test-key-goose-docs

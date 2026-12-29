@@ -1,6 +1,6 @@
 # Migrating from another harness
 
-`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale), Continue or Crush into azazel: providers,
+`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale), Continue, Crush or Goose into azazel: providers,
 models and roles, API keys, skills, custom commands, agent definitions, MCP servers, rule files, settings,
 conversations and memories.
 
@@ -22,7 +22,7 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush` or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush`, `goose` or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
@@ -93,13 +93,14 @@ a session attached from elsewhere.
 | DeepSeek TUI (CodeWhale) | `~/.codewhale`, and the older `~/.deepseek` | `CODEWHALE_HOME` (then `~/.deepseek` is not read), `CODEWHALE_CONFIG_PATH` |
 | Continue | `~/.continue` | `CONTINUE_GLOBAL_DIR` |
 | Crush | `~/.config/crush`, its data in `~/.local/share/crush` (`%LOCALAPPDATA%\crush` on Windows) | `CRUSH_GLOBAL_CONFIG`, `CRUSH_GLOBAL_DATA`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` |
+| Goose | `~/.config/goose`, its data in `~/.local/share/goose` (`%APPDATA%\Block\goose` on Windows) | `GOOSE_PATH_ROOT`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` |
 
 A harness that is not installed is left out without a word; when none is found the command says where it
 looked.
 
 ## What is brought over
 
-Hermes, OpenCode, Continue and Crush are described [below](#hermes); the table covers the others.
+Hermes, OpenCode, Continue, Crush and Goose are described [below](#hermes); the table covers the others.
 
 | Kind | From | To |
 |---|---|---|
@@ -458,6 +459,25 @@ command line's `Read`, `Write`, `Edit`, `Bash` and their like are renamed the sa
 `crushrc` files are shell programs: they are named and never run. Its `view` is `read`, `edit` and `multiedit`
 are `edit`, `ls` and `glob` are `glob`, `bash` is `shell`, `fetch` and `web_fetch` are `web_fetch`, `todos` is
 `todo` and `agent` is `task`.
+
+## Goose
+
+| Kind | From | To, and what is left |
+|---|---|---|
+| `models` | `config.yaml`, `custom_providers/` | Providers and the `default` role. `OPENAI_HOST`, `ANTHROPIC_HOST` and `OLLAMA_HOST` become the address of that provider |
+| `keys` | `secrets.yaml` | Keys in the system keyring are not read |
+| sign-ins | The token files under the configuration directory | Listed, never copied |
+| `skills` | `skills/`, `~/.config/agents/skills`, the project's `.goose/skills` | `.agents/skills` and `.claude/skills` are read where they are |
+| `agents` | `agents/`, `.agents/agents`, `.goose/agents` | `.claude/agents` comes with `--from claude` |
+| `commands` | `recipes/`, the project's `.goose/recipes` and `.agents/recipes` | A recipe that is only instructions, a prompt and parameters; one that sets extensions, a model, a schema, retries or sub-recipes is named |
+| `rules` | `.goosehints`, the configuration directory's and `.agents`' `AGENTS.md` | `rules/goose-*.md`. A project's `AGENTS.md` is read where it is |
+| `memory` | `memory/` of the configuration directory, the project's `.goose/memory` | One memory an entry, its category first |
+| `mcp` | `extensions` of type `stdio`, `streamable_http` and `sse` | Goose's own extensions are its tools and are left out; `env_keys` become `${NAME}` |
+| `settings` | `GOOSE_MODE` | `auto` becomes `auto`; other modes and `permission.yaml` are named |
+| `chats` | `sessions/sessions.db`, or the `.jsonl` files from before it | A compaction stays one; hidden sessions are left out, runs of scheduled recipes are counted; a sub-agent becomes its session's agent |
+
+Its `developer` extension's `shell`, `write` and `edit` keep their names, `tree` is `glob`, `delegate` is
+`task` and `todo_write` is `todo`.
 
 ## The report
 
