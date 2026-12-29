@@ -570,7 +570,7 @@ pub enum Sub {
         #[command(subcommand)]
         action: McpAction,
     },
-    /// Bring over what pi, omp, jcode, Claude Code, Codex CLI, Hermes, OpenCode and Gemini CLI hold: models, keys, skills,
+    /// Bring over what pi, omp, jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI and Qwen Code hold: models, keys, skills,
     /// commands, agents, MCP servers, rules, settings, chats and memory
     Migrate {
         /// Where from: pi, omp, jcode, claude, codex, hermes, opencode or all; several separated by commas

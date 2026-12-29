@@ -1,6 +1,6 @@
 # Migrating from another harness
 
-`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode or Gemini CLI into azazel: providers,
+`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI or Qwen Code into azazel: providers,
 models and roles, API keys, skills, custom commands, agent definitions, MCP servers, rule files, settings,
 conversations and memories.
 
@@ -22,12 +22,12 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini` or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen` or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
 | `--fix-chats` | Repair conversations imported by an earlier version; takes no other flag (see [Conversations](#conversations)) |
-| `--project <DIR>` | A project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`, `.gemini/`) are read and whose `.azazel/` they go to; may be given several times. Default: the project you are in |
+| `--project <DIR>` | A project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`, `.gemini/`, `.qwen/`) are read and whose `.azazel/` they go to; may be given several times. Default: the project you are in |
 | `--all-projects` | The own files of every project the sources know of, instead of naming them; not with `--project` |
 
 The exit code is 1 when something failed, and when a source named with `--from` is not installed.
@@ -44,7 +44,7 @@ azazel migrate --all-projects --dry-run
 azazel migrate --project ~/code/site --project ~/code/shop
 ```
 
-The projects known are the directories conversations were held in and those Claude Code, Codex and Gemini CLI list,
+The projects known are the directories conversations were held in and those Claude Code, Codex and Gemini CLI list and those of Qwen Code's chats,
 each taken to its project root. One that no longer exists, your home directory, a drive root and anything
 in the temporary directory are left out; the disk is not searched. Name such a directory with `--project` to
 take it anyway. In `/migrate` a third list appears when other projects have something, with only the current
@@ -87,6 +87,7 @@ a session attached from elsewhere.
 | Hermes | `%LOCALAPPDATA%\hermes` on Windows, `~/.hermes` on macOS and Linux | `HERMES_HOME`, `HERMES_DATA_DIR_SUFFIX`; a profile picked with `hermes profile use` (`profiles/<name>`) |
 | OpenCode | `~/.config/opencode` and `~/.local/share/opencode`, on Windows too | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG`, `OPENCODE_DB` |
 | Gemini CLI | `~/.gemini` | `GEMINI_CLI_HOME` (the directory `.gemini` is in) |
+| Qwen Code | `~/.qwen` | `QWEN_HOME`; `QWEN_RUNTIME_DIR` or `advanced.runtimeOutputDir` for chats and memories |
 
 A harness that is not installed is left out without a word; when none is found the command says where it
 looked.
@@ -97,16 +98,16 @@ Hermes and OpenCode are described [below](#hermes); the table covers the others.
 
 | Kind | From | To |
 |---|---|---|
-| `models` | pi `models.json` and `settings.json` (`defaultProvider`, `defaultModel`, `defaultThinkingLevel`); omp `models.yml` and `config.yml` (`modelRoles`, `retry.fallbackChains`); jcode `config.toml` (`[provider]`, `[providers.<name>]`); Claude Code `settings.json` (`model`); Codex `config.toml` (`model`, `model_provider`, `model_reasoning_effort`, `[model_providers.<id>]`); Gemini CLI `settings.json` (`model.name`, with `security.auth.selectedType`) | Providers with their models in `~/.azazel/models.yml`; roles in `[roles]` of `~/.azazel/config.toml` |
-| `keys` | pi `auth.json`; omp `agent.db`, `.env` and the keys written into `models.yml`; jcode's `*.env` key files and `api_key` in `config.toml`; Claude Code `primaryApiKey` in `.claude.json`; Codex `OPENAI_API_KEY` in `auth.json`; Gemini CLI `~/.gemini/.env`, else `GEMINI_API_KEY` and `GOOGLE_API_KEY` of `~/.env` | `~/.azazel/auth.json` |
-| `skills` | `skills/<name>/` of pi, omp, jcode and Codex, and of the project's `.pi`, `.omp`, `.jcode`, `.codex`; Gemini CLI `skills/<name>/` of `~/.gemini` and `.gemini` | `~/.azazel/skills/`, `<project>/.azazel/skills/`, each directory whole |
-| `commands` | pi `prompts/*.md`; omp `commands/**/*.md`; Claude Code `~/.claude/commands/**/*.md`; Codex `prompts/*.md`; Gemini CLI `commands/**/*.toml` (user and `.gemini`); and the project's `.pi/prompts`, `.omp/commands` | `~/.azazel/commands/`, `<project>/.azazel/commands/`, under the same names |
-| `agents` | omp `agents/*.md` (user and `.omp/agents`); Claude Code `~/.claude/agents/*.md`; Gemini CLI `agents/*.md` (user and `.gemini`) | `~/.azazel/agents/`, `<project>/.azazel/agents/` |
-| `mcp` | pi, omp and jcode `mcp.json` (user and project); Claude Code `mcpServers` and this project's servers in `.claude.json`; Codex `[mcp_servers.<name>]`; Gemini CLI `mcpServers` of `settings.json` (user and project) | `~/.azazel/mcp.json`, `<project>/.azazel/mcp.json` |
+| `models` | pi `models.json` and `settings.json` (`defaultProvider`, `defaultModel`, `defaultThinkingLevel`); omp `models.yml` and `config.yml` (`modelRoles`, `retry.fallbackChains`); jcode `config.toml` (`[provider]`, `[providers.<name>]`); Claude Code `settings.json` (`model`); Codex `config.toml` (`model`, `model_provider`, `model_reasoning_effort`, `[model_providers.<id>]`); Gemini CLI `settings.json` (`model.name`, with `security.auth.selectedType`); Qwen Code `settings.json` (`model`, `modelProviders`, `providerProtocol`) | Providers with their models in `~/.azazel/models.yml`; roles in `[roles]` of `~/.azazel/config.toml` |
+| `keys` | pi `auth.json`; omp `agent.db`, `.env` and the keys written into `models.yml`; jcode's `*.env` key files and `api_key` in `config.toml`; Claude Code `primaryApiKey` in `.claude.json`; Codex `OPENAI_API_KEY` in `auth.json`; Gemini CLI `~/.gemini/.env`, else `GEMINI_API_KEY` and `GOOGLE_API_KEY` of `~/.env`; Qwen Code `apiKey` and `envKey` of a provider, `security.auth.apiKey`, `env` of `settings.json` and `~/.qwen/.env` | `~/.azazel/auth.json` |
+| `skills` | `skills/<name>/` of pi, omp, jcode and Codex, and of the project's `.pi`, `.omp`, `.jcode`, `.codex`; Gemini CLI `skills/<name>/` of `~/.gemini` and `.gemini`; Qwen Code the same of `.qwen` | `~/.azazel/skills/`, `<project>/.azazel/skills/`, each directory whole |
+| `commands` | pi `prompts/*.md`; omp `commands/**/*.md`; Claude Code `~/.claude/commands/**/*.md`; Codex `prompts/*.md`; Gemini CLI `commands/**/*.toml` (user and `.gemini`); Qwen Code `commands/**/*.toml` and `*.md` (user and `.qwen`); and the project's `.pi/prompts`, `.omp/commands` | `~/.azazel/commands/`, `<project>/.azazel/commands/`, under the same names |
+| `agents` | omp `agents/*.md` (user and `.omp/agents`); Claude Code `~/.claude/agents/*.md`; Gemini CLI `agents/*.md` (user and `.gemini`); Qwen Code `agents/*.md` (user and `.qwen`) | `~/.azazel/agents/`, `<project>/.azazel/agents/` |
+| `mcp` | pi, omp and jcode `mcp.json` (user and project); Claude Code `mcpServers` and this project's servers in `.claude.json`; Codex `[mcp_servers.<name>]`; Gemini CLI `mcpServers` of `settings.json` (user and project); Qwen Code the same | `~/.azazel/mcp.json`, `<project>/.azazel/mcp.json` |
 | `rules` | The files below | `~/.azazel/rules/`, `<project>/.azazel/rules/` |
 | `settings` | The settings below | `~/.azazel/config.toml` |
-| `chats` | pi and omp session files; jcode session snapshots with their journals; Claude Code transcripts; Codex rollouts; Gemini CLI `tmp/<project>/chats/`. Of every project, not only this one | Sessions of the project each was held in (`~/.azazel/projects/<project>/sessions/`) |
-| `memory` | omp's mnemopi banks; jcode `memory/global.json` and `memory/projects/*.json`; Claude Code `projects/<project>/memory/*.md`; Gemini CLI `tmp/<project>/memory/*.md` | The [memory](memory.md) of the project each belongs to, or the memory of every project |
+| `chats` | pi and omp session files; jcode session snapshots with their journals; Claude Code transcripts; Codex rollouts; Gemini CLI `tmp/<project>/chats/`; Qwen Code `projects/<project>/chats/`. Of every project, not only this one | Sessions of the project each was held in (`~/.azazel/projects/<project>/sessions/`) |
+| `memory` | omp's mnemopi banks; jcode `memory/global.json` and `memory/projects/*.json`; Claude Code `projects/<project>/memory/*.md`; Gemini CLI `tmp/<project>/memory/*.md`; Qwen Code `memories/` and `projects/<project>/memory/` | The [memory](memory.md) of the project each belongs to, or the memory of every project |
 
 ### Models and roles
 
@@ -201,6 +202,7 @@ they wait for your approval like any project server.
 | jcode `~/AGENTS.md`, `~/.jcode/prompt-overlay.md`, `<project>/.jcode/prompt-overlay.md` | `rules/jcode-agents.md`, `rules/jcode-prompt-overlay.md` |
 | Codex `~/.codex/AGENTS.md` | `~/.azazel/rules/codex-agents.md` |
 | Gemini CLI `~/.gemini/GEMINI.md`, or the files `context.fileName` names | `~/.azazel/rules/gemini-gemini.md` (a project's `GEMINI.md` and `AGENTS.md` are read where they are) |
+| Qwen Code `~/.qwen/QWEN.md` and `AGENTS.md`, and `.qwen/rules/` | `~/.azazel/rules/qwen-*.md`, `rules/qwen/`; a project's `QWEN.md` becomes `.azazel/rules/qwen-qwen.md` (its `AGENTS.md` is read where it is) |
 
 A context file gets a frontmatter that makes it a rule that always applies. Files it includes with a line
 that is only `@path` are written into it, because the copy no longer sits beside them; includes that cannot
@@ -227,6 +229,7 @@ be followed are counted in the report. A project's `AGENTS.md`, and its `CLAUDE.
 | Claude Code | `cleanupPeriodDays`, `statusLine.command`, `apiKeyHelper` | `session.retention_days`, `statusline.command`, `[providers.anthropic] api_key_command` |
 | Claude Code | `theme` in `.claude.json` | `tui.theme`, when azazel has a theme of that name |
 | Gemini CLI | `general.defaultApprovalMode`, `ui.theme` | `permissions.mode` (`default` is `manual`, `auto_edit` is `accept-edits`, `plan` is `plan`), `tui.theme` when azazel has a theme of that name |
+| Qwen Code | `tools.approvalMode`, `ui.theme` | `permissions.mode` (`default` is `manual`, `auto-edit` is `accept-edits`, `plan` is `plan`, `auto` and `yolo` are `auto`), `tui.theme` when azazel has a theme of that name |
 | Codex | `approval_policy` with `sandbox_mode` | `permissions.mode`: a read-only sandbox is `plan`, `never` is `auto`, the others are `manual` |
 
 - Claude Code's permission rules are rewritten: `Bash(npm test:*)` is `shell(npm test:*)`, `Read(./.env)`
@@ -262,7 +265,7 @@ times of the original (it sorts by when it was last used there), and the origina
   `todo`; Codex's `exec_command` and `local_shell` are `shell`, `apply_patch` is `patch`, `update_plan` is
   `todo`; jcode's `bash` is `shell`, `webfetch` is `web_fetch`; Gemini CLI's `run_shell_command` is `shell`,
   `read_file` is `read`, `replace` is `edit`, `grep_search` is `grep`, `write_todos` is `todo`,
-  `google_web_search` is `web_search`. A name azazel has nothing for (an MCP
+  `google_web_search` is `web_search`; Qwen Code's `edit`, `todo_write` and `agent` are `edit`, `todo` and `task`. A name azazel has nothing for (an MCP
   tool, a tool of the harness's own) is kept. Inputs stay as they were, and each call keeps its id and its
   result. A call without a recorded result gets one that says so; a result without a call is left out;
   both are counted in the report.
@@ -352,6 +355,17 @@ own models and permissions are named and not carried over.
   project you run the migration in; chats that cannot be placed are left out and counted.
 - A key kept in the system's keychain or in the encrypted `gemini-credentials.json` is not read. A Google
   sign-in is listed; its files are not opened for their tokens.
+
+### Qwen Code
+
+- A provider of `modelProviders` with an address of its own becomes a provider of azazel's; when its id is a
+  built-in one, it is named `qwen-<id>`. An OpenAI-compatible endpoint set up only through
+  `security.auth` or the `OPENAI_*` variables becomes `qwen-openai`.
+- A chat is read along the branch it ended on; rewound messages are left out and counted. Its titles,
+  compactions and sub-agent transcripts come along.
+- The memories of a project are matched to it by the directories of its chats and the project you run the
+  migration in; others become memories of every project. Team memory is not read.
+- The Qwen sign-in is listed; its file is not opened.
 
 ## The report
 

@@ -899,7 +899,7 @@ fn tool_list(value: &Value, source: Source) -> Value {
                 None => (entry.trim(), None),
             };
             // Claude Code's names, and the two tools pi and omp call otherwise.
-            let theirs = matches!(source, Source::Gemini).then(|| tool_name(source, name));
+            let theirs = matches!(source, Source::Gemini | Source::Qwen).then(|| tool_name(source, name));
             let name = match theirs
                 .flatten()
                 .unwrap_or_else(|| azazel_core::agents::compat_tool(name))
@@ -977,7 +977,7 @@ pub fn add_agents(found: &mut Found, dir: &Path, scope: &Scope, providers: &Prov
                 "maxTurns" | "max-turns" | "max_turns" => {
                     kept.insert("max-turns".to_string(), value.clone());
                 }
-                "permissionMode" | "permission-mode" | "mode" => match value.as_str() {
+                "permissionMode" | "permission-mode" | "mode" | "approvalMode" => match value.as_str() {
                     Some("plan") => {
                         kept.insert("permission-mode".to_string(), Value::String("plan".to_string()));
                     }
@@ -1217,7 +1217,7 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
             _ => return None,
         },
         // Qwen Code kept most of Gemini CLI's names.
-        Source::Gemini => match name {
+        Source::Gemini | Source::Qwen => match name {
             "run_shell_command" => "shell",
             "read_file" | "read_many_files" | "list_directory" => "read",
             "write_file" => "write",

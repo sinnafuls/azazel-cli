@@ -1,0 +1,44 @@
+{
+  "env": {
+    "GATEWAY_API_KEY": "test-key-gateway",
+    "SOME_FLAG": "1"
+  },
+  "modelProviders": {
+    "openai": [
+      {
+        "id": "qwen3-coder",
+        "name": "Coder",
+        "envKey": "GATEWAY_API_KEY",
+        "baseUrl": "https://gate.example.com/v1",
+        "generationConfig": {
+          "contextWindowSize": 128000
+        }
+      }
+    ],
+    "anthropic": [
+      {
+        "id": "claude-x",
+        "envKey": "ANTHROPIC_API_KEY"
+      }
+    ]
+  },
+  "security": {
+    "auth": {
+      "selectedType": "openai"
+    }
+  },
+  "model": {
+    "name": "qwen3-coder"
+  },
+  "tools": {
+    "approvalMode": "yolo"
+  },
+  "mcpServers": {
+    "events": {
+      "url": "https://events.example.com/sse"
+    },
+    "files": {
+      "command": "files-mcp"
+    }
+  }
+}

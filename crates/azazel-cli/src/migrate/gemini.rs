@@ -399,6 +399,13 @@ pub(super) fn response_of(response: &Value) -> (Vec<Block>, bool) {
 pub(super) fn add_memories(found: &mut Found, dir: &Path, scope: &Scope) {
     let (index, topics): (Vec<PathBuf>, Vec<PathBuf>) = markdown_files(dir, true)
         .into_iter()
+        // What was put away is no longer remembered.
+        .into_iter()
+        .filter(|file| {
+            !file
+                .strip_prefix(dir)
+                .is_ok_and(|below| below.starts_with("archive"))
+        })
         .partition(|file| file.file_name().is_some_and(|name| name == "MEMORY.md"));
     for file in &topics {
         let Some(text) = read_text(found, file) else {
@@ -820,7 +827,7 @@ pub fn known_dirs(env: &Env) -> Vec<PathBuf> {
 
 // ---------------------------------------------------------------- chats
 
-fn text_of_parts(parts: &[Value]) -> String {
+pub(super) fn text_of_parts(parts: &[Value]) -> String {
     parts
         .iter()
         .filter_map(|part| part["text"].as_str())

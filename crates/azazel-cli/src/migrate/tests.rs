@@ -1224,6 +1224,12 @@ async fn every_source_ends_in_a_home_azazel_loads_with_its_conversations_as_sess
             "/work/app",
             "imported from Gemini CLI: Typo fix",
         ),
+        (
+            Source::Qwen,
+            "qwen",
+            "/work/qapp",
+            "imported from Qwen Code: Flag rename",
+        ),
     ] {
         let sandbox = Sandbox::new(name);
         let report = sandbox.migrate(source, &everything()).await;
@@ -2147,5 +2153,92 @@ async fn a_gemini_migration_keeps_keys_out_of_the_report_and_runs_once() {
     assert!(!report.render().contains("test-key-"), "{}", report.render());
     assert_eq!(sandbox.keys().keys().collect::<Vec<_>>(), ["google"]);
     let again = sandbox.migrate(Source::Gemini, &everything()).await;
+    assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
+}
+
+#[test]
+fn qwen_settings_and_resources_are_found() {
+    let sandbox = Sandbox::new("qwen");
+    std::fs::write(
+        sandbox.path("home/.qwen/commands/broken.toml"),
+        "prompt = \"unterminated\n",
+    )
+    .unwrap();
+    let found = sandbox.found(Source::Qwen);
+
+    // An address of its own makes a provider of its own, beside the built-in one.
+    assert_eq!(found.roles[0].chain, ["qwen-openai/qwen3-coder"]);
+    let gate = found.providers.iter().find(|p| p.id == "qwen-openai").unwrap();
+    assert_eq!(
+        gate.settings.base_url.as_deref(),
+        Some("https://gate.example.com/v1")
+    );
+    assert_eq!(gate.settings.api_key, None);
+    let builtin = found.providers.iter().find(|p| p.id == "anthropic").unwrap();
+    assert_eq!(builtin.settings.api, None);
+    assert_eq!(
+        found
+            .keys
+            .iter()
+            .map(|key| key.provider.as_str())
+            .collect::<Vec<_>>(),
+        ["qwen-openai"]
+    );
+    assert_eq!(found.logins[0].provider, "qwen-portal");
+    assert_eq!(
+        setting(&found, "permissions.mode").unwrap().as_str(),
+        Some("auto")
+    );
+    let events = found.servers.iter().find(|s| s.name == "events").unwrap();
+    assert_eq!(events.entry["type"], "sse");
+    assert!(found.servers.iter().any(|s| s.name == "tickets"));
+
+    assert!(text_of(&found, "commands/explain.md").contains("Explain $ARGUMENTS simply."));
+    assert!(text_of(&found, "commands/ship.md").contains("Ship $ARGUMENTS"));
+    let agent = text_of(&found, "agents/reader.md");
+    assert!(
+        agent.contains("shell") && !agent.contains("run_shell_command"),
+        "{agent}"
+    );
+    for to in ["skills/changelog", "rules/qwen-qwen.md", "rules/qwen/style.md"] {
+        file_to(&found, to);
+    }
+    let memories: Vec<&str> = found.memories.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(memories, ["The user likes short replies."]);
+    assert!(found.problems.iter().any(|p| p.contains("broken.toml")));
+    assert!(lossy(&found, "SOME_FLAG"), "{:?}", found.lossy);
+}
+
+#[test]
+fn a_qwen_chat_is_read_along_its_branch_and_through_its_compaction() {
+    let sandbox = Sandbox::new("qwen");
+    let found = sandbox.found(Source::Qwen);
+    let chat = read_chat(&found, &found.chats[0]).unwrap();
+
+    assert_eq!(chat.title.as_deref(), Some("Flag rename"));
+    // The exchange that was rewound is on a branch that was left.
+    assert_eq!(
+        spoken(&chat.turns),
+        [
+            "user: Rename the flag",
+            "assistant: <thinking> | <call edit> | <call run_shell_command>",
+            "result q1: ok",
+            "result q2 (failed): no ls",
+            "compaction keeping 0: The flag was renamed.",
+            "user: Run the tests",
+            "assistant: They pass.",
+        ]
+    );
+    assert_eq!(chat.agents[0].0, "doc-reader-reader1");
+}
+
+#[tokio::test]
+async fn a_qwen_migration_keeps_keys_out_of_the_report_and_runs_once() {
+    let sandbox = Sandbox::new("qwen");
+    let report = sandbox.migrate(Source::Qwen, &everything()).await;
+    assert_eq!(report.count(Status::Failed), 0, "{}", report.render());
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+    assert_eq!(sandbox.keys().keys().collect::<Vec<_>>(), ["qwen-openai"]);
+    let again = sandbox.migrate(Source::Qwen, &everything()).await;
     assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
 }

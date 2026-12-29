@@ -18,6 +18,7 @@ mod omp;
 mod opencode;
 mod pi;
 mod projects;
+mod qwen;
 #[cfg(test)]
 mod tests;
 mod write;
@@ -67,6 +68,7 @@ pub fn root_of(source: Source, env: &Env) -> PathBuf {
         Source::Hermes => hermes::root(env),
         Source::Opencode => opencode::root(env),
         Source::Gemini => gemini::root(env),
+        Source::Qwen => qwen::root(env),
     }
 }
 
@@ -84,6 +86,7 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
             Source::Hermes => hermes::scan(env, project),
             Source::Opencode => opencode::scan(env, project),
             Source::Gemini => gemini::scan(env, project),
+            Source::Qwen => qwen::scan(env, project),
         })
         .collect()
 }
@@ -101,6 +104,7 @@ fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         Source::Hermes => hermes::scan_project(env, project, found),
         Source::Opencode => opencode::scan_project(env, project, found),
         Source::Gemini => gemini::scan_project(env, project, found),
+        Source::Qwen => qwen::scan_project(env, project, found),
     }
     for note in &mut found.lossy {
         note.project = Some(project.to_path_buf());
@@ -119,6 +123,7 @@ fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
         Source::Hermes => hermes::read_chat(reference),
         Source::Opencode => opencode::read_chat(reference),
         Source::Gemini => gemini::read_chat(reference),
+        Source::Qwen => qwen::read_chat(reference),
     }
 }
 

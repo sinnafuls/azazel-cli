@@ -1,0 +1,2 @@
+{"uuid": "s1", "parentUuid": null, "sessionId": "11111111-2222-4333-8444-555555555555", "timestamp": "2026-06-01T10:02:00.000Z", "type": "user", "cwd": "/work/qapp", "message": {"role": "user", "parts": [{"text": "Read it"}]}, "isSidechain": true}
+{"uuid": "s2", "parentUuid": "s1", "sessionId": "11111111-2222-4333-8444-555555555555", "timestamp": "2026-06-01T10:03:00.000Z", "type": "assistant", "cwd": "/work/qapp", "message": {"role": "model", "parts": [{"text": "Read."}]}, "isSidechain": true}
