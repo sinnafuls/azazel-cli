@@ -161,7 +161,7 @@ fn in_project(scope: &Scope) -> String {
 /// file that is not laid out in blocks, writes the file anew.
 fn models_text(text: &str, entries: &[(String, serde_yaml_ng::Value)]) -> Result<String, String> {
     use serde_yaml_ng::{Mapping, Value};
-    let root: Value = serde_yaml_ng::from_str(text).map_err(|e| e.to_string())?;
+    let root: Value = serde_yaml_ng::from_str(text).map_err(|e| super::convert::yaml_error(&e))?;
     let providers = match &root {
         Value::Null => Mapping::new(),
         Value::Mapping(root) => match root.get("providers") {
@@ -354,7 +354,16 @@ fn set(run: &mut Run<'_>, kind: Kind, setting: &Setting, what: &str) {
         );
     };
     let config = run.config_file();
-    match run.edit(|| set_config_value(&config, &key, Some(item)).map_err(|e| format!("{e:#}"))) {
+    let edit = || {
+        // The parser's own report quotes the broken line, which may hold a key.
+        set_config_value(&config, &key, Some(item)).map_err(|e| {
+            match e.downcast_ref::<toml_edit::TomlError>() {
+                Some(why) => format!("{e}: {}", why.message()),
+                None => format!("{e:#}"),
+            }
+        })
+    };
+    match run.edit(edit) {
         Ok(()) => run.say(kind, Status::Imported, what.to_string()),
         Err(why) => run.say(kind, Status::Failed, format!("{what}: {why}")),
     }

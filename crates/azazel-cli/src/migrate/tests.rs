@@ -2060,10 +2060,8 @@ fn crush_is_found_in_its_directories_and_converted() {
         strings(setting(&found, "permissions.allow").unwrap()),
         ["read", "glob", "edit"]
     );
-    assert_eq!(
-        setting(&found, "permissions.mode").unwrap().as_str(),
-        Some("auto")
-    );
+    // A crushrc can block commands, so the mode that asks nothing is not carried over.
+    assert!(setting(&found, "permissions.mode").is_none());
     assert!(lossy(&found, "crushrc"));
     assert!(lossy(&found, "mcp_docs_search"));
     assert!(lossy(&found, "options.debug"));
@@ -2738,6 +2736,288 @@ fn memories_of_an_unidentified_project_are_left_out() {
         );
         assert!(lossy(&found, "left out"), "{:?}", found.lossy);
     }
+}
+
+/// A sandbox with this as the whole of Crush's configuration.
+fn crush_with(config: &str) -> Sandbox {
+    let sandbox = crush_sandbox();
+    let root = sandbox.path("home/.config/crush");
+    std::fs::write(root.join("crush.json"), config).unwrap();
+    std::fs::remove_file(root.join("crushrc")).unwrap();
+    std::fs::remove_file(crush_data(&sandbox).join("crush.json")).unwrap();
+    sandbox
+}
+
+#[test]
+fn crush_does_not_ask_for_nothing_when_something_limits_it() {
+    let yolo = r#"{"options":{"default_mode":"yolo"}}"#;
+    let free = crush_with(yolo).found(Source::Crush);
+    assert_eq!(setting(&free, "permissions.mode").unwrap().as_str(), Some("auto"));
+
+    for (limit, named) in [
+        (
+            r#""permissions":{"blocked_commands":["curl"]},"#,
+            "blocked_commands",
+        ),
+        (r#""hooks":{"PreToolUse":[{"command":"check"}]},"#, "hooks"),
+        (
+            r#""options":{"default_mode":"yolo","disabled_tools":["bash"]},"z":{"#,
+            "disabled_tools",
+        ),
+    ] {
+        let config = match named {
+            "disabled_tools" => format!("{{{}}}}}", limit),
+            _ => format!(r#"{{{limit}"options":{{"default_mode":"yolo"}}}}"#),
+        };
+        let found = crush_with(&config).found(Source::Crush);
+        assert!(setting(&found, "permissions.mode").is_none(), "{named}");
+        assert!(lossy(&found, "keeps asking"), "{named}: {:?}", found.lossy);
+        assert!(lossy(&found, named), "{:?}", found.lossy);
+    }
+
+    // The mode would hold in every project, so a project's limit counts.
+    let sandbox = crush_with(yolo);
+    std::fs::write(
+        sandbox.path("project/crush.json"),
+        r#"{"permissions":{"blocked_commands":["curl"]}}"#,
+    )
+    .unwrap();
+    let found = sandbox.found(Source::Crush);
+    assert!(setting(&found, "permissions.mode").is_none());
+}
+
+#[test]
+fn crush_models_follow_their_provider_and_a_computed_server_is_left_out() {
+    let sandbox = crush_with(
+        r#"{
+        "models": {"large": {"provider": "openai", "model": "m", "reasoning_effort": "xhigh"},
+                   "small": {"provider": "off", "model": "m"}},
+        "providers": {
+            "openai": {"type": "openai-compat", "base_url": "https://gateway.example/v1"},
+            "off": {"disable": true, "base_url": "https://off.example/v1"}},
+        "mcp": {
+            "computed": {"command": "server", "args": ["--token", "$(pass token)", "--port", "1"]},
+            "filtered": {"command": "server", "enabled_tools": ["read"], "disabled_tools": ["drop"]}},
+        "lsp": {"go": {"command": "test-key-not-shown"}},
+        "surprise": "test-key-not-shown"
+        }"#,
+    );
+    let found = sandbox.found(Source::Crush);
+    assert_eq!(found.providers.len(), 1);
+    assert_eq!(found.providers[0].id, "crush-openai");
+    assert_eq!(found.providers[0].settings.api, Some(WireApi::OpenAiChat));
+    assert_eq!(found.roles.len(), 1);
+    assert_eq!(found.roles[0].chain, ["crush-openai/m:xhigh"]);
+    assert!(lossy(&found, "models.small"));
+    let servers: Vec<&str> = found
+        .servers
+        .iter()
+        .filter(|s| s.scope == Scope::Home)
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(servers, ["filtered"]);
+    let filtered = &found.servers[0].entry;
+    assert_eq!(filtered["includeTools"][0], "read");
+    assert_eq!(filtered["excludeTools"][0], "drop");
+    assert!(
+        lossy(&found, "lsp") && lossy(&found, "surprise"),
+        "{:?}",
+        found.lossy
+    );
+    assert!(!format!("{:?}", found.lossy).contains("test-key-"));
+
+    let odd =
+        crush_with(r#"{"models":{"large":{"provider":"openai","model":"m","reasoning_effort":"huge"}}}"#);
+    let found = odd.found(Source::Crush);
+    assert_eq!(found.roles[0].chain, ["openai/m"]);
+    assert!(lossy(&found, "reasoning_effort"));
+}
+
+#[test]
+fn crush_sessions_in_a_loop_or_with_a_lost_cut_are_not_lost() {
+    let sandbox = crush_sandbox();
+    crush_database(&sandbox);
+    let conn = rusqlite::Connection::open(sandbox.path("project/.crush/crush.db")).unwrap();
+    conn.execute_batch(
+        "UPDATE sessions SET summary_cut_message_id = 'nowhere' WHERE id = 'main';
+         INSERT INTO sessions VALUES ('own', 'own', 'Own parent', 1, NULL, NULL);
+         INSERT INTO sessions VALUES ('a', 'b', 'Loop a', 1, NULL, NULL);
+         INSERT INTO sessions VALUES ('b', 'a', 'Loop b', 1, NULL, NULL);
+         INSERT INTO sessions VALUES ('bad', NULL, x'00', 1, NULL, NULL);",
+    )
+    .unwrap();
+    drop(conn);
+    let found = sandbox.found(Source::Crush);
+    let mut ids: Vec<&str> = found.chats.iter().map(|chat| chat.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["a", "main", "own"]);
+    assert!(
+        found.problems.iter().any(|p| p.contains("1 sessions")),
+        "{:?}",
+        found.problems
+    );
+
+    let main = found.chats.iter().find(|chat| chat.id == "main").unwrap();
+    let spoken = spoken(&read_chat(&found, main).unwrap().turns);
+    // Nothing is compacted away: the summary is one answer among the rest.
+    assert!(
+        spoken.iter().all(|line| !line.starts_with("compaction")),
+        "{spoken:?}"
+    );
+    assert!(
+        spoken.iter().any(|line| line.contains("There is one file.")),
+        "{spoken:?}"
+    );
+}
+
+#[test]
+fn a_tool_result_stored_with_its_call_comes_after_it() {
+    let sandbox = crush_sandbox();
+    crush_database(&sandbox);
+    let conn = rusqlite::Connection::open(sandbox.path("project/.crush/crush.db")).unwrap();
+    conn.execute_batch(
+        r#"UPDATE messages SET parts = '[
+             {"type":"tool_call","data":{"id":"p1","name":"web_search","input":"{}","provider_executed":true}},
+             {"type":"tool_result","data":{"tool_call_id":"p1","content":"found it"}}]' WHERE id = 'm5';"#,
+    )
+    .unwrap();
+    drop(conn);
+    let found = sandbox.found(Source::Crush);
+    let spoken = spoken(&read_chat(&found, &found.chats[0]).unwrap().turns);
+    let call = spoken
+        .iter()
+        .position(|line| line.contains("<call web_search>"))
+        .unwrap();
+    let result = spoken.iter().position(|line| line.contains("found it")).unwrap();
+    assert!(call < result, "{spoken:?}");
+}
+
+#[test]
+fn goose_tool_filters_unread_keys_and_bad_rows_are_reported() {
+    let sandbox = goose_sandbox();
+    goose_database(&sandbox);
+    let config = goose_dir(&sandbox, "config").join("config.yaml");
+    std::fs::write(
+        config,
+        "GOOSE_TEMPERATURE: test-key-not-shown\nextensions:\n  files:\n    type: stdio\n    cmd: files-server\n    available_tools: [read]\n",
+    )
+    .unwrap();
+    let conn = rusqlite::Connection::open(goose_dir(&sandbox, "data").join("sessions/sessions.db")).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions (id, name, session_type) VALUES ('bad', x'00', 'user');
+         INSERT INTO sessions (id, name, session_type, parent_session_id) VALUES ('s1', 'x', 'sub_agent', 's2');
+         INSERT INTO sessions (id, name, session_type, parent_session_id) VALUES ('s2', 'x', 'sub_agent', 's1');",
+    )
+    .unwrap();
+    drop(conn);
+    let found = sandbox.found(Source::Goose);
+    assert_eq!(found.servers[0].entry["includeTools"][0], "read");
+    assert!(lossy(&found, "GOOSE_TEMPERATURE"));
+    assert!(!format!("{:?}", found.lossy).contains("test-key-"));
+    assert!(
+        found.problems.iter().any(|p| p.contains("1 sessions")),
+        "{:?}",
+        found.problems
+    );
+    assert!(lossy(&found, "2 sub-agent sessions"), "{:?}", found.lossy);
+    assert_eq!(read_chat(&found, &found.chats[0]).unwrap().agents.len(), 1);
+}
+
+#[test]
+fn continue_keeps_two_servers_of_one_program_and_names_what_it_does_not_read() {
+    let sandbox = Sandbox::new("continue");
+    let home = sandbox.path("home/.continue");
+    std::fs::remove_file(home.join("config.yaml")).unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        r#"{ "tabAutocompleteOptions": "test-key-not-shown",
+            "experimental": { "onboarding": true, "modelContextProtocolServers": [
+              { "transport": { "command": "npx", "args": ["one"] } },
+              { "transport": { "command": "npx", "args": ["two"] } } ] } }"#,
+    )
+    .unwrap();
+    // The command line's compaction replaces the history with the summary.
+    std::fs::write(
+        home.join("sessions/s-one.json"),
+        r#"{ "history": [
+            { "message": { "role": "assistant", "content": "All so far." }, "conversationSummary": "All so far." },
+            { "message": { "role": "user", "content": "" }, "contextItems": [] },
+            { "message": { "role": "user", "content": "go on" } } ] }"#,
+    )
+    .unwrap();
+    let found = sandbox.found(Source::Continue);
+    let mut servers: Vec<&str> = found
+        .servers
+        .iter()
+        .filter(|s| s.scope == Scope::Home)
+        .map(|s| s.name.as_str())
+        .collect();
+    servers.sort_unstable();
+    assert_eq!(servers, ["npx", "npx-2"]);
+    assert!(lossy(&found, "tabAutocompleteOptions"));
+    assert!(lossy(&found, "experimental.onboarding"));
+    assert!(!format!("{:?}", found.lossy).contains("test-key-"));
+    let spoken = spoken(&read_chat(&found, &found.chats[0]).unwrap().turns);
+    assert_eq!(spoken.len(), 2, "{spoken:?}");
+    assert!(spoken[0].starts_with("compaction"), "{spoken:?}");
+}
+
+#[test]
+fn a_broken_file_is_reported_without_what_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut found = Found::new(Source::Codex, dir.path());
+    for (name, text) in [
+        ("a.toml", "model = \"m\"\napi_key = \"test-key-unclosed\n"),
+        ("b.yaml", "a: *test-key-alias\n"),
+        ("c.yaml", "a: [test-key-open\n"),
+        ("d.json", "{\"api_key\": \"test-key-open"),
+    ] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, text).unwrap();
+        match file.extension().unwrap().to_str().unwrap() {
+            "toml" => assert!(super::convert::read_toml(&mut found, &file).is_none()),
+            "yaml" => assert!(super::convert::read_yaml(&mut found, &file).is_none()),
+            _ => assert!(super::convert::read_json(&mut found, &file).is_none()),
+        }
+    }
+    assert_eq!(found.problems.len(), 4);
+    let shown = found.problems.join("\n");
+    assert!(!shown.contains("test-key-"), "{shown}");
+    assert!(shown.contains("a.toml: not valid TOML at line 2"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_broken_config_of_azazels_own_is_reported_without_its_line() {
+    let sandbox = Sandbox::new("continue");
+    let found = sandbox.found(Source::Continue);
+    let config = sandbox.paths().home.join("config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "api_key = \"test-key-unclosed\n").unwrap();
+    let report = migrate(&sandbox.paths(), &[found], &everything()).await;
+    assert!(report.count(Status::Failed) > 1, "{}", report.render());
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+}
+
+#[test]
+fn an_agent_whose_tool_limit_cannot_be_kept_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, limit) in [
+        ("listed", "tools: read"),
+        ("table", "disallowedTools:\n  write: true"),
+        ("hooked", "hooks:\n  PreToolUse:\n    - matcher: Bash"),
+        ("allowed", "allowedTools: [read]"),
+    ] {
+        std::fs::write(
+            dir.path().join(format!("{name}.md")),
+            format!("---\nname: {name}\ndescription: d\n{limit}\n---\nBody.\n"),
+        )
+        .unwrap();
+    }
+    let mut found = Found::new(Source::Claude, dir.path());
+    super::convert::add_agents(&mut found, dir.path(), &Scope::Home, &Default::default());
+    assert_eq!(found.files.len(), 1, "{:?}", found.files);
+    file_to(&found, "agents/listed.md");
+    assert_eq!(found.lossy.len(), 3, "{:?}", found.lossy);
 }
 
 // ---------------------------------------------------------------- several projects

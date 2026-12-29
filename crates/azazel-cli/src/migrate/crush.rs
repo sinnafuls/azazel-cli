@@ -3,11 +3,11 @@
 //!
 //! `crushrc` files are shell programs; they are named and never run.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use azazel_ai::providers::presets;
-use azazel_ai::{ModelOverride, ProviderSettings, WireApi};
+use azazel_ai::{ModelOverride, ProviderSettings, ThinkingLevel, WireApi};
 use azazel_core::permissions::Rule;
 use serde_json::{Map, Value};
 
@@ -64,10 +64,10 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
         }
     }
     let file = root.join("crush.json");
-    providers(&mut found, &config);
-    models(&mut found, &config);
+    let ids = providers(&mut found, &config);
+    models(&mut found, &config, &ids);
     servers(&mut found, &config, &Scope::Home);
-    settings(&mut found, &config);
+    settings(&mut found, &config, &restrictions(env, project, &config));
     for (path, what) in [
         ("crushrc", "crushrc is a shell script: it is not run or read"),
         (
@@ -104,30 +104,16 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
 pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
     let here = Scope::Project(project.to_path_buf());
     let data_dir = data_dir_of(env, project);
-    // The higher of two files wins: `crush.json`, `.crush.json`, then the one in the data
-    // directory.
-    let mut config = Map::new();
-    for file in [
-        project.join("crush.json"),
-        project.join(".crush.json"),
-        data_dir.join("crush.json"),
-    ] {
-        match read_json(found, &file) {
-            Some(Value::Object(layer)) => merge(&mut config, layer),
-            Some(_) => found.problem(&file, "not a JSON object"),
-            None => {}
+    let config = project_config(found, project, &data_dir);
+    servers(found, &config, &here);
+    let mut elsewhere = unread(&config, &["mcp", "options", "permissions"]);
+    for name in ["options", "permissions"] {
+        for key in table(&config, name).into_iter().flat_map(Map::keys) {
+            if key != "context_paths" {
+                elsewhere.push(format!("{name}.{key}"));
+            }
         }
     }
-    servers(found, &config, &here);
-    let elsewhere: Vec<&str> = ["models", "providers", "permissions", "hooks", "lsp", "options"]
-        .into_iter()
-        .filter(|key| {
-            config
-                .get(*key)
-                .and_then(Value::as_object)
-                .is_some_and(|map| !map.is_empty())
-        })
-        .collect();
     if !elsewhere.is_empty() {
         found.lossy(
             Kind::Settings,
@@ -166,6 +152,74 @@ pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         let path = expand(env, &path);
         context_path(found, env, &project.join(path), &here);
     }
+}
+
+/// The higher of two files wins: `crush.json`, `.crush.json`, then the one in the data
+/// directory.
+fn project_config(found: &mut Found, project: &Path, data_dir: &Path) -> Map<String, Value> {
+    let mut config = Map::new();
+    for file in [
+        project.join("crush.json"),
+        project.join(".crush.json"),
+        data_dir.join("crush.json"),
+    ] {
+        match read_json(found, &file) {
+            Some(Value::Object(layer)) => merge(&mut config, layer),
+            Some(_) => found.problem(&file, "not a JSON object"),
+            None => {}
+        }
+    }
+    config
+}
+
+/// The top-level keys of a configuration that are not among `read`.
+fn unread(config: &Map<String, Value>, read: &[&str]) -> Vec<String> {
+    config
+        .keys()
+        .filter(|key| *key != "$schema" && !read.contains(&key.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// What keeps Crush from doing some things even in a mode that asks nothing. The mode is set for
+/// every project, so the projects' own limits count too.
+fn restrictions(env: &Env, project: &Path, home: &Map<String, Value>) -> BTreeSet<&'static str> {
+    fn limits(config: &Map<String, Value>, out: &mut BTreeSet<&'static str>) {
+        let filled = |table_name: &str, key: &str| {
+            strings(table(config, table_name).and_then(|map| map.get(key)))
+                .next()
+                .is_some()
+        };
+        if filled("permissions", "blocked_commands") {
+            out.insert("permissions.blocked_commands");
+        }
+        if filled("options", "disabled_tools") {
+            out.insert("options.disabled_tools");
+        }
+        if table(config, "hooks").is_some_and(|hooks| !hooks.is_empty()) {
+            out.insert("hooks");
+        }
+    }
+    let mut out = BTreeSet::new();
+    limits(home, &mut out);
+    // `permissions block` in a crushrc adds to the dangerous commands, and it is not read.
+    if root(env).join("crushrc").is_file() {
+        out.insert("crushrc");
+    }
+    // Problems with these files are reported where the projects themselves are scanned.
+    let mut quiet = Found::new(Source::Crush, project);
+    let mut dirs: Vec<(PathBuf, PathBuf)> = projects(env).unwrap_or_default();
+    dirs.push((project.to_path_buf(), data_dir_of(env, project)));
+    for (dir, data) in dirs {
+        limits(&project_config(&mut quiet, &dir, &data), &mut out);
+        if ["crushrc", ".crushrc"]
+            .iter()
+            .any(|name| dir.join(name).is_file())
+        {
+            out.insert("crushrc");
+        }
+    }
+    out
 }
 
 /// `over` written onto `base`, table by table.
@@ -247,11 +301,35 @@ fn braced(value: &str) -> Option<String> {
     Some(out)
 }
 
-fn providers(found: &mut Found, config: &Map<String, Value>) {
+/// Crush's name for a provider as azazel's.
+fn crush_id(theirs: &str) -> String {
+    match theirs {
+        "vertexai" => "vertex".to_string(),
+        "copilot" => "github-copilot".to_string(),
+        "gemini" => "google".to_string(),
+        other => provider_id(other),
+    }
+}
+
+/// The format a provider's `type` speaks, older spellings included.
+fn api_of(kind: &str) -> WireApi {
+    match kind {
+        "anthropic" | "messages" | "bedrock" => WireApi::AnthropicMessages,
+        "openai" | "responses" | "azure" => WireApi::OpenAiResponses,
+        _ => WireApi::OpenAiChat,
+    }
+}
+
+/// Adds the providers and returns, for each of the table, the id its models go by; `None` when
+/// it was left out.
+fn providers(found: &mut Found, config: &Map<String, Value>) -> HashMap<String, Option<String>> {
+    let mut ids = HashMap::new();
     let Some(map) = table(config, "providers") else {
-        return;
+        return ids;
     };
+    let preset = presets::presets_with(&|_| None);
     for (theirs, entry) in map {
+        ids.insert(theirs.clone(), None);
         let what = format!("provider {theirs}");
         let Some(entry) = entry.as_object() else {
             found.lossy(Kind::Models, format!("{what}: not a table; it is left out"));
@@ -261,7 +339,7 @@ fn providers(found: &mut Found, config: &Map<String, Value>) {
             found.lossy(Kind::Models, format!("{what}: disabled; it is left out"));
             continue;
         }
-        let id = provider_id(theirs);
+        let id = crush_id(theirs);
         let builtin = presets::is_builtin(&id);
         let oauth = entry.get("oauth").is_some_and(Value::is_object);
         if oauth {
@@ -283,19 +361,34 @@ fn providers(found: &mut Found, config: &Map<String, Value>) {
             other => other,
         };
         let kind = text(entry, "type").unwrap_or("completions");
+        // A built-in provider at an address of the user's that speaks another format is not
+        // that provider. These are picked by Crush by their name, whatever `type` says.
+        let by_name = matches!(
+            id.as_str(),
+            "google" | "bedrock" | "vertex" | "azure" | "openrouter" | "vercel"
+        );
+        let own = builtin
+            && !by_name
+            && base.is_some()
+            && text(entry, "type").is_some()
+            && preset
+                .iter()
+                .any(|known| known.id == id && known.api != api_of(kind));
+        let (id, builtin) = match own {
+            true => (format!("crush-{id}"), false),
+            false => (id, builtin),
+        };
+        ids.insert(theirs.clone(), Some(id.clone()));
         if !builtin {
             let Some(base) = base else {
                 found.lossy(
                     Kind::Models,
                     format!("{what}: azazel has no such provider and it names no `base_url`; it is left out"),
                 );
+                ids.insert(theirs.clone(), None);
                 continue;
             };
-            settings.api = Some(match kind {
-                "anthropic" | "messages" | "bedrock" => WireApi::AnthropicMessages,
-                "openai" | "responses" | "azure" => WireApi::OpenAiResponses,
-                _ => WireApi::OpenAiChat,
-            });
+            settings.api = Some(api_of(kind));
             settings.base_url = Some(base.to_string());
             settings.name = text(entry, "name").map(str::to_string);
         } else if let Some(base) = base {
@@ -365,10 +458,11 @@ fn providers(found: &mut Found, config: &Map<String, Value>) {
             });
         }
     }
+    ids
 }
 
 /// `models.large` is the model of a session, `models.small` the one for small jobs.
-fn models(found: &mut Found, config: &Map<String, Value>) {
+fn models(found: &mut Found, config: &Map<String, Value>, ids: &HashMap<String, Option<String>>) {
     let Some(map) = table(config, "models") else {
         return;
     };
@@ -379,9 +473,26 @@ fn models(found: &mut Found, config: &Map<String, Value>) {
         let (Some(provider), Some(model)) = (text(entry, "provider"), text(entry, "model")) else {
             continue;
         };
-        let mut spec = format!("{}/{model}", provider_id(provider));
-        if let Some(effort @ ("low" | "medium" | "high")) = text(entry, "reasoning_effort") {
-            spec = format!("{spec}:{effort}");
+        let id = match ids.get(provider) {
+            Some(id) => id.clone(),
+            None => Some(crush_id(provider)).filter(|id| presets::is_builtin(id)),
+        };
+        let Some(id) = id else {
+            found.lossy(
+                Kind::Models,
+                format!("models.{theirs}: its provider `{provider}` is not carried over; it is left out"),
+            );
+            continue;
+        };
+        let mut spec = format!("{id}/{model}");
+        if let Some(effort) = text(entry, "reasoning_effort") {
+            match effort.parse::<ThinkingLevel>() {
+                Ok(level) => spec = format!("{spec}:{level}"),
+                Err(_) => found.lossy(
+                    Kind::Models,
+                    format!("models.{theirs}: azazel has no such `reasoning_effort`; it is dropped"),
+                ),
+            }
         }
         found.roles.push(Role {
             name: name.to_string(),
@@ -421,6 +532,24 @@ fn servers(found: &mut Found, config: &Map<String, Value>, scope: &Scope) {
         if !args.is_empty() {
             out.insert("args".to_string(), args.into());
         }
+        // Without one of these the server would be run another way than the user set up.
+        if computed
+            .iter()
+            .any(|key| matches!(key.as_str(), "command" | "args" | "url"))
+        {
+            found.lossy(
+                Kind::Mcp,
+                format!("server {name}: a shell command computes how it is reached; it is left out"),
+            );
+            continue;
+        }
+        let mut value = |key: &str, written: &str| {
+            let out = braced(written);
+            if out.is_none() {
+                computed.push(key.to_string());
+            }
+            out
+        };
         for key in ["env", "headers"] {
             let pairs: Map<String, Value> = table(entry, key)
                 .into_iter()
@@ -443,7 +572,16 @@ fn servers(found: &mut Found, config: &Map<String, Value>, scope: &Scope) {
                 ),
             );
         }
-        for key in ["disabled_tools", "enabled_tools", "oauth", "oauth_client_id"] {
+        for (theirs, ours) in [
+            ("enabled_tools", "includeTools"),
+            ("disabled_tools", "excludeTools"),
+        ] {
+            let names: Vec<Value> = strings(entry.get(theirs)).map(Value::from).collect();
+            if !names.is_empty() {
+                out.insert(ours.to_string(), names.into());
+            }
+        }
+        for key in ["oauth", "oauth_client_id"] {
             if entry.contains_key(key) {
                 found.lossy(Kind::Mcp, format!("server {name}: `{key}` is not carried over"));
             }
@@ -480,7 +618,7 @@ fn rule_of(entry: &str) -> Option<String> {
     name.parse::<Rule>().ok().map(|_| name.to_string())
 }
 
-fn settings(found: &mut Found, config: &Map<String, Value>) {
+fn settings(found: &mut Found, config: &Map<String, Value>, limits: &BTreeSet<&str>) {
     let permissions = table(config, "permissions");
     let mut allow: Vec<String> = Vec::new();
     for entry in strings(permissions.and_then(|map| map.get("allowed_tools"))) {
@@ -500,11 +638,6 @@ fn settings(found: &mut Found, config: &Map<String, Value>) {
             value: toml::Value::Array(allow.into_iter().map(toml::Value::String).collect()),
         });
     }
-    for key in ["blocked_commands", "allowed_commands", "safe_commands"] {
-        if permissions.is_some_and(|map| map.contains_key(key)) {
-            found.lossy(Kind::Settings, format!("permissions.{key} is not carried over"));
-        }
-    }
     let options = table(config, "options");
     if let Some(mode) = options.and_then(|options| text(options, "default_mode")) {
         let mapped = match mode {
@@ -512,44 +645,54 @@ fn settings(found: &mut Found, config: &Map<String, Value>) {
             "plan" => Some("plan"),
             _ => None,
         };
-        if let Some(mapped) = mapped {
-            found.settings.push(Setting {
-                key: vec!["permissions".to_string(), "mode".to_string()],
-                value: toml::Value::String(mapped.to_string()),
-                from: "options.default_mode".to_string(),
-            });
-        }
-        if mapped == Some("auto") {
-            found.lossy(
+        match mapped {
+            Some("auto") if !limits.is_empty() => found.lossy(
                 Kind::Settings,
                 format!(
-                    "options.default_mode: {mode} becomes `auto`, which still asks before a destructive command"
+                    "options.default_mode: {mode} is not carried over, so azazel keeps asking: {} \
+                     limits what it approves and azazel would not keep that",
+                    limits.iter().copied().collect::<Vec<_>>().join(", ")
                 ),
-            );
+            ),
+            Some(mapped) => {
+                found.settings.push(Setting {
+                    key: vec!["permissions".to_string(), "mode".to_string()],
+                    value: toml::Value::String(mapped.to_string()),
+                    from: "options.default_mode".to_string(),
+                });
+                if mapped == "auto" {
+                    found.lossy(
+                        Kind::Settings,
+                        format!(
+                            "options.default_mode: {mode} becomes `auto`, which still asks before a destructive command"
+                        ),
+                    );
+                }
+            }
+            None => found.lossy(
+                Kind::Settings,
+                "options.default_mode is not carried over; azazel keeps asking",
+            ),
         }
     }
-    let named: Vec<String> = ["hooks", "lsp", "tools", "custom_tools", "env"]
-        .into_iter()
-        .filter(|key| table(config, key).is_some_and(|map| !map.is_empty()))
-        .map(str::to_string)
-        .chain(
-            options
-                .into_iter()
-                .flat_map(Map::keys)
-                .filter(|key| {
-                    !matches!(
-                        key.as_str(),
-                        "default_mode"
-                            | "context_paths"
-                            | "global_context_paths"
-                            | "skills_paths"
-                            | "global_skills_paths"
-                            | "data_directory"
-                    )
-                })
-                .map(|key| format!("options.{key}")),
-        )
-        .collect();
+    let mut named = unread(config, &["models", "providers", "mcp", "permissions", "options"]);
+    for key in permissions.into_iter().flat_map(Map::keys) {
+        if key != "allowed_tools" {
+            named.push(format!("permissions.{key}"));
+        }
+    }
+    for key in options.into_iter().flat_map(Map::keys) {
+        if !matches!(
+            key.as_str(),
+            "default_mode"
+                | "context_paths"
+                | "global_context_paths"
+                | "skills_paths"
+                | "global_skills_paths"
+        ) {
+            named.push(format!("options.{key}"));
+        }
+    }
     if !named.is_empty() {
         found.lossy(Kind::Settings, format!("not carried over: {}", named.join(", ")));
     }
@@ -864,8 +1007,6 @@ mod db {
 
 #[cfg(feature = "memory")]
 mod db {
-    use std::collections::HashMap;
-
     use azazel_ai::{Block, Usage};
     use rusqlite::Connection;
 
@@ -875,7 +1016,7 @@ mod db {
     use super::*;
 
     pub fn list(found: &mut Found, file: &Path, project: &Path) {
-        let read = || -> Result<Vec<(String, Option<String>)>, String> {
+        let read = || -> Result<(Vec<(String, Option<String>)>, usize), String> {
             let conn = open_database(file)?;
             let have = columns(&conn, "sessions");
             let sql = format!(
@@ -884,7 +1025,7 @@ mod db {
                 column(&have, "title"),
             );
             let mut statement = conn.prepare(&sql).map_err(|e| e.to_string())?;
-            let rows = statement
+            let mapped = statement
                 .query_map([], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -893,20 +1034,50 @@ mod db {
                     ))
                 })
                 .map_err(|e| e.to_string())?;
-            let rows: Vec<_> = rows.filter_map(Result::ok).collect();
-            let ids: HashSet<&str> = rows.iter().map(|row| row.0.as_str()).collect();
-            Ok(rows
+            let mut rows = Vec::new();
+            let mut unread = 0;
+            for row in mapped {
+                match row {
+                    Ok(row) => rows.push(row),
+                    Err(_) => unread += 1,
+                }
+            }
+            let order: HashMap<&str, usize> = rows
                 .iter()
-                // A sub-agent's session and the one that names a conversation belong to
-                // their parent.
-                .filter(|(id, parent, _)| {
-                    !id.starts_with("title-") && parent.as_deref().is_none_or(|parent| !ids.contains(parent))
-                })
-                .map(|(id, _, title)| (id.clone(), title.clone()))
-                .collect())
+                .enumerate()
+                .map(|(at, row)| (row.0.as_str(), at))
+                .collect();
+            let parent_of = |id: &str| {
+                let parent = rows[order[id]].1.as_deref()?;
+                order.contains_key(parent).then_some(parent)
+            };
+            // A sub-agent's session belongs to its parent, and the one that names a
+            // conversation to that. Parents that form a loop belong to no one: the first
+            // of the loop stands for it.
+            let stands = |id: &str| {
+                let mut path = vec![id];
+                let mut at = id;
+                while let Some(parent) = parent_of(at) {
+                    if let Some(from) = path.iter().position(|seen| *seen == parent) {
+                        return from == 0 && path.iter().all(|other| order[other] >= order[id]);
+                    }
+                    path.push(parent);
+                    at = parent;
+                }
+                path.len() == 1
+            };
+            let listed = rows
+                .iter()
+                .filter(|row| !row.0.starts_with("title-") && stands(&row.0))
+                .map(|row| (row.0.clone(), row.2.clone()))
+                .collect();
+            Ok((listed, unread))
         };
         match read() {
-            Ok(sessions) => {
+            Ok((sessions, unread)) => {
+                if unread > 0 {
+                    found.problem(file, format!("{unread} sessions that could not be read"));
+                }
                 for (id, title) in sessions {
                     found.chats.push(ChatRef {
                         file: file.to_path_buf(),
@@ -1036,7 +1207,13 @@ mod db {
             // Crush sends only the checkpoint the session names; other summary rows are
             // previews and superseded ones.
             let current = summary.as_deref() == Some(message.as_str());
-            if current || is_summary.unwrap_or(0) != 0 {
+            // A cut that names no earlier message must not erase the history: Crush then sends
+            // all of it, the summary as one message among the rest.
+            let dangling = current
+                && cut
+                    .as_deref()
+                    .is_some_and(|cut| !cut.is_empty() && !before.contains_key(cut));
+            if (current && !dangling) || (!current && is_summary.unwrap_or(0) != 0) {
                 if !current {
                     continue;
                 }
@@ -1087,6 +1264,7 @@ mod db {
         model: Option<(String, String)>,
     ) {
         let mut blocks = Vec::new();
+        let mut results = Vec::new();
         let mut failed = false;
         for part in parts {
             let data = &part["data"];
@@ -1139,7 +1317,7 @@ mod db {
                             data: field("data").to_string(),
                         });
                     }
-                    chat.turns.push(Turn {
+                    results.push(Turn {
                         at,
                         kind: TurnKind::ToolResult {
                             call_id: field("tool_call_id").to_string(),
@@ -1152,9 +1330,6 @@ mod db {
                 _ => {}
             }
         }
-        if blocks.is_empty() {
-            return;
-        }
         let kind = match role {
             "assistant" => TurnKind::Assistant {
                 blocks,
@@ -1164,8 +1339,15 @@ mod db {
                 failed,
             },
             "user" => TurnKind::User(blocks),
-            _ => return,
+            _ => {
+                chat.turns.append(&mut results);
+                return;
+            }
         };
-        chat.turns.push(Turn { at, kind });
+        if !matches!(&kind, TurnKind::User(blocks) | TurnKind::Assistant { blocks, .. } if blocks.is_empty())
+        {
+            chat.turns.push(Turn { at, kind });
+        }
+        chat.turns.append(&mut results);
     }
 }

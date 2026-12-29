@@ -421,15 +421,12 @@ fn extensions(found: &mut Found, config: &Map<String, Value>) {
         if entry.get("enabled") == Some(&Value::Bool(false)) {
             out.insert("disabled".to_string(), true.into());
         }
-        if entry
+        if let Some(tools) = entry
             .get("available_tools")
             .and_then(Value::as_array)
-            .is_some_and(|tools| !tools.is_empty())
+            .filter(|tools| !tools.is_empty())
         {
-            found.lossy(
-                Kind::Mcp,
-                format!("server {name}: `available_tools` is not carried over"),
-            );
+            out.insert("includeTools".to_string(), tools.clone().into());
         }
         found.servers.push(Server {
             scope: Scope::Home,
@@ -444,6 +441,30 @@ fn extensions(found: &mut Found, config: &Map<String, Value>) {
 }
 
 fn settings(found: &mut Found, config: &Map<String, Value>) {
+    const READ: [&str; 11] = [
+        "extensions",
+        "active_provider",
+        "providers",
+        "GOOSE_PROVIDER",
+        "GOOSE_MODEL",
+        "GOOSE_MODE",
+        "OPENAI_HOST",
+        "ANTHROPIC_HOST",
+        "OLLAMA_HOST",
+        "slash_commands",
+        "$schema",
+    ];
+    let unread: Vec<&str> = config
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !READ.contains(key))
+        .collect();
+    if !unread.is_empty() {
+        found.lossy(
+            Kind::Settings,
+            format!("config.yaml: not carried over: {}", unread.join(", ")),
+        );
+    }
     if let Some(mode) = text(config, "GOOSE_MODE").filter(|mode| *mode != "auto") {
         found.lossy(
             Kind::Settings,
@@ -904,10 +925,15 @@ mod db {
         cwd: Option<String>,
     }
 
-    fn sessions(conn: &Connection) -> Result<Vec<Session>, String> {
+    /// The sessions that match `filter`, and how many rows could not be read.
+    fn sessions(
+        conn: &Connection,
+        filter: &str,
+        values: impl rusqlite::Params,
+    ) -> Result<(Vec<Session>, usize), String> {
         let have = columns(conn, "sessions");
         let sql = format!(
-            "SELECT id, {}, {}, {}, {}, {} FROM sessions ORDER BY rowid",
+            "SELECT id, {}, {}, {}, {}, {} FROM sessions {filter} ORDER BY rowid",
             column(&have, "session_type"),
             column(&have, "parent_session_id"),
             column(&have, "name"),
@@ -916,7 +942,7 @@ mod db {
         );
         let mut statement = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map(values, |row| {
                 let name: Option<String> = row.get(3)?;
                 let description: Option<String> = row.get(4)?;
                 Ok(Session {
@@ -930,15 +956,54 @@ mod db {
                 })
             })
             .map_err(|e| e.to_string())?;
-        Ok(rows.filter_map(Result::ok).collect())
+        let mut read = Vec::new();
+        let mut unread = 0;
+        for row in rows {
+            match row {
+                Ok(session) => read.push(session),
+                Err(_) => unread += 1,
+            }
+        }
+        Ok((read, unread))
     }
 
     pub fn list(found: &mut Found, file: &Path) {
-        let read = open_database(file).and_then(|conn| sessions(&conn));
-        let all = match read {
-            Ok(all) => all,
+        let read = open_database(file).and_then(|conn| sessions(&conn, "", []));
+        let (all, unread) = match read {
+            Ok(read) => read,
             Err(why) => return found.problem(file, why),
         };
+        if unread > 0 {
+            found.problem(file, format!("{unread} sessions that could not be read"));
+        }
+        let mut reached: HashSet<&str> = all
+            .iter()
+            .filter(|session| !matches!(session.kind.as_str(), "hidden" | "sub_agent" | "scheduled"))
+            .map(|session| session.id.as_str())
+            .collect();
+        loop {
+            let before = reached.len();
+            for session in &all {
+                if session.kind == "sub_agent"
+                    && session.parent.as_deref().is_some_and(|id| reached.contains(id))
+                {
+                    reached.insert(&session.id);
+                }
+            }
+            if reached.len() == before {
+                break;
+            }
+        }
+        let orphans = all
+            .iter()
+            .filter(|session| session.kind == "sub_agent" && !reached.contains(session.id.as_str()))
+            .count();
+        if orphans > 0 {
+            found.lossy(
+                Kind::Chats,
+                format!("{orphans} sub-agent sessions belong to no imported conversation"),
+            );
+        }
         let mut scheduled = 0usize;
         for session in all {
             match session.kind.as_str() {
@@ -965,21 +1030,26 @@ mod db {
         let mut chat = session(&conn, &reference.id)?;
         chat.title = reference.title.clone();
         chat.cwd = reference.cwd.clone();
-        let all = sessions(&conn)?;
-        let mut family: HashSet<&str> = HashSet::from([reference.id.as_str()]);
-        let mut pending = vec![reference.id.as_str()];
+        let have = columns(&conn, "sessions");
+        if !have.contains("parent_session_id") || !have.contains("session_type") {
+            return Ok(chat);
+        }
+        let mut family: HashSet<String> = HashSet::from([reference.id.clone()]);
+        let mut pending = vec![reference.id.clone()];
         while let Some(parent) = pending.pop() {
-            for child in all
-                .iter()
-                .filter(|child| child.kind == "sub_agent" && child.parent.as_deref() == Some(parent))
-            {
-                if !family.insert(&child.id) {
+            let (children, _) = sessions(
+                &conn,
+                "WHERE parent_session_id = ?1 AND session_type = 'sub_agent'",
+                [&parent],
+            )?;
+            for child in children {
+                if !family.insert(child.id.clone()) {
                     continue;
                 }
-                pending.push(&child.id);
+                pending.push(child.id.clone());
                 match session(&conn, &child.id) {
                     Ok(agent) if !agent.turns.is_empty() => {
-                        let name = child.title.clone().unwrap_or_else(|| "subagent".to_string());
+                        let name = child.title.unwrap_or_else(|| "subagent".to_string());
                         chat.agents.push((name, agent));
                     }
                     Ok(_) => {}

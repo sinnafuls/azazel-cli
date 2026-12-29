@@ -1021,8 +1021,11 @@ fn definitions(
             let (meta, body) = match frontmatter::split(&content) {
                 Some((yaml, body)) => match frontmatter::parse(yaml) {
                     Ok(meta) => (meta, body),
-                    Err(why) => {
-                        found.lossy(Kind::Agents, format!("{}: {why}", file.display()));
+                    Err(_) => {
+                        found.lossy(
+                            Kind::Agents,
+                            format!("{}: its frontmatter is not valid YAML", file.display()),
+                        );
                         continue;
                     }
                 },

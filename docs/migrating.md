@@ -454,8 +454,8 @@ command line's `Read`, `Write`, `Edit`, `Bash` and their like are renamed the sa
 | `skills` | `skills/`, `global_skills_paths`, the project's `.crush/skills` and `.cursor/skills` | `.agents/skills` and `.claude/skills` are read where they are |
 | `commands` | `commands/` (also `~/.crush/commands` and the data directory's) | A single `$NAME` becomes `$ARGUMENTS`; several become `$1`, `$2`, ... in order of appearance |
 | `rules` | `CRUSH.md`, `~/.config/AGENTS.md`, `context_paths`, `global_context_paths` | `rules/crush-*.md`. A project's `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and Cursor or Copilot rules are read where they are |
-| `mcp` | `mcp` | A value computed by `$( … )` is left out and named |
-| `settings` | `permissions.allowed_tools`, `options.default_mode` | `permissions.allow`; `yolo` becomes `auto`. Hooks, language servers and other options are named |
+| `mcp` | `mcp` | `enabled_tools` and `disabled_tools` become `includeTools` and `excludeTools`. A server whose command, arguments or address are computed by `$( … )` is left out; another computed value is left out of its server. Both are named |
+| `settings` | `permissions.allowed_tools`, `options.default_mode` | `permissions.allow`; `yolo` becomes `auto`, unless blocked commands, disabled tools, a `PreToolUse` or other hook or a `crushrc` limit it, in the user's or a listed project's configuration. Everything else is named |
 | `chats` | `crush.db` of every project in `projects.json` | Sub-agent sessions become the session's agents; the last compaction stays one, earlier summaries are not kept |
 | `memory` | none | Crush keeps none |
 
@@ -475,7 +475,7 @@ are `edit`, `ls` and `glob` are `glob`, `bash` is `shell`, `fetch` and `web_fetc
 | `commands` | `recipes/`, the project's `.goose/recipes` and `.agents/recipes` | A recipe that is only instructions, a prompt and parameters; one that sets extensions, a model, a schema, retries or sub-recipes is named |
 | `rules` | `.goosehints`, the configuration directory's and `.agents`' `AGENTS.md` | `rules/goose-*.md`. A project's `AGENTS.md` is read where it is |
 | `memory` | `memory/` of the configuration directory, the project's `.goose/memory` | One memory an entry, its category first |
-| `mcp` | `extensions` of type `stdio`, `streamable_http` and `sse` | Goose's own extensions are its tools and are left out; `env_keys` become `${NAME}` |
+| `mcp` | `extensions` of type `stdio`, `streamable_http` and `sse` | Goose's own extensions are its tools and are left out; `env_keys` become `${NAME}`, `available_tools` becomes `includeTools` |
 | `settings` | `GOOSE_MODE` | `auto` becomes `auto`; other modes and `permission.yaml` are named |
 | `chats` | `sessions/sessions.db`, or the `.jsonl` files from before it | A compaction stays one; hidden sessions are left out, runs of scheduled recipes are counted; a sub-agent becomes its session's agent |
 

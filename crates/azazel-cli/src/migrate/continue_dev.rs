@@ -51,6 +51,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
         if let Some(Value::Object(config)) = read_yaml(&mut found, &yaml) {
             let mut models = Models::new(&dotenv, &mut used);
             fragment(&mut found, &config, &yaml, &Scope::Home, Some(&mut models));
+            unread(&mut found, &yaml, &config, &[]);
         }
         if json.is_file() {
             found.lossy(Kind::Settings, "config.json is not read: config.yaml replaces it");
@@ -63,6 +64,12 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
                 let mut models = Models::new(&dotenv, &mut used);
                 fragment(&mut found, &config, &json, &Scope::Home, Some(&mut models));
                 legacy(&mut found, &config, &json);
+                unread(
+                    &mut found,
+                    &json,
+                    &config,
+                    &["systemMessage", "customCommands", "experimental"],
+                );
             }
             Ok(_) => found.problem(&json, "not a JSON object"),
             Err(e) => found.problem(&json, format!("not valid JSON: {e}")),
@@ -146,6 +153,7 @@ fn directory(found: &mut Found, dir: &Path, scope: &Scope, mut models: Option<&m
         for file in files(&dir.join(kind), &["yaml", "yml"]) {
             if let Some(Value::Object(block)) = read_yaml(found, &file) {
                 fragment(found, &block, &file, scope, models.as_deref_mut());
+                unread(found, &file, &block, &[]);
             }
         }
     }
@@ -352,6 +360,50 @@ fn fragment(
     }
 }
 
+/// Names the top-level keys of a configuration or block file that nothing reads; `also` are
+/// those read besides the ones every such file has.
+fn unread(found: &mut Found, file: &Path, config: &Map<String, Value>, also: &[&str]) {
+    const READ: [&str; 11] = [
+        "name",
+        "version",
+        "schema",
+        "$schema",
+        "models",
+        "mcpServers",
+        "rules",
+        "prompts",
+        // These three are named where they are met.
+        "context",
+        "data",
+        "docs",
+    ];
+    let mut named: Vec<String> = config
+        .keys()
+        .filter(|key| !READ.contains(&key.as_str()) && !also.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    if also.contains(&"experimental")
+        && let Some(experimental) = config.get("experimental").and_then(Value::as_object)
+    {
+        named.extend(
+            experimental
+                .keys()
+                .filter(|key| *key != "modelContextProtocolServers")
+                .map(|key| format!("experimental.{key}")),
+        );
+    }
+    if !named.is_empty() {
+        found.lossy(
+            Kind::Settings,
+            format!(
+                "{}: not carried over: {}",
+                super::convert::file_name(file),
+                named.join(", ")
+            ),
+        );
+    }
+}
+
 /// The keys only `config.json` has.
 fn legacy(found: &mut Found, config: &Map<String, Value>, file: &Path) {
     if let Some(message) = text(config, "systemMessage") {
@@ -388,27 +440,19 @@ fn legacy(found: &mut Found, config: &Map<String, Value>, file: &Path) {
             .map(|program| slug(program.rsplit(['/', '\\']).next().unwrap_or(program)))
             .unwrap_or_default();
         if !name.is_empty() {
-            server(found, &name, transport, &Scope::Home);
+            // Two servers run by the same program (`npx`, say) are two servers.
+            let mut unique = name.clone();
+            let mut next = 2;
+            while found
+                .servers
+                .iter()
+                .any(|known| known.scope == Scope::Home && known.name == unique)
+            {
+                unique = format!("{name}-{next}");
+                next += 1;
+            }
+            server(found, &unique, transport, &Scope::Home);
         }
-    }
-    let dropped: Vec<&str> = [
-        "tabAutocompleteModel",
-        "embeddingsProvider",
-        "reranker",
-        "contextProviders",
-        "docs",
-        "requestOptions",
-        "completionOptions",
-        "ui",
-    ]
-    .into_iter()
-    .filter(|key| config.contains_key(*key))
-    .collect();
-    if !dropped.is_empty() {
-        found.lossy(
-            Kind::Settings,
-            format!("config.json: {} not carried over", dropped.join(", ")),
-        );
     }
 }
 
@@ -994,7 +1038,9 @@ pub fn read_chat(reference: &ChatRef) -> Result<Chat, String> {
                     blocks.push(Block::text(attached));
                 }
                 blocks.extend(blocks_of(&message["content"]));
-                chat.turns.push(turn(TurnKind::User(blocks)));
+                if !blocks.is_empty() {
+                    chat.turns.push(turn(TurnKind::User(blocks)));
+                }
             }
             "thinking" => {
                 for block in blocks_of(&message["content"]) {

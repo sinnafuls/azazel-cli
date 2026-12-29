@@ -102,6 +102,28 @@ pub fn read_text(found: &mut Found, path: &Path) -> Option<String> {
     }
 }
 
+/// Where a YAML file is broken. The parser's message is left out: it can quote what the file
+/// holds, a key included.
+pub fn yaml_error(error: &serde_yaml_ng::Error) -> String {
+    match error.location() {
+        Some(at) => format!("not valid YAML at line {}, column {}", at.line(), at.column()),
+        None => "not valid YAML".to_string(),
+    }
+}
+
+/// What is wrong with a TOML file and where. The error's `Display` prints the offending line,
+/// which may hold a key.
+fn toml_error(error: &toml::de::Error, text: &str) -> String {
+    let line = error
+        .span()
+        .and_then(|span| text.get(..span.start))
+        .map(|before| before.matches('\n').count() + 1);
+    match line {
+        Some(line) => format!("not valid TOML at line {line}: {}", error.message()),
+        None => format!("not valid TOML: {}", error.message()),
+    }
+}
+
 pub fn read_json(found: &mut Found, path: &Path) -> Option<Value> {
     let text = read_text(found, path)?;
     match serde_json::from_str(&text) {
@@ -118,7 +140,7 @@ pub fn read_yaml(found: &mut Found, path: &Path) -> Option<Value> {
     match serde_yaml_ng::from_str::<Value>(&text) {
         Ok(value) => Some(value),
         Err(e) => {
-            found.problem(path, format!("not valid YAML: {e}"));
+            found.problem(path, yaml_error(&e));
             None
         }
     }
@@ -129,7 +151,7 @@ pub fn read_toml(found: &mut Found, path: &Path) -> Option<toml::Table> {
     match text.parse::<toml::Table>() {
         Ok(table) => Some(table),
         Err(e) => {
-            found.problem(path, format!("not valid TOML: {e}"));
+            found.problem(path, toml_error(&e, &text));
             None
         }
     }
@@ -919,6 +941,29 @@ fn tool_list(value: &Value, source: Source) -> Value {
 
 /// Adds the agent definitions below `dir` to `found`, their frontmatter mapped to azazel's keys.
 /// Keys azazel has nothing for are dropped and named.
+/// A key of an agent's frontmatter that limits its tools and would be lost, which would give it
+/// more than it had. Continue and Goose read none of these, so there they limit nothing.
+fn lost_limit(meta: &Map<String, Value>, source: Source) -> Option<&str> {
+    if matches!(source, Source::Continue | Source::Goose) {
+        return None;
+    }
+    meta.iter()
+        .find(|(key, value)| match key.as_str() {
+            "allowedTools" | "allowed-tools" | "allowed_tools" | "disallowed_tools" | "disabled_tools"
+            | "excludeTools" | "exclude_tools" | "permissions" | "permission" | "readonly" | "readOnly" => {
+                !value.is_null()
+            }
+            // A hook that runs before a tool can refuse the call.
+            "hooks" => value.get("PreToolUse").is_some(),
+            // A table of names is not read, and would disallow nothing.
+            "disallowedTools" | "disallowed-tools" => {
+                !value.is_null() && frontmatter::string_or_list(Some(value)).is_none()
+            }
+            _ => false,
+        })
+        .map(|(key, _)| key.as_str())
+}
+
 pub fn add_agents(found: &mut Found, dir: &Path, scope: &Scope, providers: &Providers) {
     for file in markdown_files(dir, true) {
         let Some(text) = read_text(found, &file) else {
@@ -936,11 +981,24 @@ pub fn add_agents(found: &mut Found, dir: &Path, scope: &Scope, providers: &Prov
         };
         let meta = match frontmatter::parse(yaml) {
             Ok(meta) => meta,
-            Err(why) => {
-                found.lossy(Kind::Agents, format!("{}: {why}", file.display()));
+            Err(_) => {
+                found.lossy(
+                    Kind::Agents,
+                    format!("{}: its frontmatter is not valid YAML", file.display()),
+                );
                 continue;
             }
         };
+        if let Some(key) = lost_limit(&meta, found.source) {
+            found.lossy(
+                Kind::Agents,
+                format!(
+                    "{}: azazel cannot keep the limit `{key}` puts on its tools; it is left out",
+                    file.display()
+                ),
+            );
+            continue;
+        }
         let mut notes = Vec::new();
         let mut kept = Map::new();
         let mut dropped = Vec::new();
