@@ -3,10 +3,12 @@
 //! under `unified/`, whose history is a published snapshot with a journal of changes after it.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use azazel_ai::{Block, ModelOverride, ProviderSettings, WireApi};
+use azazel_core::paths::canonical;
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::convert::{
@@ -93,10 +95,9 @@ fn models(found: &mut Found, root: &Path, config: &Value) -> Models {
         let builtin = name == "mistral"
             && text(entry, "api_base").is_none_or(|url| url.trim_end_matches('/') == MISTRAL_URL);
         let id = plain_id(name);
-        if let Some(variable) = text(entry, "api_key_env_var") {
-            variables.insert(variable.to_string(), id.clone());
-        }
+        let variable = text(entry, "api_key_env_var").map(|v| (v.to_string(), id.clone()));
         if builtin {
+            variables.extend(variable);
             continue;
         }
         let api = match text(entry, "api_style").unwrap_or("openai") {
@@ -112,6 +113,7 @@ fn models(found: &mut Found, root: &Path, config: &Value) -> Models {
             );
             continue;
         };
+        variables.extend(variable);
         let mut settings = ProviderSettings {
             api: Some(api),
             base_url: Some(base_url.to_string()),
@@ -185,7 +187,7 @@ fn models(found: &mut Found, root: &Path, config: &Value) -> Models {
         found.lossy(
             Kind::Keys,
             format!(
-                ".env: variables no provider names are left there: {}",
+                ".env: variables of no provider that is carried over are left there: {}",
                 unused.join(", ")
             ),
         );
@@ -316,8 +318,149 @@ fn plain_name(name: &str) -> bool {
     matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none()
 }
 
+/// Vibe's tools, by their names now and before.
+const TOOLS: [&str; 27] = [
+    "read_file",
+    "read",
+    "write_file",
+    "edit",
+    "search_replace",
+    "grep",
+    "bash",
+    "bash_output",
+    "bash_stdin",
+    "bash_sessions",
+    "bash_log_file",
+    "git_bash",
+    "git_bash_output",
+    "git_bash_stdin",
+    "git_bash_sessions",
+    "git_bash_log_file",
+    "powershell",
+    "powershell_output",
+    "powershell_stdin",
+    "powershell_sessions",
+    "powershell_log_file",
+    "ask_user_question",
+    "skill",
+    "task",
+    "todo",
+    "web_fetch",
+    "web_search",
+];
+
+enum Access {
+    All,
+    Only(Vec<&'static str>),
+    Without(Vec<&'static str>),
+}
+
+/// azazel's tools for what a pattern of `enabled_tools` or `disabled_tools` names: a `*` pattern or, after
+/// `re:`, a regular expression, neither minding case. `None` when it names none of Vibe's own.
+fn named(pattern: &str) -> Option<Vec<&'static str>> {
+    let expression = match pattern.strip_prefix("re:") {
+        Some(expression) => expression.to_string(),
+        None => regex::escape(pattern)
+            .replace("\\*", ".*")
+            .replace("\\?", ".")
+            .replace("\\[!", "[^")
+            .replace("\\[", "[")
+            .replace("\\]", "]"),
+    };
+    let expression = Regex::new(&format!("(?i)^(?:{expression})$")).ok()?;
+    let tools: Vec<&str> = TOOLS
+        .into_iter()
+        .filter(|name| expression.is_match(name))
+        .map(|name| tool_name(Source::Vibe, name).unwrap_or(name))
+        .collect();
+    (!tools.is_empty()).then_some(tools)
+}
+
+/// What an agent may use, never more than Vibe gave it; the error says why azazel cannot put
+/// that into an agent file.
+fn access(agent: &Value, servers: bool) -> Result<Access, String> {
+    let patterns = |key: &str| -> Vec<&str> {
+        tables(agent, key)
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|pattern| !pattern.is_empty())
+            .collect()
+    };
+    let all = |key: &str| -> Result<Vec<&'static str>, String> {
+        let mut tools = Vec::new();
+        for pattern in patterns(key) {
+            tools.extend(
+                named(pattern)
+                    .ok_or_else(|| format!("`{key}` names `{pattern}`, which is no tool azazel can say"))?,
+            );
+        }
+        Ok(tools)
+    };
+    let enabled = all("enabled_tools")?;
+    let mut disabled = all("disabled_tools")?;
+    // A pattern would also take the tools of MCP servers, which cannot be listed here.
+    let wild = |pattern: &&str| pattern.starts_with("re:") || pattern.contains(['*', '?', '[']);
+    if servers && enabled.is_empty() && patterns("disabled_tools").iter().any(wild) {
+        return Err("a pattern of `disabled_tools` may also cover tools of MCP servers".to_string());
+    }
+    // A tool Vibe would ask for first, or never run.
+    for (name, settings) in agent["tools"].as_object().into_iter().flatten() {
+        if matches!(text(settings, "permission"), Some("ask" | "never")) {
+            disabled
+                .extend(named(name).ok_or_else(|| {
+                    format!("`tools.{name}.permission` limits a tool azazel does not have")
+                })?);
+        }
+    }
+    // Which skills it may load cannot be said, so it loads none.
+    if ["enabled_skills", "disabled_skills"]
+        .iter()
+        .any(|key| !patterns(key).is_empty())
+    {
+        disabled.push("skill");
+    }
+    // What else can do the same: a shell and `eval` can do what was taken away.
+    let mut without: Vec<&'static str> = Vec::new();
+    for &tool in &disabled {
+        let also: &[&'static str] = match tool {
+            "shell" => &["shell", "eval", "pty"],
+            "edit" => &["edit", "patch", "eval"],
+            "write" => &["write", "patch", "eval"],
+            _ => &[],
+        };
+        for &tool in [tool].iter().chain(also) {
+            if !without.contains(&tool) {
+                without.push(tool);
+            }
+        }
+    }
+    if enabled.is_empty() {
+        return Ok(match without.is_empty() {
+            true => Access::All,
+            false => Access::Without(without),
+        });
+    }
+    let mut only: Vec<&'static str> = Vec::new();
+    for tool in enabled {
+        if !disabled.contains(&tool) && !only.contains(&tool) {
+            only.push(tool);
+        }
+    }
+    match only.is_empty() {
+        true => Err("it may use no tool".to_string()),
+        false => Ok(Access::Only(only)),
+    }
+}
+
 /// `agents/<name>.toml`, whose prompt is `prompts/<system_prompt_id>.md`.
-fn agents(found: &mut Found, dir: &Path, prompts: &[PathBuf], scope: &Scope, models: Option<&Models>) {
+fn agents(
+    found: &mut Found,
+    dir: &Path,
+    prompts: &[PathBuf],
+    scope: &Scope,
+    models: Option<&Models>,
+    servers: bool,
+) {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -339,16 +482,17 @@ fn agents(found: &mut Found, dir: &Path, prompts: &[PathBuf], scope: &Scope, mod
         meta.insert("name".to_string(), json!(name));
         let description = text(&agent, "description").or_else(|| text(&agent, "display_name"));
         meta.insert("description".to_string(), json!(description.unwrap_or(name)));
-        let renamed = |key: &str| -> Vec<Value> {
-            tables(&agent, key)
-                .filter_map(Value::as_str)
-                .map(|tool| json!(tool_name(Source::Vibe, tool).unwrap_or(tool)))
-                .collect()
-        };
-        for (key, to) in [("enabled_tools", "tools"), ("disabled_tools", "disallowed-tools")] {
-            let tools = renamed(key);
-            if !tools.is_empty() {
-                meta.insert(to.to_string(), Value::Array(tools));
+        match access(&agent, servers) {
+            Ok(Access::All) => {}
+            Ok(Access::Only(tools)) => {
+                meta.insert("tools".to_string(), json!(tools));
+            }
+            Ok(Access::Without(tools)) => {
+                meta.insert("disallowed-tools".to_string(), json!(tools));
+            }
+            Err(why) => {
+                found.lossy(Kind::Agents, format!("{}: {why}; it is left out", file.display()));
+                continue;
             }
         }
         if let Some(alias) = text(&agent, "active_model") {
@@ -443,17 +587,27 @@ fn settings(found: &mut Found, root: &Path, config: &Value) {
 }
 
 /// What Vibe holds for `project` alone.
-pub fn scan_project(_env: &Env, project: &Path, found: &mut Found) {
+pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
     let here = Scope::Project(project.to_path_buf());
     let ours = project.join(".vibe");
     // A project's `.vibe` is the user's own when the project is the home directory.
-    if ours != found.root {
+    if canonical(&ours) != canonical(&found.root) {
         let mut user = Found::new(Source::Vibe, &found.root);
         let user_config = config_of(&mut user, &found.root);
+        let has_servers = |config: &Value| tables(config, "mcp_servers").next().is_some();
+        let own_servers = user_config.as_ref().is_some_and(has_servers)
+            || config_of(&mut user, &ours).as_ref().is_some_and(has_servers);
         let models = user_config.map(|config| models(&mut user, &found.root, &config));
         add_skills(found, &ours.join("skills"), &here);
         let prompts = [ours.join("prompts"), found.root.join("prompts")];
-        agents(found, &ours.join("agents"), &prompts, &here, models.as_ref());
+        agents(
+            found,
+            &ours.join("agents"),
+            &prompts,
+            &here,
+            models.as_ref(),
+            own_servers,
+        );
         if let Some(config) = config_of(found, &ours) {
             servers(found, &config, &here);
             let others: Vec<&str> = config
@@ -482,7 +636,7 @@ pub fn scan_project(_env: &Env, project: &Path, found: &mut Found) {
         });
     }
     let shared = project.join(".agents").join("skills");
-    if shared.is_dir() {
+    if shared.is_dir() && canonical(project) != canonical(&env.home) {
         found.in_place.push(InPlace {
             kind: Kind::Skills,
             path: shared,
@@ -518,19 +672,21 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
         &[root.join("prompts")],
         &home,
         Some(&models),
+        tables(&config, "mcp_servers").next().is_some(),
     );
     add_context_file(&mut found, &root.join("AGENTS.md"), &home, "vibe-agents.md", env);
     // Only that they exist: the files hold tokens.
-    for (file, provider) in [
-        ("oidc_tokens.json", "mistral"),
-        ("mcp_oauth_tokens.json", "mcp servers"),
-    ] {
-        if root.join(file).is_file() {
-            found.logins.push(Login {
-                provider: provider.to_string(),
-                who: None,
-            });
-        }
+    if root.join("oidc_tokens.json").is_file() {
+        found.logins.push(Login {
+            provider: "mistral".to_string(),
+            who: None,
+        });
+    }
+    if root.join("mcp_oauth_tokens.json").is_file() {
+        found.lossy(
+            Kind::Mcp,
+            "mcp_oauth_tokens.json: sign-ins of servers are not carried over; sign in with `azazel mcp login`",
+        );
     }
 
     let logging = &config["session_logging"];
@@ -563,28 +719,84 @@ fn document(path: &Path) -> Result<Value, String> {
     serde_json::from_slice(&body).map_err(|e| format!("{}: not valid JSON: {e}", path.display()))
 }
 
-/// The complete lines of a journal: a last line without its end was never committed.
-fn records(path: &Path) -> Result<Vec<Value>, String> {
-    let file = match std::fs::File::open(path) {
+/// The complete lines of a journal from byte `from` on, and how many of them are not JSON. A
+/// last line without its end was never committed.
+fn records(path: &Path, from: u64) -> Result<(Vec<Value>, usize), String> {
+    let why = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+        Err(e) => return Err(why(e)),
     };
+    file.seek(SeekFrom::Start(from)).map_err(why)?;
     let mut reader = BufReader::new(file);
-    let mut out = Vec::new();
+    let (mut out, mut broken) = (Vec::new(), 0);
     let mut line = Vec::new();
     loop {
         line.clear();
-        let read = reader
-            .read_until(b'\n', &mut line)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let read = reader.read_until(b'\n', &mut line).map_err(why)?;
         if read == 0 || !line.ends_with(b"\n") {
-            return Ok(out);
+            return Ok((out, broken));
         }
-        if let Ok(record) = serde_json::from_slice(&line) {
-            out.push(record);
+        match serde_json::from_slice(&line) {
+            Ok(record) => out.push(record),
+            Err(_) if line.trim_ascii().is_empty() => {}
+            Err(_) => broken += 1,
         }
     }
+}
+
+/// The newest checkpoint of a log and the byte after it, found from the end: what stands
+/// before it is not read.
+fn newest_checkpoint(path: &Path) -> std::io::Result<Option<(u64, Value)>> {
+    let checkpoint = |line: &[u8]| {
+        let may_be = line.windows(12).any(|window| window == b"\"checkpoint\"");
+        let record: Value = may_be.then(|| serde_json::from_slice(line).ok()).flatten()?;
+        (record["type"] == "checkpoint").then_some(record)
+    };
+    let mut file = std::fs::File::open(path)?;
+    let mut start = file.metadata()?.len();
+    let mut tail: Vec<u8> = Vec::new();
+    let mut block = 64 * 1024;
+    loop {
+        let step = start.min(block);
+        start -= step;
+        let mut head = vec![0; step as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut head)?;
+        head.append(&mut tail);
+        tail = head;
+        while let Some(end) = tail.iter().rposition(|byte| *byte == b'\n') {
+            let before = tail[..end].iter().rposition(|byte| *byte == b'\n');
+            // The line may begin in what is not read yet.
+            let Some(begin) = before.map(|at| at + 1).or((start == 0).then_some(0)) else {
+                break;
+            };
+            if let Some(record) = checkpoint(&tail[begin..end]) {
+                return Ok(Some((start + end as u64 + 1, record)));
+            }
+            tail.truncate(begin);
+        }
+        if start == 0 {
+            return Ok(None);
+        }
+        block *= 2;
+    }
+}
+
+/// Whether a file of `logs/` is a log: `<first sequence>-<id>.jsonl`.
+fn log_name(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let parts = name.strip_suffix(".jsonl").and_then(|name| name.split_once('-'));
+    parts.is_some_and(|(first, id)| {
+        first.len() == 16
+            && first.bytes().all(|b| b.is_ascii_digit())
+            && id.len() == 32
+            && id.bytes().all(|b| b.is_ascii_hexdigit())
+    })
 }
 
 /// A session of the unified store: where its published documents are, and the journal after them.
@@ -594,12 +806,14 @@ struct Store {
     documents: PathBuf,
     /// `checkpoint`, `runtime_state` and `projection_state`: `{path, chunks}`.
     manifest: Value,
-    journal: Vec<Value>,
+    /// The file of the changes since, and the byte they begin at.
+    journal: Option<(PathBuf, u64)>,
 }
 
 impl Store {
     /// Follows `CURRENT`: to a generation and its journal, or to the newest log and its
-    /// newest checkpoint.
+    /// newest checkpoint. A log stands for itself, as in Vibe: the logs it was forked or
+    /// continued from are not needed, and one without a checkpoint is damaged.
     fn open(dir: &Path) -> Result<Store, String> {
         let current = document(&dir.join("CURRENT"))?;
         let damaged = || format!("{}: the session store is damaged", dir.display());
@@ -609,33 +823,27 @@ impl Store {
                 .flatten()
                 .flatten()
                 .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+                .filter(|path| log_name(path))
                 .max()
                 .ok_or_else(damaged)?;
-            let mut journal = records(&log)?;
-            let at = journal
-                .iter()
-                .rposition(|record| record["type"] == "checkpoint")
-                .ok_or_else(damaged)?;
-            let after = journal.split_off(at + 1);
+            let (after, mut record) = newest_checkpoint(&log)
+                .map_err(|e| format!("{}: {e}", log.display()))?
+                .ok_or_else(|| format!("{}: the session log has no checkpoint", log.display()))?;
             return Ok(Store {
                 dir: dir.to_path_buf(),
                 documents: dir.join("documents"),
-                manifest: journal.pop().ok_or_else(damaged)?["payload"].take(),
-                journal: after,
+                manifest: record["payload"].take(),
+                journal: Some((log, after)),
             });
         }
         let generations = dir.join("generations");
         let generation = current["generation"].to_string().trim_matches('"').to_string();
         let generation = below(&generations, &generation).ok_or_else(damaged)?;
         let manifest = document(&generation.join("manifest.json"))?;
-        let journal = match manifest["recovery_journal_segment"]["path"]
+        let journal = manifest["recovery_journal_segment"]["path"]
             .as_str()
             .and_then(|path| below(dir, path))
-        {
-            Some(path) => records(&path)?,
-            None => Vec::new(),
-        };
+            .map(|path| (path, 0));
         Ok(Store {
             dir: dir.to_path_buf(),
             documents: generation,
@@ -683,14 +891,19 @@ impl Store {
         Ok(items)
     }
 
-    /// The history a user sees: the published one, with the journal's changes applied.
-    fn history(&self) -> Result<Vec<Value>, String> {
+    /// The history a user sees: the published one, with the journal's changes applied. Also
+    /// how many lines of the journal cannot be read.
+    fn history(&self) -> Result<(Vec<Value>, usize), String> {
         let projection = self.envelope("projection_state")?;
         let mut entries = self.chunked("projection_state")?;
         if entries.is_empty() {
             entries = entries_of(&projection["snapshot"]);
         }
-        for record in &self.journal {
+        let (journal, broken) = match &self.journal {
+            Some((path, from)) => records(path, *from)?,
+            None => (Vec::new(), 0),
+        };
+        for record in &journal {
             let payload = &record["payload"];
             match record["type"].as_str() {
                 Some("projection_advanced") => entries = entries_of(&payload["snapshot"]),
@@ -719,7 +932,7 @@ impl Store {
                 _ => {}
             }
         }
-        Ok(entries)
+        Ok((entries, broken))
     }
 
     /// The newest compaction summary the model's context holds.
@@ -795,8 +1008,9 @@ fn sessions(found: &mut Found, save_dir: &Path, prefix: &str) -> Vec<ChatRef> {
             }
         };
         let session = &runtime["session_metadata"];
-        // A sub-agent's session is read with the session that started it.
-        if text(session, "root_session_id").is_some_and(|root| root != id) {
+        // A sub-agent's session is read with the session that started it. A fork carries the
+        // root of the session it came from too, and is a chat of its own.
+        if runtime["identity"]["kind"] == "subagent" || text(session, "subagent_spawn_key").is_some() {
             continue;
         }
         held.insert(id.clone());
@@ -1055,7 +1269,11 @@ fn effect(entry: &Value) -> (Block, Turn) {
 /// A conversation of the unified store. The ids of the sub-agents it started are added to
 /// `children`.
 fn read_history(store: &Store, chat: &mut Chat, children: &mut Vec<String>) -> Result<(), String> {
-    let entries = store.history()?;
+    let (entries, broken) = store.history()?;
+    if broken > 0 {
+        chat.dropped
+            .push(format!("{broken} lines of the journal that are not JSON"));
+    }
     let mut summary = store.summary();
     let last_compaction = entries
         .iter()

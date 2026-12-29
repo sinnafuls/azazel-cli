@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use azazel_ai::{Block, ModelOverride, ProviderSettings, WireApi};
+use azazel_core::paths::canonical;
 use serde_json::{Map, Value, json};
 
 use super::convert::{
@@ -168,15 +169,6 @@ fn models(found: &mut Found, env: &Env, config: &Value) {
         let what = format!("provider {name}");
         let base_url = text(entry, "base_url");
         let id = builtin(name).map_or_else(|| plain_id(name), str::to_string);
-        match text(entry, "api_key") {
-            Some(IN_SECRET_STORE) => in_keyring.push(name.clone()),
-            Some(key) => found.keys.push(Key {
-                provider: id.clone(),
-                key: Secret::new(key),
-                origin: format!("config.toml ({what})"),
-            }),
-            None => {}
-        }
         let custom = builtin(name).is_none();
         if custom && base_url.is_none() {
             found.lossy(
@@ -187,31 +179,42 @@ fn models(found: &mut Found, env: &Env, config: &Value) {
             );
             continue;
         }
-        ids.insert(name.to_ascii_lowercase().replace('_', "-"), id.clone());
-        if let Some(model) = text(entry, "model") {
-            models.insert(id.clone(), model.to_string());
-        }
         // DeepSeek's own address is what azazel uses anyway.
         let own_address = base_url.filter(|url| !(id == "deepseek" && url.contains("api.deepseek.com")));
-        if own_address.is_none() {
-            continue;
-        }
-        let mut settings = ProviderSettings {
-            base_url: own_address.map(str::to_string),
-            api_key_env: text(entry, "api_key_env").map(str::to_string),
-            ..ProviderSettings::default()
-        };
-        if custom || text(entry, "wire").is_some() {
-            let Some(api) = wire_of(text(entry, "wire")) else {
+        let mut api = None;
+        if own_address.is_some() && (custom || text(entry, "wire").is_some()) {
+            api = wire_of(text(entry, "wire"));
+            if api.is_none() {
                 found.lossy(
                     Kind::Models,
                     format!("{what}: azazel does not speak its `wire`; it is left out"),
                 );
-                ids.remove(&name.to_ascii_lowercase().replace('_', "-"));
                 continue;
-            };
-            settings.api = Some(api);
+            }
         }
+        // From here on the provider is carried over, and so is its key.
+        match text(entry, "api_key") {
+            Some(IN_SECRET_STORE) => in_keyring.push(name.clone()),
+            Some(key) => found.keys.push(Key {
+                provider: id.clone(),
+                key: Secret::new(key),
+                origin: format!("config.toml ({what})"),
+            }),
+            None => {}
+        }
+        ids.insert(name.to_ascii_lowercase().replace('_', "-"), id.clone());
+        if let Some(model) = text(entry, "model") {
+            models.insert(id.clone(), model.to_string());
+        }
+        if own_address.is_none() {
+            continue;
+        }
+        let mut settings = ProviderSettings {
+            api,
+            base_url: own_address.map(str::to_string),
+            api_key_env: text(entry, "api_key_env").map(str::to_string),
+            ..ProviderSettings::default()
+        };
         for (header, value) in entry["http_headers"].as_object().into_iter().flatten() {
             if let Some(value) = value.as_str() {
                 settings.headers.insert(header.clone(), value.to_string());
@@ -268,6 +271,12 @@ fn models(found: &mut Found, env: &Env, config: &Value) {
                 }
                 in_keyring.retain(|missing| !missing.eq_ignore_ascii_case(name));
             }
+            None if !value.is_empty() && !value.starts_with('{') => found.lossy(
+                Kind::Keys,
+                format!(
+                    "secrets.json ({name}): the key of a provider that is not carried over is left there"
+                ),
+            ),
             _ => found.logins.push(Login {
                 provider: plain_id(name),
                 who: None,
@@ -422,6 +431,53 @@ fn plain_name(name: &str) -> bool {
         && !name.contains(['/', '\\', ':'])
 }
 
+/// The tools a profile must not have: what its posture, its permissions and its role take away.
+/// A role that only reads has a bounded shell in DeepSeek TUI, which azazel cannot say, so it
+/// gets none. `approval_required` has no form in an agent file either.
+fn restrictions(agent: &Value, name: &str) -> Result<Vec<&'static str>, String> {
+    let mut read_only = match text(&agent["tools"], "posture").map(str::trim) {
+        None => false,
+        Some("read-only" | "readonly" | "read_only") => true,
+        Some(other) => return Err(format!("tools.posture `{other}` is not one azazel knows")),
+    };
+    read_only |= agent["permissions"]["approval_required"] == true;
+    let role = ["base_role", "role_hint", "name"]
+        .iter()
+        .find_map(|key| text(agent, key))
+        .unwrap_or(name);
+    read_only |= matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "explore"
+            | "scout"
+            | "exploration"
+            | "explorer"
+            | "reviewer"
+            | "review"
+            | "code-review"
+            | "code_review"
+            | "planner"
+            | "plan"
+            | "planning"
+            | "awaiter"
+            | "advisor"
+            | "consultant"
+            | "oracle"
+            | "test"
+            | "verifier"
+            | "verify"
+            | "verification"
+            | "validator"
+            | "tester"
+    );
+    Ok(if read_only {
+        vec!["edit", "write", "patch", "shell", "eval", "pty"]
+    } else if agent["permissions"]["allow_shell"] == false {
+        vec!["shell", "eval", "pty"]
+    } else {
+        Vec::new()
+    })
+}
+
 /// The agent profiles of a directory: markdown definitions, and TOML ones.
 fn agents(found: &mut Found, dir: &Path, scope: &Scope) {
     add_agents(found, dir, scope, &Providers::default());
@@ -464,7 +520,18 @@ fn agents(found: &mut Found, dir: &Path, scope: &Scope) {
             }
         }
         let mut notes = Vec::new();
-        for key in ["model", "tools", "permissions", "persona", "loadout", "base_role"] {
+        match restrictions(&agent, name) {
+            Ok(without) if without.is_empty() => {}
+            Ok(without) => {
+                notes.push(format!("kept from: {}", without.join(", ")));
+                meta.insert("disallowed-tools".to_string(), json!(without));
+            }
+            Err(why) => {
+                found.lossy(Kind::Agents, format!("{}: {why}; it is left out", file.display()));
+                continue;
+            }
+        }
+        for key in ["model", "persona", "loadout"] {
             if agent.get(key).is_some() && !(key == "model" && meta.contains_key("model")) {
                 notes.push(format!("`{key}` dropped"));
             }
@@ -510,22 +577,28 @@ pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
     let here = Scope::Project(project.to_path_buf());
     let ours = project.join(".codewhale");
     // A project's `.codewhale` is the user's own when the project is the home directory.
-    if !homes(env).contains(&ours) {
+    let own = canonical(&ours);
+    if !homes(env).iter().any(|home| canonical(home) == own) {
         add_skills(found, &ours.join("skills"), &here);
-        add_commands(found, &ours.join("commands"), &here, false, &Providers::default());
+        // The program moves these over from the older directory when it first needs them.
+        let older = |name: &str| match ours.join(name) {
+            path if path.exists() => path,
+            _ => project.join(".deepseek").join(name),
+        };
+        add_commands(found, &older("commands"), &here, false, &Providers::default());
         agents(found, &ours.join("agents"), &here);
         servers(found, &ours.join("mcp.json"), &here);
         add_context_file(
             found,
-            &ours.join("instructions.md"),
+            &older("instructions.md"),
             &here,
             "codewhale-instructions.md",
             env,
         );
-        if ours.join("config.toml").is_file() {
+        if older("config.toml").is_file() {
             found.lossy(
                 Kind::Settings,
-                ".codewhale/config.toml of this project is not converted: copy what you need into .azazel/config.toml",
+                "this project's config.toml is not converted: copy what you need into .azazel/config.toml",
             );
         }
     }
@@ -537,7 +610,7 @@ pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         });
     }
     let shared = project.join(".agents").join("skills");
-    if shared.is_dir() {
+    if shared.is_dir() && canonical(project) != canonical(&env.home) {
         found.in_place.push(InPlace {
             kind: Kind::Skills,
             path: shared,
@@ -632,6 +705,18 @@ fn sessions(found: &mut Found, env: &Env) -> Vec<ChatRef> {
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "json"))
+            // Other files stand beside the sessions: an id has no dot, and the list of
+            // running programs is none.
+            .filter(|path| {
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| {
+                        stem != "session_boot_owners"
+                            && stem
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    })
+            })
             .collect();
         files.sort();
         for file in files {
@@ -677,6 +762,27 @@ fn summary_in(text: &str) -> Option<&str> {
     marked.then_some(text)
 }
 
+/// The messages of the journal that are on no path to its leaf.
+fn other_branches(journal: &Value) -> usize {
+    let (Some(entries), Some(leaf)) = (journal["entries"].as_array(), journal["leaf_id"].as_str()) else {
+        return 0;
+    };
+    let parents: HashMap<&str, Option<&str>> = entries
+        .iter()
+        .filter_map(|entry| Some((entry["id"].as_str()?, entry["parent_id"].as_str())))
+        .collect();
+    let mut active = HashSet::new();
+    let mut at = Some(leaf);
+    while let Some(id) = at.filter(|id| active.insert(*id)) {
+        at = parents.get(id).copied().flatten();
+    }
+    entries
+        .iter()
+        .filter(|entry| matches!(entry["kind"].as_str(), Some("message" | "user" | "assistant")))
+        .filter(|entry| entry["id"].as_str().is_some_and(|id| !active.contains(id)))
+        .count()
+}
+
 /// Reads a session document.
 pub fn read_chat(reference: &ChatRef) -> Result<Chat, String> {
     let file = &reference.file;
@@ -717,6 +823,10 @@ pub fn read_chat(reference: &ChatRef) -> Result<Chat, String> {
                     let Some(words) = text(block, "text") else {
                         continue;
                     };
+                    // The mark the program puts beside a summary it wrote.
+                    if words.trim() == "<!-- codewhale.compaction-checkpoint.v1 -->" {
+                        continue;
+                    }
                     match summary_in(words) {
                         Some(found) if !assistant => summary = Some(found.to_string()),
                         // What the program tells the model about the turn.
@@ -798,6 +908,10 @@ pub fn read_chat(reference: &ChatRef) -> Result<Chat, String> {
             _ => continue,
         };
         chat.turns.push(Turn { at: None, kind });
+    }
+    let others = other_branches(&document["journal"]);
+    if others > 0 {
+        chat.dropped.push(format!("{others} messages of other branches"));
     }
     if unknown > 0 {
         chat.dropped

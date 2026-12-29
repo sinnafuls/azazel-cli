@@ -3020,6 +3020,194 @@ fn an_agent_whose_tool_limit_cannot_be_kept_is_left_out() {
     assert_eq!(found.lossy.len(), 3, "{:?}", found.lossy);
 }
 
+// ---------------------------------------------------------------- limits and stores of three readers
+
+fn put(sandbox: &Sandbox, path: &str, body: &str) {
+    let path = sandbox.path(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, body).unwrap();
+}
+
+#[test]
+fn a_limited_vibe_agent_never_gets_more_tools() {
+    let sandbox = Sandbox::new("vibe");
+    for (name, body) in [
+        ("old-names", r#"disabled_tools = ["search_replace"]"#),
+        ("pattern", r#"disabled_tools = ["re:(bash|powershell)"]"#),
+        ("unknown", r#"disabled_tools = ["serena_edit"]"#),
+        ("only", "enabled_tools = [\"read\", \"grep\"]"),
+        ("asks", "[tools.bash]\npermission = \"never\""),
+    ] {
+        put(&sandbox, &format!("home/.vibe/agents/{name}.toml"), body);
+    }
+    let found = sandbox.found(Source::Vibe);
+    // The configuration has MCP servers: a pattern might have covered their tools.
+    assert!(lossy(&found, "may also cover tools of MCP servers"));
+    assert!(lossy(&found, "`disabled_tools` names `serena_edit`"));
+    assert!(
+        !found
+            .files
+            .iter()
+            .any(|f| f.to.ends_with("unknown.md") || f.to.ends_with("pattern.md"))
+    );
+    let old = text_of(&found, "agents/old-names.md");
+    assert!(
+        old.contains("disallowed-tools") && old.contains("- edit") && old.contains("- eval"),
+        "{old}"
+    );
+    let asks = text_of(&found, "agents/asks.md");
+    assert!(asks.contains("- shell") && asks.contains("- pty"), "{asks}");
+    let only = text_of(&found, "agents/only.md");
+    assert!(only.contains("tools:\n- read\n- grep\n"), "{only}");
+}
+
+#[test]
+fn a_limited_deepseek_profile_keeps_its_limits() {
+    let sandbox = Sandbox::new("deepseek");
+    let dir = "home/.codewhale/agents";
+    put(
+        &sandbox,
+        &format!("{dir}/looks.toml"),
+        "id = \"looks\"\n[tools]\nposture = \"read-only\"\n",
+    );
+    put(
+        &sandbox,
+        &format!("{dir}/quiet.toml"),
+        "id = \"quiet\"\n[permissions]\nallow_shell = false\n",
+    );
+    put(
+        &sandbox,
+        &format!("{dir}/odd.toml"),
+        "id = \"odd\"\n[tools]\nposture = \"sideways\"\n",
+    );
+    let found = sandbox.found(Source::Deepseek);
+    let looks = text_of(&found, "agents/looks.md");
+    assert!(looks.contains("- edit") && looks.contains("- shell"), "{looks}");
+    let quiet = text_of(&found, "agents/quiet.md");
+    assert!(quiet.contains("- shell") && !quiet.contains("- edit"), "{quiet}");
+    // A role that only reads, by its name.
+    assert!(text_of(&found, "agents/scout.md").contains("- edit"));
+    assert!(lossy(&found, "`sideways`"));
+}
+
+/// A Vibe session kept as a log, with `header` in its first record.
+fn vibe_log(
+    sandbox: &Sandbox,
+    id: &str,
+    session: serde_json::Value,
+    header: serde_json::Value,
+    checkpoint: bool,
+) {
+    let dir = format!("home/.vibe/logs/session/unified/{id}");
+    put(
+        sandbox,
+        &format!("{dir}/CURRENT"),
+        &serde_json::json!({ "session_id": id, "layout": "log" }).to_string(),
+    );
+    let runtime = serde_json::json!({ "session_metadata": session });
+    put(
+        sandbox,
+        &format!("{dir}/documents/runtime.json"),
+        &runtime.to_string(),
+    );
+    // Longer than the first block read from the end of the log.
+    let filler = "x".repeat(100_000);
+    let entry = serde_json::json!({ "type": "message", "id": "m1", "role": "user",
+                                    "content": [{ "type": "text", "text": id }] });
+    let history = serde_json::json!({ "snapshot": { "history": { "entries": [entry] } } });
+    put(
+        sandbox,
+        &format!("{dir}/documents/projection.json"),
+        &history.to_string(),
+    );
+    let mut log = format!(
+        "{}\n",
+        serde_json::json!({ "type": "log_header", "payload": header })
+    );
+    if checkpoint {
+        let record = serde_json::json!({ "type": "checkpoint", "payload": { "filler": filler,
+            "runtime_state": { "path": "runtime.json" }, "projection_state": { "path": "projection.json" } } });
+        log.push_str(&format!("{record}\nnot json\n{{\"torn"));
+    }
+    put(
+        sandbox,
+        &format!("{dir}/logs/0000000000000007-{}.jsonl", "a".repeat(32)),
+        &log,
+    );
+}
+
+#[test]
+fn vibe_forks_are_chats_and_a_log_stands_for_itself() {
+    let sandbox = Sandbox::new("vibe");
+    let parent = serde_json::json!({ "parent": { "session_id": "gone", "log_id": "b", "end_sequence": 3,
+                                                 "end_offset": 10, "kind": "fork" } });
+    vibe_log(
+        &sandbox,
+        "s-fork",
+        serde_json::json!({ "root_session_id": "s-unified" }),
+        parent.clone(),
+        true,
+    );
+    vibe_log(&sandbox, "s-bare", serde_json::json!({}), parent, false);
+    let found = sandbox.found(Source::Vibe);
+    let fork = found
+        .chats
+        .iter()
+        .find(|chat| chat.id == "s-fork")
+        .expect("a fork is a chat");
+    let chat = read_chat(&found, fork).unwrap();
+    assert_eq!(spoken(&chat.turns), ["user: s-fork"]);
+    assert_eq!(chat.dropped, ["1 lines of the journal that are not JSON"]);
+    assert!(!found.chats.iter().any(|chat| chat.id == "s-child"));
+    let problems = format!("{:?}", found.problems);
+    assert!(
+        problems.contains("s-bare") && problems.contains("no checkpoint"),
+        "{problems}"
+    );
+}
+
+#[test]
+fn listing_vibe_sessions_leaves_their_journals_alone() {
+    let sandbox = Sandbox::new("vibe");
+    let journal = sandbox.path("home/.vibe/logs/session/unified/s-unified/journal/0000000000000001.jsonl");
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    let found = sandbox.found(Source::Vibe);
+    assert_eq!(found.chats[0].id, "s-unified");
+    assert!(read_chat(&found, &found.chats[0]).is_err());
+}
+
+#[test]
+fn deepseek_branches_that_are_left_behind_are_named() {
+    let sandbox = Sandbox::new("deepseek");
+    let path = sandbox.path("home/.codewhale/sessions/s1.json");
+    let mut session: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    session["journal"] = serde_json::json!({ "leaf_id": "b", "entries": [
+        { "id": "a", "kind": "message" },
+        { "id": "b", "parent_id": "a", "kind": "message" },
+        { "id": "c", "parent_id": "a", "kind": "message" },
+    ] });
+    std::fs::write(&path, session.to_string()).unwrap();
+    let found = sandbox.found(Source::Deepseek);
+    let chat = read_chat(&found, &found.chats[0]).unwrap();
+    assert_eq!(chat.dropped, ["1 messages of other branches"]);
+}
+
+#[test]
+fn the_home_directory_as_a_project_finds_the_users_things_once() {
+    for (name, source) in [
+        ("kimi", Source::Kimi),
+        ("vibe", Source::Vibe),
+        ("deepseek", Source::Deepseek),
+    ] {
+        let sandbox = Sandbox::new(name);
+        let found = scan(&sandbox.env(), &sandbox.path("home"), &[source]).remove(0);
+        let skills = found.files.iter().filter(|f| f.to.ends_with("changelog")).count();
+        assert_eq!(skills, 1, "{name}");
+        assert!(found.files.iter().all(|f| f.scope == Scope::Home), "{name}");
+    }
+}
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.
@@ -3649,6 +3837,11 @@ fn deepseek_config_resources_and_sign_ins_are_found() {
     assert_eq!(found.servers[1].timeout, Some(90));
     assert_eq!(file_to(&found, "skills/changelog").kind, Kind::Skills);
     assert_eq!(file_to(&found, "commands/review.md").kind, Kind::Commands);
+    // Not yet moved out of the older project directory.
+    assert_eq!(
+        file_to(&found, "commands/ship.md").scope,
+        Scope::Project(sandbox.project())
+    );
     assert!(text_of(&found, "agents/scout.md").contains("Read, do not edit."));
     assert!(lossy(&found, "cannot be a file name"));
     assert_eq!(found.memories.len(), 2);

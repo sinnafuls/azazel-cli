@@ -1213,7 +1213,8 @@ pub fn image_block(url: &str) -> Block {
         .and_then(|rest| rest.split_once(";base64,"))
     {
         Some((mime, data)) => Block::Image {
-            mime: mime.to_string(),
+            // Without parameters such as `;charset=utf-8`.
+            mime: mime.split(';').next().unwrap_or(mime).to_string(),
             data: data.to_string(),
         },
         None => Block::text(format!("[image: {url}]")),
@@ -1324,7 +1325,18 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
             _ => return None,
         },
         Source::Vibe => match name {
-            "bash" => "shell",
+            "bash" | "git_bash" | "powershell" => "shell",
+            "bash_output"
+            | "bash_sessions"
+            | "bash_log_file"
+            | "git_bash_output"
+            | "git_bash_sessions"
+            | "git_bash_log_file"
+            | "powershell_output"
+            | "powershell_sessions"
+            | "powershell_log_file" => "job",
+            "bash_stdin" | "git_bash_stdin" | "powershell_stdin" => "pty",
+            "search_replace" => "edit",
             "read_file" => "read",
             "write_file" => "write",
             "ask_user_question" => "ask_user",

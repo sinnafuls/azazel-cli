@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use azazel_ai::{Block, ModelOverride, ProviderSettings, WireApi};
+use azazel_core::paths::canonical;
 use md5::{Digest, Md5};
 use serde_json::{Value, json};
 
@@ -76,14 +77,14 @@ fn models(found: &mut Found, config: &Value) {
             _ => None,
         });
         let id = managed.map_or_else(|| plain_id(name), str::to_string);
-        if let Some(key) = text("api_key") {
-            found.keys.push(Key {
-                provider: id.clone(),
-                key: Secret::new(key),
-                origin: format!("config.toml ({what})"),
-            });
-        }
+        // Only the key of a provider that is carried over is saved.
+        let key = text("api_key").map(|key| Key {
+            provider: id.clone(),
+            key: Secret::new(key),
+            origin: format!("config.toml ({what})"),
+        });
         if managed.is_some() {
+            found.keys.extend(key);
             ids.insert(name, id);
             continue;
         }
@@ -101,6 +102,7 @@ fn models(found: &mut Found, config: &Value) {
             );
             continue;
         };
+        found.keys.extend(key);
         let mut settings = ProviderSettings {
             api: Some(api),
             base_url: Some(base_url.to_string()),
@@ -236,8 +238,11 @@ fn skills(found: &mut Found, dir: &Path, scope: &Scope) {
 pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
     let here = Scope::Project(project.to_path_buf());
     let ours = project.join(".kimi");
-    skills(found, &ours.join("skills"), &here);
-    add_context_file(found, &ours.join("AGENTS.md"), &here, "kimi-agents.md", env);
+    // In the home directory these are the user's own, which `scan` has.
+    if canonical(&ours) != canonical(&found.root) {
+        skills(found, &ours.join("skills"), &here);
+        add_context_file(found, &ours.join("AGENTS.md"), &here, "kimi-agents.md", env);
+    }
     let agents = project.join("AGENTS.md");
     if agents.is_file() {
         found.in_place.push(InPlace {
@@ -246,7 +251,7 @@ pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         });
     }
     let shared = project.join(".agents").join("skills");
-    if shared.is_dir() {
+    if shared.is_dir() && canonical(project) != canonical(&env.home) {
         found.in_place.push(InPlace {
             kind: Kind::Skills,
             path: shared,

@@ -138,7 +138,7 @@ and `todo`.
 | `settings` | Automatic approval, which becomes `permissions.mode = "auto"` | The other settings, `hooks.toml` |
 | `mcp` | `[[mcp_servers]]` of `config.toml` and of the project's `.vibe/config.toml` | Sign-ins of servers |
 | `skills` | `skills/` of `~/.vibe` and of the project's `.vibe` | |
-| `agents` | `agents/<name>.toml` with `prompts/<system_prompt_id>.md` | Their other settings; prompts no agent uses |
+| `agents` | `agents/<name>.toml` with `prompts/<system_prompt_id>.md`; what tools they may use | Their other settings; prompts no agent uses; an agent whose tool limits cannot be kept is left out |
 | `rules` | `~/.vibe/AGENTS.md`, to `rules/vibe-agents.md` | |
 | `chats` | `logs/session/unified/<id>/` (the current layout) and `logs/session/session_*/` (the older one), with their sub-agents | Token counts and the model of a reply; all compaction summaries but the newest; sub-agents whose session Vibe has deleted |
 
@@ -153,7 +153,7 @@ Vibe's `bash`, `read_file`, `write_file` and `ask_user_question` are renamed to 
 | `settings` | `approval_policy`: `auto`, `bypass` and `full-access` become `permissions.mode = "auto"`; `never` runs nothing that needs approval and is left out | `sandbox_mode`, hooks and the other settings; a project's `.codewhale/config.toml` |
 | `mcp` | `mcp.json` (`servers` or `mcpServers`), of the user and of the project | Sign-ins of servers, `always_allow_tools` |
 | `skills`, `commands` | `skills/` and `commands/` of `~/.codewhale` and of the project's `.codewhale` | |
-| `agents` | `agents/*.md` and `agents/*.toml`, with their instructions | A profile's tool posture, permissions and persona |
+| `agents` | `agents/*.md` and `agents/*.toml`, with their instructions; a profile that only reads or has no shell stays so | A profile's persona; one with a posture azazel does not know is left out |
 | `rules` | `AGENTS.md` and `instructions.md` of the home directory, the project's `.codewhale/instructions.md` | |
 | `memory` | `memory.md`, a memory for each bullet | |
 | `chats` | `sessions/<id>.json` of both directories, each id once | The journal of other branches, times of single messages, token counts, unfinished checkpoints |

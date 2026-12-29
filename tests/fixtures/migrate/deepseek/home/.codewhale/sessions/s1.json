@@ -29,6 +29,10 @@
         {
           "type": "text",
           "text": "Codewhale handoff note. The parser was fixed."
+        },
+        {
+          "type": "text",
+          "text": "<!-- codewhale.compaction-checkpoint.v1 -->"
         }
       ]
     },
