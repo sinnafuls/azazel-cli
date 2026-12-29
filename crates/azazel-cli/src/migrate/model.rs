@@ -24,10 +24,11 @@ pub enum Source {
     Continue,
     Crush,
     Goose,
+    Cline,
 }
 
 impl Source {
-    pub const ALL: [Source; 15] = [
+    pub const ALL: [Source; 16] = [
         Source::Pi,
         Source::Omp,
         Source::Jcode,
@@ -43,6 +44,7 @@ impl Source {
         Source::Continue,
         Source::Crush,
         Source::Goose,
+        Source::Cline,
     ];
 
     /// The name on the command line, in file names and in what an imported session records.
@@ -63,6 +65,7 @@ impl Source {
             Source::Continue => "continue",
             Source::Crush => "crush",
             Source::Goose => "goose",
+            Source::Cline => "cline",
         }
     }
 
@@ -84,6 +87,7 @@ impl Source {
             Source::Continue => "Continue",
             Source::Crush => "Crush",
             Source::Goose => "Goose",
+            Source::Cline => "Cline",
         }
     }
 

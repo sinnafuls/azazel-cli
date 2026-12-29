@@ -1,0 +1,16 @@
+{
+  "actModeApiProvider": "anthropic",
+  "actModeApiModelId": "claude-sonnet-4-5",
+  "planModeApiProvider": "openai",
+  "planModeOpenAiModelId": "big-model",
+  "openAiBaseUrl": "https://gateway.example/v1",
+  "autoApprovalSettings": {
+    "actions": {
+      "editFiles": true
+    }
+  },
+  "telemetrySetting": "disabled",
+  "globalClineRulesToggles": {
+    "__OFF__": false
+  }
+}

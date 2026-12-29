@@ -1,0 +1,10 @@
+[
+  {
+    "role": "user",
+    "content": "<task>\nolder\n</task>"
+  },
+  {
+    "role": "assistant",
+    "content": "<read_file>\n<path>a.txt</path>\n</read_file>"
+  }
+]

@@ -1399,6 +1399,22 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
             "todo_write" => "todo",
             _ => return None,
         },
+        // Both the extension's names and the newer ones of the command line.
+        Source::Cline => match name {
+            "read_file" | "read_files" => "read",
+            "write_to_file" => "write",
+            "replace_in_file" | "editor" => "edit",
+            "apply_patch" => "patch",
+            "search_files" | "search_codebase" => "grep",
+            "list_files" => "glob",
+            "execute_command" | "run_commands" => "shell",
+            "fetch_web_content" | "web_fetch" => "web_fetch",
+            "web_search" => "web_search",
+            "new_task" | "use_subagents" => "task",
+            "ask_followup_question" | "ask_question" => "ask_user",
+            "use_skill" | "skills" => "skill",
+            _ => return None,
+        },
     };
     Some(azazel)
 }

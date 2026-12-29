@@ -1,6 +1,6 @@
 # Migrating from another harness
 
-`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale), Continue, Crush or Goose into azazel: providers,
+`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale), Continue, Crush, Goose or Cline into azazel: providers,
 models and roles, API keys, skills, custom commands, agent definitions, MCP servers, rule files, settings,
 conversations and memories.
 
@@ -22,7 +22,7 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush`, `goose` or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush`, `goose`, `cline` or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
@@ -94,13 +94,14 @@ a session attached from elsewhere.
 | Continue | `~/.continue` | `CONTINUE_GLOBAL_DIR` |
 | Crush | `~/.config/crush`, its data in `~/.local/share/crush` (`%LOCALAPPDATA%\crush` on Windows) | `CRUSH_GLOBAL_CONFIG`, `CRUSH_GLOBAL_DATA`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` |
 | Goose | `~/.config/goose`, its data in `~/.local/share/goose` (`%APPDATA%\Block\goose` on Windows) | `GOOSE_PATH_ROOT`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` |
+| Cline | `~/.cline`, its data in `~/.cline/data`, `Documents/Cline`, and the storage of the extension in VS Code, VS Code Insiders, Cursor, VSCodium and Windsurf | `CLINE_DIR`, `CLINE_DATA_DIR`, `CLINE_DB_DATA_DIR`, `CLINE_SESSION_DATA_DIR`, `CLINE_PROVIDER_SETTINGS_PATH`, `CLINE_MCP_SETTINGS_PATH` |
 
 A harness that is not installed is left out without a word; when none is found the command says where it
 looked.
 
 ## What is brought over
 
-Hermes, OpenCode, Continue, Crush and Goose are described [below](#hermes); the table covers the others.
+Hermes, OpenCode, Continue, Crush, Goose and Cline are described [below](#hermes); the table covers the others.
 
 | Kind | From | To |
 |---|---|---|
@@ -481,6 +482,27 @@ are `edit`, `ls` and `glob` are `glob`, `bash` is `shell`, `fetch` and `web_fetc
 
 Its `developer` extension's `shell`, `write` and `edit` keep their names, `tree` is `glob`, `delegate` is
 `task` and `todo_write` is `todo`.
+
+## Cline
+
+| Kind | From | To, and what is left |
+|---|---|---|
+| `models` | `settings/providers.json` of the data directory, and the act and plan mode of `globalState.json` | Providers, the `default` role (`plan` for another plan model). Other provider settings and providers azazel does not have are named |
+| `keys` | `providers.json`, `secrets.json` | Other secrets are named |
+| sign-ins | Cline accounts and OAuth sign-ins | Listed, never copied |
+| `skills` | `~/.cline/skills`, the project's `.cline/skills` and `.clinerules/skills` | `.agents/skills` and `.claude/skills` are read where they are |
+| `agents` | `agents/*.yml` of `~/.cline` and `.cline` | A tool azazel does not have is dropped; an agent with no other is left out |
+| `commands` | `Documents/Cline/Workflows`, `.clinerules/workflows`, `.cline/workflows` | Commands of the same names |
+| `rules` | `Documents/Cline/Rules`, `~/.cline/rules`, `.cline/rules`, directories inside `.clinerules` | `rules/cline/`. A project's `.clinerules` and `AGENTS.md` are read where they are. Files turned off in Cline are left out and named |
+| `mcp` | `cline_mcp_settings.json` of the data directory and the extension | `autoApprove` and other fields are named |
+| `settings` | `autoApprovalSettings` and the rest of the state | None is carried over; azazel keeps asking. Hooks and plugins are named |
+| `chats` | `sessions.db` with its transcripts, and the tasks of `state/taskHistory.json` in the data directory and the extension's storage | A task in two places comes over once. A sub-agent's session becomes its session's agent. Tool calls that older tasks wrote as XML stay text |
+| `memory` | none | Cline keeps none |
+
+What Cline adds to your messages (`<environment_details>`, the `<task>` tags) is removed. Its `read_file` is
+`read`, `write_to_file` is `write`, `replace_in_file` is `edit`, `apply_patch` is `patch`, `search_files` is
+`grep`, `list_files` is `glob`, `execute_command` is `shell`, `new_task` and `use_subagents` are `task`; the
+command line's `read_files`, `editor`, `run_commands` and their like are renamed the same way.
 
 ## The report
 

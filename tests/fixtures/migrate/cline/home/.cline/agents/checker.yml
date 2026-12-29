@@ -1,0 +1,7 @@
+---
+name: Checker
+description: Reads and reports
+tools: read_files,search_codebase
+modelId: claude-opus
+---
+Review the change.

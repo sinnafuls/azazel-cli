@@ -8,6 +8,7 @@
 
 mod chat;
 mod claude;
+mod cline;
 mod codex;
 mod continue_dev;
 mod convert;
@@ -83,6 +84,7 @@ pub fn root_of(source: Source, env: &Env) -> PathBuf {
         Source::Continue => continue_dev::root(env),
         Source::Crush => crush::root(env),
         Source::Goose => goose::root(env),
+        Source::Cline => cline::root(env),
     }
 }
 
@@ -107,6 +109,7 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
             Source::Continue => continue_dev::scan(env, project),
             Source::Crush => crush::scan(env, project),
             Source::Goose => goose::scan(env, project),
+            Source::Cline => cline::scan(env, project),
         })
         .collect()
 }
@@ -131,6 +134,7 @@ fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         Source::Continue => continue_dev::scan_project(env, project, found),
         Source::Crush => crush::scan_project(env, project, found),
         Source::Goose => goose::scan_project(env, project, found),
+        Source::Cline => cline::scan_project(env, project, found),
     }
     for note in &mut found.lossy {
         note.project = Some(project.to_path_buf());
@@ -156,6 +160,7 @@ fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
         Source::Continue => continue_dev::read_chat(reference),
         Source::Crush => crush::read_chat(reference),
         Source::Goose => goose::read_chat(reference),
+        Source::Cline => cline::read_chat(reference),
     }
 }
 

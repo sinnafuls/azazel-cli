@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "lastUsedProvider": "deepseek",
+  "providers": {
+    "deepseek": {
+      "settings": {
+        "provider": "deepseek",
+        "apiKey": "test-key-cline-deepseek",
+        "model": "deepseek-chat",
+        "timeout": 5
+      },
+      "updatedAt": "2026-01-01T00:00:00Z"
+    },
+    "openai-codex": {
+      "settings": {
+        "provider": "openai-codex",
+        "auth": {
+          "accessToken": "test-key-cline-oauth",
+          "refreshToken": "test-key-cline-refresh"
+        }
+      }
+    }
+  }
+}

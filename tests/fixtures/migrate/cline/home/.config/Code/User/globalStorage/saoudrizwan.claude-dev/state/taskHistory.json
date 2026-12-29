@@ -1,0 +1,14 @@
+[
+  {
+    "id": "1767225600000",
+    "ts": 1767225600000,
+    "task": "an older copy",
+    "cwdOnTaskInitialization": "/work/app"
+  },
+  {
+    "id": "1700000000000",
+    "ts": 1700000000000,
+    "task": "older task",
+    "cwdOnTaskInitialization": "/work/app"
+  }
+]

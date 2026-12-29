@@ -1,0 +1,6 @@
+---
+name: odd
+description: Only unknown tools
+tools: ["submit_and_exit"]
+---
+Do odd things.

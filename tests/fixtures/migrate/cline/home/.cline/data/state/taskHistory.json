@@ -1,0 +1,14 @@
+[
+  {
+    "id": "1767225600000",
+    "ts": 1767225600000,
+    "task": "<task>\nhow many files\n</task>",
+    "cwdOnTaskInitialization": "/work/app",
+    "modelId": "claude-sonnet-4-5"
+  },
+  {
+    "id": "../escape",
+    "ts": 1,
+    "task": "bad"
+  }
+]

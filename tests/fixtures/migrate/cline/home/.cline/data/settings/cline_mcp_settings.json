@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "docs": {
+      "url": "https://docs.example/sse",
+      "headers": {
+        "Authorization": "Bearer test-key-cline-header"
+      },
+      "disabled": true,
+      "autoApprove": [
+        "search"
+      ]
+    },
+    "files": {
+      "command": "files-server",
+      "args": [
+        "--root",
+        "."
+      ],
+      "env": {
+        "FILES_SECRET": "test-key-cline-env"
+      },
+      "timeout": 120
+    }
+  }
+}

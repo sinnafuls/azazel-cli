@@ -3208,6 +3208,156 @@ fn the_home_directory_as_a_project_finds_the_users_things_once() {
         assert!(found.files.iter().all(|f| f.scope == Scope::Home), "{name}");
     }
 }
+// ---------------------------------------------------------------- Cline
+
+/// Cline's fixture with the older extension storage where this system keeps it, and one rule
+/// file turned off.
+fn cline_sandbox() -> Sandbox {
+    let sandbox = Sandbox::new("cline");
+    let state = sandbox.path("home/.cline/data/globalState.json");
+    let off = sandbox.path("home/Documents/Cline/Rules/off.md");
+    let off = off.to_string_lossy().replace('\\', "/");
+    let text = std::fs::read_to_string(&state).unwrap();
+    std::fs::write(state, text.replace("__OFF__", &off)).unwrap();
+    sandbox
+}
+
+#[test]
+fn cline_is_found_in_both_of_its_places_and_converted() {
+    let sandbox = cline_sandbox();
+    let found = sandbox.found(Source::Cline);
+    let shown = format!("{:?}", found.problems);
+    // The bad task id and the broken agent; nothing else.
+    assert_eq!(found.problems.len(), 2, "{shown}");
+
+    let role = |name: &str| found.roles.iter().find(|r| r.name == name).unwrap().chain.clone();
+    assert_eq!(role("default"), ["deepseek/deepseek-chat"]);
+    assert_eq!(role("plan"), ["openai-compatible/big-model"]);
+    let mut keys: Vec<&str> = found.keys.iter().map(|k| k.provider.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["anthropic", "deepseek", "openrouter"]);
+    let mut logins: Vec<&str> = found.logins.iter().map(|l| l.provider.as_str()).collect();
+    logins.sort_unstable();
+    assert_eq!(logins, ["cline", "openai-codex"]);
+
+    let docs = found.servers.iter().find(|s| s.name == "docs").unwrap();
+    assert_eq!(docs.entry["type"], "sse");
+    assert_eq!(docs.entry["disabled"], true);
+    let files = found.servers.iter().find(|s| s.name == "files").unwrap();
+    assert_eq!(files.timeout, Some(120));
+
+    file_to(&found, "rules/cline/style.md");
+    file_to(&found, "commands/ship.md");
+    file_to(&found, "commands/deploy.md");
+    file_to(&found, "rules/cline/more.md");
+    file_to(&found, "rules/cline/web/forms.md");
+    file_to(&found, "skills/release-notes");
+    let reviewer = text_of(&found, "agents/checker.md");
+    assert!(reviewer.contains("- read\n- grep\n- glob\n"), "{reviewer}");
+    assert!(!found.files.iter().any(|f| f.to.ends_with("odd.md")));
+    assert!(!found.files.iter().any(|f| f.to.ends_with("off.md")));
+    assert!(found.in_place.iter().any(|p| p.path.ends_with(".clinerules")));
+    for named in [
+        "turned off",
+        "autoApprovalSettings",
+        "telemetrySetting",
+        "autoApprove",
+        "difyApiKey",
+    ] {
+        assert!(lossy(&found, named), "{named}: {:?}", found.lossy);
+    }
+    assert!(found.settings.is_empty());
+
+    let mut ids: Vec<&str> = found.chats.iter().map(|c| c.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["1700000000000", "1767225600000"]);
+    let new = found.chats.iter().find(|c| c.id == "1767225600000").unwrap();
+    assert_eq!(new.title.as_deref(), Some("how many files"));
+}
+
+#[tokio::test]
+async fn a_cline_migration_names_no_secret_and_brings_a_task_over_once() {
+    let sandbox = cline_sandbox();
+    let found = sandbox.found(Source::Cline);
+    let chat = read_chat(
+        &found,
+        found.chats.iter().find(|c| c.id == "1767225600000").unwrap(),
+    )
+    .unwrap();
+    let said = spoken(&chat.turns);
+    assert_eq!(said.len(), 4, "{said:?}");
+    assert!(!said.concat().contains("environment_details"), "{said:?}");
+    // A call written as XML in the text stays text.
+    let older = read_chat(
+        &found,
+        found.chats.iter().find(|c| c.id == "1700000000000").unwrap(),
+    )
+    .unwrap();
+    assert!(spoken(&older.turns).concat().contains("<read_file>"));
+
+    let report = migrate(&sandbox.paths(), &[found], &everything()).await;
+    // The two problems of the scan.
+    assert_eq!(report.count(Status::Failed), 2, "{}", report.render());
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+    let sessions = sandbox.sessions("/work/app");
+    assert_eq!(sessions.len(), 2);
+    let text: String = sessions
+        .iter()
+        .map(|s| std::fs::read_to_string(&s.path).unwrap())
+        .collect();
+    assert!(text.contains(r#""name":"shell""#), "{text}");
+
+    let again = sandbox.migrate(Source::Cline, &everything()).await;
+    assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn cline_sessions_are_read_from_the_database_with_their_sub_agents() {
+    let sandbox = cline_sandbox();
+    let data = sandbox.path("home/.cline/data");
+    std::fs::create_dir_all(data.join("db")).unwrap();
+    let transcript = |id: &str, text: &str| {
+        let file = data.join(format!("sessions/{id}/{id}.messages.json"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    transcript(
+        "main",
+        r#"{"version":1,"messages":[
+            {"role":"user","content":"<user_input mode=\"act\">count them</user_input>"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"run_commands","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"3"}]}]}"#,
+    );
+    transcript(
+        "sub",
+        r#"{"version":1,"messages":[{"role":"user","content":"look"}]}"#,
+    );
+    transcript("broken", "{");
+    let conn = rusqlite::Connection::open(data.join("db/sessions.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, started_at TEXT, cwd TEXT,
+            parent_session_id TEXT, prompt TEXT, metadata_json TEXT, messages_path TEXT);
+        INSERT INTO sessions VALUES ('main', '1', '/work/app', 'sub', 'count', '{\"title\":\"Counting\"}', NULL);
+        INSERT INTO sessions VALUES ('sub', '2', '/work/app', 'main', 'look', NULL, NULL);
+        INSERT INTO sessions VALUES ('broken', '3', '/work/app', NULL, 'x', 'not json', NULL);
+        INSERT INTO sessions VALUES ('../up', '4', '/work/app', NULL, 'x', NULL, NULL);",
+    )
+    .unwrap();
+    drop(conn);
+    let found = sandbox.found(Source::Cline);
+    // The parent links form a circle: one of the two leads, the other is its sub-agent.
+    let main = found.chats.iter().find(|c| c.id == "main").unwrap();
+    assert_eq!(main.title.as_deref(), Some("Counting"));
+    assert!(!found.chats.iter().any(|c| c.id == "sub"));
+    let chat = read_chat(&found, main).unwrap();
+    assert_eq!(spoken(&chat.turns)[0], "user: count them");
+    assert_eq!(chat.agents.len(), 1);
+    let broken = found.chats.iter().find(|c| c.id == "broken").unwrap();
+    assert!(read_chat(&found, broken).is_err());
+    assert!(found.problems.iter().any(|p| p.contains("no usable id")));
+}
+
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.
