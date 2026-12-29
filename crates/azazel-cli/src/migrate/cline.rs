@@ -168,6 +168,14 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
         }
     }
 
+    if !extensions.is_empty() {
+        found.lossy(
+            Kind::Keys,
+            "keys the VS Code extension keeps in the editor's secret storage cannot be read; add \
+             them with `azazel login`",
+        );
+    }
+
     chats(env, found, &data, &extensions);
     super::scan_project(env, project, found);
     Some(out)
@@ -734,8 +742,13 @@ fn agents(found: &mut Found, dir: &Path, scope: &Scope) {
         };
         let name = name.trim().replace(' ', "-").to_ascii_lowercase();
         let mut notes = Vec::new();
-        let tools = match meta.get("tools").filter(|tools| !tools.is_null()) {
+        let tools = match meta.get("tools") {
             None => None,
+            // Only a list that is not there means every tool.
+            Some(Value::Null) => {
+                found.problem(&file, "`tools` is empty; the agent is left out");
+                continue;
+            }
             Some(tools) => {
                 let written: Vec<&str> = match tools {
                     Value::String(list) => list.split(',').map(str::trim).collect(),
@@ -818,15 +831,10 @@ pub(super) fn descendants(root: &str, mut children: impl FnMut(&str) -> Vec<Stri
 }
 
 /// Which of `ids` are the user's own conversations; the others belong under one of those.
-/// Conversations whose links form a circle are not lost: one of them leads it.
+/// `children` links only conversations of `ids`. Conversations whose links form a circle are
+/// not lost: one of them leads it.
 pub(super) fn top_level<'a>(ids: &'a [String], children: &HashMap<String, Vec<String>>) -> HashSet<&'a str> {
-    // A link from a conversation that is not here makes nothing a sub-agent.
-    let below: HashSet<&str> = children
-        .iter()
-        .filter(|(parent, _)| ids.contains(parent))
-        .flat_map(|(_, children)| children)
-        .map(String::as_str)
-        .collect();
+    let below: HashSet<&str> = children.values().flatten().map(String::as_str).collect();
     let mut tops = HashSet::new();
     let mut reached: HashSet<String> = HashSet::new();
     let first = ids.iter().filter(|id| !below.contains(id.as_str()));
@@ -847,10 +855,11 @@ pub(super) fn top_level<'a>(ids: &'a [String], children: &HashMap<String, Vec<St
 /// extension's older storage; a task id is listed once.
 fn chats(env: &Env, found: &mut Found, data: &Path, extensions: &[PathBuf]) {
     let mut seen = HashSet::new();
+    let mut missing = HashSet::new();
     let database = path_or(env, "CLINE_DB_DATA_DIR", data.join("db")).join("sessions.db");
     let sessions = path_or(env, "CLINE_SESSION_DATA_DIR", data.join("sessions"));
     if database.is_file() {
-        db::list(found, &database, &sessions, &mut seen);
+        db::list(found, &database, &sessions, &mut seen, &mut missing);
     } else if sessions.is_dir() {
         found.lossy(
             Kind::Chats,
@@ -872,7 +881,11 @@ fn chats(env: &Env, found: &mut Found, data: &Path, extensions: &[PathBuf]) {
                 continue;
             };
             let file = base.join("tasks").join(id).join("api_conversation_history.json");
-            if !file.is_file() || !seen.insert(id.to_string()) {
+            if !file.is_file() {
+                missing.insert(id.to_string());
+                continue;
+            }
+            if !seen.insert(id.to_string()) {
                 continue;
             }
             found.chats.push(ChatRef {
@@ -886,6 +899,7 @@ fn chats(env: &Env, found: &mut Found, data: &Path, extensions: &[PathBuf]) {
             });
         }
     }
+    note_missing(found, &missing, &seen);
     let unlisted = std::iter::once(data)
         .chain(extensions.iter().map(PathBuf::as_path))
         .flat_map(|base| std::fs::read_dir(base.join("tasks")).into_iter().flatten())
@@ -901,6 +915,17 @@ fn chats(env: &Env, found: &mut Found, data: &Path, extensions: &[PathBuf]) {
     }
 }
 
+/// Names how many listed chats have no transcript anywhere.
+pub(super) fn note_missing(found: &mut Found, missing: &HashSet<String>, seen: &HashSet<String>) {
+    let count = missing.difference(seen).count();
+    if count > 0 {
+        found.lossy(
+            Kind::Chats,
+            format!("{count} listed chats have no transcript file; left out"),
+        );
+    }
+}
+
 pub(super) fn title(written: &str) -> Option<String> {
     spoken(written).as_deref().and_then(title_of)
 }
@@ -912,44 +937,62 @@ fn wrapped<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
+/// What Cline sends on its own after the user approves a plan.
+const APPROVED: &str = "The user approved switching to act mode. Continue with the approved plan now.";
+
+/// `text` without the wrappers around what the user typed.
+fn unwrapped(written: &str) -> String {
+    let mut text = written.trim().to_string();
+    loop {
+        if let Some(rest) = text.strip_prefix("<mode_notice>")
+            && let Some((_, rest)) = rest.split_once("</mode_notice>")
+        {
+            text = rest.trim().to_string();
+        } else if let Some((head, rest)) = text.split_once('>')
+            && head.starts_with("<user_input mode=")
+            && let Some((inner, after)) = rest.split_once("</user_input>")
+        {
+            text = format!("{inner}{after}").trim().to_string();
+        } else {
+            return text;
+        }
+    }
+}
+
 /// What the user said in a text block of theirs, without what the extension wrote around it.
 /// `None` for a block that is all the extension's.
 pub(super) fn spoken(written: &str) -> Option<String> {
-    let mut text = written.trim();
-    while let Some(rest) = text.strip_prefix("<mode_notice>")
-        && let Some((_, rest)) = rest.split_once("</mode_notice>")
-    {
-        text = rest.trim();
+    let text = unwrapped(written);
+    let text = text.as_str();
+    // What the user added when they resumed a task sits inside the extension's own text.
+    let resumed = [
+        "[TASK RESUMPTION]",
+        "New instructions for task continuation:",
+        "New message to respond to with plan_mode_respond",
+    ]
+    .iter()
+    .any(|start| text.starts_with(start));
+    if resumed {
+        let said = text
+            .split_once("<user_message>")
+            .and_then(|(_, rest)| rest.rsplit_once("</user_message>"))
+            .map(|(said, _)| said.trim().to_string());
+        if said.is_some() || text.starts_with("[TASK RESUMPTION]") {
+            return said.filter(|said| !said.is_empty());
+        }
     }
     if text.is_empty()
-        || text.starts_with("[TASK RESUMPTION]")
+        || text == APPROVED
+        || text.starts_with("<hook_context")
         || wrapped(text, "environment_details").is_some()
         || wrapped(text, "system-reminder").is_some()
     {
         return None;
     }
-    if let Some(inner) = ["task", "user_message", "feedback"]
+    let inner = ["task", "user_message", "feedback"]
         .iter()
-        .find_map(|tag| wrapped(text, tag))
-    {
-        return Some(inner.to_string()).filter(|inner| !inner.is_empty());
-    }
-    if text.starts_with("<user_input")
-        && let Some((head, rest)) = text.split_once('>')
-        && head.starts_with("<user_input mode=")
-        && let Some((inner, after)) = rest.split_once("</user_input>")
-    {
-        return Some(format!("{inner}{after}").trim().to_string()).filter(|inner| !inner.is_empty());
-    }
-    let resumed = text.starts_with("New instructions for task continuation:")
-        || text.starts_with("New message to respond to with plan_mode_respond");
-    if resumed
-        && let Some((_, rest)) = text.split_once("<user_message>")
-        && let Some(inner) = rest.strip_suffix("</user_message>")
-    {
-        return Some(inner.trim().to_string());
-    }
-    Some(text.to_string())
+        .find_map(|tag| wrapped(text, tag));
+    Some(inner.unwrap_or(text).to_string()).filter(|said| !said.is_empty())
 }
 
 /// A text, picture or attached file of a message.
@@ -1035,6 +1078,8 @@ pub(super) fn read_messages(messages: &[Value], chat: &mut Chat) {
         let content = &message["content"];
         match message["role"].as_str() {
             Some("user") => {
+                // Reasoning that got no reply does not belong to a later one.
+                thinking.clear();
                 let mut said = Vec::new();
                 for block in content.as_array().into_iter().flatten() {
                     if block["type"] == "tool_result"
@@ -1078,6 +1123,14 @@ pub(super) fn read_messages(messages: &[Value], chat: &mut Chat) {
                             signature: field("signature").filter(|s| !s.is_empty()).map(str::to_string),
                             redacted: false,
                         }),
+                        Some("reasoning") => match field("text").filter(|text| !text.is_empty()) {
+                            Some(text) => Some(Block::Thinking {
+                                text: text.to_string(),
+                                signature: None,
+                                redacted: false,
+                            }),
+                            None => continue,
+                        },
                         Some("redacted_thinking") => field("data").map(|data| Block::Thinking {
                             text: String::new(),
                             signature: Some(data.to_string()),
@@ -1135,7 +1188,7 @@ pub(super) fn transcript(file: &Path) -> Result<Vec<Value>, String> {
     let mut value: Value = serde_json::from_str(&text).map_err(|e| format!("not valid JSON: {e}"))?;
     let list = match value.is_array() {
         true => value,
-        false => value["messages"].take(),
+        false => value.get_mut("messages").map(Value::take).unwrap_or_default(),
     };
     match list {
         Value::Array(list) => Ok(list),
@@ -1143,33 +1196,55 @@ pub(super) fn transcript(file: &Path) -> Result<Vec<Value>, String> {
     }
 }
 
-pub fn read_chat(reference: &ChatRef) -> Result<Chat, String> {
-    if reference.file.extension().is_some_and(|ext| ext == "db") {
-        return db::read_chat(reference);
-    }
-    let mut chat = Chat {
-        id: reference.id.clone(),
-        title: reference.title.clone(),
-        cwd: reference.cwd.clone(),
-        ..Chat::default()
+/// A listed chat and its sub-agents, each from its own transcript.
+pub fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
+    let one = |reference: &ChatRef| -> Result<Chat, String> {
+        let mut chat = Chat {
+            id: reference.id.clone(),
+            title: reference.title.clone(),
+            cwd: reference.cwd.clone(),
+            ..Chat::default()
+        };
+        read_messages(&transcript(&reference.file)?, &mut chat);
+        Ok(chat)
     };
-    read_messages(&transcript(&reference.file)?, &mut chat);
+    let mut chat = one(reference)?;
+    for agent in found.sub_chats.get(&reference.id).into_iter().flatten() {
+        match one(agent) {
+            Ok(read) => chat.agents.push((agent.id.clone(), read)),
+            Err(why) => chat.dropped.push(format!("a sub-agent: {why}")),
+        }
+    }
     Ok(chat)
+}
+
+/// Lists the conversations of `all` that are the user's own, and under each the ones that
+/// `children` puts below it.
+pub(super) fn list_chats(found: &mut Found, all: Vec<ChatRef>, children: &HashMap<String, Vec<String>>) {
+    let ids: Vec<String> = all.iter().map(|chat| chat.id.clone()).collect();
+    let tops = top_level(&ids, children);
+    let by_id: HashMap<&str, &ChatRef> = all.iter().map(|chat| (chat.id.as_str(), chat)).collect();
+    for chat in all.iter().filter(|chat| tops.contains(chat.id.as_str())) {
+        let below: Vec<ChatRef> = descendants(&chat.id, |id| children.get(id).cloned().unwrap_or_default())
+            .iter()
+            .filter_map(|id| by_id.get(id.as_str()).map(|chat| (*chat).clone()))
+            .collect();
+        if !below.is_empty() {
+            found.sub_chats.insert(chat.id.clone(), below);
+        }
+        found.chats.push(chat.clone());
+    }
 }
 
 #[cfg(not(feature = "memory"))]
 mod db {
     use super::*;
 
-    pub fn list(found: &mut Found, _: &Path, _: &Path, _: &mut HashSet<String>) {
+    pub fn list(found: &mut Found, _: &Path, _: &Path, _: &mut HashSet<String>, _: &mut HashSet<String>) {
         found.lossy(
             Kind::Chats,
             "sessions.db is not read: this build of azazel cannot open SQLite files",
         );
-    }
-
-    pub fn read_chat(_: &ChatRef) -> Result<Chat, String> {
-        Err("this build of azazel cannot open SQLite files".to_string())
     }
 }
 
@@ -1202,7 +1277,10 @@ mod db {
         ]
         .map(|name| column(&known, name))
         .join(", ");
-        let order = column(&known, "started_at");
+        let order = match known.contains("started_at") {
+            true => "started_at",
+            false => "rowid",
+        };
         let mut statement = conn
             .prepare(&format!("SELECT {fields} FROM sessions ORDER BY {order}"))
             .map_err(|e| e.to_string())?;
@@ -1235,17 +1313,13 @@ mod db {
         Ok(rows)
     }
 
-    fn links(rows: &[Row]) -> HashMap<String, Vec<String>> {
-        let mut children: HashMap<String, Vec<String>> = HashMap::new();
-        for row in rows {
-            if let Some(parent) = &row.parent {
-                children.entry(parent.clone()).or_default().push(row.id.clone());
-            }
-        }
-        children
-    }
-
-    pub fn list(found: &mut Found, file: &Path, sessions: &Path, seen: &mut HashSet<String>) {
+    pub fn list(
+        found: &mut Found,
+        file: &Path,
+        sessions: &Path,
+        seen: &mut HashSet<String>,
+        missing: &mut HashSet<String>,
+    ) {
         let read = match rows(file, sessions) {
             Ok(read) => read,
             Err(why) => return found.problem(file, why),
@@ -1253,61 +1327,30 @@ mod db {
         let mut rows = Vec::new();
         for row in read {
             match row {
-                Ok(row) if plain_id(&row.id) => rows.push(row),
-                Ok(_) => found.problem(file, "a session with no usable id"),
+                Ok(row) if !plain_id(&row.id) => found.problem(file, "a session with no usable id"),
+                Ok(row) if !row.messages.is_file() => {
+                    missing.insert(row.id);
+                }
+                Ok(row) => rows.push(row),
                 Err(why) => found.problem(file, format!("a session: {why}")),
             }
         }
-        rows.retain(|row| row.messages.is_file());
-        let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
-        let tops = top_level(&ids, &links(&rows));
+        seen.extend(rows.iter().map(|row| row.id.clone()));
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
         for row in &rows {
-            seen.insert(row.id.clone());
-            if !tops.contains(row.id.as_str()) {
-                continue;
+            if let Some(parent) = row.parent.as_ref().filter(|parent| seen.contains(*parent)) {
+                children.entry(parent.clone()).or_default().push(row.id.clone());
             }
-            found.chats.push(ChatRef {
-                file: file.to_path_buf(),
-                id: row.id.clone(),
-                cwd: row.cwd.as_deref().map(PathBuf::from),
-                title: row.title.as_deref().and_then(title),
-            });
         }
-    }
-
-    pub fn read_chat(reference: &ChatRef) -> Result<Chat, String> {
-        let sessions = reference
-            .file
-            .parent()
-            .and_then(Path::parent)
-            .map(|data| data.join("sessions"))
-            .unwrap_or_default();
-        let rows: Vec<Row> = rows(&reference.file, &sessions)?
+        let all = rows
             .into_iter()
-            .filter_map(Result::ok)
-            .filter(|row| plain_id(&row.id))
-            .collect();
-        let children = links(&rows);
-        let by_id: HashMap<&str, &Row> = rows.iter().map(|row| (row.id.as_str(), row)).collect();
-        let one = |id: &str| -> Result<Chat, String> {
-            let row = by_id.get(id).ok_or("the session is gone")?;
-            let mut chat = Chat {
-                id: row.id.clone(),
+            .map(|row| ChatRef {
                 title: row.title.as_deref().and_then(title),
-                cwd: row.cwd.as_deref().map(PathBuf::from),
-                ..Chat::default()
-            };
-            read_messages(&transcript(&row.messages)?, &mut chat);
-            Ok(chat)
-        };
-        let mut chat = one(&reference.id)?;
-        chat.title = reference.title.clone();
-        for id in descendants(&reference.id, |id| children.get(id).cloned().unwrap_or_default()) {
-            match one(&id) {
-                Ok(agent) => chat.agents.push((id, agent)),
-                Err(why) => chat.dropped.push(format!("a sub-agent: {why}")),
-            }
-        }
-        Ok(chat)
+                cwd: row.cwd.map(PathBuf::from),
+                file: row.messages,
+                id: row.id,
+            })
+            .collect();
+        list_chats(found, all, &children);
     }
 }

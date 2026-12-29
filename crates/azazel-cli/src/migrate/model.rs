@@ -355,6 +355,9 @@ pub struct Found {
     pub servers: Vec<Server>,
     pub settings: Vec<Setting>,
     pub chats: Vec<ChatRef>,
+    /// The sub-agents' conversations by the id of the chat they belong to, for a source that
+    /// resolves them while listing.
+    pub sub_chats: std::collections::HashMap<String, Vec<ChatRef>>,
     pub memories: Vec<MemoryItem>,
     pub lossy: Vec<Note>,
     /// Files that could not be read, as `file: why`.
@@ -375,6 +378,7 @@ impl Found {
             servers: Vec::new(),
             settings: Vec::new(),
             chats: Vec::new(),
+            sub_chats: Default::default(),
             memories: Vec::new(),
             lossy: Vec::new(),
             problems: Vec::new(),

@@ -164,8 +164,7 @@ fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
         Source::Continue => continue_dev::read_chat(reference),
         Source::Crush => crush::read_chat(reference),
         Source::Goose => goose::read_chat(reference),
-        Source::Cline => cline::read_chat(reference),
-        Source::Roo => roo::read_chat(reference),
+        Source::Cline | Source::Roo => cline::read_chat(found, reference),
     }
 }
 

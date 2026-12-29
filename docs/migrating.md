@@ -511,7 +511,7 @@ command line's `read_files`, `editor`, `run_commands` and their like are renamed
 |---|---|---|
 | `models`, `keys` | none | Roo keeps its provider profiles and keys in the editor's secret storage, which cannot be read; add them with `azazel login` |
 | `skills` | `~/.roo/skills`, `.roo/skills` | Skills limited to one mode are named. `.agents/skills` is read where it is |
-| `agents` | `custom_modes.yaml` of the extension, `.roomodes`, each with its `rules-<mode>` directory | The `read`, `edit`, `command` and `mcp` tool groups. A group limited to some files is not given to the agent |
+| `agents` | `custom_modes.yaml` of the extension, `.roomodes`, each with the Markdown files of its `rules-<mode>` directory (a project's mode takes only the project's) | The `read`, `edit`, `command` and `mcp` tool groups. A group limited to some files is not given to the agent |
 | `commands` | `~/.roo/commands`, `.roo/commands` | Commands of the same names |
 | `rules` | `~/.roo/rules`, `.roo/rules`, else `.roorules` | `rules/roo/`. Rules of the built-in modes are named. `.clinerules` and `AGENTS.md` are read where they are |
 | `mcp` | `mcp_settings.json` of the extension, `.roo/mcp.json` | `alwaysAllow` and other fields are named |

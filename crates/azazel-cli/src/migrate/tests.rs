@@ -3334,6 +3334,7 @@ fn cline_sessions_are_read_from_the_database_with_their_sub_agents() {
         r#"{"version":1,"messages":[{"role":"user","content":"look"}]}"#,
     );
     transcript("broken", "{");
+    transcript("below", r#"[{"role":"user","content":"deeper"}]"#);
     let conn = rusqlite::Connection::open(data.join("db/sessions.db")).unwrap();
     conn.execute_batch(
         "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, started_at TEXT, cwd TEXT,
@@ -3341,11 +3342,24 @@ fn cline_sessions_are_read_from_the_database_with_their_sub_agents() {
         INSERT INTO sessions VALUES ('main', '1', '/work/app', 'sub', 'count', '{\"title\":\"Counting\"}', NULL);
         INSERT INTO sessions VALUES ('sub', '2', '/work/app', 'main', 'look', NULL, NULL);
         INSERT INTO sessions VALUES ('broken', '3', '/work/app', NULL, 'x', 'not json', NULL);
-        INSERT INTO sessions VALUES ('../up', '4', '/work/app', NULL, 'x', NULL, NULL);",
+        INSERT INTO sessions VALUES ('../up', '4', '/work/app', NULL, 'x', NULL, NULL);
+        INSERT INTO sessions VALUES ('gone', '5', '/work/app', 'main', 'x', NULL, NULL);
+        INSERT INTO sessions VALUES ('below', '6', '/work/app', 'gone', 'x', NULL, NULL);",
     )
     .unwrap();
     drop(conn);
-    let found = sandbox.found(Source::Cline);
+    // Both directories are moved away from the data directory.
+    let (db, sessions) = (sandbox.path("moved-db"), sandbox.path("moved-sessions"));
+    std::fs::rename(data.join("db"), &db).unwrap();
+    std::fs::rename(data.join("sessions"), &sessions).unwrap();
+    let env = sandbox
+        .env()
+        .with_var("CLINE_DB_DATA_DIR", &db.to_string_lossy())
+        .with_var("CLINE_SESSION_DATA_DIR", &sessions.to_string_lossy());
+    let found = scan(&env, &sandbox.project(), &[Source::Cline]).remove(0);
+    // A session whose parent has no transcript is a chat of its own, once.
+    assert!(found.chats.iter().any(|c| c.id == "below"));
+    assert!(lossy(&found, "1 listed chats have no transcript"));
     // The parent links form a circle: one of the two leads, the other is its sub-agent.
     let main = found.chats.iter().find(|c| c.id == "main").unwrap();
     assert_eq!(main.title.as_deref(), Some("Counting"));
@@ -3363,8 +3377,19 @@ fn cline_sessions_are_read_from_the_database_with_their_sub_agents() {
 #[test]
 fn roo_is_found_and_a_restricted_mode_gains_no_tools() {
     let sandbox = Sandbox::new("roo");
+    let global = sandbox.path("home/.roo/rules-runner");
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::write(global.join("own.md"), "My own habit.\n").unwrap();
+    std::fs::write(sandbox.path("home/.roo/rules-auditor/list.txt"), "x").unwrap();
     let found = sandbox.found(Source::Roo);
     let shown = format!("{:?}", found.problems);
+    assert!(!text_of(&found, "agents/runner.md").contains("My own habit."));
+    assert!(
+        lossy(&found, "not written into the project's agent"),
+        "{:?}",
+        found.lossy
+    );
+    assert!(lossy(&found, "list.txt"), "{:?}", found.lossy);
     // The broken history item and the mode without groups.
     assert_eq!(found.problems.len(), 2, "{shown}");
     assert!(found.keys.is_empty() && found.settings.is_empty());
@@ -3449,6 +3474,83 @@ fn roo_storage_that_was_moved_is_found() {
     let found = sandbox.found(Source::Roo);
     let chat = found.chats.iter().find(|c| c.id == "child-1").unwrap();
     assert_eq!(read_chat(&found, chat).unwrap().agents.len(), 1);
+}
+
+#[test]
+fn cline_and_roo_files_of_the_wrong_shape_are_reported() {
+    let sandbox = Sandbox::new("roo");
+    let tasks = "home/.config/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks";
+    std::fs::write(sandbox.path(&format!("{tasks}/_index.json")), "[1]").unwrap();
+    std::fs::write(
+        sandbox.path(&format!("{tasks}/child-1/api_conversation_history.json")),
+        "\"text\"",
+    )
+    .unwrap();
+    let found = sandbox.found(Source::Roo);
+    assert!(
+        found.problems.iter().any(|p| p.contains("no `entries` list")),
+        "{:?}",
+        found.problems
+    );
+    let child = found.chats.iter().find(|c| c.id == "child-1").unwrap();
+    assert!(read_chat(&found, child).is_err());
+
+    let sandbox = cline_sandbox();
+    std::fs::write(
+        sandbox.path("home/.cline/agents/nulled.yml"),
+        "---\nname: nulled\ndescription: No list\ntools:\n---\nDo things.\n",
+    )
+    .unwrap();
+    std::fs::remove_file(sandbox.path("home/.cline/data/tasks/1767225600000/api_conversation_history.json"))
+        .unwrap();
+    std::fs::remove_dir_all(sandbox.path("home/.config")).unwrap();
+    let found = sandbox.found(Source::Cline);
+    assert!(!found.files.iter().any(|f| f.to.ends_with("nulled.md")));
+    assert!(
+        found.problems.iter().any(|p| p.contains("`tools` is empty")),
+        "{:?}",
+        found.problems
+    );
+    assert!(
+        lossy(&found, "1 listed chats have no transcript"),
+        "{:?}",
+        found.lossy
+    );
+    assert!(!lossy(&found, "secret storage"));
+}
+
+#[test]
+fn what_cline_wrote_around_a_message_is_taken_off() {
+    let spoken = super::cline::spoken;
+    assert_eq!(
+        spoken(r#"<user_input mode="act">[TASK RESUMPTION] Interrupted.</user_input>"#),
+        None
+    );
+    assert_eq!(
+        spoken("[TASK RESUMPTION] Interrupted.\n<user_message>\ngo on\n</user_message>").as_deref(),
+        Some("go on")
+    );
+    assert_eq!(
+        spoken(concat!(
+            r#"<user_input mode="act"><mode_notice>Switched.</mode_notice>"#,
+            "The user approved switching to act mode. Continue with the approved plan now.</user_input>",
+        )),
+        None
+    );
+    assert_eq!(spoken(r#"<hook_context source="x">y</hook_context>"#), None);
+}
+
+#[test]
+fn reasoning_stays_with_its_own_reply() {
+    let messages = serde_json::json!([
+        {"type": "reasoning", "text": "lost"},
+        {"role": "user", "content": "again"},
+        {"role": "assistant", "content": [{"type": "reasoning", "text": "kept"}, {"type": "text", "text": "done"}]},
+    ]);
+    let mut chat = super::model::Chat::default();
+    super::cline::read_messages(messages.as_array().unwrap(), &mut chat);
+    let read = format!("{:?}", chat.turns);
+    assert!(read.contains("kept") && !read.contains("lost"), "{read}");
 }
 
 // ---------------------------------------------------------------- several projects

@@ -2,14 +2,14 @@
 //! names), `~/.roo`, and a project's `.roo/`, `.roomodes` and `.roorules`. What it shares with
 //! Cline is read by the code in `cline`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
 use super::cline::{self, EDITORS};
 use super::convert::{Env, add_commands, add_rules, add_skills, markdown_files, read_json, read_yaml};
-use super::model::{Body, Chat, ChatRef, FileItem, Found, InPlace, Kind, Scope, Source};
+use super::model::{Body, ChatRef, FileItem, Found, InPlace, Kind, Scope, Source};
 
 const EXTENSION: &str = "rooveterinaryinc.roo-cline";
 
@@ -169,12 +169,25 @@ pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
 
     let mut used = HashSet::new();
     let mut rule_dirs: Vec<&Path> = Vec::new();
+    // The user's own rules stay out of a file that is written into the project.
     if !is_home {
-        rule_dirs.push(&home);
         rule_dirs.push(&roo);
     }
     let file = project.join(".roomodes");
+    let before = found.files.len();
     modes(found, &file, &here, &rule_dirs, Some(project), &mut used);
+    let global: Vec<PathBuf> = found.files[before..]
+        .iter()
+        .filter_map(|item| item.to.file_stem())
+        .map(|slug| home.join(format!("rules-{}", slug.to_string_lossy())))
+        .filter(|dir| !is_home && dir.is_dir())
+        .collect();
+    for dir in global {
+        found.lossy(
+            Kind::Rules,
+            format!("{}: not written into the project's agent", dir.display()),
+        );
+    }
     if !is_home {
         left_by_mode(found, &roo, &used);
     }
@@ -242,6 +255,7 @@ fn mode_rules(
         let dir = dir.join(format!("rules-{slug}"));
         if dir.is_dir() {
             files.extend(markdown_files(&dir, true));
+            note_other_files(found, &dir);
             used.insert(dir);
         }
     }
@@ -259,6 +273,33 @@ fn mode_rules(
         .filter_map(|file| super::convert::read_text(found, file))
         .map(|text| format!("\n\n{}", text.trim()))
         .collect()
+}
+
+/// Names the files of a rules directory that are not Markdown.
+fn note_other_files(found: &mut Found, dir: &Path) {
+    let mut pending = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = pending.pop() {
+        for path in std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+        {
+            if path.is_dir() {
+                if depth < 6 {
+                    pending.push((path, depth + 1));
+                }
+            } else if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("mdc"))
+            {
+                found.lossy(
+                    Kind::Rules,
+                    format!("{}: not a Markdown file; left out", path.display()),
+                );
+            }
+        }
+    }
 }
 
 /// The azazel tools of a mode's tool groups. A group azazel cannot limit the same way is left
@@ -390,22 +431,20 @@ fn modes(
 // ---------------------------------------------------------------- chats
 
 struct Task {
-    id: String,
     parent: Option<String>,
     children: Vec<String>,
-    cwd: Option<PathBuf>,
-    title: Option<String>,
-    file: PathBuf,
+    chat: ChatRef,
 }
 
 /// The tasks of one storage directory that have messages, and how many have them but are
-/// listed nowhere. `history_item.json` of a task is preferred to `_index.json`.
-fn tasks(found: &mut Found, base: &Path) -> (Vec<Task>, usize) {
+/// listed nowhere. `history_item.json` of a task is preferred to `_index.json`. A listed task
+/// without messages goes to `missing`.
+fn tasks(found: &mut Found, base: &Path, missing: &mut HashSet<String>) -> (Vec<Task>, usize) {
     let dir = base.join("tasks");
     let index_file = dir.join("_index.json");
     let index: HashMap<String, Value> = match read_json(found, &index_file) {
-        Some(mut value) => match value["entries"].take() {
-            Value::Array(entries) => entries
+        Some(mut value) => match value.get_mut("entries").map(Value::take) {
+            Some(Value::Array(entries)) => entries
                 .into_iter()
                 .filter_map(|entry| Some((entry["id"].as_str()?.to_string(), entry)))
                 .collect(),
@@ -416,19 +455,27 @@ fn tasks(found: &mut Found, base: &Path) -> (Vec<Task>, usize) {
         },
         None => HashMap::new(),
     };
-    let mut ids: Vec<String> = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.path().join("api_conversation_history.json").is_file())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|id| cline::plain_id(id))
-        .collect();
-    ids.sort();
+    let mut ids: BTreeSet<String> = index.keys().cloned().collect();
+    ids.extend(
+        std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned()),
+    );
     let mut out = Vec::new();
     let mut unlisted = 0;
-    for id in ids {
-        let item = read_json(found, &dir.join(&id).join("history_item.json"));
+    for id in ids.into_iter().filter(|id| cline::plain_id(id)) {
+        let history = dir.join(&id).join("history_item.json");
+        let file = dir.join(&id).join("api_conversation_history.json");
+        if !file.is_file() {
+            if index.contains_key(&id) || history.is_file() {
+                missing.insert(id);
+            }
+            continue;
+        }
+        let item = read_json(found, &history);
         let Some(item) = item.as_ref().or_else(|| index.get(&id)) else {
             unlisted += 1;
             continue;
@@ -443,10 +490,12 @@ fn tasks(found: &mut Found, base: &Path) -> (Vec<Task>, usize) {
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect(),
-            cwd: string("workspace").map(PathBuf::from),
-            title: string("task").and_then(cline::title),
-            file: dir.join(&id).join("api_conversation_history.json"),
-            id,
+            chat: ChatRef {
+                cwd: string("workspace").map(PathBuf::from),
+                title: string("task").and_then(cline::title),
+                file,
+                id,
+            },
         });
     }
     (out, unlisted)
@@ -454,7 +503,7 @@ fn tasks(found: &mut Found, base: &Path) -> (Vec<Task>, usize) {
 
 /// The sub-tasks of every task, from the links of either side.
 fn links(tasks: &[Task]) -> HashMap<String, Vec<String>> {
-    let known: HashSet<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
+    let known: HashSet<&str> = tasks.iter().map(|task| task.chat.id.as_str()).collect();
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     let mut link = |parent: &str, child: &str| {
         if known.contains(parent) && known.contains(child) {
@@ -466,10 +515,10 @@ fn links(tasks: &[Task]) -> HashMap<String, Vec<String>> {
     };
     for task in tasks {
         if let Some(parent) = &task.parent {
-            link(parent, &task.id);
+            link(parent, &task.chat.id);
         }
         for child in &task.children {
-            link(&task.id, child);
+            link(&task.chat.id, child);
         }
     }
     out
@@ -477,64 +526,21 @@ fn links(tasks: &[Task]) -> HashMap<String, Vec<String>> {
 
 fn chats(found: &mut Found, storage: &[PathBuf]) {
     let mut seen = HashSet::new();
+    let mut missing = HashSet::new();
     let mut unlisted = 0;
     for base in storage {
-        let (tasks, missing) = tasks(found, base);
-        unlisted += missing;
-        let ids: Vec<String> = tasks.iter().map(|task| task.id.clone()).collect();
+        let (mut tasks, left) = tasks(found, base, &mut missing);
+        unlisted += left;
+        tasks.retain(|task| seen.insert(task.chat.id.clone()));
         let children = links(&tasks);
-        let tops = cline::top_level(&ids, &children);
-        for task in &tasks {
-            if !seen.insert(task.id.clone()) || !tops.contains(task.id.as_str()) {
-                continue;
-            }
-            found.chats.push(ChatRef {
-                file: task.file.clone(),
-                id: task.id.clone(),
-                cwd: task.cwd.clone(),
-                title: task.title.clone(),
-            });
-        }
+        let all = tasks.into_iter().map(|task| task.chat).collect();
+        cline::list_chats(found, all, &children);
     }
+    cline::note_missing(found, &missing, &seen);
     if unlisted > 0 {
         found.lossy(
             Kind::Chats,
             format!("{unlisted} tasks have no history entry, so their directory is not known; left out"),
         );
     }
-}
-
-pub fn read_chat(reference: &ChatRef) -> Result<Chat, String> {
-    let base = reference
-        .file
-        .ancestors()
-        .nth(3)
-        .ok_or("the task is not in a tasks directory")?;
-    let (tasks, _) = tasks(&mut Found::new(Source::Roo, base), base);
-    let children = links(&tasks);
-    let by_id: HashMap<&str, &Task> = tasks.iter().map(|task| (task.id.as_str(), task)).collect();
-    let one = |id: &str, file: &Path| -> Result<Chat, String> {
-        let task = by_id.get(id);
-        let mut chat = Chat {
-            id: id.to_string(),
-            title: task.and_then(|task| task.title.clone()),
-            cwd: task.and_then(|task| task.cwd.clone()),
-            ..Chat::default()
-        };
-        cline::read_messages(&cline::transcript(file)?, &mut chat);
-        Ok(chat)
-    };
-    let mut chat = one(&reference.id, &reference.file)?;
-    chat.title = reference.title.clone();
-    chat.cwd = reference.cwd.clone();
-    for id in cline::descendants(&reference.id, |id| children.get(id).cloned().unwrap_or_default()) {
-        let Some(task) = by_id.get(id.as_str()) else {
-            continue;
-        };
-        match one(&id, &task.file) {
-            Ok(agent) => chat.agents.push((id, agent)),
-            Err(why) => chat.dropped.push(format!("a sub-task: {why}")),
-        }
-    }
-    Ok(chat)
 }
