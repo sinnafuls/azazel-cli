@@ -1218,6 +1218,12 @@ async fn every_source_ends_in_a_home_azazel_loads_with_its_conversations_as_sess
             "/work/api",
             "imported from Codex CLI: Fix the parser",
         ),
+        (
+            Source::Gemini,
+            "gemini",
+            "/work/app",
+            "imported from Gemini CLI: Typo fix",
+        ),
     ] {
         let sandbox = Sandbox::new(name);
         let report = sandbox.migrate(source, &everything()).await;
@@ -1995,4 +2001,151 @@ fn claude_servers_kept_for_a_project_are_found_under_its_other_name() {
     std::fs::write(env.home.join(".claude.json"), state.to_string()).unwrap();
     let found = scan(&env, &project, &[Source::Claude]);
     assert!(found[0].servers.iter().any(|server| server.name == "linked-one"));
+}
+
+#[test]
+fn gemini_settings_and_resources_are_found() {
+    let sandbox = Sandbox::new("gemini");
+    std::fs::write(
+        sandbox.path("home/.gemini/commands/broken.toml"),
+        "prompt = \"unterminated\n",
+    )
+    .unwrap();
+    let found = sandbox.found(Source::Gemini);
+
+    assert_eq!(found.roles[0].chain, ["google/gemini-2.5-pro"]);
+    assert_eq!(
+        setting(&found, "permissions.mode").unwrap().as_str(),
+        Some("accept-edits")
+    );
+    assert_eq!(
+        found
+            .keys
+            .iter()
+            .map(|key| key.provider.as_str())
+            .collect::<Vec<_>>(),
+        ["google"]
+    );
+    assert_eq!(found.logins[0].provider, "google-gemini-cli");
+    let notes = found
+        .servers
+        .iter()
+        .find(|server| server.name == "notes")
+        .unwrap();
+    assert_eq!(notes.timeout, Some(30));
+    assert_eq!(notes.entry["env"]["NOTES_DIR"], "${HOME}/notes");
+    assert!(found.servers.iter().any(|server| server.name == "tickets"));
+
+    let commit = text_of(&found, "commands/git/commit.md");
+    assert!(commit.contains("Commit this: $ARGUMENTS"), "{commit}");
+    assert!(text_of(&found, "commands/ship.md").contains("Ship $ARGUMENTS"));
+    let agent = text_of(&found, "agents/flaky-finder.md");
+    assert!(
+        agent.contains("shell") && !agent.contains("run_shell_command"),
+        "{agent}"
+    );
+    assert!(text_of(&found, "rules/gemini-gemini.md").contains("short sentences"));
+    file_to(&found, "skills/release-notes");
+    file_to(&found, "skills/deploy");
+    assert!(found.in_place.iter().any(|item| item.path.ends_with("GEMINI.md")));
+    assert!(
+        found
+            .memories
+            .iter()
+            .any(|memory| memory.text.contains("make test"))
+    );
+
+    assert!(
+        found
+            .problems
+            .iter()
+            .any(|problem| problem.contains("broken.toml"))
+    );
+    for needle in [
+        "trust",
+        "hooks",
+        "encrypted",
+        "`!{...}`",
+        "could not be recovered",
+    ] {
+        assert!(
+            lossy(&found, needle)
+                || found
+                    .files
+                    .iter()
+                    .any(|item| item.notes.iter().any(|n| n.contains(needle))),
+            "{needle}: {:?}",
+            found.lossy
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_gemini_hash_directory_is_recovered_from_a_path_listed_in_lower_case() {
+    let sandbox = Sandbox::new("gemini");
+    let project = azazel_core::paths::canonical(&sandbox.path("project"));
+    let text = project.to_string_lossy().into_owned();
+    let chats = sandbox
+        .path("home/.gemini/tmp")
+        .join(super::gemini::sha256_hex(&text))
+        .join("chats");
+    std::fs::create_dir_all(&chats).unwrap();
+    std::fs::write(chats.join("session-old-case.jsonl"), "{\"sessionId\":\"case\"}\n").unwrap();
+    std::fs::write(
+        sandbox.path("home/.gemini/projects.json"),
+        serde_json::json!({ "projects": { (text.to_lowercase()): "gone" } }).to_string(),
+    )
+    .unwrap();
+
+    let dirs = super::gemini::known_dirs(&sandbox.env());
+    assert!(dirs.contains(&project), "{dirs:?}");
+}
+
+#[test]
+fn a_gemini_chat_is_replayed_through_its_rewind_and_compaction() {
+    let sandbox = Sandbox::new("gemini");
+    let found = sandbox.found(Source::Gemini);
+    let of = |id: &str| found.chats.iter().find(|chat| chat.id.contains(id)).unwrap();
+
+    let chat = read_chat(&found, of("abcd1234")).unwrap();
+    // What the compaction took out, the summary, what it kept, and what came after; the
+    // rewound exchange is gone.
+    assert_eq!(
+        spoken(&chat.turns),
+        [
+            "user: Fix the typo",
+            "assistant: <thinking> | Done. | <call replace>",
+            "result c1: edited",
+            "compaction keeping 0: <state_snapshot>\nThe typo was fixed.\n</state_snapshot>",
+            "user: Now the other file",
+            "assistant: Done too.",
+            "user: Run the tests",
+            "assistant: They pass.",
+        ]
+    );
+    assert_eq!(chat.title.as_deref(), Some("Typo fix"));
+    assert_eq!(chat.agents[0].0, "tester-sub1");
+
+    // The older layout: one JSON object, under a directory named by the hash of its path.
+    let old = of("old00001");
+    assert_eq!(old.cwd.as_deref(), Some(Path::new("/work/old")));
+    let old = read_chat(&found, old).unwrap();
+    assert!(
+        old.turns
+            .iter()
+            .any(|turn| matches!(&turn.kind, TurnKind::ToolResult { is_error: true, .. }))
+    );
+    assert_eq!(of("lost0001").cwd, None);
+}
+
+#[tokio::test]
+async fn a_gemini_migration_keeps_keys_out_of_the_report_and_runs_once() {
+    let sandbox = Sandbox::new("gemini");
+    let report = sandbox.migrate(Source::Gemini, &everything()).await;
+    assert_eq!(report.count(Status::Failed), 0, "{}", report.render());
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+    assert_eq!(sandbox.keys().keys().collect::<Vec<_>>(), ["google"]);
+    let again = sandbox.migrate(Source::Gemini, &everything()).await;
+    assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
 }

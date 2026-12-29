@@ -16,10 +16,11 @@ pub enum Source {
     Codex,
     Hermes,
     Opencode,
+    Gemini,
 }
 
 impl Source {
-    pub const ALL: [Source; 7] = [
+    pub const ALL: [Source; 8] = [
         Source::Pi,
         Source::Omp,
         Source::Jcode,
@@ -27,6 +28,7 @@ impl Source {
         Source::Codex,
         Source::Hermes,
         Source::Opencode,
+        Source::Gemini,
     ];
 
     /// The name on the command line, in file names and in what an imported session records.
@@ -39,6 +41,7 @@ impl Source {
             Source::Codex => "codex",
             Source::Hermes => "hermes",
             Source::Opencode => "opencode",
+            Source::Gemini => "gemini",
         }
     }
 
@@ -52,6 +55,7 @@ impl Source {
             Source::Codex => "Codex CLI",
             Source::Hermes => "Hermes",
             Source::Opencode => "OpenCode",
+            Source::Gemini => "Gemini CLI",
         }
     }
 
@@ -66,6 +70,7 @@ impl Source {
                 "codex-cli" => Some(Source::Codex),
                 "hermes-agent" => Some(Source::Hermes),
                 "open-code" => Some(Source::Opencode),
+                "gemini-cli" => Some(Source::Gemini),
                 _ => None,
             })
     }

@@ -1,0 +1,38 @@
+{
+  "sessionId": "old00001",
+  "startTime": "2026-01-01T09:00:00.000Z",
+  "messages": [
+    {
+      "id": "o1",
+      "timestamp": "2026-01-01T09:00:00.000Z",
+      "type": "user",
+      "content": "List the files"
+    },
+    {
+      "id": "o2",
+      "timestamp": "2026-01-02T09:00:00.000Z",
+      "type": "gemini",
+      "content": "Here they are.",
+      "toolCalls": [
+        {
+          "id": "o-c1",
+          "name": "run_shell_command",
+          "args": {
+            "command": "ls"
+          },
+          "status": "error",
+          "result": [
+            {
+              "functionResponse": {
+                "id": "o-c1",
+                "response": {
+                  "error": "no ls"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

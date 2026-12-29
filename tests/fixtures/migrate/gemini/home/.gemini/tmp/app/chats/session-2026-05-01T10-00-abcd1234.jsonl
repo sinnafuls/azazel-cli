@@ -1,0 +1,17 @@
+{"sessionId": "abcd1234-0000-4000-8000-000000000001", "projectHash": "x", "startTime": "2026-05-01T10:00:00.000Z", "lastUpdated": "2026-05-01T10:20:00.000Z", "kind": "main"}
+{"id": "m0", "timestamp": "2026-05-01T10:00:00.000Z", "type": "user", "content": [{"text": "<session_context>\nsome context\n</session_context>"}]}
+{"id": "m1", "timestamp": "2026-05-01T10:01:00.000Z", "type": "user", "content": [{"text": "Fix the typo"}]}
+{"id": "m2", "timestamp": "2026-05-01T10:02:00.000Z", "type": "gemini", "content": "Done.", "model": "gemini-2.5-pro", "toolCalls": [{"id": "c1", "name": "replace", "args": {"file_path": "a.txt", "old_string": "a", "new_string": "b"}, "status": "success", "result": [{"functionResponse": {"id": "c1", "name": "replace", "response": {"output": "edited"}}}]}], "thoughts": [{"subject": "Look", "description": "Read it first."}], "tokens": {"input": 100, "output": 10, "cached": 40, "thoughts": 5}}
+{"id": "i1", "timestamp": "2026-05-01T10:03:00.000Z", "type": "info", "content": "a line of the screen"}
+{"id": "m3", "timestamp": "2026-05-01T10:04:00.000Z", "type": "user", "content": [{"text": "Now the other file"}]}
+{"id": "m4", "timestamp": "2026-05-01T10:05:00.000Z", "type": "gemini", "content": "Done too.", "model": "gemini-2.5-pro"}
+{"id": "m5", "timestamp": "2026-05-01T10:06:00.000Z", "type": "user", "content": [{"text": "delete everything"}]}
+{"id": "m6", "timestamp": "2026-05-01T10:07:00.000Z", "type": "gemini", "content": "Deleting.", "model": "gemini-2.5-pro"}
+{"$rewindTo": "m5"}
+not a record
+{"id": "s1", "timestamp": "2026-05-01T10:08:00.000Z", "type": "user", "content": [{"text": "<state_snapshot>\nThe typo was fixed.\n</state_snapshot>"}]}
+{"id": "s2", "timestamp": "2026-05-01T10:08:00.000Z", "type": "gemini", "content": "Got it. Thanks for the additional context!", "model": "gemini-2.5-pro"}
+{"$patch": {"removeIds": ["m0", "m1", "m2", "i1"], "orderIds": ["s1", "s2", "m3", "m4"]}}
+{"id": "m7", "timestamp": "2026-05-01T10:09:00.000Z", "type": "user", "content": [{"text": "Run the tests"}]}
+{"id": "m8", "timestamp": "2026-05-01T10:10:00.000Z", "type": "gemini", "content": "They pass.", "model": "gemini-2.5-pro"}
+{"$set": {"summary": "Typo fix", "lastUpdated": "2026-05-01T10:10:00.000Z"}}

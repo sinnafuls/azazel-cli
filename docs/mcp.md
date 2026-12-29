@@ -130,7 +130,7 @@ environment values and headers are copied but not printed.
 `${input:...}`, are copied as written and named in the listing so you can edit the entry afterwards. A project's
 `.mcp.json` needs no import: azazel reads it where it is.
 
-The servers of pi, omp and Codex CLI, and Claude Code's together with everything else it holds, come over with
+The servers of pi, omp, Codex CLI and Gemini CLI, and Claude Code's together with everything else it holds, come over with
 [`azazel migrate --only mcp`](migrating.md#mcp-servers).
 
 ## Transports

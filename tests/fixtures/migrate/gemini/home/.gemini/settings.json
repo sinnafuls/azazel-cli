@@ -1,0 +1,12 @@
+// A commented settings file, as Gemini CLI allows.
+{
+  "model": { "name": "gemini-2.5-pro" },
+  "security": { "auth": { "selectedType": "gemini-api-key" } },
+  "general": { "defaultApprovalMode": "auto_edit" },
+  "hooks": { "BeforeTool": [] },
+  /* servers */
+  "mcpServers": {
+    "notes": { "command": "notes-mcp", "args": ["--stdio"], "env": { "NOTES_DIR": "$HOME/notes" }, "timeout": 30000, "trust": true },
+    "docs": { "httpUrl": "https://docs.example.com/mcp" }
+  }
+}

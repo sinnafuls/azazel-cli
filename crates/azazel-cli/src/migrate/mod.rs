@@ -10,6 +10,7 @@ mod chat;
 mod claude;
 mod codex;
 mod convert;
+mod gemini;
 mod hermes;
 mod jcode;
 mod model;
@@ -65,6 +66,7 @@ pub fn root_of(source: Source, env: &Env) -> PathBuf {
         Source::Codex => codex::root(env),
         Source::Hermes => hermes::root(env),
         Source::Opencode => opencode::root(env),
+        Source::Gemini => gemini::root(env),
     }
 }
 
@@ -81,6 +83,7 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
             Source::Codex => codex::scan(env, project),
             Source::Hermes => hermes::scan(env, project),
             Source::Opencode => opencode::scan(env, project),
+            Source::Gemini => gemini::scan(env, project),
         })
         .collect()
 }
@@ -97,6 +100,7 @@ fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         Source::Codex => codex::scan_project(env, project, found),
         Source::Hermes => hermes::scan_project(env, project, found),
         Source::Opencode => opencode::scan_project(env, project, found),
+        Source::Gemini => gemini::scan_project(env, project, found),
     }
     for note in &mut found.lossy {
         note.project = Some(project.to_path_buf());
@@ -114,6 +118,7 @@ fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
         Source::Codex => codex::read_chat(reference),
         Source::Hermes => hermes::read_chat(reference),
         Source::Opencode => opencode::read_chat(reference),
+        Source::Gemini => gemini::read_chat(reference),
     }
 }
 

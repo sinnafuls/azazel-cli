@@ -7,6 +7,7 @@ GitHub are its section here.
 
 ### Added
 
+- `azazel migrate` brings over Gemini CLI too (`--from gemini`): its model, API key, skills, commands, agents, MCP servers, context files, approval mode, chats and memories.
 - `/usage`, `azazel usage` and the status line show what an OpenCode Go subscription has left of its 5-hour, weekly and monthly limits, for a key stored with `azazel login opencode-go`.
 - `azazel migrate` can bring the own skills, commands, agents, rules and MCP servers of several projects in one run: give `--project` more than once, or `--all-projects`. A run that leaves other projects out names them, and `/migrate` offers them in a list of their own.
 - `azazel convert` moves you over from another coding agent with the agent's help: it runs `azazel migrate`, asks what to bring, and then deals with what that leaves out. In a session, `/skill:convert` does the same.

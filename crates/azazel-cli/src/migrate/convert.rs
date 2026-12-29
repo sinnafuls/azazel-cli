@@ -889,7 +889,7 @@ pub fn add_commands(found: &mut Found, dir: &Path, scope: &Scope, recurse: bool,
 
 /// A tool list of an agent definition (a comma-separated string or a list) with the names of
 /// Claude Code's tools translated.
-fn tool_list(value: &Value) -> Value {
+fn tool_list(value: &Value, source: Source) -> Value {
     let names = frontmatter::string_or_list(Some(value)).unwrap_or_default();
     let mapped: Vec<Value> = names
         .iter()
@@ -899,7 +899,11 @@ fn tool_list(value: &Value) -> Value {
                 None => (entry.trim(), None),
             };
             // Claude Code's names, and the two tools pi and omp call otherwise.
-            let name = match azazel_core::agents::compat_tool(name) {
+            let theirs = matches!(source, Source::Gemini).then(|| tool_name(source, name));
+            let name = match theirs
+                .flatten()
+                .unwrap_or_else(|| azazel_core::agents::compat_tool(name))
+            {
                 "bash" => "shell",
                 "find" => "glob",
                 other => other,
@@ -948,11 +952,11 @@ pub fn add_agents(found: &mut Found, dir: &Path, scope: &Scope, providers: &Prov
                 "tools" => {
                     // `*` is every tool, which is what leaving the key out means.
                     if value.as_str().map(str::trim) != Some("*") {
-                        kept.insert(key.clone(), tool_list(value));
+                        kept.insert(key.clone(), tool_list(value, found.source));
                     }
                 }
                 "disallowedTools" | "disallowed-tools" => {
-                    kept.insert("disallowed-tools".to_string(), tool_list(value));
+                    kept.insert("disallowed-tools".to_string(), tool_list(value, found.source));
                 }
                 "model" => {
                     if let Some(model) = resource_model(value, providers, &mut notes) {
@@ -970,7 +974,7 @@ pub fn add_agents(found: &mut Found, dir: &Path, scope: &Scope, providers: &Prov
                         None => dropped.push(key.clone()),
                     }
                 }
-                "maxTurns" | "max-turns" => {
+                "maxTurns" | "max-turns" | "max_turns" => {
                     kept.insert("max-turns".to_string(), value.clone());
                 }
                 "permissionMode" | "permission-mode" | "mode" => match value.as_str() {
@@ -1210,6 +1214,19 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
             "question" => "ask_user",
             "webfetch" => "web_fetch",
             "websearch" => "web_search",
+            _ => return None,
+        },
+        // Qwen Code kept most of Gemini CLI's names.
+        Source::Gemini => match name {
+            "run_shell_command" => "shell",
+            "read_file" | "read_many_files" | "list_directory" => "read",
+            "write_file" => "write",
+            "replace" => "edit",
+            "grep_search" | "search_file_content" => "grep",
+            "write_todos" | "todo_write" => "todo",
+            "google_web_search" => "web_search",
+            "invoke_agent" | "agent" => "task",
+            "ask_user_question" => "ask_user",
             _ => return None,
         },
     };

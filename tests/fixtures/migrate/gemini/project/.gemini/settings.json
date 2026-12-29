@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "tickets": {
+      "command": "tickets-mcp"
+    }
+  }
+}
