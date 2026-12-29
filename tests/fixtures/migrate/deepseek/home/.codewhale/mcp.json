@@ -1,0 +1,25 @@
+{
+  "timeouts": {
+    "execute_timeout": 90
+  },
+  "servers": {
+    "docs": {
+      "url": "https://docs.example/mcp",
+      "transport": "sse",
+      "headers": {
+        "X-Team": "eng"
+      }
+    },
+    "files": {
+      "command": "files-mcp",
+      "args": [
+        "--root",
+        "/data"
+      ],
+      "env": {},
+      "disabled_tools": [
+        "rm"
+      ]
+    }
+  }
+}

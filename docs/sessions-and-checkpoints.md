@@ -417,7 +417,7 @@ A sanitized JSON lines export still opens as a session (`azazel sessions import`
 
 ### Importing other harnesses' chats
 
-Conversations held in pi, omp, jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI or Qwen Code become sessions with `azazel migrate --only chats`
+Conversations held in pi, omp, jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe or DeepSeek TUI become sessions with `azazel migrate --only chats`
 (or `/migrate`): each in the project it was held in, named `imported from <source>: <title>`, with the times
 of the original. See [migrating](migrating.md#conversations).
 

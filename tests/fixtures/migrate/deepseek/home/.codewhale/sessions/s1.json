@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "metadata": {
+    "id": "s1",
+    "title": "Parser fix",
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T01:00:00Z",
+    "model": "big-1",
+    "model_provider": "corp",
+    "workspace": "/work/api"
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<turn_meta>\nCurrent local date: 2026-01-01\n</turn_meta>"
+        },
+        {
+          "type": "text",
+          "text": "Fix the parser"
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Codewhale handoff note. The parser was fixed."
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "and add a test"
+        },
+        {
+          "type": "image_url",
+          "image_url": {
+            "url": "data:image/png;base64,aGk="
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "thinking",
+          "thinking": "Read it first."
+        },
+        {
+          "type": "tool_use",
+          "id": "c1",
+          "name": "read_file",
+          "input": {
+            "path": "src/parse.rs"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "c1",
+          "content": "fn parse() {}"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "c2",
+          "name": "exec_shell",
+          "input": {
+            "command": "cargo test"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "c2",
+          "content": "1 failed",
+          "is_error": true
+        }
+      ]
+    },
+    {
+      "role": "assistant_interrupted",
+      "content": [
+        {
+          "type": "text",
+          "text": "The test fails bec"
+        }
+      ]
+    }
+  ],
+  "system_prompt": null
+}

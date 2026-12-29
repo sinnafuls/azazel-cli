@@ -2460,3 +2460,87 @@ async fn a_vibe_migration_renames_the_tools_keeps_secrets_and_runs_once() {
     let again = sandbox.migrate(Source::Vibe, &everything()).await;
     assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
 }
+// ---------------------------------------------------------------- DeepSeek TUI
+
+#[test]
+fn deepseek_config_resources_and_sign_ins_are_found() {
+    let sandbox = Sandbox::new("deepseek");
+    let found = sandbox.found(Source::Deepseek);
+    // Only the session that is cut off.
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+
+    assert_eq!(found.roles[0].chain, ["corp/big-1"]);
+    let corp = &found.providers[0];
+    assert_eq!(corp.settings.api, Some(WireApi::OpenAiChat));
+    assert_eq!(corp.settings.headers["X-Org"], "eng");
+    assert_eq!(corp.models.len(), 2);
+    let mut keys: Vec<&str> = found.keys.iter().map(|key| key.provider.as_str()).collect();
+    keys.sort();
+    assert_eq!(keys, ["corp", "deepseek"]);
+    assert!(lossy(&found, "lost: the key is in the system keyring"));
+    assert_eq!(found.logins[0].provider, "openai-codex");
+    assert_eq!(
+        setting(&found, "permissions.mode").unwrap().as_str(),
+        Some("auto")
+    );
+    assert!(lossy(&found, "sandbox_mode"));
+    assert_eq!(found.servers[0].entry["type"], "sse");
+    assert_eq!(found.servers[1].entry["excludeTools"][0], "rm");
+    assert_eq!(found.servers[1].timeout, Some(90));
+    assert_eq!(file_to(&found, "skills/changelog").kind, Kind::Skills);
+    assert_eq!(file_to(&found, "commands/review.md").kind, Kind::Commands);
+    assert!(text_of(&found, "agents/scout.md").contains("Read, do not edit."));
+    assert!(lossy(&found, "cannot be a file name"));
+    assert_eq!(found.memories.len(), 2);
+    assert!(text_of(&found, "rules/codewhale-agents.md").contains("Keep answers short"));
+    assert_eq!(
+        file_to(&found, "skills/release").scope,
+        Scope::Project(sandbox.project())
+    );
+
+    let chats: Vec<(&str, Option<&str>)> = found
+        .chats
+        .iter()
+        .map(|chat| (chat.id.as_str(), chat.title.as_deref()))
+        .collect();
+    // The session in both directories is the newer directory's, listed once.
+    assert_eq!(chats, [("s1", Some("Parser fix")), ("s0", Some("Old one"))]);
+}
+
+#[test]
+fn a_deepseek_session_is_read_with_its_compaction() {
+    let sandbox = Sandbox::new("deepseek");
+    let found = sandbox.found(Source::Deepseek);
+    let chat = read_chat(&found, &found.chats[0]).unwrap();
+    assert_eq!(
+        spoken(&chat.turns),
+        [
+            "user: Fix the parser",
+            "compaction keeping 1: Codewhale handoff note. The parser was fixed.",
+            "user: and add a test | <image/png>",
+            "assistant: <thinking> | <call read_file>",
+            "result c1: fn parse() {}",
+            "assistant: <call exec_shell>",
+            "result c2 (failed): 1 failed",
+            "assistant: The test fails bec",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_deepseek_migration_renames_the_tools_keeps_secrets_and_runs_once() {
+    let sandbox = Sandbox::new("deepseek");
+    let report = sandbox.migrate(Source::Deepseek, &everything()).await;
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+
+    let text: String = sandbox
+        .sessions("/work/api")
+        .iter()
+        .map(|session| std::fs::read_to_string(&session.path).unwrap())
+        .collect();
+    assert!(text.contains("\"name\":\"read\"") && text.contains("\"name\":\"shell\""));
+    assert!(!text.contains("exec_shell"));
+
+    let again = sandbox.migrate(Source::Deepseek, &everything()).await;
+    assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
+}

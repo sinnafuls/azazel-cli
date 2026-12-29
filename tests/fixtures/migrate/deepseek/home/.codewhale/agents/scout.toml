@@ -1,0 +1,6 @@
+id = "scout"
+description = "Looks around."
+model = "pro"
+
+[instructions]
+text = "Read, do not edit."

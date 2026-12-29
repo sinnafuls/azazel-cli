@@ -1,6 +1,6 @@
 # Migrating from another harness
 
-`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI or Qwen Code into azazel: providers,
+`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe or DeepSeek TUI (CodeWhale) into azazel: providers,
 models and roles, API keys, skills, custom commands, agent definitions, MCP servers, rule files, settings,
 conversations and memories.
 
@@ -22,12 +22,12 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe` or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`) or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
 | `--fix-chats` | Repair conversations imported by an earlier version; takes no other flag (see [Conversations](#conversations)) |
-| `--project <DIR>` | A project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.kimi/`, `.vibe/`) are read and whose `.azazel/` they go to; may be given several times. Default: the project you are in |
+| `--project <DIR>` | A project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.kimi/`, `.vibe/`, `.codewhale/`) are read and whose `.azazel/` they go to; may be given several times. Default: the project you are in |
 | `--all-projects` | The own files of every project the sources know of, instead of naming them; not with `--project` |
 
 The exit code is 1 when something failed, and when a source named with `--from` is not installed.
@@ -90,6 +90,7 @@ a session attached from elsewhere.
 | Qwen Code | `~/.qwen` | `QWEN_HOME`; `QWEN_RUNTIME_DIR` or `advanced.runtimeOutputDir` for chats and memories |
 | Kimi CLI | `~/.kimi`, and the skills in `~/.config/agents/skills` | `KIMI_SHARE_DIR` |
 | Mistral Vibe | `~/.vibe` | `VIBE_HOME` |
+| DeepSeek TUI (CodeWhale) | `~/.codewhale`, and the older `~/.deepseek` | `CODEWHALE_HOME` (then `~/.deepseek` is not read), `CODEWHALE_CONFIG_PATH` |
 
 A harness that is not installed is left out without a word; when none is found the command says where it
 looked.
@@ -140,6 +141,23 @@ and `todo`.
 
 Vibe's `bash`, `read_file`, `write_file` and `ask_user_question` are renamed to `shell`, `read`, `write` and
 `ask_user`; its other tools have azazel's names.
+
+### DeepSeek TUI (CodeWhale)
+
+| Kind | From | Not carried over |
+|---|---|---|
+| `models`, `keys` | `config.toml`: `provider`, `model`, `default_text_model`, `[providers.<name>]`, `[[custom_models]]`; `secrets/secrets.json` | Keys in the system keyring; a custom provider without a `base_url` or with a `wire` azazel does not speak; sign-ins are only listed |
+| `settings` | `approval_policy`: `auto`, `bypass` and `full-access` become `permissions.mode = "auto"`; `never` runs nothing that needs approval and is left out | `sandbox_mode`, hooks and the other settings; a project's `.codewhale/config.toml` |
+| `mcp` | `mcp.json` (`servers` or `mcpServers`), of the user and of the project | Sign-ins of servers, `always_allow_tools` |
+| `skills`, `commands` | `skills/` and `commands/` of `~/.codewhale` and of the project's `.codewhale` | |
+| `agents` | `agents/*.md` and `agents/*.toml`, with their instructions | A profile's tool posture, permissions and persona |
+| `rules` | `AGENTS.md` and `instructions.md` of the home directory, the project's `.codewhale/instructions.md` | |
+| `memory` | `memory.md`, a memory for each bullet | |
+| `chats` | `sessions/<id>.json` of both directories, each id once | The journal of other branches, times of single messages, token counts, unfinished checkpoints |
+
+`exec_shell`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `file_search`, `grep_files`, `fetch_url`, `agent`
+and the todo tools are renamed to azazel's `shell`, `read`, `write`, `edit`, `patch`, `glob`, `grep`,
+`web_fetch`, `task` and `todo`.
 
 ### Models and roles
 

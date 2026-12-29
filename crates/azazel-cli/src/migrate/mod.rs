@@ -10,6 +10,7 @@ mod chat;
 mod claude;
 mod codex;
 mod convert;
+mod deepseek;
 mod gemini;
 mod hermes;
 mod jcode;
@@ -73,6 +74,7 @@ pub fn root_of(source: Source, env: &Env) -> PathBuf {
         Source::Qwen => qwen::root(env),
         Source::Kimi => kimi::root(env),
         Source::Vibe => vibe::root(env),
+        Source::Deepseek => deepseek::root(env),
     }
 }
 
@@ -93,6 +95,7 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
             Source::Qwen => qwen::scan(env, project),
             Source::Kimi => kimi::scan(env, project),
             Source::Vibe => vibe::scan(env, project),
+            Source::Deepseek => deepseek::scan(env, project),
         })
         .collect()
 }
@@ -113,6 +116,7 @@ fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         Source::Qwen => qwen::scan_project(env, project, found),
         Source::Kimi => kimi::scan_project(env, project, found),
         Source::Vibe => vibe::scan_project(env, project, found),
+        Source::Deepseek => deepseek::scan_project(env, project, found),
     }
     for note in &mut found.lossy {
         note.project = Some(project.to_path_buf());
@@ -134,6 +138,7 @@ fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
         Source::Qwen => qwen::read_chat(reference),
         Source::Kimi => kimi::read_chat(reference),
         Source::Vibe => vibe::read_chat(reference),
+        Source::Deepseek => deepseek::read_chat(reference),
     }
 }
 

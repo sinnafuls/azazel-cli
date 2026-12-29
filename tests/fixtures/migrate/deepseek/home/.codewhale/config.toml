@@ -1,0 +1,25 @@
+provider = "corp"
+approval_policy = "auto"
+sandbox_mode = "workspace-write"
+
+[providers.corp]
+base_url = "https://llm.corp.example/v1"
+api_key = "__KEYRING__"
+model = "big-1"
+context_window = 200000
+http_headers = { "X-Org" = "eng" }
+
+[providers.deepseek]
+api_key = "test-key-ds-own"
+
+[providers.lost]
+api_key = "__KEYRING__"
+base_url = "https://lost.example/v1"
+
+[[custom_models]]
+provider = "corp"
+id = "small-1"
+limit = { context = 32000 }
+
+[projects."/work/api"]
+trust_level = "trusted"

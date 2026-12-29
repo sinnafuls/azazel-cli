@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "metadata": {
+    "id": "s1",
+    "title": "A stale copy",
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T01:00:00Z",
+    "model": "big-1",
+    "model_provider": "corp",
+    "workspace": "/work/api"
+  },
+  "messages": [],
+  "system_prompt": null
+}
