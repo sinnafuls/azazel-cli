@@ -44,7 +44,8 @@ const INDENT: &str = "     ";
 /// The share of a window from which the status line and the bars warn about it.
 pub const NEARLY_FULL: f32 = 0.8;
 const NO_LOGIN: &str = "no subscription is signed in: usage is reported for Claude and ChatGPT logins \
-                        (azazel login anthropic, azazel login openai-codex)";
+                        (azazel login anthropic, azazel login openai-codex) and a stored OpenCode Go key \
+                        (azazel login opencode-go)";
 
 /// Where the usage of the stored logins is asked and kept.
 #[derive(Clone)]
@@ -131,7 +132,7 @@ pub async fn collect(source: &Source, ask: Ask) -> Vec<Entry> {
                 .is_some_and(|from| from.starts_with("auth.json"))
         });
         for account in credentials.accounts(&provider.id) {
-            if !account.login {
+            if !usage::reports(provider, &account) {
                 continue;
             }
             let label = account.label.as_str();
@@ -668,7 +669,7 @@ async fn poll_once(source: &Source, client: &reqwest::Client, every: u64, heard:
         .filter(|provider| usage::supported(provider))
     {
         for account in credentials.accounts(&provider.id) {
-            if !account.login {
+            if !usage::reports(provider, &account) {
                 continue;
             }
             let label = account.label.as_str();
@@ -759,7 +760,7 @@ impl Extension for UsageExt {
     fn register(&self, r: &mut Registrar) -> Result<(), ExtError> {
         r.command(Command {
             name: "usage".to_string(),
-            description: "What your Claude and ChatGPT subscriptions have left, and when each window resets"
+            description: "What your Claude, ChatGPT and OpenCode Go subscriptions have left, and when each window resets"
                 .to_string(),
             argument_hint: None,
             handler: Arc::new(UsageCommand {

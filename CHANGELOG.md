@@ -5,6 +5,14 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Added
+
+- `/usage`, `azazel usage` and the status line show what an OpenCode Go subscription has left of its 5-hour, weekly and monthly limits, for a key stored with `azazel login opencode-go`.
+
+### Fixed
+
+- The model list of OpenCode Go and Zen leaves out embedding and decision models, which cannot chat, and new models get their image support and thinking levels from it.
+
 ## [0.52.3] - 2026-12-29
 
 ### Fixed

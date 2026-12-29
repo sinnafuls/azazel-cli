@@ -1,8 +1,9 @@
 //! What a subscription has left of its usage windows, asked from the provider itself.
 //!
-//! Two providers answer: Anthropic for a Claude login (`GET {base}/api/oauth/usage`) and the
+//! Three providers answer: Anthropic for a Claude login (`GET {base}/api/oauth/usage`) and the
 //! ChatGPT backend for a ChatGPT login (`GET {root}/wham/usage`, beside the `/codex` address
-//! requests go to). Neither endpoint is documented; both are what the vendors' own clients ask.
+//! requests go to), neither of which is documented (both are what the vendors' own clients
+//! ask); and OpenCode Go, a subscription used with an API key (`GET {root}/v1/usage`).
 //! The windows a response's headers report, without asking, are in [`crate::limits`].
 
 use std::collections::BTreeMap;
@@ -12,13 +13,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::credentials::{Auth, Credentials, account_key, now_ms};
+use crate::credentials::{Account, Auth, Credential, Credentials, account_key, now_ms};
 use crate::limits::{REJECTED, Window, read_file, update_file};
 use crate::oauth::refresh::{fresh_login, stored_login};
 use crate::providers::presets::ProviderConfig;
 
 pub(crate) const ANTHROPIC: &str = "anthropic";
 pub(crate) const CHATGPT: &str = "openai-codex";
+const OPENCODE_GO: &str = "opencode-go";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What extra usage (requests beyond the plan, paid for one by one) has cost in the current
@@ -103,9 +105,24 @@ pub struct UsageReport {
     pub fetched_at: u64,
 }
 
-/// Whether `provider` has an endpoint that reports a login's usage.
+/// Whether `provider` has an endpoint that reports an account's usage.
 pub fn supported(provider: &ProviderConfig) -> bool {
+    by_key(&provider.id) || by_login(provider)
+}
+
+/// Whether `provider` reports the usage of a login.
+pub(crate) fn by_login(provider: &ProviderConfig) -> bool {
     provider.oauth.is_some() && matches!(provider.id.as_str(), ANTHROPIC | CHATGPT)
+}
+
+/// Whether an API key of `provider` stands for a subscription with usage windows.
+pub fn by_key(provider: &str) -> bool {
+    provider == OPENCODE_GO
+}
+
+/// Whether `provider` reports the usage of `account`.
+pub fn reports(provider: &ProviderConfig, account: &Account) -> bool {
+    by_key(&provider.id) || (account.login && by_login(provider))
 }
 
 /// The token and the headers of one stored login, as a request to the provider's account
@@ -197,17 +214,33 @@ pub async fn fetch(
     let url = match id {
         ANTHROPIC => format!("{}/api/oauth/usage", provider.base_url),
         CHATGPT => format!("{}/wham/usage", chatgpt_root(provider)),
+        OPENCODE_GO => match provider.base_url.strip_suffix("/openai/v1") {
+            Some(root) => format!("{root}/v1/usage"),
+            None => format!("{}/usage", provider.base_url),
+        },
         _ => return Err(format!("{id} does not report usage")),
     };
-    let login = Login::of(provider, credentials, account, renew).await?;
-    let response = login
-        .on(client.get(url).timeout(TIMEOUT))
+    let request = client.get(url).timeout(TIMEOUT);
+    let request = match by_key(id) {
+        true => match credentials.load().remove(&account_key(id, account)) {
+            Some(Credential::ApiKey { key }) => request.bearer_auth(key),
+            _ => return Err(format!("account {account} of {id} has no stored key")),
+        },
+        false => Login::of(provider, credentials, account, renew)
+            .await?
+            .on(request),
+    };
+    let response = request
         .send()
         .await
         .map_err(|e| format!("could not reach {id} for its usage: {}", e.without_url()))?;
     let status = response.status();
     if !status.is_success() {
         return Err(match status.as_u16() {
+            401 | 403 if by_key(id) => format!(
+                "{id} refused the key when asked for its usage (HTTP {status}): it needs a key of a workspace \
+                 with an active subscription"
+            ),
             401 | 403 => {
                 format!("{id} refused the login when asked for its usage (HTTP {status}): sign in again")
             }
@@ -221,6 +254,7 @@ pub async fn fetch(
     let now = now_ms() / 1000;
     let mut report = match id {
         ANTHROPIC => parse_anthropic(&body),
+        OPENCODE_GO => parse_opencode_go(&body),
         _ => parse_chatgpt(&body, now),
     };
     report.provider = id.to_string();
@@ -522,6 +556,26 @@ pub fn parse_chatgpt(body: &Value, now: u64) -> UsageReport {
         report.resets.push(ResetOffer::held(
             super::resets::CREDITS,
             u32::try_from(available).unwrap_or(u32::MAX),
+        ));
+    }
+    report
+}
+
+/// The answer of OpenCode Go: `usage: { rolling, weekly, monthly }`, each
+/// `{ status, percent, resetsAt }`. A used-up window keeps the provider's `rate-limited` and does
+/// not count as refusing requests: the workspace may go on paying from its balance.
+fn parse_opencode_go(body: &Value) -> UsageReport {
+    let mut report = blank();
+    for (field, name) in [("rolling", "5h"), ("weekly", "7d"), ("monthly", "30d")] {
+        let meter = &body["usage"][field];
+        let Some(percent) = meter["percent"].as_f64() else {
+            continue;
+        };
+        report.windows.push(Window::new(
+            name,
+            (percent / 100.0) as f32,
+            meter["resetsAt"].as_str().and_then(unix_seconds),
+            meter["status"].as_str().unwrap_or("ok"),
         ));
     }
     report
@@ -917,6 +971,64 @@ mod tests {
             .unwrap();
         provider.base_url = base_url;
         provider
+    }
+
+    #[tokio::test]
+    async fn opencode_go_reports_the_windows_of_a_stored_key() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/inference/go/v1/usage"))
+            .and(header("authorization", "Bearer go-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "usage": {
+                "rolling": { "status": "ok", "percent": 30, "resetsAt": "2026-11-21T15:00:00.000Z" },
+                "weekly": { "status": "rate-limited", "percent": 100, "resetsAt": "2099-11-23T00:00:00.000Z" },
+                "monthly": { "status": "ok", "percent": 1, "resetsAt": "2099-12-01T00:00:00.000Z" }
+            } })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("no subscription for go-other"))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = Credentials::with_env(dir.path().join("auth.json"), Arc::new(|_: &str| None));
+        for (label, key) in [("default", "go-key"), ("other", "go-other")] {
+            let key = Credential::ApiKey { key: key.into() };
+            credentials
+                .store(&account_key("opencode-go", label), key)
+                .unwrap();
+        }
+        let go = preset("opencode-go", format!("{}/inference/go/openai/v1", server.uri()));
+        assert!(
+            credentials
+                .accounts("opencode-go")
+                .iter()
+                .all(|account| reports(&go, account))
+        );
+        assert!(!crate::providers::resets::supported(&go));
+
+        let client = crate::tls::client();
+        let report = fetch(&client, &go, &credentials, "default", false).await.unwrap();
+        let windows: Vec<_> = report
+            .windows
+            .iter()
+            .map(|w| (w.name.as_str(), w.used, w.full()))
+            .collect();
+        assert_eq!(
+            windows,
+            [("5h", 0.3, false), ("7d", 1.0, true), ("30d", 0.01, false)]
+        );
+        assert_eq!(report.windows[0].resets_at, unix_seconds("2026-11-21T15:00:00Z"));
+        // The workspace's balance may still pay, so nothing is held back before it is refused.
+        assert!(credentials.limits().open("opencode-go", "default", "kimi-k3"));
+
+        let refused = fetch(&client, &go, &credentials, "other", false)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains("active subscription") && !refused.contains("go-other"),
+            "{refused}"
+        );
     }
 
     #[tokio::test]

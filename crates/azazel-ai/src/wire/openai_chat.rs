@@ -480,6 +480,13 @@ fn model_info(provider: &ProviderConfig, entry: &Value) -> Option<ModelInfo> {
     ) {
         return None;
     }
+    // Gateways list what cannot hold a conversation beside what can.
+    if matches!(
+        entry.get("type").and_then(Value::as_str),
+        Some("embedding" | "embeddings" | "decision")
+    ) {
+        return None;
+    }
     let id = non_empty(entry.get("id")).or_else(|| non_empty(entry.get("slug")))?;
     let mut info = ModelInfo::unknown(&provider.id, id);
     info.name = ["name", "display_name"]
@@ -550,7 +557,7 @@ fn model_info(provider: &ProviderConfig, entry: &Value) -> Option<ModelInfo> {
     };
     if lists("/architecture/input_modalities", &["image"])
         || lists("/input_modalities", &["image"])
-        || lists("/modalities/input", &["image"])
+        || lists("/modalities/input", &["image", "image/png", "image/jpeg"])
         || lists("/capabilities", &["vision"])
         || flagged("/capabilities/vision")
         || flagged("/capabilities/supports/vision")
@@ -568,9 +575,11 @@ fn model_info(provider: &ProviderConfig, entry: &Value) -> Option<ModelInfo> {
     {
         info.reasoning = true;
     }
-    // The ChatGPT backend lists the efforts a model takes: `[{"effort": "low", ...}, ...]`.
+    // The ChatGPT backend lists the efforts a model takes: `[{"effort": "low", ...}, ...]`;
+    // OpenCode's gateways list their names.
     let mut levels: Vec<ThinkingLevel> = entry
         .get("supported_reasoning_levels")
+        .or_else(|| entry.pointer("/capabilities/reasoning/effort"))
         .and_then(Value::as_array)
         .into_iter()
         .flatten()

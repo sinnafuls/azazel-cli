@@ -1334,7 +1334,9 @@ with the same rows as text.
 
 The numbers come from the provider: Anthropic is asked at `/api/oauth/usage` for a Claude login, the ChatGPT
 backend at `/wham/usage` for a ChatGPT login. Neither address is documented by its vendor; they are what the
-vendors' own clients ask. From Anthropic's answer azazel reads `five_hour`, `seven_day`, every row of `limits`
+vendors' own clients ask. OpenCode Go is asked at `https://opencode.ai/inference/go/v1/usage` for a key stored with
+`azazel login opencode-go`, and reports a 5-hour (`5h`), a weekly (`7d`) and a monthly (`30d`) window; a key from
+the environment or the configuration is not asked about. From Anthropic's answer azazel reads `five_hour`, `seven_day`, every row of `limits`
 (`weekly_scoped` rows are the weekly windows of single model families, named by `scope.model.display_name`), any
 other window member, and `spend` or `extra_usage`; from ChatGPT's, `plan_type`, `rate_limit`,
 `additional_rate_limits` (the windows of single models), `credits` and `rate_limit_reset_credits`.
@@ -1342,8 +1344,8 @@ other window member, and `spend` or `extra_usage`; from ChatGPT's, `plan_type`, 
 An answer is kept in `~/.azazel/cache/limits.json`, per provider and account. `/usage` and `azazel usage` ask again
 when the answer is older than five minutes; `r` asks at once. When a provider cannot be asked (no network, an
 expired login, a changed endpoint), the block shows its last answer with its age and the reason, or, when there has
-never been one, what the headers of this session's responses said about the account. Providers used with an API key
-have no usage windows to show.
+never been one, what the headers of this session's responses said about the account. Other providers used with an
+API key have no usage windows to show.
 
 `azazel usage --json` prints one array with an object per account:
 

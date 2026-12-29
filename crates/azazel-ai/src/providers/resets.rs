@@ -53,7 +53,7 @@ const OPEN_SECS: u64 = 7 * 24 * 3600;
 
 /// Whether `provider` hands out resets this program knows how to read and spend.
 pub fn supported(provider: &ProviderConfig) -> bool {
-    super::usage::supported(provider)
+    super::usage::by_login(provider)
 }
 
 /// Whether the resets of `provider` take a question of their own, beside the usage report:

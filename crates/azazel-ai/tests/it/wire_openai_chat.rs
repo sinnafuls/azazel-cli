@@ -910,6 +910,25 @@ fn parse_models_reads_the_efforts_the_chatgpt_backend_lists() {
 }
 
 #[test]
+fn parse_models_reads_opencodes_list_and_leaves_out_what_cannot_chat() {
+    let body = json!({"data": [
+        {"id": "seer", "type": "chat", "modalities": {"input": ["text", "image/png"]},
+         "capabilities": {"reasoning": {"supported": true, "effort": ["low", "high", "max"]}},
+         "limit": {"context": 1000000, "output": 131072}},
+        {"id": "embedder", "type": "embedding"},
+        {"id": "decider", "type": "decision"}
+    ]});
+    let models = openai_chat::parse_models(&provider(), &body);
+    assert_eq!(models.len(), 1, "{models:?}");
+    let seer = &models[0];
+    assert!(seer.id == "seer" && seer.vision && seer.reasoning);
+    assert_eq!(
+        seer.thinking_levels,
+        [ThinkingLevel::Low, ThinkingLevel::High, ThinkingLevel::Max]
+    );
+}
+
+#[test]
 fn parse_models_accepts_a_bare_array_and_a_models_key() {
     let entries = json!([{"id": "mock-a"}, {"id": "mock-b"}]);
     for body in [entries.clone(), json!({"models": entries})] {

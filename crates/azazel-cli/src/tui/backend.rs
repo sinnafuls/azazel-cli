@@ -538,7 +538,8 @@ impl Local {
                     .map(|account| InUse {
                         email: crate::usage::shown_email(&account, self.app.config.usage.redact_email),
                         label: account.label,
-                        login: account.login,
+                        // A key of a subscription is not paid for by the token either.
+                        login: account.login || azazel_ai::providers::usage::by_key(&provider),
                     });
                 *payer = Some(Payer {
                     provider: provider.clone(),
