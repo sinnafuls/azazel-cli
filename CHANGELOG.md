@@ -6,6 +6,7 @@ GitHub are its section here.
 ## [Unreleased]
 
 ### Added
+- `azazel migrate` also reads Kimi CLI (`--from kimi`).
 
 - `azazel migrate` brings over Gemini CLI too (`--from gemini`): its model, API key, skills, commands, agents, MCP servers, context files, approval mode, chats and memories.
 - `azazel migrate` brings over Qwen Code too (`--from qwen`): its providers and default model, API keys, skills, commands, agents, rules, MCP servers, approval mode, chats and memories.

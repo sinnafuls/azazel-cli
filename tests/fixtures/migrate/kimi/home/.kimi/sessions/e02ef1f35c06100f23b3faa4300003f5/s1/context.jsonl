@@ -1,0 +1,9 @@
+{"role": "_system_prompt", "content": "You are Kimi."}
+{"role": "user", "content": [{"type": "text", "text": "<system>Previous context has been compacted. Here is the compaction output:</system>"}, {"type": "text", "text": "The parser was fixed for empty input."}]}
+{"role": "assistant", "content": "The parser handles empty input now."}
+{"role": "user", "content": [{"type": "text", "text": "<system-reminder>\nPlan mode is off.\n</system-reminder>"}]}
+{"role": "user", "content": [{"type": "text", "text": "and add a test"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}]}
+{"role": "assistant", "content": [], "tool_calls": [{"type": "function", "id": "c2", "function": {"name": "Shell", "arguments": "{\"command\": \"cargo test\"}"}}]}
+{"role": "tool", "content": [{"type": "text", "text": "<system>ERROR: Command failed with exit code: 1.</system>"}], "tool_call_id": "c2"}
+{"role": "_usage", "token_count": 100}
+not json

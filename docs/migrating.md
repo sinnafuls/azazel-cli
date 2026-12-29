@@ -22,12 +22,12 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen` or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `gemini`, `qwen`, `kimi` or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
 | `--fix-chats` | Repair conversations imported by an earlier version; takes no other flag (see [Conversations](#conversations)) |
-| `--project <DIR>` | A project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`, `.gemini/`, `.qwen/`) are read and whose `.azazel/` they go to; may be given several times. Default: the project you are in |
+| `--project <DIR>` | A project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.kimi/`) are read and whose `.azazel/` they go to; may be given several times. Default: the project you are in |
 | `--all-projects` | The own files of every project the sources know of, instead of naming them; not with `--project` |
 
 The exit code is 1 when something failed, and when a source named with `--from` is not installed.
@@ -88,6 +88,7 @@ a session attached from elsewhere.
 | OpenCode | `~/.config/opencode` and `~/.local/share/opencode`, on Windows too | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG`, `OPENCODE_DB` |
 | Gemini CLI | `~/.gemini` | `GEMINI_CLI_HOME` (the directory `.gemini` is in) |
 | Qwen Code | `~/.qwen` | `QWEN_HOME`; `QWEN_RUNTIME_DIR` or `advanced.runtimeOutputDir` for chats and memories |
+| Kimi CLI | `~/.kimi`, and the skills in `~/.config/agents/skills` | `KIMI_SHARE_DIR` |
 
 A harness that is not installed is left out without a word; when none is found the command says where it
 looked.
@@ -108,6 +109,21 @@ Hermes and OpenCode are described [below](#hermes); the table covers the others.
 | `settings` | The settings below | `~/.azazel/config.toml` |
 | `chats` | pi and omp session files; jcode session snapshots with their journals; Claude Code transcripts; Codex rollouts; Gemini CLI `tmp/<project>/chats/`; Qwen Code `projects/<project>/chats/`. Of every project, not only this one | Sessions of the project each was held in (`~/.azazel/projects/<project>/sessions/`) |
 | `memory` | omp's mnemopi banks; jcode `memory/global.json` and `memory/projects/*.json`; Claude Code `projects/<project>/memory/*.md`; Gemini CLI `tmp/<project>/memory/*.md`; Qwen Code `memories/` and `projects/<project>/memory/` | The [memory](memory.md) of the project each belongs to, or the memory of every project |
+
+### Kimi CLI
+
+| Kind | From | Not carried over |
+|---|---|---|
+| `models`, `keys` | `config.toml` (else `config.json`): `[providers.<name>]`, `[models.<name>]`, `default_model` | A provider of a type azazel does not speak (`vertexai`), `env`, `reasoning_key`; sign-ins (`credentials/*.json`) are listed by name |
+| `settings` | `default_yolo`, which becomes `permissions.mode = "auto"` | The other settings, hooks among them |
+| `mcp` | `mcp.json` | Sign-ins of servers |
+| `skills` | `skills/<name>/` of `~/.kimi`, `~/.config/agents` and the project's `.kimi` | A skill written as a single `.md` file |
+| `rules` | The project's `.kimi/AGENTS.md`, to `rules/kimi-agents.md` (`AGENTS.md` is read in place) | |
+| `chats` | `sessions/<hash>/<id>/context.jsonl` with the files compaction rotated out of it, `wire.jsonl` for times, `subagents/`; the older `sessions/<hash>/<id>.jsonl` | Token counts, the model of a reply, turns that were undone, sessions of another machine (their directory is not one of this computer) |
+
+Kimi's `Shell`, `ReadFile`, `WriteFile`, `StrReplaceFile`, `Glob`, `Grep`, `FetchURL`, `SearchWeb`, `Agent` and
+`SetTodoList` are renamed to `shell`, `read`, `write`, `edit`, `glob`, `grep`, `web_fetch`, `web_search`, `task`
+and `todo`.
 
 ### Models and roles
 

@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "docs": {
+      "url": "https://docs.example/mcp",
+      "transport": "http",
+      "headers": {
+        "X-Team": "eng"
+      }
+    },
+    "files": {
+      "command": "files-mcp",
+      "args": [
+        "--root",
+        "/data"
+      ]
+    }
+  }
+}

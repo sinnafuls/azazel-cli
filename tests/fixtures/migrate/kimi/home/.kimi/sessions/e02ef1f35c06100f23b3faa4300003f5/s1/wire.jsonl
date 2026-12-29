@@ -1,0 +1,4 @@
+{"type": "metadata", "protocol_version": "1.9"}
+{"timestamp": 1767225600.0, "message": {"type": "TurnBegin", "payload": {"user_input": "Fix the parser"}}}
+{"timestamp": 1767225601.0, "message": {"type": "ToolCall", "payload": {"type": "function", "id": "c1", "function": {"name": "ReadFile", "arguments": "{\"path\": \"src/parse.rs\"}"}}}}
+{"timestamp": 1767225602.0, "message": {"type": "ToolResult", "payload": {"tool_call_id": "c1", "return_value": {}}}}

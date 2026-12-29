@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use azazel_ai::providers::presets;
-use azazel_ai::{AuthStyle, Cost, ModelOverride, ModelSpec, ProviderSettings, ThinkingLevel, WireApi};
+use azazel_ai::{AuthStyle, Block, Cost, ModelOverride, ModelSpec, ProviderSettings, ThinkingLevel, WireApi};
 use azazel_core::frontmatter;
 use serde_json::{Map, Value};
 
@@ -1139,6 +1139,22 @@ pub fn add_rules(found: &mut Found, dir: &Path, scope: &Scope, prefix: &str) {
     }
 }
 
+// ---------------------------------------------------------------- images
+
+/// An image given as a `data:` address; another address is kept as text.
+pub fn image_block(url: &str) -> Block {
+    match url
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+    {
+        Some((mime, data)) => Block::Image {
+            mime: mime.to_string(),
+            data: data.to_string(),
+        },
+        None => Block::text(format!("[image: {url}]")),
+    }
+}
+
 // ---------------------------------------------------------------- tool names
 
 /// The azazel tool a tool of `source` stands for, by the name the source's conversations call it;
@@ -1227,6 +1243,21 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
             "google_web_search" => "web_search",
             "invoke_agent" | "agent" => "task",
             "ask_user_question" => "ask_user",
+            _ => return None,
+        },
+        Source::Kimi => match name {
+            "Shell" => "shell",
+            "TaskList" | "TaskOutput" | "TaskStop" => "job",
+            "ReadFile" | "ReadMediaFile" => "read",
+            "WriteFile" => "write",
+            "StrReplaceFile" => "edit",
+            "Glob" => "glob",
+            "Grep" => "grep",
+            "FetchURL" => "web_fetch",
+            "SearchWeb" => "web_search",
+            "Agent" => "task",
+            "SetTodoList" => "todo",
+            "AskUserQuestion" => "ask_user",
             _ => return None,
         },
     };

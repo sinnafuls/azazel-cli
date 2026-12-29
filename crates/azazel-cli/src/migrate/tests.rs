@@ -2242,3 +2242,104 @@ async fn a_qwen_migration_keeps_keys_out_of_the_report_and_runs_once() {
     let again = sandbox.migrate(Source::Qwen, &everything()).await;
     assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
 }
+// ---------------------------------------------------------------- Kimi CLI
+
+#[test]
+fn kimi_config_resources_and_sign_ins_are_found() {
+    let sandbox = Sandbox::new("kimi");
+    let found = sandbox.found(Source::Kimi);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+
+    assert_eq!(found.roles[0].chain, ["corp/big-1"]);
+    let corp = &found.providers[0];
+    assert_eq!(
+        (corp.id.as_str(), corp.settings.api),
+        ("corp", Some(WireApi::OpenAiResponses))
+    );
+    assert_eq!(corp.settings.headers["X-Org"], "eng");
+    assert_eq!(corp.models[0].1.context_window, Some(200_000));
+    assert_eq!(found.providers.len(), 1, "the sign-in's provider is azazel's own");
+    assert_eq!(found.keys[0].provider, "corp");
+    assert_eq!(found.logins[0].provider, "kimi-code");
+    assert!(lossy(&found, "provider corp: `env`"));
+    assert!(lossy(&found, "provider odd"));
+    assert!(lossy(&found, "default_thinking, theme"));
+    assert_eq!(
+        setting(&found, "permissions.mode").unwrap().as_str(),
+        Some("auto")
+    );
+    assert_eq!(found.servers.len(), 2);
+    assert_eq!(file_to(&found, "skills/changelog").kind, Kind::Skills);
+    assert!(lossy(&found, "a skill in one file"));
+    assert!(text_of(&found, "rules/kimi-agents.md").contains("Run the tests"));
+    assert_eq!(
+        file_to(&found, "skills/release").scope,
+        Scope::Project(sandbox.project())
+    );
+
+    let chats: Vec<(&str, Option<&str>)> = found
+        .chats
+        .iter()
+        .map(|chat| (chat.id.as_str(), chat.title.as_deref()))
+        .collect();
+    assert_eq!(chats, [("s0", Some("first")), ("s1", Some("Parser fix"))]);
+    assert_eq!(found.chats[1].cwd.as_deref(), Some(Path::new("/work/api")));
+}
+
+#[test]
+fn a_kimi_session_is_read_across_compactions_and_checkpoints() {
+    let sandbox = Sandbox::new("kimi");
+    let found = sandbox.found(Source::Kimi);
+    let chat = read_chat(&found, &found.chats[1]).unwrap();
+    assert_eq!(
+        spoken(&chat.turns),
+        [
+            "user: Fix the parser",
+            "assistant: <thinking> | <call ReadFile>",
+            "result c1: <system>1 lines read.</system> | fn parse() {}",
+            "assistant: The parser handles empty input now.",
+            "compaction keeping 1: The parser was fixed for empty input.",
+            "user: and add a test | <image/png>",
+            "assistant: <call Shell>",
+            "result c2 (failed): <system>ERROR: Command failed with exit code: 1.</system>",
+        ]
+    );
+    assert_eq!(chat.created, Some("2026-01-01T00:00:00Z".parse().unwrap()));
+    assert_eq!(chat.turns[0].at, chat.created);
+    assert_eq!(spoken(&chat.agents[0].1.turns)[1], "assistant: tests/empty.rs");
+
+    // The older layout, where the session went back and took another way.
+    let old = read_chat(&found, &found.chats[0]).unwrap();
+    assert_eq!(
+        spoken(&old.turns),
+        ["user: first", "assistant: one", "user: third"]
+    );
+    assert_eq!(old.dropped, ["2 turns that were undone"]);
+}
+
+#[tokio::test]
+async fn a_kimi_migration_renames_the_tools_keeps_secrets_and_runs_once() {
+    let sandbox = Sandbox::new("kimi");
+    std::fs::write(sandbox.path("home/.kimi/mcp.json"), "{ not json").unwrap();
+    let report = sandbox.migrate(Source::Kimi, &everything()).await;
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+    assert!(
+        report.render().contains("mcp.json: not valid JSON"),
+        "{}",
+        report.render()
+    );
+    assert_eq!(sandbox.keys().keys().collect::<Vec<_>>(), ["corp"]);
+
+    let cwd = "/work/api";
+    let sessions = sandbox.sessions(cwd);
+    assert_eq!(sessions.len(), 2);
+    let text: String = sessions
+        .iter()
+        .map(|session| std::fs::read_to_string(&session.path).unwrap())
+        .collect();
+    assert!(text.contains("\"name\":\"read\"") && text.contains("\"name\":\"shell\""));
+    assert!(!text.contains("ReadFile"));
+
+    let again = sandbox.migrate(Source::Kimi, &everything()).await;
+    assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
+}

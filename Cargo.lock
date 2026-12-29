@@ -1031,6 +1031,7 @@ dependencies = [
  "interprocess",
  "jiff",
  "keepawake",
+ "md-5",
  "mermaid-rs-renderer",
  "mimalloc",
  "notify-rust",

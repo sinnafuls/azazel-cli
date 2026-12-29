@@ -1,0 +1,28 @@
+default_model = "corp-big"
+default_thinking = true
+default_yolo = true
+theme = "dark"
+
+[providers."managed:kimi-code"]
+type = "kimi"
+base_url = "https://api.kimi.com/coding/v1"
+api_key = ""
+oauth = { storage = "file", key = "oauth/kimi-code" }
+
+[providers.corp]
+type = "openai_responses"
+base_url = "https://llm.corp.example/v1"
+api_key = "test-key-kimi-corp"
+custom_headers = { "X-Org" = "eng" }
+env = { "PROXY" = "test-key-kimi-env" }
+
+[providers.odd]
+type = "vertexai"
+base_url = "https://vertex.example"
+api_key = ""
+
+[models.corp-big]
+provider = "corp"
+model = "big-1"
+max_context_size = 200000
+capabilities = ["thinking", "image_in"]

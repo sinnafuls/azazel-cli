@@ -139,6 +139,9 @@ dunce = "1"
 which = "8"
 bytes = "1"
 sha2 = "0.11"
+# Kimi CLI names its session directories by the MD5 of a path (`azazel migrate`); the tree has it
+# through lopdf already.
+md-5 = "0.10"
 # Unpacks npm tarballs and the data packed into the binary by the build scripts; the HTTP client
 # already links it for compressed responses.
 flate2 = "1.1"
