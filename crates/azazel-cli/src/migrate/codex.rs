@@ -164,6 +164,26 @@ fn server(found: &mut Found, name: &str, table: &toml::Table) -> Server {
     }
 }
 
+/// What Codex holds for `project` alone.
+pub fn scan_project(_env: &Env, project: &Path, found: &mut Found) {
+    let here = Scope::Project(project.to_path_buf());
+    let ours = project.join(".codex");
+    if ours.join("config.toml").is_file() {
+        found.lossy(
+            Kind::Settings,
+            ".codex/config.toml of this project is not converted: copy what you need into .azazel/config.toml",
+        );
+    }
+    add_skills(found, &ours.join("skills"), &here);
+    let agents = project.join("AGENTS.md");
+    if agents.is_file() {
+        found.in_place.push(InPlace {
+            kind: Kind::Rules,
+            path: agents,
+        });
+    }
+}
+
 /// Everything Codex holds for the user and for `project`.
 pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     let root = root(env);
@@ -172,7 +192,6 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     }
     let mut found = Found::new(Source::Codex, &root);
     let home = Scope::Home;
-    let here = Scope::Project(project.to_path_buf());
 
     // The key and the sign-in.
     let mut chatgpt = false;
@@ -287,24 +306,9 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
             found.servers.push(server);
         }
     }
-    if project.join(".codex").join("config.toml").is_file() {
-        found.lossy(
-            Kind::Settings,
-            ".codex/config.toml of this project is not converted: copy what you need into .azazel/config.toml",
-        );
-    }
-
     add_commands(&mut found, &root.join("prompts"), &home, false, &known);
     add_skills(&mut found, &root.join("skills"), &home);
-    add_skills(&mut found, &project.join(".codex").join("skills"), &here);
     add_context_file(&mut found, &root.join("AGENTS.md"), &home, "codex-agents.md", env);
-    let agents = project.join("AGENTS.md");
-    if agents.is_file() {
-        found.in_place.push(InPlace {
-            kind: Kind::Rules,
-            path: agents,
-        });
-    }
     for memories in ["memories", "memories_v2"] {
         let kept = std::fs::read_dir(root.join(memories)).is_ok_and(|mut entries| entries.next().is_some());
         if kept {
@@ -318,6 +322,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     }
 
     found.chats = rollouts(&root);
+    scan_project(env, project, &mut found);
     Some(found)
 }
 

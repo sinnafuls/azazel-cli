@@ -321,6 +321,79 @@ fn memories(found: &mut Found, dir: &Path, scope: &Scope) {
     }
 }
 
+fn add_servers(found: &mut Found, map: Option<&Value>, scope: &Scope) {
+    for (name, entry) in map.and_then(Value::as_object).into_iter().flatten() {
+        found.servers.push(Server {
+            scope: scope.clone(),
+            name: name.clone(),
+            entry: entry.clone(),
+            timeout: None,
+        });
+    }
+}
+
+/// What Claude Code holds for `project` alone.
+pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
+    let here = Scope::Project(project.to_path_buf());
+    let ours = project.join(".claude");
+    for name in ["settings.json", "settings.local.json"] {
+        if ours.join(name).is_file() {
+            found.lossy(
+                Kind::Settings,
+                format!(".claude/{name} of this project is not converted: copy what you need into .azazel/config.toml"),
+            );
+        }
+    }
+
+    // The servers kept for this project in the user's own file. What is wrong with that file is
+    // reported with the user's things.
+    let state =
+        read_json(&mut Found::new(Source::Claude, &found.root), &state_file(env)).unwrap_or(Value::Null);
+    let same = |written: &str| {
+        let written = written.replace('\\', "/");
+        let wanted = project.to_string_lossy().replace('\\', "/");
+        let (written, wanted) = (written.trim_end_matches('/'), wanted.trim_end_matches('/'));
+        written == wanted || (cfg!(windows) && written.eq_ignore_ascii_case(wanted))
+    };
+    let registered = state.get("projects").and_then(Value::as_object);
+    for (_, kept) in registered.into_iter().flatten().filter(|(path, _)| same(path)) {
+        add_servers(found, kept.get("mcpServers"), &here);
+    }
+    for (kind, path) in [
+        (Kind::Mcp, project.join(".mcp.json")),
+        (Kind::Skills, ours.join("skills")),
+        (Kind::Commands, ours.join("commands")),
+        (Kind::Agents, ours.join("agents")),
+        (Kind::Rules, ours.join("rules")),
+    ] {
+        if path.exists() {
+            found.in_place.push(InPlace { kind, path });
+        }
+    }
+
+    // A project's CLAUDE.md is read where it is unless an AGENTS.md beside it takes its place.
+    let file = project.join("CLAUDE.md");
+    if file.is_file() {
+        let shadowed = project.join("AGENTS.md").is_file();
+        let only_points = std::fs::read_to_string(&file).is_ok_and(|text| text.trim() == "@AGENTS.md");
+        match shadowed && !only_points {
+            true => add_context_file(found, &file, &here, "claude.md", env),
+            false => found.in_place.push(InPlace {
+                kind: Kind::Rules,
+                path: file,
+            }),
+        }
+    }
+    add_context_file(found, &ours.join("CLAUDE.md"), &here, "claude-project.md", env);
+    add_context_file(
+        found,
+        &project.join("CLAUDE.local.md"),
+        &here,
+        "claude-local.md",
+        env,
+    );
+}
+
 /// Everything Claude Code holds for the user and for `project`.
 pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     let root = root(env);
@@ -330,21 +403,11 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     }
     let mut found = Found::new(Source::Claude, &root);
     let home = Scope::Home;
-    let here = Scope::Project(project.to_path_buf());
     let providers = Providers::default();
 
     if let Some(user) = read_json(&mut found, &root.join("settings.json")) {
         settings(&mut found, &user);
     }
-    for name in ["settings.json", "settings.local.json"] {
-        if project.join(".claude").join(name).is_file() {
-            found.lossy(
-                Kind::Settings,
-                format!(".claude/{name} of this project is not converted: copy what you need into .azazel/config.toml"),
-            );
-        }
-    }
-
     let state = read_json(&mut found, &state_file).unwrap_or(Value::Null);
     if let Some(theme) = state.get("theme").and_then(Value::as_str) {
         pi::theme_setting(&mut found, "theme", theme);
@@ -374,78 +437,24 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
         });
     }
 
-    // Servers of the user, and those kept for this project in the user's own file.
-    let servers = |found: &mut Found, map: Option<&Value>, scope: &Scope| {
-        for (name, entry) in map.and_then(Value::as_object).into_iter().flatten() {
-            found.servers.push(Server {
-                scope: scope.clone(),
-                name: name.clone(),
-                entry: entry.clone(),
-                timeout: None,
-            });
-        }
-    };
-    servers(&mut found, state.get("mcpServers"), &home);
+    add_servers(&mut found, state.get("mcpServers"), &home);
     let registered: Vec<String> = state
         .get("projects")
         .and_then(Value::as_object)
         .map(|projects| projects.keys().cloned().collect())
         .unwrap_or_default();
-    let same = |written: &str| {
-        let written = written.replace('\\', "/");
-        let wanted = project.to_string_lossy().replace('\\', "/");
-        let (written, wanted) = (written.trim_end_matches('/'), wanted.trim_end_matches('/'));
-        written == wanted || (cfg!(windows) && written.eq_ignore_ascii_case(wanted))
-    };
-    for path in registered.iter().filter(|path| same(path)) {
-        let map = state["projects"][path.as_str()].get("mcpServers").cloned();
-        servers(&mut found, map.as_ref(), &here);
-    }
-    for (kind, path) in [
-        (Kind::Mcp, project.join(".mcp.json")),
-        (Kind::Skills, root.join("skills")),
-        (Kind::Skills, project.join(".claude").join("skills")),
-        (Kind::Commands, project.join(".claude").join("commands")),
-        (Kind::Agents, project.join(".claude").join("agents")),
-        (Kind::Rules, project.join(".claude").join("rules")),
-    ] {
-        if path.exists() {
-            found.in_place.push(InPlace { kind, path });
-        }
+    let skills = root.join("skills");
+    if skills.exists() {
+        found.in_place.push(InPlace {
+            kind: Kind::Skills,
+            path: skills,
+        });
     }
 
     add_commands(&mut found, &root.join("commands"), &home, true, &providers);
     add_agents(&mut found, &root.join("agents"), &home, &providers);
     add_context_file(&mut found, &root.join("CLAUDE.md"), &home, "claude.md", env);
     add_rules(&mut found, &root.join("rules"), &home, "claude");
-    // A project's CLAUDE.md is read where it is unless an AGENTS.md beside it takes its place.
-    let ours = project.join("CLAUDE.md");
-    if ours.is_file() {
-        let shadowed = project.join("AGENTS.md").is_file();
-        let only_points = std::fs::read_to_string(&ours).is_ok_and(|text| text.trim() == "@AGENTS.md");
-        match shadowed && !only_points {
-            true => add_context_file(&mut found, &ours, &here, "claude.md", env),
-            false => found.in_place.push(InPlace {
-                kind: Kind::Rules,
-                path: ours,
-            }),
-        }
-    }
-    add_context_file(
-        &mut found,
-        &project.join(".claude").join("CLAUDE.md"),
-        &here,
-        "claude-project.md",
-        env,
-    );
-    add_context_file(
-        &mut found,
-        &project.join("CLAUDE.local.md"),
-        &here,
-        "claude-local.md",
-        env,
-    );
-
     let projects: Vec<PathBuf> = std::fs::read_dir(root.join("projects"))
         .into_iter()
         .flatten()
@@ -474,6 +483,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
         }
     }
     found.chats = transcripts(&projects);
+    scan_project(env, project, &mut found);
     Some(found)
 }
 

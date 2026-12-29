@@ -417,6 +417,43 @@ fn memories(found: &mut Found, dir: &Path) {
     }
 }
 
+/// The providers of the user's `models.yml`.
+fn user_providers(found: &mut Found) -> Providers {
+    let models = ["models.yml", "models.yaml"]
+        .iter()
+        .map(|name| found.root.join(name))
+        .find(|file| file.is_file());
+    match models.and_then(|file| Some((read_yaml(found, &file)?, file))) {
+        Some((models, file)) => pi_providers(found, &models, &file, true),
+        None => Providers::default(),
+    }
+}
+
+/// What omp holds for `project` alone.
+pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
+    let here = Scope::Project(project.to_path_buf());
+    let ours = project.join(".omp");
+    // A command's or an agent's model is named as the user's providers name it; what is wrong
+    // with their file is the user's to be told, once.
+    let providers = user_providers(&mut Found::new(Source::Omp, &found.root));
+    add_skills(found, &ours.join("skills"), &here);
+    add_commands(found, &ours.join("commands"), &here, true, &providers);
+    add_agents(found, &ours.join("agents"), &here, &providers);
+    add_context_file(found, &ours.join("RULES.md"), &here, "omp-rules.md", env);
+    add_context_file(found, &ours.join("AGENTS.md"), &here, "omp-agents.md", env);
+    rules(found, &ours.join("rules"), &here);
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let path = project.join(name);
+        if path.is_file() {
+            found.in_place.push(InPlace {
+                kind: Kind::Rules,
+                path,
+            });
+        }
+    }
+    pi::mcp_servers(found, &ours.join("mcp.json"), &here, true);
+}
+
 /// Everything omp holds for the user and for `project`.
 pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     let root = root(env);
@@ -425,17 +462,8 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     }
     let mut found = Found::new(Source::Omp, &root);
     let home = Scope::Home;
-    let here = Scope::Project(project.to_path_buf());
-    let ours = project.join(".omp");
 
-    let models = ["models.yml", "models.yaml"]
-        .iter()
-        .map(|name| root.join(name))
-        .find(|file| file.is_file());
-    let providers = match models.and_then(|file| Some((read_yaml(&mut found, &file)?, file))) {
-        Some((models, file)) => pi_providers(&mut found, &models, &file, true),
-        None => Providers::default(),
-    };
+    let providers = user_providers(&mut found);
 
     let config = ["config.yml", "config.yaml"]
         .iter()
@@ -485,33 +513,17 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     }
 
     add_skills(&mut found, &root.join("skills"), &home);
-    add_skills(&mut found, &ours.join("skills"), &here);
     add_commands(&mut found, &root.join("commands"), &home, true, &providers);
-    add_commands(&mut found, &ours.join("commands"), &here, true, &providers);
     add_agents(&mut found, &root.join("agents"), &home, &providers);
-    add_agents(&mut found, &ours.join("agents"), &here, &providers);
 
     add_context_file(&mut found, &root.join("RULES.md"), &home, "omp-rules.md", env);
     add_context_file(&mut found, &root.join("AGENTS.md"), &home, "omp-agents.md", env);
-    add_context_file(&mut found, &ours.join("RULES.md"), &here, "omp-rules.md", env);
-    add_context_file(&mut found, &ours.join("AGENTS.md"), &here, "omp-agents.md", env);
     rules(&mut found, &root.join("rules"), &home);
-    rules(&mut found, &ours.join("rules"), &here);
-    for name in ["AGENTS.md", "CLAUDE.md"] {
-        let path = project.join(name);
-        if path.is_file() {
-            found.in_place.push(InPlace {
-                kind: Kind::Rules,
-                path,
-            });
-        }
-    }
-
     pi::mcp_servers(&mut found, &root.join("mcp.json"), &home, true);
-    pi::mcp_servers(&mut found, &ours.join("mcp.json"), &here, true);
 
     pi::session_files(&mut found, &root.join("sessions"));
     memories(&mut found, &root.join("memories").join("mnemopi"));
+    scan_project(env, project, &mut found);
     Some(found)
 }
 

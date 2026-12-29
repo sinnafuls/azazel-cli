@@ -200,6 +200,28 @@ fn memories(found: &mut Found, file: &Path, scope: &Scope) {
     }
 }
 
+/// What jcode holds for `project` alone.
+pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
+    let here = Scope::Project(project.to_path_buf());
+    let ours = project.join(".jcode");
+    add_skills(found, &ours.join("skills"), &here);
+    add_context_file(
+        found,
+        &ours.join("prompt-overlay.md"),
+        &here,
+        "jcode-prompt-overlay.md",
+        env,
+    );
+    let agents = project.join("AGENTS.md");
+    if agents.is_file() {
+        found.in_place.push(InPlace {
+            kind: Kind::Rules,
+            path: agents,
+        });
+    }
+    pi::mcp_servers(found, &ours.join("mcp.json"), &here, false);
+}
+
 /// Everything jcode holds for the user and for `project`.
 pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     let root = root(env);
@@ -208,7 +230,6 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     }
     let mut found = Found::new(Source::Jcode, &root);
     let home = Scope::Home;
-    let here = Scope::Project(project.to_path_buf());
     let keys = key_dir(env);
 
     // Sign-ins, which are named and never copied.
@@ -339,7 +360,6 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     }
 
     add_skills(&mut found, &root.join("skills"), &home);
-    add_skills(&mut found, &project.join(".jcode").join("skills"), &here);
     // jcode reads an AGENTS.md in the home directory itself.
     add_context_file(
         &mut found,
@@ -355,22 +375,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
         "jcode-prompt-overlay.md",
         env,
     );
-    add_context_file(
-        &mut found,
-        &project.join(".jcode").join("prompt-overlay.md"),
-        &here,
-        "jcode-prompt-overlay.md",
-        env,
-    );
-    let agents = project.join("AGENTS.md");
-    if agents.is_file() {
-        found.in_place.push(InPlace {
-            kind: Kind::Rules,
-            path: agents,
-        });
-    }
     pi::mcp_servers(&mut found, &root.join("mcp.json"), &home, false);
-    pi::mcp_servers(&mut found, &project.join(".jcode").join("mcp.json"), &here, false);
 
     found.chats = session_files(&root.join("sessions"));
 
@@ -407,6 +412,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
             }
         }
     }
+    scan_project(env, project, &mut found);
     Some(found)
 }
 

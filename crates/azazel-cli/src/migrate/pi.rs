@@ -173,6 +173,39 @@ pub fn mcp_servers(found: &mut Found, file: &Path, scope: &Scope, millis: bool) 
     }
 }
 
+/// What pi holds for `project` alone.
+pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
+    let here = Scope::Project(project.to_path_buf());
+    let ours = project.join(".pi");
+    // A command's model is named as the user's providers name it; what is wrong with their
+    // file is the user's to be told, once.
+    let mut user = Found::new(Source::Pi, &found.root);
+    let file = found.root.join("models.json");
+    let providers = match read_json(&mut user, &file) {
+        Some(models) => pi_providers(&mut user, &models, &file, false),
+        None => Providers::default(),
+    };
+    add_skills(found, &ours.join("skills"), &here);
+    add_commands(found, &ours.join("prompts"), &here, false, &providers);
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let path = project.join(name);
+        if path.is_file() {
+            found.in_place.push(InPlace {
+                kind: Kind::Rules,
+                path,
+            });
+        }
+    }
+    let shared = project.join(".agents").join("skills");
+    if shared.is_dir() {
+        found.in_place.push(InPlace {
+            kind: Kind::Skills,
+            path: shared,
+        });
+    }
+    mcp_servers(found, &ours.join("mcp.json"), &here, false);
+}
+
 /// Everything pi holds for the user and for `project`.
 pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     let root = root(env);
@@ -181,7 +214,6 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     }
     let mut found = Found::new(Source::Pi, &root);
     let home = Scope::Home;
-    let here = Scope::Project(project.to_path_buf());
 
     let providers = match read_json(&mut found, &root.join("models.json")) {
         Some(models) => pi_providers(&mut found, &models, &root.join("models.json"), false),
@@ -293,39 +325,18 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     }
 
     add_skills(&mut found, &root.join("skills"), &home);
-    add_skills(&mut found, &project.join(".pi").join("skills"), &here);
     add_commands(&mut found, &root.join("prompts"), &home, false, &providers);
-    add_commands(
-        &mut found,
-        &project.join(".pi").join("prompts"),
-        &here,
-        false,
-        &providers,
-    );
     add_context_file(&mut found, &root.join("AGENTS.md"), &home, "pi-agents.md", env);
-    for name in ["AGENTS.md", "CLAUDE.md"] {
-        let path = project.join(name);
-        if path.is_file() {
-            found.in_place.push(InPlace {
-                kind: Kind::Rules,
-                path,
-            });
-        }
-    }
     // The skills pi shares with other agents are ones azazel reads too.
-    for shared in [
-        env.home.join(".agents").join("skills"),
-        project.join(".agents").join("skills"),
-    ] {
-        if shared.is_dir() {
-            found.in_place.push(InPlace {
-                kind: Kind::Skills,
-                path: shared,
-            });
-        }
+    let shared = env.home.join(".agents").join("skills");
+    if shared.is_dir() {
+        found.in_place.push(InPlace {
+            kind: Kind::Skills,
+            path: shared,
+        });
     }
     mcp_servers(&mut found, &root.join("mcp.json"), &home, false);
-    mcp_servers(&mut found, &project.join(".pi").join("mcp.json"), &here, false);
+    scan_project(env, project, &mut found);
 
     let sessions = env
         .var("PI_CODING_AGENT_SESSION_DIR")
