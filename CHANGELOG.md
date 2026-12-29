@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.52.3] - 2026-12-29
+
 ### Fixed
 
 - Reports of background agents reach a working lead at its next step, all at once. They waited until it was idle and then started a turn each, so old reports came in late and the lead repeated itself.
