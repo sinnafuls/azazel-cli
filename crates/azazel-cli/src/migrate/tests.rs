@@ -1549,14 +1549,37 @@ fn codex_knows(home: &Path, cwds: &[&Path]) {
     }
 }
 
+/// The same directory under another name: in other case on Windows, through a link elsewhere.
+fn other_name(dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    return PathBuf::from(dir.to_string_lossy().to_uppercase());
+    #[cfg(not(windows))]
+    {
+        let link = dir.with_extension("link");
+        std::os::unix::fs::symlink(dir, &link).unwrap();
+        link
+    }
+}
+
 #[test]
 fn known_projects_are_the_roots_that_exist_and_have_something() {
     let sandbox = Sandbox::new("pi");
-    let env = sandbox.env();
+    let mut env = sandbox.env();
+    env.temp.push(sandbox.path("systemp"));
     let listed = sandbox.path("listed");
     let held = sandbox.path("held");
-    let temporary = env.temp.join("scratch");
-    for (dir, name) in [(&listed, "a"), (&held, "b"), (&temporary, "c"), (&env.home, "d")] {
+    let temporary = env.temp[0].join("scratch");
+    let system = env.temp[1].join("scratch");
+    // A worktree azazel made is its project.
+    let worktree = held.join(".azazel/worktrees/w");
+    for (dir, name) in [
+        (&listed, "a"),
+        (&held, "b"),
+        (&temporary, "c"),
+        (&env.home, "d"),
+        (&system, "e"),
+        (&worktree, "f"),
+    ] {
         project_with_command(dir, name);
     }
     let bare = sandbox.path("bare");
@@ -1568,8 +1591,12 @@ fn known_projects_are_the_roots_that_exist_and_have_something() {
         &[
             &held,
             &held.join("src"),
+            &worktree,
+            &other_name(&held),
             &temporary,
+            &system,
             &env.home,
+            &other_name(&env.home),
             &bare,
             &sandbox.path("gone"),
         ],

@@ -54,7 +54,9 @@ impl Project {
 /// Whether `dir` may be taken for a project without the user naming it: not the home directory,
 /// not a drive root, nothing temporary.
 fn may_be_taken(env: &Env, dir: &Path) -> bool {
-    dir.parent().is_some() && dir != canonical(&env.home) && !dir.starts_with(canonical(&env.temp))
+    dir.parent().is_some()
+        && dir != canonical(&env.home)
+        && !env.temp.iter().any(|temp| dir.starts_with(canonical(temp)))
 }
 
 /// The projects the sources of `found` know of that have something of their own to bring over:

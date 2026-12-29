@@ -24,7 +24,17 @@ struct Sandbox {
 
 impl Sandbox {
     fn new(sources: &[&str]) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::within(tempfile::tempdir().unwrap(), sources)
+    }
+
+    /// A sandbox outside the system's temporary directories, below which nothing is taken for a
+    /// project on its own.
+    fn outside_temp(sources: &[&str]) -> Self {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        Self::within(dir, sources)
+    }
+
+    fn within(dir: tempfile::TempDir, sources: &[&str]) -> Self {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/migrate");
         std::fs::create_dir_all(dir.path().join("user")).unwrap();
         for source in sources {
@@ -41,15 +51,6 @@ impl Sandbox {
     /// `azazel migrate` as the user whose home the sandbox is.
     fn migrate(&self, args: &[&str]) -> Output {
         self.command(args).output().unwrap()
-    }
-
-    /// The same, for a process whose temporary files go to `temp`.
-    fn migrate_with_temp(&self, temp: &Path, args: &[&str]) -> Output {
-        let mut command = self.command(args);
-        for variable in ["TMPDIR", "TMP", "TEMP"] {
-            command.env(variable, temp);
-        }
-        command.output().unwrap()
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -180,7 +181,7 @@ fn project_with_command(dir: &Path, name: &str) {
 
 #[test]
 fn other_projects_are_named_and_written_into_only_when_asked_for() {
-    let sandbox = Sandbox::new(&["pi"]);
+    let sandbox = Sandbox::outside_temp(&["pi"]);
     for name in ["project", "one", "two"] {
         project_with_command(&sandbox.path(name), name);
     }
@@ -211,12 +212,8 @@ fn other_projects_are_named_and_written_into_only_when_asked_for() {
             .join(".azazel/commands")
             .join(format!("{name}.md"))
     };
-    // The sandbox is below the temporary directory, which is never taken for a project: the
-    // process is told its temporary files are elsewhere.
-    let temp = sandbox.path("temp");
-    std::fs::create_dir_all(&temp).unwrap();
     let run = |args: &[&str]| {
-        let output = sandbox.migrate_with_temp(&temp, args);
+        let output = sandbox.migrate(args);
         assert!(output.status.success(), "{}", text(&output.stderr));
         text(&output.stdout)
     };
@@ -231,7 +228,7 @@ fn other_projects_are_named_and_written_into_only_when_asked_for() {
     assert!(named.contains("one: 1 command\n"), "{stdout}");
     assert!(named.contains("two: 1 command, 1 MCP server\n"), "{stdout}");
     assert!(named.contains("--all-projects"), "{stdout}");
-    assert!(!named.contains("gone") && !named.contains("user"), "{stdout}");
+    assert!(!named.contains("gone:") && !named.contains("user:"), "{stdout}");
 
     let stdout = run(&["--from", "pi,claude", "--all-projects"]);
     assert!(written("one").is_file() && written("two").is_file());

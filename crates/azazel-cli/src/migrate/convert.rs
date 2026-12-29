@@ -19,8 +19,8 @@ pub struct Env {
     /// Where programs keep per-user configuration: `%APPDATA%` on Windows,
     /// `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME` or `~/.config` elsewhere.
     pub config: PathBuf,
-    /// The directory for temporary files: nothing below it is taken for a project on its own.
-    pub temp: PathBuf,
+    /// The directories for temporary files: nothing below them is taken for a project on its own.
+    pub temp: Vec<PathBuf>,
     vars: HashMap<String, String>,
 }
 
@@ -42,7 +42,13 @@ impl Env {
         } else {
             set("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"))
         };
-        let temp = std::env::temp_dir();
+        // A session can have named the process a directory of its own; the system's stay temporary.
+        let mut temp = vec![std::env::temp_dir()];
+        if cfg!(windows) {
+            temp.extend(set("SystemRoot").map(|root| root.join("Temp")));
+        } else {
+            temp.extend(["/tmp", "/var/tmp", "/var/folders"].map(PathBuf::from));
+        }
         Some(Env {
             home,
             config,
@@ -56,7 +62,7 @@ impl Env {
         Env {
             home: home.to_path_buf(),
             config: home.join(".config"),
-            temp: home.join("tmp"),
+            temp: vec![home.join("tmp")],
             vars: HashMap::new(),
         }
     }
