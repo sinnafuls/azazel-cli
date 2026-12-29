@@ -542,7 +542,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
         .unwrap_or_else(|| root.join("logs").join("session"));
     let prefix = text(logging, "session_prefix").unwrap_or("session");
     found.chats = sessions(&mut found, &save_dir, prefix);
-    scan_project(env, project, &mut found);
+    super::scan_project(env, project, &mut found);
     Some(found)
 }
 

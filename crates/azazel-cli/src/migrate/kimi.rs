@@ -294,7 +294,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     }));
 
     found.chats = sessions(&root);
-    scan_project(env, project, &mut found);
+    super::scan_project(env, project, &mut found);
     Some(found)
 }
 
