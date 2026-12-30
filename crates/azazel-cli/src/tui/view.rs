@@ -1044,7 +1044,7 @@ fn draw(call: &Call<'_>, show: Show<'_>, inner: usize, compact: bool, theme: &Th
     Drawn {
         step: Stepped::default(),
         state,
-        name: call.label().into_owned(),
+        name: shown_name(&call.label()),
         summary: hide(tool_summary(call.name, call.input)),
         link: file_link(call.name, call.input, show.cwd),
         body,
@@ -1095,7 +1095,7 @@ pub fn running_row(
     Drawn {
         step: Stepped::default(),
         state: CardState::Running,
-        name: name.to_string(),
+        name: shown_name(name),
         summary: redacted(tool_summary(name, input), redact),
         link: None,
         body,
@@ -1117,6 +1117,7 @@ struct Stepped {
     verb: String,
     result: String,
     why: String,
+    bad_exit: bool,
     started: Option<Instant>,
     ended: Option<Instant>,
     took: Option<Duration>,
@@ -1137,6 +1138,11 @@ fn kind_of(name: &str) -> Kind {
 }
 
 /// The name a call goes under in a sentence, with the sub-agent's before it.
+/// A tool name as it is shown. A model can make one up, with anything in it.
+fn shown_name(name: &str) -> String {
+    text::sanitize(name).replace('\n', " ")
+}
+
 fn verb_of(agent: Option<&str>, name: &str) -> String {
     let verb = match name {
         "read" => "Read",
@@ -1147,8 +1153,8 @@ fn verb_of(agent: Option<&str>, name: &str) -> String {
         other => other,
     };
     match agent {
-        Some(agent) => format!("[{agent}] {verb}"),
-        None => verb.to_string(),
+        Some(agent) => format!("[{agent}] {}", shown_name(verb)),
+        None => shown_name(verb),
     }
 }
 
@@ -1213,7 +1219,7 @@ pub(super) fn tool_step(
         let secrets = usize::try_from(secrets).unwrap_or(usize::MAX);
         notes.push(format!("{} redacted", counted(secrets, "secret", "secrets")));
     }
-    let (mut result, mut why) = (String::new(), String::new());
+    let (mut result, mut why, mut bad_exit) = (String::new(), String::new(), false);
     if drawn.state == CardState::Success {
         let diff = flag("diff")
             .and_then(Value::as_str)
@@ -1225,6 +1231,7 @@ pub(super) fn tool_step(
             && code != 0
         {
             notes.push(format!("exit {code}"));
+            bad_exit = true;
         }
         if kind == Kind::Run {
             let clean = text::sanitize(without_exit_line(&said));
@@ -1260,6 +1267,7 @@ pub(super) fn tool_step(
         verb: verb_of(call.agent, call.name),
         result,
         why,
+        bad_exit,
         started: when.map(|when| when.began),
         ended: when.and_then(|when| when.ended),
         took: call.elapsed,
@@ -1336,6 +1344,7 @@ pub fn step_rows<'a>(
             verb: &call.step.verb,
             result: &call.step.result,
             why: &call.step.why,
+            bad_exit: call.step.bad_exit,
             start,
             took: call.step.took,
             clock: &call.step.clock,
@@ -2300,6 +2309,53 @@ mod tests {
             let shown = plain(&step_rows(style, calls, false, 100, &theme));
             assert!(!shown.iter().any(|row| row.contains(key)), "{style:?}: {shown:?}");
         }
+    }
+
+    #[test]
+    fn a_command_that_ended_badly_and_a_made_up_name_are_safe_in_every_tool_style() {
+        use tool_styles::Style;
+
+        let theme = Theme::dark();
+        let command = json!({"command": "cargo test"});
+        let output =
+            ToolOutput::text("1 test failed\nexit code: 101").with_details(json!({ "exit_code": 101 }));
+        let refused = ToolOutput::error("unknown tool");
+        let nothing = json!({});
+        let steps = [
+            tool_step(call("shell", &command, &output), SHUT, None, 100, &theme),
+            tool_step(
+                call("ev\x1b[2Jil\nname", &nothing, &refused),
+                SHUT,
+                None,
+                100,
+                &theme,
+            ),
+        ];
+        for style in [
+            Style::Elbow,
+            Style::Grouped,
+            Style::Blocks,
+            Style::Rail,
+            Style::Metro,
+            Style::Timeline,
+            Style::Ledger,
+            Style::Line,
+            Style::Hidden,
+        ] {
+            let rows = step_rows(style, &steps, true, 100, &theme);
+            assert!(
+                rows.iter()
+                    .all(|row| !row.contains("\x1b[2J") && !row.contains('\n')),
+                "{style:?}: {rows:?}"
+            );
+            let shown = plain(&rows).join("\n");
+            assert!(
+                shown.contains("cargo test") && shown.contains("exit 101"),
+                "{style:?}: {shown}"
+            );
+        }
+        let quiet = plain(&step_rows(Style::Hidden, &steps, true, 100, &theme)).join("\n");
+        assert!(quiet.contains("1 test failed"), "{quiet}");
     }
 
     #[test]

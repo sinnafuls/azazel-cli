@@ -439,6 +439,7 @@ instead. The [transcript viewer](#transcript-viewer) always shows full cards.
 | `hidden` | Nothing for a call that worked. Pictures a tool returned are still shown | yes |
 
 In every style a call that failed, was refused or timed out is shown with its name, what it was about and why.
+`line` and `hidden` also show a command that ended with an exit code other than 0, with its last lines.
 Grouped styles behave like the compact style: the group grows above the input and is written when the agent says
 something else or the run ends, and `Ctrl+O` shows full cards. A call read back from a saved session has no
 start time, so `timeline` draws no bar for it and `ledger` leaves its time blank. Sub-agent panes and the

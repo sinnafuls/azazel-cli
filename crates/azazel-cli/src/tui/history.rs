@@ -136,8 +136,8 @@ impl Tui {
     }
 
     /// `ctrl+o`: tool output in full, or cut short again, everywhere in the transcript. Where
-    /// the scrollback cannot be erased only what is written from now on changes; in the
-    /// other styles the last group of calls is written again as full cards.
+    /// the scrollback cannot be erased only what is written from now on changes; in a tool
+    /// style that groups calls the last group is written again as full cards.
     pub(super) fn toggle_tool_output(&mut self) {
         self.expand_tools = !self.expand_tools;
         if self.can_redraw() {

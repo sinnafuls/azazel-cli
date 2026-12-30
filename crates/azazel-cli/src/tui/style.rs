@@ -755,7 +755,7 @@ mod tests {
             let theme = Theme::dark().with_glyphs(level);
             let mut picker = picker(&Config::default());
             picker.colours = true;
-            for at in 0..STYLES.len() {
+            for (at, style) in STYLES.iter().enumerate() {
                 picker.list.set_cursor(at);
                 for width in 0..=120 {
                     for rows in [1, 2, 5, 16, 24, 60] {
@@ -765,7 +765,7 @@ mod tests {
                             assert!(
                                 text::width(line) <= width,
                                 "{} {level:?} {width}x{rows}: {:?}",
-                                STYLES[at].name,
+                                style.name,
                                 text::strip_ansi(line)
                             );
                         }

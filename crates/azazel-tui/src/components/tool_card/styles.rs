@@ -58,6 +58,8 @@ pub struct Step<'a> {
     pub result: &'a str,
     /// Why it failed or did not run.
     pub why: &'a str,
+    /// The call worked, but its command ended with an exit code other than 0.
+    pub bad_exit: bool,
     /// When it began, counted from the first call of the group; `None` when not recorded.
     pub start: Option<Duration>,
     /// How long it took, or has been running.
@@ -622,10 +624,14 @@ impl Draw<'_> {
 
     // ------------------------------------------------------------ line and hidden
 
-    /// The calls that failed, which the quietest styles still show in full.
+    /// The calls that failed and the commands that ended badly, which the quietest styles still
+    /// show: the first with the reason, the second with the last lines they printed.
     fn failures(&self, steps: &[Step], out: &mut Vec<Line>) {
-        for step in steps.iter().filter(|step| step.failed()) {
-            let mark = self.mark(step, Glyph::Fail);
+        for step in steps.iter().filter(|step| step.failed() || step.bad_exit) {
+            let mark = match step.failed() {
+                true => self.mark(step, Glyph::Fail),
+                false => self.paint(Role::Warning, self.glyph(Glyph::Warning)),
+            };
             let name = step.card.name;
             let room = self.width.saturating_sub(text::width(name) + 3);
             out.push(format!(
@@ -635,6 +641,9 @@ impl Draw<'_> {
                 self.notes(step)
             ));
             self.why(step, "  ", "  ", out);
+            if step.bad_exit {
+                out.extend(step.card.body.iter().map(|row| format!("  {row}")));
+            }
         }
     }
 
@@ -782,6 +791,7 @@ mod tests {
             verb: name,
             result: "",
             why: "",
+            bad_exit: false,
             start: times.map(|(start, _)| Duration::from_millis(start)),
             took: times.map(|(_, took)| Duration::from_millis(took)),
             clock: if times.is_some() { "14:05:01" } else { "" },
