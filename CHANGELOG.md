@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.54.3] - 2026-12-30
+
 ### Fixed
 
 - The context size shown for Cursor models, which also decides when a conversation is compacted, no longer drops to almost nothing after a tool call.
