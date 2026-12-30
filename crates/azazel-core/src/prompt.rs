@@ -166,6 +166,7 @@ impl SystemPartProvider for LeadIdentity {
 pub const RULES: &str = "# Rules\n\
 - Read a file before you edit it, and edit the smallest region that does the job.\n\
 - Prefer `edit` over `write` for files that already exist; use `write` for new files.\n\
+- Use the tool made for the job before a script or a shell command. Change files with `edit` or `patch`, whichever you have, never with Python, `sed` or a heredoc, also when there are many edits or several files; write a script only for what no tool does, such as a computed change across many files.\n\
 - Follow the conventions already present in the code you touch.\n\
 - Before reading, decide which files and searches you need and issue the independent ones together in one message; they run in parallel.\n\
 - Do not re-read a file or re-run a command whose result you already have unless it may have changed.\n\
