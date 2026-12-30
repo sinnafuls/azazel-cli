@@ -7,6 +7,8 @@ GitHub are its section here.
 
 ### Added
 
+- `azazel login cursor` signs in with a Cursor account (Grok Build or a Cursor plan); its models are listed and used as `cursor/<model>`, with azazel's own tools.
+- `/usage` and `azazel usage` show what a Cursor account has used.
 - `azazel usage` and `/usage` show what a SuperGrok or X Premium+ login (`xai-oauth`) has left of its weekly or monthly allowance.
 
 ### Fixed

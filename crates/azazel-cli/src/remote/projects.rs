@@ -30,7 +30,7 @@ pub(crate) struct Models<'a> {
 /// session to borrow a router from, so this builds one from the configuration, never trusting
 /// the project's settings.
 async fn draft(models: &Models<'_>, question: String) -> Result<String, String> {
-    use azazel_ai::providers::http::{HttpProvider, http_client};
+    use azazel_ai::providers::http::http_client;
     use azazel_ai::{Catalog, ModelSpec, Provider, RetryPolicy, Router, StreamEvent};
     use futures::StreamExt;
 
@@ -41,7 +41,10 @@ async fn draft(models: &Models<'_>, question: String) -> Result<String, String> 
     let client = http_client();
     let mut providers: Vec<Arc<dyn Provider>> = azazel_ai::providers::presets::resolve(&config.providers)?
         .into_iter()
-        .map(|p| Arc::new(HttpProvider::new(p, client.clone(), credentials.clone())) as Arc<dyn Provider>)
+        .map(|p| {
+            let (client, credentials) = (client.clone(), credentials.clone());
+            azazel_ai::providers::for_config(p, client, credentials, Vec::new(), Default::default())
+        })
         .collect();
     providers.extend(crate::app::mock_provider(&mut config).map_err(|e| e.to_string())?);
     let catalog = Catalog::load(Some(&models.paths.models_cache()), &config.models);

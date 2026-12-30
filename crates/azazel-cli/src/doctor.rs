@@ -732,6 +732,17 @@ fn targets(setup: &Setup, credentials: &Arc<Credentials>) -> Vec<Target> {
         .iter()
         .filter(|config| crate::models::usable(credentials, config))
         .map(|config| {
+            // Cursor is no HTTP model API, and tells no status.
+            if config.id == azazel_ai::providers::cursor::ID {
+                let provider = azazel_ai::providers::for_config(
+                    config.clone(),
+                    client.clone(),
+                    credentials.clone(),
+                    Vec::new(),
+                    Default::default(),
+                );
+                return Target { provider, http: None };
+            }
             let http = Arc::new(HttpProvider::new(
                 config.clone(),
                 client.clone(),

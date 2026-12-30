@@ -9,8 +9,8 @@
 use crate::providers::presets::{AuthStyle, Discovery};
 use crate::types::WireApi;
 use crate::types::WireApi::{
-    AnthropicMessages, AzureOpenAiResponses, GoogleGeminiCli, GoogleGenerative, OllamaChat, OpenAiChat,
-    OpenAiResponses, OpenRouter,
+    AnthropicMessages, AzureOpenAiResponses, CursorAgent, GoogleGeminiCli, GoogleGenerative, OllamaChat,
+    OpenAiChat, OpenAiResponses, OpenRouter,
 };
 
 pub(super) struct Preset {
@@ -140,6 +140,7 @@ pub(super) static PRESETS: &[Preset] = &[
     row("commandcode", "Command Code", OpenAiChat, "https://api.commandcode.ai/provider/v1", &["COMMAND_CODE_API_KEY", "COMMANDCODE_API_KEY", "CMD_API_KEY"]),
     row("coralbricks", "CoralBricks", OpenAiChat, "https://inference.coralbricks.ai/v1", &["CORAL_API_KEY", "CORALBRICKS_API_KEY"]),
     row("coreweave", "CoreWeave Serverless Inference", OpenAiChat, "https://api.inference.wandb.ai/v1", &["COREWEAVE_API_KEY", "WANDB_API_KEY"]).headers(&[("OpenAI-Project", "${COREWEAVE_PROJECT}")]).catalog("wandb"),
+    row("cursor", "Cursor", CursorAgent, "https://api2.cursor.sh", &["CURSOR_ACCESS_TOKEN"]).catalog(""),
     row("deepinfra", "DeepInfra", OpenAiChat, "https://api.deepinfra.com/v1/openai", &["DEEPINFRA_API_KEY"]),
     row("deepseek", "DeepSeek", OpenAiChat, "https://api.deepseek.com", &["DEEPSEEK_API_KEY"]),
     row("firepass", "Fire Pass", OpenAiChat, "https://api.fireworks.ai/inference/v1", &["FIREPASS_API_KEY"]).catalog(""),

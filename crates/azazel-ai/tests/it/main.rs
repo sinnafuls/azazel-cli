@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+mod cursor;
 mod hosted_search;
 mod http_provider;
 mod oauth;

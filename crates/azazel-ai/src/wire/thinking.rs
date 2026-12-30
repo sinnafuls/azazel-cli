@@ -20,6 +20,8 @@ pub fn thinking_param(api: WireApi, model: &ModelInfo, level: ThinkingLevel) -> 
         return ThinkingParam::Off;
     }
     match api {
+        // Its models take no level from the client.
+        WireApi::CursorAgent => ThinkingParam::Off,
         WireApi::OpenAiResponses
         | WireApi::OpenAiChat
         | WireApi::AzureOpenAiResponses

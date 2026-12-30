@@ -374,11 +374,14 @@ pub enum WireApi {
     /// Language format inside a project envelope.
     #[serde(rename = "google-gemini-cli")]
     GoogleGeminiCli,
+    /// Cursor's agent protocol (Connect and protobuf), served by the `cursor` provider.
+    #[serde(rename = "cursor-agent")]
+    CursorAgent,
 }
 
 impl WireApi {
     /// Every wire API, in the order they are documented.
-    pub const ALL: [WireApi; 10] = [
+    pub const ALL: [WireApi; 11] = [
         WireApi::AnthropicMessages,
         WireApi::OpenAiResponses,
         WireApi::OpenAiChat,
@@ -389,6 +392,7 @@ impl WireApi {
         WireApi::AzureOpenAiResponses,
         WireApi::AzureOpenAiChat,
         WireApi::GoogleGeminiCli,
+        WireApi::CursorAgent,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -403,6 +407,7 @@ impl WireApi {
             WireApi::AzureOpenAiResponses => "azure-openai-responses",
             WireApi::AzureOpenAiChat => "azure-openai-chat",
             WireApi::GoogleGeminiCli => "google-gemini-cli",
+            WireApi::CursorAgent => "cursor-agent",
         }
     }
 

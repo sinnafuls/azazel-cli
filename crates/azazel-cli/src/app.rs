@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use azazel_agent::{
     Agent, AgentCmd, AgentConfig, AgentHandle, AgentInfo, ArtifactSink, Limits, Resume, Services, UserInput,
 };
-use azazel_ai::providers::http::{HttpProvider, http_client};
+use azazel_ai::providers::http::http_client;
 use azazel_ai::providers::presets;
 use azazel_ai::{
     Block, Catalog, Credentials, ModelSpec, Provider, RetryPolicy, Router, StallLimits, ThinkingLevel,
@@ -1343,10 +1343,14 @@ impl App {
             let (provider, client, credentials) = (login.clone(), client.clone(), credentials.clone());
             let cache = paths.models_cache();
             tokio::spawn(async move {
-                match HttpProvider::new(provider.clone(), client, credentials)
-                    .list_models()
-                    .await
-                {
+                let listing = azazel_ai::providers::for_config(
+                    provider.clone(),
+                    client,
+                    credentials,
+                    Vec::new(),
+                    StallLimits::default(),
+                );
+                match listing.list_models().await {
                     Ok(models) if !models.is_empty() => {
                         if let Err(e) = Catalog::refresh_cache(&cache, &provider.id, &models) {
                             tracing::warn!("could not record the models of {}: {e}", provider.id);
@@ -1363,10 +1367,7 @@ impl App {
             .into_iter()
             .map(|p| {
                 let declared = catalog.declared(&config.models, &p.id);
-                let provider = HttpProvider::new(p, client.clone(), credentials.clone())
-                    .with_declared(declared)
-                    .with_stall(stall);
-                Arc::new(provider) as Arc<dyn Provider>
+                azazel_ai::providers::for_config(p, client.clone(), credentials.clone(), declared, stall)
             })
             .collect();
         #[cfg(feature = "bedrock")]

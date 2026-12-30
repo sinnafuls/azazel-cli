@@ -33,6 +33,7 @@ fn subscription_name(provider: &str) -> Option<&'static str> {
     match provider {
         "anthropic" => Some("Claude Pro or Max"),
         "openai-codex" => Some("ChatGPT Plus or Pro"),
+        "cursor" => Some("Cursor plan (Grok Build)"),
         _ => None,
     }
 }
@@ -678,6 +679,7 @@ mod tests {
             logins,
             [
                 "anthropic",
+                "cursor",
                 "digitalocean",
                 "github-copilot",
                 "google-gemini-cli",

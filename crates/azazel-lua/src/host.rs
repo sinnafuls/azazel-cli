@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use azazel_agent::{AgentInfo, Tool, ToolSource};
-use azazel_ai::providers::http::{HttpProvider, http_client};
+use azazel_ai::providers::http::http_client;
 use azazel_ai::{Credentials, StallLimits};
 use azazel_core::paths::canonical;
 use azazel_core::{
@@ -227,9 +227,12 @@ impl Host {
                 let mut registered = locked(&self.providers);
                 if !registered.contains(&config.id) {
                     registered.push(config.id.clone());
-                    r.provider(Arc::new(
-                        HttpProvider::new(config, http_client(), self.credentials.clone())
-                            .with_stall(stall.unwrap_or_default()),
+                    r.provider(azazel_ai::providers::for_config(
+                        config,
+                        http_client(),
+                        self.credentials.clone(),
+                        Vec::new(),
+                        stall.unwrap_or_default(),
                     ));
                 }
             }

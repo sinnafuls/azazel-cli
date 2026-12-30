@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use azazel_ai::providers::http::{HttpProvider, http_client};
+use azazel_ai::providers::http::http_client;
 use azazel_ai::providers::presets::{self, ProviderConfig};
 use azazel_ai::{Catalog, Provider};
 use azazel_core::{Config, LoadOptions, Paths};
@@ -201,7 +201,7 @@ fn choose(what: &str, options: &[String], input: &mut impl BufRead) -> Result<St
 }
 
 /// Model ids `provider` offers: what it lists, else what the built-in catalogue knows.
-async fn model_ids(provider: &HttpProvider, id: &str) -> Vec<String> {
+async fn model_ids(provider: &dyn Provider, id: &str) -> Vec<String> {
     let mut ids: Vec<String> = match provider.list_models().await {
         Ok(models) => models.into_iter().map(|model| model.id).collect(),
         Err(e) => {
@@ -234,8 +234,16 @@ async fn global(paths: &Paths, input: &mut impl BufRead) -> Result<String> {
     let config = Config::load(paths, &options)?.config;
     let credentials = Arc::new(crate::app::credentials(paths, false).configured(&config.providers));
     let client = http_client();
-    let connect =
-        |config: &ProviderConfig| HttpProvider::new(config.clone(), client.clone(), credentials.clone());
+    let connect = |config: &ProviderConfig| {
+        let (client, credentials) = (client.clone(), credentials.clone());
+        azazel_ai::providers::for_config(
+            config.clone(),
+            client,
+            credentials,
+            Vec::new(),
+            Default::default(),
+        )
+    };
 
     // A provider is ready when it has a credential, or needs none and answers.
     let mut ready: Vec<(ProviderConfig, Option<Vec<String>>)> = Vec::new();
@@ -263,7 +271,7 @@ async fn global(paths: &Paths, input: &mut impl BufRead) -> Result<String> {
         .ok_or_else(|| anyhow!("provider `{chosen}` is not in the list"))?;
     let models = match listed {
         Some(models) => models,
-        None => model_ids(&connect(&provider), &provider.id).await,
+        None => model_ids(connect(&provider).as_ref(), &provider.id).await,
     };
     if models.is_empty() {
         bail!("{chosen} offers no models");

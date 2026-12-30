@@ -33,6 +33,7 @@ azazel login groq             # asks for the key (not echoed) and stores it
 azazel login anthropic        # browser sign-in with a Claude Pro or Max subscription
 azazel login anthropic --key  # store an API key instead of signing in
 azazel login openai-codex     # browser sign-in with a ChatGPT subscription
+azazel login cursor           # browser sign-in with a Cursor account (Grok Build / Cursor plan)
 azazel login github-copilot   # enter a code on github.com
 azazel login github-copilot --enterprise company.ghe.com   # through a GitHub Enterprise
 azazel login openai-codex --device   # ChatGPT on a machine without a browser: enter a code on any device
@@ -52,6 +53,7 @@ azazel logout anthropic --account work   # forget that account only
 | `openai-codex --device` | ChatGPT Plus or Pro, without a browser here | Open `auth.openai.com/codex/device` on any device, sign in and enter the code shown. The login is the same as the browser one's and renews the same way |
 | `github-copilot` | GitHub Copilot | Device flow: enter the code shown on `github.com/login/device`. The token does not expire; revoke the app on GitHub to end it |
 | `github-copilot --enterprise <domain>` | GitHub Copilot through a GitHub Enterprise | The same device flow at `https://<domain>/login/device`; requests go to `https://copilot-api.<domain>`, which the login keeps |
+| `cursor` | A Cursor account: Grok Build or a Cursor plan | Sign in on the page it opens; the login finishes by itself, on this machine or any other. The models are the ones the account may use; each is taken to have a 200k-token window, as Cursor names none |
 | `digitalocean` | A DigitalOcean account | The browser returns to `localhost:1456`, which must be free, with a token for the inference API. It cannot be renewed: sign in again when it runs out |
 | `poe` | Poe's key flow for applications | Any free local port. What is stored is a Poe API key, valid as long as Poe says (or until revoked) |
 | `snowflake` | A Snowflake user, through the browser | Asks for the account (`SNOWFLAKE_ACCOUNT` when set; `myorg-myaccount`) and a role (`SNOWFLAKE_ROLE`, or empty for the default role). The account is kept with the login, so `SNOWFLAKE_ACCOUNT` is not needed afterwards. `SNOWFLAKE_PAT` still wins when it is set |
@@ -631,12 +633,13 @@ A provider speaks one wire API. `api` in a provider's settings is one of:
 | `azure-openai-responses` | `{resource}/openai/v1/responses` | Azure OpenAI; the model is a deployment |
 | `azure-openai-chat` | `{resource}/openai/deployments/{deployment}/chat/completions?api-version=…` | Azure OpenAI, deployment-scoped |
 | `bedrock-converse` | the AWS SDK | The `bedrock` provider only |
+| `cursor-agent` | `{base_url}/agent.v1.AgentService/RunSSE` | The `cursor` provider only: Cursor's agent protocol, with azazel's tools offered to the model and run by azazel |
 
 Some `openai-chat` servers run DeepSeek models without a tool-call parser, so a call arrives as `<｜DSML｜ …>` text.
 azazel runs it as a tool call when the model id contains `deepseek`, the reply ends with the markup outside a fenced
 code block, every tool it names was offered and the reply has no ordinary tool call. Otherwise it stays text.
 
-Wire APIs that other harnesses ship and azazel does not: Cursor, Factory Droid, GitLab Duo (agent and proxy), Devin
+Wire APIs that other harnesses ship and azazel does not: Factory Droid, GitLab Duo (agent and proxy), Devin
 and Google Antigravity are proprietary agent protocols tied to their own clients; Apple Foundation Models is an
 in-process macOS bridge, not an HTTP API; ChatGPT's Codex transport extras (WebSocket, server-side conversation
 state) are not needed by the `openai-codex` provider, which uses plain `openai-responses`.
@@ -662,6 +665,7 @@ state) are not needed by the `openai-codex` provider, which uses plain `openai-r
 | `commandcode` | Command Code | `openai-chat` | `https://api.commandcode.ai/provider/v1` | `COMMAND_CODE_API_KEY`, `COMMANDCODE_API_KEY`, `CMD_API_KEY` |
 | `coralbricks` | CoralBricks | `openai-chat` | `https://inference.coralbricks.ai/v1` | `CORAL_API_KEY`, `CORALBRICKS_API_KEY` |
 | `coreweave` | CoreWeave Serverless Inference | `openai-chat` | `https://api.inference.wandb.ai/v1` | `COREWEAVE_API_KEY`, `WANDB_API_KEY` |
+| `cursor` | Cursor | `cursor-agent` | `https://api2.cursor.sh` | `CURSOR_ACCESS_TOKEN`; sign-in |
 | `deepinfra` | DeepInfra | `openai-chat` | `https://api.deepinfra.com/v1/openai` | `DEEPINFRA_API_KEY` |
 | `deepseek` | DeepSeek | `openai-chat` | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` |
 | `firepass` | Fire Pass | `openai-chat` | `https://api.fireworks.ai/inference/v1` | `FIREPASS_API_KEY` |
@@ -965,7 +969,7 @@ headers = { "X-Team" = "platform" }
 | `timeout_secs`, `first_event_secs`, `stall_secs` | This provider's own limits; see [stalls](#stalls) |
 | `region`, `profile` | `bedrock` only |
 | `project`, `location` | `vertex` only |
-| `oauth`, `oauth_headers` | `[providers.<id>.oauth]`: an OAuth sign-in that `azazel login <id>` then uses, and headers sent only with that sign-in. `flow` is `pkce` (a browser and a code, with `authorize_url` and `token_url`), `device` (a code entered on another page, with `device_url`), `implicit` (the token comes back in the address the browser returns to; `authorize_url` only) or `device-auth-code` (OpenAI's device sign-in: `device_url`, `device_poll_url`, `verification_url`, then a code exchange at `token_url` with `redirect_uri`); then `client_id`, `scopes` and the rest. `inputs = [{ name, prompt, env, optional, suffix }]` are asked before the sign-in starts (from the environment variable `env` when it is set): `{name}` in the addresses, the scopes and `api_base_url` becomes the answer, which must be a host name or a name of letters, digits, `-`, `_` and `.`, and is kept with the login. `api_base_url` is kept with the login as the address its requests go to |
+| `oauth`, `oauth_headers` | `[providers.<id>.oauth]`: an OAuth sign-in that `azazel login <id>` then uses, and headers sent only with that sign-in. `flow` is `pkce` (a browser and a code, with `authorize_url` and `token_url`), `device` (a code entered on another page, with `device_url`), `implicit` (the token comes back in the address the browser returns to; `authorize_url` only) or `device-auth-code` (OpenAI's device sign-in: `device_url`, `device_poll_url`, `verification_url`, then a code exchange at `token_url` with `redirect_uri`) or `poll` (the page at `authorize_url` signs in while `token_url`, with `{uuid}` and `{verifier}` in it, is asked every `poll_interval_secs` until it answers with the tokens); then `client_id`, `scopes` and the rest. `inputs = [{ name, prompt, env, optional, suffix }]` are asked before the sign-in starts (from the environment variable `env` when it is set): `{name}` in the addresses, the scopes and `api_base_url` becomes the answer, which must be a host name or a name of letters, digits, `-`, `_` and `.`, and is kept with the login. `api_base_url` is kept with the login as the address its requests go to |
 | `account` | The label of the stored account to use when a session chooses none (see [several accounts](#several-accounts)); the default account when unset |
 
 A new provider needs a key only when it names a key source. Providers in a project's files are ignored until the
@@ -1334,10 +1338,12 @@ or `enter` closes it. In a session that runs in another process (`azazel attach`
 with the same rows as text.
 
 The numbers come from the provider: Anthropic is asked at `/api/oauth/usage` for a Claude login, the ChatGPT
-backend at `/wham/usage` for a ChatGPT login, and Grok's `https://cli-chat-proxy.grok.com/v1/billing` for an
-`xai-oauth` (SuperGrok or X Premium+) login. None of these is documented by its vendor; they are what the
-vendors' own clients ask. A Grok login reports the weekly credits (`7d`, and one `7d-<product>` window per product)
-or, on unified billing, the monthly quota (`30d`), and on-demand spending (`overage`) when a cap is set. OpenCode Go is asked at `https://opencode.ai/inference/go/v1/usage` for a key stored with
+backend at `/wham/usage` for a ChatGPT login, Cursor's dashboard at `https://cursor.com/api/usage-summary`
+(with `/auth/usage` on the API for plans that count requests) for a Cursor login, and Grok's
+`https://cli-chat-proxy.grok.com/v1/billing` for an `xai-oauth` (SuperGrok or X Premium+) login. None of these
+addresses is documented by its vendor; they are what the vendors' own clients ask. A Grok login reports the weekly
+credits (`7d`, and one `7d-<product>` window per product) or, on unified billing, the monthly quota (`30d`), and
+on-demand spending (`overage`) when a cap is set. OpenCode Go is asked at `https://opencode.ai/inference/go/v1/usage` for a key stored with
 `azazel login opencode-go`, and reports a 5-hour (`5h`), a weekly (`7d`) and a monthly (`30d`) window; a key from
 the environment or the configuration is not asked about. From Anthropic's answer azazel reads `five_hour`, `seven_day`, every row of `limits`
 (`weekly_scoped` rows are the weekly windows of single model families, named by `scope.model.display_name`), any

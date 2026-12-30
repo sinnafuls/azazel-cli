@@ -26,6 +26,7 @@ pub(super) fn login(provider: &str) -> Option<(OAuthSettings, BTreeMap<String, S
                 ("x-app", "cli"),
             ]),
         ),
+        "cursor" => (cursor_login(), BTreeMap::new()),
         "digitalocean" => (digitalocean_login(), BTreeMap::new()),
         "github-copilot" => (copilot_subscription(), BTreeMap::new()),
         "google-gemini-cli" => (gemini_cli_login(), BTreeMap::new()),
@@ -57,6 +58,53 @@ pub fn enterprise_login(provider: &str) -> Option<OAuthSettings> {
     match provider {
         "github-copilot" => Some(copilot_enterprise()),
         _ => None,
+    }
+}
+
+/// The Cursor CLI public OAuth client id.
+const CURSOR_CLIENT_ID: &str = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB";
+
+/// The Cursor CLI's sign-in: the browser signs in, and the client asks for the tokens until
+/// they are there.
+fn cursor_login() -> OAuthSettings {
+    let credential = |access: &str, refresh: &str| CredentialMap {
+        access: access.to_string(),
+        refresh: refresh.to_string(),
+        expires: Expiry::Jwt {
+            skew_ms: 300_000,
+            fallback_ms: 3_600_000,
+        },
+        fields: BTreeMap::new(),
+    };
+    OAuthSettings {
+        flow: OAuthFlow::Poll,
+        client_id: CURSOR_CLIENT_ID.to_string(),
+        authorize_url: "https://cursor.com/loginDeepControl".to_string(),
+        authorize_standard: false,
+        authorize_params: BTreeMap::from(
+            [
+                ("challenge", "{code_challenge}"),
+                ("uuid", "{state}"),
+                ("mode", "login"),
+                ("redirectTarget", "cli"),
+            ]
+            .map(|(name, value)| (name.to_string(), value.to_string())),
+        ),
+        token_url: "https://api2.cursor.sh/auth/poll?uuid={uuid}&verifier={verifier}".to_string(),
+        pkce: true,
+        credential: credential("accessToken", "refreshToken"),
+        refresh: Some(RefreshSettings {
+            url: Some("https://api2.cursor.sh/oauth/token".to_string()),
+            body: Some(BodyKind::Json),
+            credential: Some(credential("access_token", "refresh_token")),
+            ..RefreshSettings::default()
+        }),
+        instructions: Some(
+            "This signs in with your Cursor account (Grok Build / Cursor plan). Sign in in the \
+             browser; the login finishes there."
+                .to_string(),
+        ),
+        ..OAuthSettings::default()
     }
 }
 

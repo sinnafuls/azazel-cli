@@ -17,6 +17,7 @@ use serde_json::Value;
 use crate::credentials::{Account, Auth, Credential, Credentials, account_key, now_ms};
 use crate::limits::{OVERAGE, REJECTED, Window, read_file, update_file};
 use crate::oauth::refresh::{fresh_login, stored_login};
+use crate::providers::cursor;
 use crate::providers::presets::ProviderConfig;
 
 pub(crate) const ANTHROPIC: &str = "anthropic";
@@ -116,7 +117,7 @@ pub fn supported(provider: &ProviderConfig) -> bool {
 
 /// Whether `provider` reports the usage of a login.
 pub(crate) fn by_login(provider: &ProviderConfig) -> bool {
-    provider.oauth.is_some() && matches!(provider.id.as_str(), ANTHROPIC | CHATGPT | XAI_OAUTH)
+    provider.oauth.is_some() && matches!(provider.id.as_str(), ANTHROPIC | CHATGPT | XAI_OAUTH | cursor::ID)
 }
 
 /// Whether an API key of `provider` stands for a subscription with usage windows.
@@ -221,6 +222,7 @@ pub async fn fetch(
         return Ok(recorded(report, credentials, id, account));
     }
     let url = match id {
+        cursor::ID => return cursor::usage::fetch(client, provider, credentials, account, renew).await,
         ANTHROPIC => format!("{}/api/oauth/usage", provider.base_url),
         CHATGPT => format!("{}/wham/usage", chatgpt_root(provider)),
         OPENCODE_GO => match provider.base_url.strip_suffix("/openai/v1") {

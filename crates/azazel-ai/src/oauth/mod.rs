@@ -47,6 +47,10 @@ pub enum OAuthFlow {
     /// authorisation code and its PKCE verifier, exchanged as a browser login's would be:
     /// OpenAI's device sign-in.
     DeviceAuthCode,
+    /// The user signs in on a page while the client asks `token_url` until the tokens are
+    /// there: `{uuid}` in it is the `state` of the page's address and `{verifier}` the PKCE
+    /// verifier.
+    Poll,
 }
 
 /// One value a sign-in needs before it starts, such as the account or the server it signs in
@@ -311,10 +315,17 @@ pub struct OAuthSettings {
     /// Shown before the browser opens, when the provider needs the user to know something.
     #[serde(default)]
     pub instructions: Option<String>,
+    /// Seconds between two questions of the `poll` flow, 1 to 60.
+    #[serde(default = "poll_interval")]
+    pub poll_interval_secs: u64,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn poll_interval() -> u64 {
+    2
 }
 
 impl Default for OAuthSettings {
@@ -352,6 +363,7 @@ impl Default for OAuthSettings {
             refresh: None,
             userinfo: None,
             instructions: None,
+            poll_interval_secs: poll_interval(),
         }
     }
 }
@@ -369,7 +381,7 @@ impl OAuthSettings {
         }
         self.client().map_err(|e| e.to_string())?;
         match self.flow {
-            OAuthFlow::Pkce | OAuthFlow::Implicit if blank(&self.authorize_url) => {
+            OAuthFlow::Pkce | OAuthFlow::Implicit | OAuthFlow::Poll if blank(&self.authorize_url) => {
                 Err(missing("authorize_url"))
             }
             OAuthFlow::Device if blank(&self.device_url) && self.discovery_url.is_none() => {
@@ -918,6 +930,74 @@ async fn login_implicit(
         .ok_or_else(|| OAuthError::Protocol("the redirect carries no access token".to_string()))
 }
 
+/// The `poll` flow: the page signs the user in, and `token_url` answers 404 or 202 until it has.
+async fn login_with_poll(
+    http: &reqwest::Client,
+    settings: &OAuthSettings,
+    ui: &dyn LoginUi,
+    cancel: &CancellationToken,
+) -> Result<Tokens, OAuthError> {
+    let (client_id, _) = settings.client()?;
+    let pkce = pkce::Pkce::new();
+    let state = pkce::random_token();
+    let url = authorize_url(settings, &client_id, Some(&pkce.challenge), &state, "")?;
+    if let Some(instructions) = &settings.instructions {
+        ui.show(instructions);
+    }
+    ui.show(&format!("Sign in on this page:\n{url}"));
+    ui.open(&url);
+    let ask = fill(
+        &settings.token_url,
+        &[
+            ("uuid", state.as_str()),
+            ("verifier", pkce.verifier.as_str()),
+            ("client_id", client_id.as_str()),
+        ],
+    );
+    let every = Duration::from_secs(settings.poll_interval_secs.clamp(1, 60));
+    let polling = async {
+        let mut failures = 0;
+        loop {
+            tokio::time::sleep(every).await;
+            let response = match http.get(&ask).timeout(REQUEST_TIMEOUT).send().await {
+                Ok(response) => response,
+                Err(e) => {
+                    failures += 1;
+                    if failures >= 3 {
+                        // Without the address: it holds the verifier.
+                        return Err(OAuthError::Network(e.without_url().to_string()));
+                    }
+                    continue;
+                }
+            };
+            failures = 0;
+            match response.status().as_u16() {
+                200 => {
+                    let body: Value = response
+                        .json()
+                        .await
+                        .map_err(|_| OAuthError::Protocol("the answer is not JSON".to_string()))?;
+                    return settings.credential.read(&body).ok_or_else(|| {
+                        OAuthError::Protocol("the answer carries no access token".to_string())
+                    });
+                }
+                202 | 404 => {}
+                status => {
+                    return Err(OAuthError::Protocol(format!(
+                        "HTTP {status} while waiting for the sign-in"
+                    )));
+                }
+            }
+        }
+    };
+    tokio::select! {
+        answered = tokio::time::timeout(LOGIN_TIMEOUT, polling) => {
+            answered.unwrap_or(Err(OAuthError::TimedOut))
+        }
+        _ = cancel.cancelled() => Err(OAuthError::Cancelled),
+    }
+}
+
 async fn login_with_device(
     http: &reqwest::Client,
     settings: &OAuthSettings,
@@ -1029,6 +1109,7 @@ pub async fn login_with(
         OAuthFlow::DeviceAuthCode => {
             device::login_auth_code(http, settings, &endpoints.0, ui, cancel).await?
         }
+        OAuthFlow::Poll => login_with_poll(http, settings, ui, cancel).await?,
     };
     complete(http, settings, &answers, tokens).await
 }

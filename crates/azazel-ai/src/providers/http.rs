@@ -112,6 +112,11 @@ pub(super) fn wire_for(api: WireApi) -> Result<Wire, AiError> {
                 "bedrock-converse is served by the `bedrock` provider, not by an HTTP endpoint".to_string(),
             ));
         }
+        WireApi::CursorAgent => {
+            return Err(AiError::InvalidRequest(
+                "cursor-agent is served by the `cursor` provider, not by an HTTP endpoint".to_string(),
+            ));
+        }
     })
 }
 
