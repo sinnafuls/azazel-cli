@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "docs": {
+      "type": "local",
+      "command": "docs-server",
+      "env": { "DOCS_TOKEN": "test-key-mcp", "OTHER": "$OTHER_TOKEN" },
+      "tools": ["search"],
+      "extra": true
+    },
+    "open": { "type": "http", "url": "https://example.invalid/mcp", "tools": ["*"] },
+    "shut": { "command": "shut-server", "tools": [] }
+  }
+}

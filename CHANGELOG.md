@@ -27,6 +27,7 @@ GitHub are its section here.
 - `azazel migrate --from aider` brings over Aider's default model, keys, `read:` files and the chat history of a project.
 - `azazel migrate --from openclaw` brings over OpenClaw's providers, default model, keys, MCP servers, workspace instructions, memories and skills. Its chats and sign-ins are not copied.
 - `azazel migrate --from antigravity` brings over Antigravity CLI's instruction files, rules, skills and MCP servers, leaving Gemini CLI's own files to `--from gemini`.
+- `azazel migrate --from copilot` brings over GitHub Copilot CLI's MCP servers, agents, skills and instruction files.
 
 ### Fixed
 

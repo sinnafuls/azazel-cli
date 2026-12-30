@@ -921,7 +921,8 @@ fn tool_list(value: &Value, source: Source) -> Value {
                 None => (entry.trim(), None),
             };
             // Claude Code's names, and the two tools pi and omp call otherwise.
-            let theirs = matches!(source, Source::Gemini | Source::Qwen).then(|| tool_name(source, name));
+            let theirs = matches!(source, Source::Gemini | Source::Qwen | Source::Copilot)
+                .then(|| tool_name(source, name));
             let name = match theirs
                 .flatten()
                 .unwrap_or_else(|| azazel_core::agents::compat_tool(name))
@@ -979,7 +980,7 @@ pub fn add_agents(found: &mut Found, dir: &Path, scope: &Scope, providers: &Prov
             );
             continue;
         };
-        let meta = match frontmatter::parse(yaml) {
+        let mut meta = match frontmatter::parse(yaml) {
             Ok(meta) => meta,
             Err(_) => {
                 found.lossy(
@@ -989,6 +990,14 @@ pub fn add_agents(found: &mut Found, dir: &Path, scope: &Scope, providers: &Prov
                 continue;
             }
         };
+        let mut to = relative.with_extension("md");
+        if found.source == Source::Copilot
+            && let Some(stem) = relative.file_stem().and_then(|stem| stem.to_str())
+        {
+            let stem = stem.strip_suffix(".agent").unwrap_or(stem);
+            to = relative.with_file_name(format!("{stem}.md"));
+            meta.entry("name").or_insert_with(|| stem.into());
+        }
         if let Some(key) = lost_limit(&meta, found.source) {
             found.lossy(
                 Kind::Agents,
@@ -1016,7 +1025,12 @@ pub fn add_agents(found: &mut Found, dir: &Path, scope: &Scope, providers: &Prov
                 }
                 "tools" => {
                     // `*` is every tool, which is what leaving the key out means.
-                    if value.as_str().map(str::trim) != Some("*") {
+                    let all = value.as_str().map(str::trim) == Some("*")
+                        || found.source == Source::Copilot
+                            && value
+                                .as_array()
+                                .is_some_and(|list| list.iter().any(|tool| tool == "*"));
+                    if !all {
                         kept.insert(key.clone(), tool_list(value, found.source));
                     }
                 }
@@ -1077,7 +1091,7 @@ pub fn add_agents(found: &mut Found, dir: &Path, scope: &Scope, providers: &Prov
         found.files.push(FileItem {
             kind: Kind::Agents,
             scope: scope.clone(),
-            to: Path::new("agents").join(relative).with_extension("md"),
+            to: Path::new("agents").join(to),
             from: file,
             body: Body::Text(text),
             notes,
@@ -1422,6 +1436,12 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
         // Its chats are not read.
         Source::Openclaw => return None,
         Source::Antigravity => return None,
+        // The aliases Copilot CLI names in custom agents; `search` and `web` are narrowed to one.
+        Source::Copilot => match name {
+            "search" => "grep",
+            "web" => "web_fetch",
+            _ => return None,
+        },
         Source::Roo => match name {
             "read_file" => "read",
             "write_to_file" | "write_file" => "write",

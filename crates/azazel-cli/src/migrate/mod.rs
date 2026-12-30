@@ -14,6 +14,7 @@ mod cline;
 mod codex;
 mod continue_dev;
 mod convert;
+mod copilot;
 mod crush;
 mod deepseek;
 mod editors;
@@ -97,6 +98,7 @@ pub fn root_of(source: Source, env: &Env) -> PathBuf {
         Source::Aider => aider::root(env),
         Source::Openclaw => openclaw::root(env),
         Source::Antigravity => antigravity::root(env),
+        Source::Copilot => copilot::root(env),
     }
 }
 
@@ -128,6 +130,7 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
             Source::Aider => aider::scan(env, project),
             Source::Openclaw => openclaw::scan(env, project),
             Source::Antigravity => antigravity::scan(env, project),
+            Source::Copilot => copilot::scan(env, project),
         })
         .collect()
 }
@@ -159,6 +162,7 @@ fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         Source::Aider => aider::scan_project(env, project, found),
         Source::Openclaw => openclaw::scan_project(env, project, found),
         Source::Antigravity => antigravity::scan_project(env, project, found),
+        Source::Copilot => copilot::scan_project(env, project, found),
     }
     for note in &mut found.lossy {
         note.project = Some(project.to_path_buf());
@@ -189,6 +193,7 @@ fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
         Source::Aider => aider::read_chat(reference),
         Source::Openclaw => openclaw::read_chat(reference),
         Source::Antigravity => antigravity::read_chat(reference),
+        Source::Copilot => copilot::read_chat(reference),
     }
 }
 

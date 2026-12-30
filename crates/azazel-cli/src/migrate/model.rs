@@ -31,10 +31,11 @@ pub enum Source {
     Aider,
     Openclaw,
     Antigravity,
+    Copilot,
 }
 
 impl Source {
-    pub const ALL: [Source; 22] = [
+    pub const ALL: [Source; 23] = [
         Source::Pi,
         Source::Omp,
         Source::Jcode,
@@ -57,6 +58,7 @@ impl Source {
         Source::Aider,
         Source::Openclaw,
         Source::Antigravity,
+        Source::Copilot,
     ];
 
     /// The name on the command line, in file names and in what an imported session records.
@@ -84,6 +86,7 @@ impl Source {
             Source::Aider => "aider",
             Source::Openclaw => "openclaw",
             Source::Antigravity => "antigravity",
+            Source::Copilot => "copilot",
         }
     }
 
@@ -112,6 +115,7 @@ impl Source {
             Source::Aider => "Aider",
             Source::Openclaw => "OpenClaw",
             Source::Antigravity => "Antigravity CLI",
+            Source::Copilot => "GitHub Copilot CLI",
         }
     }
 
@@ -132,6 +136,7 @@ impl Source {
                 "kimi-cli" => Some(Source::Kimi),
                 "mistral-vibe" => Some(Source::Vibe),
                 "roo-code" => Some(Source::Roo),
+                "copilot-cli" => Some(Source::Copilot),
                 "codewhale" | "deepseek-tui" => Some(Source::Deepseek),
                 _ => None,
             })

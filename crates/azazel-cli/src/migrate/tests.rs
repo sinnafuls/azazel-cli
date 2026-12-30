@@ -3996,6 +3996,57 @@ fn antigravity_and_gemini_cli_share_a_directory_and_nothing_else() {
     assert!(antigravity::scan(&sandbox.env(), &sandbox.project()).is_none());
 }
 
+// ---------------------------------------------------------------- GitHub Copilot CLI
+
+#[tokio::test]
+async fn copilot_brings_its_setup_without_printing_a_secret() {
+    let sandbox = Sandbox::new("copilot");
+    let found = sandbox.found(Source::Copilot);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    assert_eq!(Source::parse("copilot-cli"), Some(Source::Copilot));
+    for to in [
+        "skills/tidy",
+        "skills/ship",
+        "rules/copilot-instructions.md",
+        "rules/copilot/lang/rust.md",
+    ] {
+        file_to(&found, to);
+    }
+    // Named after its file, and no more tools than it had.
+    let reviewer = text_of(&found, "agents/reviewer.md");
+    assert!(
+        reviewer.contains("name: reviewer") && reviewer.contains("grep"),
+        "{reviewer}"
+    );
+    assert!(!text_of(&found, "agents/planner.md").contains("tools"));
+    let server = |name: &str| found.servers.iter().find(|s| s.name == name);
+    let docs = server("docs").unwrap();
+    assert_eq!(docs.entry["includeTools"][0], "search");
+    assert_eq!(docs.entry["env"]["OTHER"], "${OTHER_TOKEN}");
+    assert!(server("open").unwrap().entry.get("includeTools").is_none());
+    assert!(server("shut").is_none());
+    assert!(matches!(server("local").unwrap().scope, Scope::Project(_)));
+    assert!(
+        found
+            .in_place
+            .iter()
+            .any(|i| i.path.ends_with("copilot-instructions.md"))
+    );
+    for named in [
+        "extra",
+        "shut",
+        "logged_in_users",
+        "model",
+        "chats",
+        "azazel login",
+    ] {
+        assert!(lossy(&found, named), "{named}: {:?}", found.lossy);
+    }
+    let report = sandbox.migrate(Source::Copilot, &everything()).await;
+    assert_eq!(report.count(Status::Failed), 0, "{}", report.render());
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+}
+
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.

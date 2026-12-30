@@ -1,0 +1,5 @@
+---
+applyTo: "**/*.rs"
+---
+
+No unwrap.

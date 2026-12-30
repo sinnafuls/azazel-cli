@@ -181,7 +181,7 @@ an earlier checkpoint. Every key and command is in [the terminal UI](docs/tui.md
 
 ### Coming from another harness
 
-`azazel migrate` brings over what pi, omp, jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI, Continue, Crush, Goose, Cline, Roo Code, Kilo Code, Aider, OpenClaw and Antigravity CLI hold: models, keys, skills, commands,
+`azazel migrate` brings over what pi, omp, jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI, Continue, Crush, Goose, Cline, Roo Code, Kilo Code, Aider, OpenClaw, Antigravity CLI and GitHub Copilot CLI hold: models, keys, skills, commands,
 agents, MCP servers, rules, settings, conversations and memory. Run it with `--dry-run` first to see what it would
 change. `azazel convert` lets the agent do it with you, including what `migrate` leaves out. See
 [migrating](docs/migrating.md).

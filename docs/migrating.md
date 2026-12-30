@@ -1,6 +1,6 @@
 # Migrating from another harness
 
-`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale), Continue, Crush, Goose, Cline, Roo Code, Kilo Code, Aider, OpenClaw or Antigravity CLI into azazel: providers,
+`azazel migrate` moves your setup from pi, omp (oh-my-pi), jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI (CodeWhale), Continue, Crush, Goose, Cline, Roo Code, Kilo Code, Aider, OpenClaw, Antigravity CLI or GitHub Copilot CLI into azazel: providers,
 models and roles, API keys, skills, custom commands, agent definitions, MCP servers, rule files, settings,
 conversations and memories.
 
@@ -22,7 +22,7 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 
 | Flag | Meaning |
 |---|---|
-| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `kilo` (or `kilo-code`), `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush`, `goose`, `cline`, `roo` (or `roo-code`), `editors`, `aider`, `openclaw`, `antigravity` or `all` (the default); several separated by commas |
+| `--from <SOURCE>` | `pi`, `omp`, `jcode`, `claude`, `codex`, `hermes`, `opencode`, `kilo` (or `kilo-code`), `gemini`, `qwen`, `kimi`, `vibe`, `deepseek` (or `codewhale`), `continue`, `crush`, `goose`, `cline`, `roo` (or `roo-code`), `editors`, `aider`, `openclaw`, `antigravity`, `copilot` (or `copilot-cli`) or `all` (the default); several separated by commas |
 | `--only <KINDS>` | Only these kinds, separated by commas: `models`, `keys`, `skills`, `commands`, `agents`, `mcp`, `rules`, `settings`, `chats`, `memory`. Default: all of them |
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
@@ -101,13 +101,14 @@ a session attached from elsewhere.
 | Aider | `~/.aider`, `.aider.conf.yml` in the home directory and in a project, a project's `.aider.chat.history.md` | `chat-history-file` in `.aider.conf.yml` (the history) |
 | OpenClaw | `~/.openclaw`, else `~/.clawdbot`; its workspace, `workspace` below it | `OPENCLAW_STATE_DIR`, `OPENCLAW_CONFIG_PATH` (the config file), `OPENCLAW_WORKSPACE_DIR`, `agents.defaults.workspace` |
 | Antigravity CLI | `~/.gemini/antigravity-cli` and `~/.gemini/config`; `~/.gemini` alone is Gemini CLI's | |
+| GitHub Copilot CLI | `~/.copilot`, a project's `.copilot/` and `.github/` | `COPILOT_HOME` |
 
 A harness that is not installed is left out without a word; when none is found the command says where it
 looked.
 
 ## What is brought over
 
-Hermes, OpenCode, Continue, Crush, Goose, Cline, Roo Code, Kilo Code, Aider, OpenClaw and Antigravity CLI are described [below](#hermes); the table covers the others.
+Hermes, OpenCode, Continue, Crush, Goose, Cline, Roo Code, Kilo Code, Aider, OpenClaw, Antigravity CLI and GitHub Copilot CLI are described [below](#hermes); the table covers the others.
 
 | Kind | From | To |
 |---|---|---|
@@ -597,6 +598,17 @@ It shares `~/.gemini` with Gemini CLI. What Gemini CLI reads there comes with `-
 | `mcp` | `config/mcp_config.json` | With `enabledTools`, `disabledTools` and `timeoutSeconds`. A project's `mcp_config.json` and the old `antigravity-cli/mcp_config.json` are named |
 | `keys` | none | The sign-in is in the system keyring; use `azazel login` |
 | `models`, `agents`, `commands`, `settings`, `chats` | none | The names in `config.json` and `settings.json`, agents, workflows, hooks, plugins and the conversations are reported |
+
+## GitHub Copilot CLI
+
+| Kind | From | To, and what is left |
+|---|---|---|
+| `mcp` | `mcp-config.json`, a project's `.copilot/mcp-config.json` | `tools` becomes `includeTools`; a server with an empty list is left out. Other fields are named |
+| `agents` | `agents/`, a project's `.github/agents` | `name.agent.md` becomes `agents/name.md`. `search` becomes `grep` and `web` becomes `web_fetch`, never more |
+| `skills` | `skills/`, a project's `.copilot/skills` and `.github/skills` | `.agents/skills` is read where it is |
+| `rules` | `copilot-instructions.md`, `instructions/**/*.instructions.md` | `rules/`, with `applyTo` kept. A project's `.github/copilot-instructions.md` and `.github/instructions` are read where they are |
+| `keys` | none | The sign-in is not copied; use `azazel login github-copilot` |
+| `models`, `settings`, `chats` | none | The names in `config.json` and `settings.json`, hooks and the sessions are reported |
 
 ## The report
 
