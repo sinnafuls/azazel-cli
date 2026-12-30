@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.54.2] - 2026-12-30
+
 ### Changed
 
 - Agents are told to use the tool made for a job first, and to change files with `edit` or `patch` instead of a Python script, `sed` or a heredoc.
