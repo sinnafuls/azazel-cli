@@ -101,6 +101,8 @@ const COPILOT_HEADERS: &[(&str, &str)] = &[
     ("Openai-Intent", "conversation-agent"),
     ("X-GitHub-Api-Version", "2026-08-01"),
 ];
+/// Keeps a conversation on the server that has its prompt cached.
+const XAI_HEADERS: &[(&str, &str)] = &[("x-grok-conv-id", "{session_id}")];
 /// Where Copilot serves what its chat endpoint does not: Claude on Anthropic Messages (under
 /// `/v1`), GPT-5 and later (but GPT-5 mini), Grok and MAI Code on Responses only.
 const COPILOT_ROUTES: &[(&str, WireApi)] = &[
@@ -191,8 +193,8 @@ pub(super) static PRESETS: &[Preset] = &[
     row("vercel-ai-gateway", "Vercel AI Gateway", OpenAiChat, "https://ai-gateway.vercel.sh/v1", &["AI_GATEWAY_API_KEY", "VERCEL_AI_GATEWAY_API_KEY"]).headers(ATTRIBUTION).catalog("vercel"),
     row("vllm", "vLLM", OpenAiChat, "${VLLM_BASE_URL:-http://localhost:8000/v1}", &["VLLM_API_KEY"]).keyless().catalog(""),
     row("wafer-serverless", "Wafer Serverless", OpenAiChat, "https://pass.wafer.ai/v1", &["WAFER_SERVERLESS_API_KEY", "WAFER_API_KEY"]).catalog("wafer.ai"),
-    row("xai", "xAI", OpenAiResponses, "https://api.x.ai/v1", &["XAI_API_KEY"]),
-    row("xai-oauth", "xAI Grok (SuperGrok)", OpenAiResponses, "https://api.x.ai/v1", &["XAI_OAUTH_TOKEN"]).catalog("xai"),
+    row("xai", "xAI", OpenAiResponses, "https://api.x.ai/v1", &["XAI_API_KEY"]).headers(XAI_HEADERS),
+    row("xai-oauth", "xAI Grok (SuperGrok)", OpenAiResponses, "https://api.x.ai/v1", &["XAI_OAUTH_TOKEN"]).headers(XAI_HEADERS).catalog("xai"),
     row("xiaomi", "Xiaomi MiMo", OpenAiChat, "https://api.xiaomimimo.com/v1", &["XIAOMI_API_KEY"]),
     row("xiaomi-token-plan-ams", "Xiaomi Token Plan (AMS)", OpenAiChat, "https://token-plan-ams.xiaomimimo.com/v1", &["XIAOMI_TOKEN_PLAN_AMS_API_KEY"]),
     row("xiaomi-token-plan-cn", "Xiaomi Token Plan (CN)", OpenAiChat, "https://token-plan-cn.xiaomimimo.com/v1", &["XIAOMI_TOKEN_PLAN_CN_API_KEY"]),

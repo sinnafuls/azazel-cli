@@ -1,9 +1,10 @@
 //! What a subscription has left of its usage windows, asked from the provider itself.
 //!
-//! Three providers answer: Anthropic for a Claude login (`GET {base}/api/oauth/usage`) and the
+//! Four providers answer: Anthropic for a Claude login (`GET {base}/api/oauth/usage`) and the
 //! ChatGPT backend for a ChatGPT login (`GET {root}/wham/usage`, beside the `/codex` address
-//! requests go to), neither of which is documented (both are what the vendors' own clients
-//! ask); and OpenCode Go, a subscription used with an API key (`GET {root}/v1/usage`).
+//! requests go to) and Grok's billing endpoint for a SuperGrok or X Premium+ login
+//! (`GET {root}/v1/billing`), none of which is documented (they are what the vendors' own
+//! clients ask); and OpenCode Go, a subscription used with an API key (`GET {root}/v1/usage`).
 //! The windows a response's headers report, without asking, are in [`crate::limits`].
 
 use std::collections::BTreeMap;
@@ -14,13 +15,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::credentials::{Account, Auth, Credential, Credentials, account_key, now_ms};
-use crate::limits::{REJECTED, Window, read_file, update_file};
+use crate::limits::{OVERAGE, REJECTED, Window, read_file, update_file};
 use crate::oauth::refresh::{fresh_login, stored_login};
 use crate::providers::presets::ProviderConfig;
 
 pub(crate) const ANTHROPIC: &str = "anthropic";
 pub(crate) const CHATGPT: &str = "openai-codex";
 const OPENCODE_GO: &str = "opencode-go";
+const XAI_OAUTH: &str = "xai-oauth";
+/// Where Grok's own client asks what a subscription has used; requests go to `api.x.ai`.
+const XAI_BILLING_ROOT: &str = "https://cli-chat-proxy.grok.com";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What extra usage (requests beyond the plan, paid for one by one) has cost in the current
@@ -112,7 +116,7 @@ pub fn supported(provider: &ProviderConfig) -> bool {
 
 /// Whether `provider` reports the usage of a login.
 pub(crate) fn by_login(provider: &ProviderConfig) -> bool {
-    provider.oauth.is_some() && matches!(provider.id.as_str(), ANTHROPIC | CHATGPT)
+    provider.oauth.is_some() && matches!(provider.id.as_str(), ANTHROPIC | CHATGPT | XAI_OAUTH)
 }
 
 /// Whether an API key of `provider` stands for a subscription with usage windows.
@@ -211,6 +215,11 @@ pub async fn fetch(
     renew: bool,
 ) -> Result<UsageReport, String> {
     let id = provider.id.as_str();
+    if id == XAI_OAUTH {
+        let login = Login::of(provider, credentials, account, renew).await?;
+        let report = xai_billing(client, provider, &login).await?;
+        return Ok(recorded(report, credentials, id, account));
+    }
     let url = match id {
         ANTHROPIC => format!("{}/api/oauth/usage", provider.base_url),
         CHATGPT => format!("{}/wham/usage", chatgpt_root(provider)),
@@ -230,6 +239,17 @@ pub async fn fetch(
             .await?
             .on(request),
     };
+    let body = ask(id, request).await?;
+    let report = match id {
+        ANTHROPIC => parse_anthropic(&body),
+        OPENCODE_GO => parse_opencode_go(&body),
+        _ => parse_chatgpt(&body, now_ms() / 1000),
+    };
+    Ok(recorded(report, credentials, id, account))
+}
+
+/// The JSON `id` answers `request` with.
+async fn ask(id: &str, request: reqwest::RequestBuilder) -> Result<Value, String> {
     let response = request
         .send()
         .await
@@ -247,23 +267,135 @@ pub async fn fetch(
             _ => format!("{id} answered HTTP {status} when asked for its usage"),
         });
     }
-    let body: Value = response
+    response
         .json()
         .await
-        .map_err(|_| format!("{id} sent usage that is not JSON"))?;
+        .map_err(|_| format!("{id} sent usage that is not JSON"))
+}
+
+/// `report` as the answer about `account`, its windows kept in the limit store.
+fn recorded(mut report: UsageReport, credentials: &Credentials, id: &str, account: &str) -> UsageReport {
     let now = now_ms() / 1000;
-    let mut report = match id {
-        ANTHROPIC => parse_anthropic(&body),
-        OPENCODE_GO => parse_opencode_go(&body),
-        _ => parse_chatgpt(&body, now),
-    };
     report.provider = id.to_string();
     report.account = account.to_string();
     report.fetched_at = now;
     credentials
         .limits()
         .record_report(id, account, &report.windows, now);
+    report
+}
+
+/// What a Grok subscription has used. Its billing endpoint has two answers: the weekly credits
+/// (`?format=credits`) and, without the format, the monthly quota of an account on unified
+/// billing. The second is asked when the first holds nothing or says the account is on it.
+async fn xai_billing(
+    client: &reqwest::Client,
+    provider: &ProviderConfig,
+    login: &Login,
+) -> Result<UsageReport, String> {
+    let root = match provider.base_url.as_str() {
+        "https://api.x.ai/v1" => XAI_BILLING_ROOT,
+        other => other.strip_suffix("/v1").unwrap_or(other),
+    };
+    let get = |query: &str| {
+        let request = client.get(format!("{root}/v1/billing{query}")).timeout(TIMEOUT);
+        ask(
+            XAI_OAUTH,
+            login.on(request).header("x-xai-token-auth", "xai-grok-cli"),
+        )
+    };
+    let mut report = blank();
+    let credits = get("?format=credits").await;
+    let mut unified = false;
+    if let Ok(body) = &credits {
+        unified = body["config"]["isUnifiedBillingUser"].as_bool() == Some(true);
+        xai_weekly(&body["config"], now_ms() / 1000, &mut report);
+    }
+    let mut monthly = None;
+    if report.windows.is_empty() || unified {
+        monthly = Some(get("").await);
+        if let Some(Ok(body)) = &monthly {
+            xai_monthly(&body["config"], &mut report);
+        }
+    }
+    if report.windows.is_empty() {
+        // A request that failed says more than the lack of windows.
+        credits?;
+        monthly.transpose()?;
+        return Err(format!("{XAI_OAUTH} sent no usable billing windows"));
+    }
     Ok(report)
+}
+
+/// An amount of Grok's billing, `{ val }`; a zero is left out of the object.
+fn xai_amount(value: &Value) -> Option<f64> {
+    let fields = value.as_object()?;
+    match fields.get("val") {
+        None => Some(0.0),
+        Some(Value::String(text)) => text.parse().ok(),
+        Some(val) => val.as_f64(),
+    }
+}
+
+/// Adds a window of `used` (1.0 is all of it). The status never refuses: the on-demand cap may
+/// carry requests past a full window, and a refusal comes as an error of its own.
+fn xai_window(report: &mut UsageReport, name: String, used: f64, resets_at: Option<u64>) {
+    if report.windows.iter().all(|window| window.name != name) {
+        report
+            .windows
+            .push(Window::new(name, used as f32, resets_at, "allowed"));
+    }
+}
+
+/// The on-demand spending of a period, when the account set a cap for it.
+fn xai_on_demand(config: &Value, resets_at: Option<u64>, report: &mut UsageReport) {
+    let Some(cap) = xai_amount(&config["onDemandCap"]).filter(|cap| *cap > 0.0) else {
+        return;
+    };
+    let used = xai_amount(&config["onDemandUsed"]).unwrap_or(0.0);
+    report.extra_usage = Some(true);
+    xai_window(report, OVERAGE.to_string(), used / cap, resets_at);
+}
+
+/// The weekly credits: `currentPeriod`, `creditUsagePercent` and `productUsage`.
+fn xai_weekly(config: &Value, now: u64, report: &mut UsageReport) {
+    let period = &config["currentPeriod"];
+    if !period["type"].as_str().is_some_and(|kind| kind.contains("WEEK")) {
+        return;
+    }
+    let Some(end) = period["end"].as_str().and_then(unix_seconds) else {
+        return;
+    };
+    // A week nothing was used of yet leaves the share out; on unified billing the share may
+    // be missing because the monthly quota counts instead.
+    let unified = config["isUnifiedBillingUser"].as_bool() == Some(true);
+    let percent = match &config["creditUsagePercent"] {
+        Value::Null if !unified && end > now => Some(0.0),
+        value => value.as_f64(),
+    };
+    let Some(percent) = percent else {
+        return;
+    };
+    xai_window(report, "7d".to_string(), percent / 100.0, Some(end));
+    for product in config["productUsage"].as_array().into_iter().flatten() {
+        let name = dashed(product["product"].as_str().unwrap_or_default());
+        if !name.is_empty() {
+            let used = product["usagePercent"].as_f64().unwrap_or(0.0) / 100.0;
+            xai_window(report, format!("7d-{name}"), used, Some(end));
+        }
+    }
+    xai_on_demand(config, Some(end), report);
+}
+
+/// The monthly quota: `monthlyLimit` and `used` of the billing period.
+fn xai_monthly(config: &Value, report: &mut UsageReport) {
+    let limit = xai_amount(&config["monthlyLimit"]).filter(|limit| *limit > 0.0);
+    let (Some(limit), Some(used)) = (limit, xai_amount(&config["used"])) else {
+        return;
+    };
+    let end = config["billingPeriodEnd"].as_str().and_then(unix_seconds);
+    xai_window(report, "30d".to_string(), used / limit, end);
+    xai_on_demand(config, end, report);
 }
 
 /// The reports kept in `file` (`cache/limits.json`), each under the `auth.json` key of its
@@ -638,7 +770,7 @@ mod tests {
     use std::sync::Arc;
 
     use serde_json::json;
-    use wiremock::matchers::{header, headers, method, path};
+    use wiremock::matchers::{header, headers, method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -1029,6 +1161,112 @@ mod tests {
             refused.contains("active subscription") && !refused.contains("go-other"),
             "{refused}"
         );
+    }
+
+    #[tokio::test]
+    async fn grok_reports_weekly_credits_monthly_quota_and_on_demand_spending() {
+        let server = MockServer::start().await;
+        let answer = |route: &str, format: Option<&str>, config: Value| {
+            let mock = Mock::given(method("GET"))
+                .and(path(format!("{route}/v1/billing")))
+                .and(header("authorization", "Bearer access-token"))
+                .and(header("x-xai-token-auth", "xai-grok-cli"));
+            match format {
+                Some(format) => mock.and(query_param("format", format)),
+                None => mock.and(query_param_is_missing("format")),
+            }
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "config": config })))
+            .expect(1)
+        };
+        let week = json!({
+            "type": "USAGE_PERIOD_TYPE_WEEKLY",
+            "start": "2099-11-16T00:00:00Z",
+            "end": "2099-11-23T00:00:00Z"
+        });
+        answer(
+            "/weekly",
+            Some("credits"),
+            json!({
+                "currentPeriod": week,
+                "creditUsagePercent": 42.0,
+                "productUsage": [
+                    { "product": "GrokBuild", "usagePercent": 30.0 },
+                    { "product": "Api" }
+                ],
+                "onDemandCap": { "val": 0 },
+                "onDemandUsed": {}
+            }),
+        )
+        .mount(&server)
+        .await;
+        answer(
+            "/unified",
+            Some("credits"),
+            json!({ "currentPeriod": week, "isUnifiedBillingUser": true }),
+        )
+        .mount(&server)
+        .await;
+        answer(
+            "/unified",
+            None,
+            json!({
+                "billingPeriodStart": "2099-11-01T00:00:00Z",
+                "billingPeriodEnd": "2099-12-01T00:00:00Z",
+                "monthlyLimit": { "val": 2000 },
+                "used": { "val": 500 },
+                "onDemandCap": { "val": 1000 },
+                "onDemandUsed": { "val": 1000 }
+            }),
+        )
+        .mount(&server)
+        .await;
+        answer("/empty", Some("credits"), json!({})).mount(&server).await;
+        answer("/empty", None, json!({})).mount(&server).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = Credentials::with_env(dir.path().join("auth.json"), Arc::new(|_: &str| None));
+        credentials
+            .store("xai-oauth", login("g@example.com", &[]))
+            .unwrap();
+        let client = crate::tls::client();
+        let grok = |route: &str| preset("xai-oauth", format!("{}{route}/v1", server.uri()));
+        assert!(supported(&grok("/weekly")));
+        assert!(!crate::providers::resets::supported(&grok("/weekly")));
+        let rows = |report: &UsageReport| -> Vec<(String, f32, Option<u64>)> {
+            report
+                .windows
+                .iter()
+                .map(|w| (w.name.clone(), w.used, w.resets_at))
+                .collect()
+        };
+        let row = |name: &str, used: f32, end: &str| (name.to_string(), used, unix_seconds(end));
+
+        let report = fetch(&client, &grok("/weekly"), &credentials, "default", false)
+            .await
+            .unwrap();
+        let end = "2099-11-23T00:00:00Z";
+        assert_eq!(
+            rows(&report),
+            [
+                row("7d", 0.42, end),
+                row("7d-grokbuild", 0.3, end),
+                row("7d-api", 0.0, end)
+            ]
+        );
+
+        let report = fetch(&client, &grok("/unified"), &credentials, "default", false)
+            .await
+            .unwrap();
+        let end = "2099-12-01T00:00:00Z";
+        assert_eq!(rows(&report), [row("30d", 0.25, end), row("overage", 1.0, end)]);
+        assert_eq!(report.extra_usage, Some(true));
+        // Used-up on-demand spending holds nothing back before the provider refuses.
+        assert!(credentials.limits().open("xai-oauth", "default", "grok-4.6"));
+
+        let nothing = fetch(&client, &grok("/empty"), &credentials, "default", false)
+            .await
+            .unwrap_err();
+        assert_eq!(nothing, "xai-oauth sent no usable billing windows");
     }
 
     #[tokio::test]

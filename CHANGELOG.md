@@ -5,6 +5,14 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Added
+
+- `azazel usage` and `/usage` show what a SuperGrok or X Premium+ login (`xai-oauth`) has left of its weekly or monthly allowance.
+
+### Fixed
+
+- Grok requests (`xai`, `xai-oauth`) no longer ask for reasoning summaries and keep `xhigh` thinking where the model has it; used-up credits show as a limit and move on to the next model instead of looking like a failed sign-in.
+
 ## [0.54.0] - 2026-12-30
 
 ### Added

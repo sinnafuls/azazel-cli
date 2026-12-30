@@ -19,7 +19,7 @@ use crate::credentials::{account_key, now_ms};
 /// The status a provider gives a window that takes no more requests.
 pub const REJECTED: &str = "rejected";
 /// The window of extra usage: not an allowance that fills.
-const OVERAGE: &str = "overage";
+pub(crate) const OVERAGE: &str = "overage";
 /// A usage report heals a block only when it was fetched this long after the block was set:
 /// the usage endpoints lag behind the refusal they explain.
 const HEAL_AFTER: u64 = 60;

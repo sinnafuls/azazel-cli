@@ -940,3 +940,17 @@ fn parse_models_accepts_a_bare_array_and_a_models_key() {
     }
     assert!(openai_chat::parse_models(&provider(), &json!({"error": "nope"})).is_empty());
 }
+
+#[test]
+fn a_403_about_used_up_credits_is_a_limit_and_about_the_key_a_sign_in_failure() {
+    let spent = json!({
+        "code": "personal-team-blocked:spending-limit",
+        "error": "You have run out of credits or need a Grok subscription."
+    });
+    assert!(matches!(
+        openai_chat::classify_error(403, &spent.to_string()),
+        Some(AiError::Quota { resets_at: None, .. })
+    ));
+    let refused = openai_chat::classify_error(403, r#"{"error":"Invalid API key"}"#);
+    assert!(matches!(refused, None | Some(AiError::Auth(_))), "{refused:?}");
+}

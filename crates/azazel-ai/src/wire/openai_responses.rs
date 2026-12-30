@@ -59,7 +59,12 @@ pub fn build_body(provider: &ProviderConfig, model: &ModelInfo, req: &Request) -
         body.insert("service_tier".into(), json!(tier));
     }
     if let ThinkingParam::Effort(effort) = thinking_param(provider.api, model, req.thinking) {
-        body.insert("reasoning".into(), json!({"effort": effort, "summary": "auto"}));
+        // xAI refuses a request that asks for reasoning summaries.
+        let reasoning = match provider.id.as_str() {
+            "xai" | "xai-oauth" => json!({"effort": effort}),
+            _ => json!({"effort": effort, "summary": "auto"}),
+        };
+        body.insert("reasoning".into(), reasoning);
     }
     if model.reasoning {
         // A reasoning model reasons at its default effort even when none is requested, and a

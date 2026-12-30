@@ -1143,7 +1143,8 @@ still answers for Opus and Sonnet.
 
 - A response that says the allowance is used up. Anthropic: a 429 whose unified rate-limit status is `rejected`,
   or the 400 about extra usage. An API account whose prepaid credit is used up: `billing_error` or "credit balance
-  is too low", which names no reset time. ChatGPT: `usage_limit_reached`.
+  is too low", which names no reset time. ChatGPT: `usage_limit_reached`. xAI: an HTTP 403 saying the credits or
+  the spending limit are used up, which names no reset time.
 - A rate limit that asks to wait more than a minute.
 
 The mark lasts until the reset time the provider gave (15 minutes when it gave none; `UNKNOWN_RESET`,
@@ -1333,8 +1334,10 @@ or `enter` closes it. In a session that runs in another process (`azazel attach`
 with the same rows as text.
 
 The numbers come from the provider: Anthropic is asked at `/api/oauth/usage` for a Claude login, the ChatGPT
-backend at `/wham/usage` for a ChatGPT login. Neither address is documented by its vendor; they are what the
-vendors' own clients ask. OpenCode Go is asked at `https://opencode.ai/inference/go/v1/usage` for a key stored with
+backend at `/wham/usage` for a ChatGPT login, and Grok's `https://cli-chat-proxy.grok.com/v1/billing` for an
+`xai-oauth` (SuperGrok or X Premium+) login. None of these is documented by its vendor; they are what the
+vendors' own clients ask. A Grok login reports the weekly credits (`7d`, and one `7d-<product>` window per product)
+or, on unified billing, the monthly quota (`30d`), and on-demand spending (`overage`) when a cap is set. OpenCode Go is asked at `https://opencode.ai/inference/go/v1/usage` for a key stored with
 `azazel login opencode-go`, and reports a 5-hour (`5h`), a weekly (`7d`) and a monthly (`30d`) window; a key from
 the environment or the configuration is not asked about. From Anthropic's answer azazel reads `five_hour`, `seven_day`, every row of `limits`
 (`weekly_scoped` rows are the weekly windows of single model families, named by `scope.model.display_name`), any
@@ -1522,6 +1525,9 @@ it does, and says so.
 | `high` | 24000 | `high` | `high` | `high` |
 | `xhigh` | 48000 | `high` | `xhigh` | `high` |
 | `max` | the model's `max_output` − 1024 | `high` | `xhigh` | `max` |
+
+In the OpenAI formats and on Azure, a model whose `thinking_levels` list `xhigh` or `max` is asked for that name
+instead of `high`. `xai` and `xai-oauth` are sent the effort only: xAI refuses a request for reasoning summaries.
 
 Budgets are capped at `max_output` − 1024. No thinking parameter is sent when the catalogue says the model does not
 reason. A model that lists `thinking_levels` is asked at the nearest level it accepts.

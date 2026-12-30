@@ -27,6 +27,9 @@ pub fn thinking_param(api: WireApi, model: &ModelInfo, level: ThinkingLevel) -> 
             ThinkingLevel::Off | ThinkingLevel::Minimal => "minimal",
             ThinkingLevel::Low => "low",
             ThinkingLevel::Medium => "medium",
+            // Only the models that list these names take them.
+            ThinkingLevel::Xhigh if model.thinking_levels.contains(&level) => "xhigh",
+            ThinkingLevel::Max if model.thinking_levels.contains(&level) => "max",
             ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high",
         }),
         // OpenRouter translates its own effort names for whichever model answers.
@@ -114,6 +117,19 @@ mod tests {
         assert_eq!(
             thinking_param(WireApi::OllamaChat, &m, ThinkingLevel::Max),
             ThinkingParam::Effort("max")
+        );
+        // A model that names the higher levels is asked for them by name.
+        let listed = ModelInfo {
+            thinking_levels: vec![ThinkingLevel::Xhigh],
+            ..m
+        };
+        assert_eq!(
+            thinking_param(WireApi::OpenAiResponses, &listed, ThinkingLevel::Xhigh),
+            ThinkingParam::Effort("xhigh")
+        );
+        assert_eq!(
+            thinking_param(WireApi::OpenAiResponses, &listed, ThinkingLevel::Max),
+            ThinkingParam::Effort("high")
         );
     }
 }

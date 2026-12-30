@@ -763,6 +763,20 @@ impl ErrorInfo {
                 message: self.message.clone(),
             });
         }
+        // xAI answers 403 when a subscription's credits or spending limit are used up, which
+        // is no fault of the sign-in.
+        const SPENT: [&str; 4] = [
+            "run out of credits",
+            "used all available credits",
+            "spending limit",
+            "spending-limit",
+        ];
+        if status == Some(403) && SPENT.iter().any(|phrase| message.contains(phrase)) {
+            return Some(AiError::Quota {
+                resets_at: None,
+                message: self.message.clone(),
+            });
+        }
         // Retrying cannot help until the account is topped up; `Auth` moves on to the next model.
         if status == Some(402)
             || tagged("insufficient_quota")

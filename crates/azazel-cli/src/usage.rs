@@ -43,9 +43,9 @@ const NAMES: usize = 18;
 const INDENT: &str = "     ";
 /// The share of a window from which the status line and the bars warn about it.
 pub const NEARLY_FULL: f32 = 0.8;
-const NO_LOGIN: &str = "no subscription is signed in: usage is reported for Claude and ChatGPT logins \
-                        (azazel login anthropic, azazel login openai-codex) and a stored OpenCode Go key \
-                        (azazel login opencode-go)";
+const NO_LOGIN: &str = "no subscription is signed in: usage is reported for Claude, ChatGPT and Grok logins \
+                        (azazel login anthropic, azazel login openai-codex, azazel login xai-oauth) and a \
+                        stored OpenCode Go key (azazel login opencode-go)";
 
 /// Where the usage of the stored logins is asked and kept.
 #[derive(Clone)]

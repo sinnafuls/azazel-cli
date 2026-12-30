@@ -925,3 +925,16 @@ fn parallel_call_results_are_one_output_item_each_in_call_order() {
     assert_eq!(items[3]["call_id"], "a");
     assert_eq!(items[4]["call_id"], "b");
 }
+
+#[test]
+fn xai_is_sent_the_effort_without_a_summary() {
+    let req = Request {
+        thinking: ThinkingLevel::Low,
+        ..Request::default()
+    };
+    for id in ["xai", "xai-oauth"] {
+        let provider = ProviderConfig::new(id, WireApi::OpenAiResponses, "http://localhost:9/v1");
+        let body = openai_responses::build_body(&provider, &model(true), &req);
+        assert_eq!(body["reasoning"], json!({"effort": "low"}), "{id}");
+    }
+}
