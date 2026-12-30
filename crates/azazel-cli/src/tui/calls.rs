@@ -13,17 +13,18 @@
 //! Every call written is kept with what it returned in the [history](super::history), so that
 //! `ctrl+o` can draw the transcript again with all of their output, or less.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use azazel_agent::ToolOutput;
 use azazel_ai::Block;
 use azazel_core::config::ToolStyle;
 use azazel_tui::components::tool_card::styles;
-use azazel_tui::{HistoryItem, Line};
+use azazel_tui::{HistoryItem, Line, Theme};
 use serde_json::Value;
 
 use super::history::Said;
-use super::running::{Ended, RunningTool};
+use super::running::{Ended, RunningTool, When};
 use super::{Tui, view};
 
 /// A tool call that ended.
@@ -34,8 +35,8 @@ pub(super) struct Finished {
     pub input: Value,
     pub output: ToolOutput,
     pub elapsed: Duration,
-    /// When it began, also by the clock; unknown for a call read back from a file.
-    pub started: Option<(Instant, jiff::Timestamp)>,
+    /// When it ran; unknown for a call read back from a file.
+    pub when: Option<When>,
 }
 
 impl Finished {
@@ -46,7 +47,11 @@ impl Finished {
             input: ended.tool.input,
             output: ended.output,
             elapsed: ended.elapsed,
-            started: Some((ended.tool.started, ended.tool.at)),
+            when: Some(When {
+                began: ended.tool.started,
+                at: ended.tool.at,
+                ended: Some(Instant::now()),
+            }),
         }
     }
 
@@ -88,13 +93,77 @@ fn layout(style: ToolStyle) -> Option<styles::Style> {
     }
 }
 
-impl Tui {
-    /// How a call that ends now is shown: full output is always cards.
-    fn call_style(&self) -> ToolStyle {
-        match self.expand_tools {
-            true => ToolStyle::Card,
-            false => self.env.config.tui.tool_style,
+/// `setting`, unless tool output is shown in full (`ctrl+o`): that is always cards.
+fn effective(setting: ToolStyle, expanded: bool) -> ToolStyle {
+    match expanded {
+        true => ToolStyle::Card,
+        false => setting,
+    }
+}
+
+fn drawn_calls<'a>(
+    style: ToolStyle,
+    calls: impl IntoIterator<Item = &'a Finished>,
+    show: view::Show<'_>,
+    width: usize,
+    theme: &Theme,
+) -> Vec<view::Drawn> {
+    let layout = layout(style);
+    calls
+        .into_iter()
+        .map(|call| match layout {
+            None => view::tool_row(call.call(), show, width, theme),
+            Some(_) => view::tool_step(call.call(), show, call.when, width, theme),
+        })
+        .collect()
+}
+
+/// A group of finished calls as transcript rows. Cards, `elbow` and `blocks` set each call apart
+/// with a blank row; a tree, a `rail` and the other groups stand apart from what precedes them
+/// unless that is more of the same (`after_rows`).
+fn group_rows<'a>(
+    style: ToolStyle,
+    calls: impl IntoIterator<Item = &'a Finished>,
+    show: view::Show<'_>,
+    width: usize,
+    theme: &Theme,
+    after_rows: &mut bool,
+    out: &mut Vec<HistoryItem>,
+) {
+    if style == ToolStyle::Card {
+        for call in calls {
+            out.push(String::new().into());
+            let card = view::tool_card(call.call(), show, width, theme);
+            out.extend(card.into_iter().map(HistoryItem::Line));
         }
+        *after_rows = false;
+        return;
+    }
+    let drawn = drawn_calls(style, calls, show, width, theme);
+    let tight = style.groups() || style == ToolStyle::Rail;
+    // Calls that are grouped are one block; the others are a block each.
+    let size = if style.groups() { drawn.len().max(1) } else { 1 };
+    for block in drawn.chunks(size) {
+        let rows = match layout(style) {
+            Some(layout) => view::step_rows(layout, block, true, width, theme),
+            None => view::tool_rows(block, width, theme),
+        };
+        // `hidden` shows nothing for calls that worked, not even a blank row.
+        if rows.is_empty() {
+            continue;
+        }
+        if !(tight && *after_rows) {
+            out.push(String::new().into());
+        }
+        out.extend(rows.into_iter().map(HistoryItem::Line));
+        *after_rows = tight;
+    }
+}
+
+impl Tui {
+    /// How a call that ends now is shown.
+    fn call_style(&self) -> ToolStyle {
+        effective(self.env.config.tui.tool_style, self.expand_tools)
     }
 
     /// Whether calls that follow one another are held and written together.
@@ -102,75 +171,37 @@ impl Tui {
         self.call_style().groups()
     }
 
+    /// Calls read for the rows of the style they are shown in.
     fn draw_calls<'a>(
         &self,
         calls: impl IntoIterator<Item = &'a Finished>,
         width: usize,
     ) -> Vec<view::Drawn> {
-        let style = layout(self.call_style());
         let cwd = self.local_cwd();
-        let show = view::Show {
-            expanded: false,
-            redact: self.env.config.tui.redact,
-            cwd: cwd.as_deref(),
-        };
-        calls
-            .into_iter()
-            .map(|call| match style {
-                None => view::tool_row(call.call(), show, width, &self.theme),
-                Some(_) => view::tool_step(call.call(), show, call.started, width, &self.theme),
-            })
-            .collect()
+        let show = self.show(cwd.as_deref());
+        drawn_calls(self.call_style(), calls, show, width, &self.theme)
     }
 
-    fn call_card(&self, call: &Finished, width: usize) -> Vec<Line> {
-        let cwd = self.local_cwd();
-        let show = view::Show {
+    fn show<'a>(&self, cwd: Option<&'a Path>) -> view::Show<'a> {
+        view::Show {
             expanded: self.expand_tools,
             redact: self.env.config.tui.redact,
-            cwd: cwd.as_deref(),
-        };
-        view::tool_card(call.call(), show, width, &self.theme)
+            cwd,
+        }
     }
 
-    /// A group of finished calls as transcript rows. Cards, `elbow` and `blocks` set each call
-    /// apart with a blank row; a tree, a `rail` and the other groups stand apart from what
-    /// precedes them unless that is more of the same (`after_rows`).
+    /// A group of finished calls as transcript rows, in the style there is now.
     pub(super) fn draw_group<'a>(
         &self,
-        calls: impl IntoIterator<Item = &'a Finished> + Clone,
+        calls: impl IntoIterator<Item = &'a Finished>,
         width: usize,
         after_rows: &mut bool,
         out: &mut Vec<HistoryItem>,
     ) {
+        let cwd = self.local_cwd();
+        let show = self.show(cwd.as_deref());
         let style = self.call_style();
-        if style == ToolStyle::Card {
-            for call in calls {
-                out.push(String::new().into());
-                out.extend(self.call_card(call, width).into_iter().map(HistoryItem::Line));
-            }
-            *after_rows = false;
-            return;
-        }
-        let drawn = self.draw_calls(calls, width);
-        let tight = style.groups() || style == ToolStyle::Rail;
-        // Calls that are grouped are one block; the others are a block each.
-        let size = if style.groups() { drawn.len().max(1) } else { 1 };
-        for block in drawn.chunks(size) {
-            let rows = match layout(style) {
-                Some(layout) => view::step_rows(layout, block, true, width, &self.theme),
-                None => view::tool_rows(block, width, &self.theme),
-            };
-            // `hidden` shows nothing for calls that worked, not even a blank row.
-            if rows.is_empty() {
-                continue;
-            }
-            if !(tight && *after_rows) {
-                out.push(String::new().into());
-            }
-            out.extend(rows.into_iter().map(HistoryItem::Line));
-            *after_rows = tight;
-        }
+        group_rows(style, calls, show, width, &self.theme, after_rows, out);
     }
 
     /// A tool call ended: its card goes to the transcript, or its row joins the group.
@@ -275,7 +306,11 @@ impl Tui {
                     &tool.name,
                     &tool.input,
                     &tool.tail,
-                    (tool.started, tool.at),
+                    When {
+                        began: tool.started,
+                        at: tool.at,
+                        ended: None,
+                    },
                     redact,
                     &self.theme,
                 ),
@@ -354,5 +389,80 @@ impl Tui {
     pub(super) fn forget_calls(&mut self) {
         self.flush_calls();
         self.calls.last = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use azazel_tui::text;
+    use serde_json::json;
+
+    use super::*;
+
+    fn waiting() -> Vec<Finished> {
+        let output = |text: &str| ToolOutput::text(text);
+        let long: String = (1..=12).map(|n| format!("out {n}\n")).collect();
+        [
+            ("read", json!({"path": "src/first.rs"}), output("1\ta\n2\tb")),
+            (
+                "shell",
+                json!({"command": "cargo second"}),
+                output(long.trim_end()),
+            ),
+            ("grep", json!({"pattern": "third"}), output("no matches")),
+        ]
+        .into_iter()
+        .map(|(name, input, output)| Finished {
+            agent: None,
+            name: name.to_string(),
+            input,
+            output,
+            elapsed: Duration::from_millis(5),
+            when: None,
+        })
+        .collect()
+    }
+
+    fn written(setting: ToolStyle, expanded: bool) -> String {
+        let show = view::Show {
+            expanded,
+            redact: true,
+            cwd: None,
+        };
+        let mut out = Vec::new();
+        let style = effective(setting, expanded);
+        let theme = Theme::dark();
+        group_rows(style, &waiting(), show, 100, &theme, &mut false, &mut out);
+        out.into_iter()
+            .map(|item| match item {
+                HistoryItem::Line(line) => text::strip_ansi(&line),
+                _ => String::new(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The group that waits is written in whatever style there is by then, so a switch of style
+    /// must show every call of it in each.
+    #[test]
+    fn every_style_writes_every_call_and_full_output_on_request() {
+        for name in ToolStyle::NAMES {
+            let style: ToolStyle = name.parse().unwrap();
+            let shown = written(style, false);
+            match style {
+                ToolStyle::Line => assert!(shown.contains("3 steps"), "{shown}"),
+                ToolStyle::Hidden => assert_eq!(shown, ""),
+                // Grouped names a file that was only looked at without its directory.
+                _ => {
+                    for about in ["first.rs", "cargo second", "third"] {
+                        assert!(shown.contains(about), "{name}: {shown}");
+                    }
+                }
+            }
+            let open = written(style, true);
+            for wanted in ["out 1 ", "out 7 ", "out 12 "] {
+                assert!(open.contains(wanted), "{name}: {open}");
+            }
+        }
     }
 }

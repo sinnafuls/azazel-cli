@@ -14,6 +14,8 @@ use azazel_tui::components::{
 use azazel_tui::{Card, CardState, Glyph, GlyphLevel, Line, Role, Theme, text};
 use serde_json::Value;
 
+use super::running::When;
+
 /// Output lines shown in the card of a finished tool call unless expanded.
 pub(super) const COLLAPSED_LINES: usize = 3;
 const EXPANDED_LINES: usize = 40;
@@ -1116,6 +1118,7 @@ struct Stepped {
     result: String,
     why: String,
     started: Option<Instant>,
+    ended: Option<Instant>,
     took: Option<Duration>,
     clock: String,
 }
@@ -1183,12 +1186,12 @@ fn result_of(call: &Call<'_>, said: &str, diff: &str) -> String {
     }
 }
 
-/// A finished call read for a tool style other than cards and compact rows. `started` is when it
-/// began, when that is known.
-pub fn tool_step(
+/// A finished call read for a tool style other than cards and compact rows. `when` is when it
+/// ran, when that is known.
+pub(super) fn tool_step(
     call: Call<'_>,
     show: Show<'_>,
-    started: Option<(Instant, jiff::Timestamp)>,
+    when: Option<When>,
     width: usize,
     theme: &Theme,
 ) -> Drawn {
@@ -1257,20 +1260,21 @@ pub fn tool_step(
         verb: verb_of(call.agent, call.name),
         result,
         why,
-        started: started.map(|(at, _)| at),
+        started: when.map(|when| when.began),
+        ended: when.and_then(|when| when.ended),
         took: call.elapsed,
-        clock: started.map(|(_, at)| clock(at)).unwrap_or_default(),
+        clock: when.map(|when| clock(when.at)).unwrap_or_default(),
     };
     drawn
 }
 
 /// A call in flight for a tool style other than cards and compact rows.
-pub fn running_step(
+pub(super) fn running_step(
     agent: Option<&str>,
     name: &str,
     input: &Value,
     tail: &[String],
-    started: (Instant, jiff::Timestamp),
+    when: When,
     redact: bool,
     theme: &Theme,
 ) -> Drawn {
@@ -1279,18 +1283,38 @@ pub fn running_step(
         None => name.to_string(),
     };
     let tail = &tail[tail.len().saturating_sub(TAIL_ROWS)..];
-    let elapsed = started.0.elapsed();
+    let elapsed = when.began.elapsed();
     let mut drawn = running_row(&label, input, tail, elapsed, redact, theme);
     drawn.facts = Vec::new();
     drawn.step = Stepped {
         kind: kind_of(name),
         verb: verb_of(agent, name),
-        started: Some(started.0),
+        started: Some(when.began),
         took: Some(elapsed),
-        clock: clock(started.1),
+        clock: clock(when.at),
         ..Stepped::default()
     };
     drawn
+}
+
+/// When each call began, counted from the first of them. Times are taken as events arrive, and a
+/// burst of them arrives at once: a call seen to begin after another's end had arrived did not
+/// run beside it, so it is put after that one.
+fn starts(calls: &[&Drawn]) -> Vec<Option<Duration>> {
+    let first = calls.iter().filter_map(|call| call.step.started).min();
+    let mut starts: Vec<Option<Duration>> = Vec::with_capacity(calls.len());
+    for call in calls {
+        let start = first.zip(call.step.started).map(|(first, began)| {
+            calls
+                .iter()
+                .zip(&starts)
+                .filter(|(before, _)| before.step.ended.is_some_and(|ended| ended <= began))
+                .filter_map(|(before, start)| Some((*start)? + before.step.took?))
+                .fold(began.saturating_duration_since(first), Duration::max)
+        });
+        starts.push(start);
+    }
+    starts
 }
 
 /// Calls as the rows of `style`. `done` says the group is over, not still growing.
@@ -1302,18 +1326,17 @@ pub fn step_rows<'a>(
     theme: &Theme,
 ) -> Vec<Line> {
     let calls: Vec<&Drawn> = calls.into_iter().collect();
-    let first = calls.iter().filter_map(|call| call.step.started).min();
+    let starts = starts(&calls);
     let steps: Vec<tool_styles::Step<'_>> = calls
         .iter()
-        .map(|call| tool_styles::Step {
+        .zip(starts)
+        .map(|(call, start)| tool_styles::Step {
             card: call.card(),
             kind: call.step.kind,
             verb: &call.step.verb,
             result: &call.step.result,
             why: &call.step.why,
-            start: first
-                .zip(call.step.started)
-                .map(|(first, at)| at.saturating_duration_since(first)),
+            start,
             took: call.step.took,
             clock: &call.step.clock,
         })
@@ -2185,5 +2208,125 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn plain_width(lines: &[Line], width: usize, level: GlyphLevel) {
+        for row in lines {
+            assert!(text::width(row) <= width, "{level}, width {width}: {row:?}");
+            if level == GlyphLevel::Ascii {
+                assert!(text::strip_ansi(row).is_ascii(), "width {width}: {row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn messages_fit_every_width_and_glyph_level_in_every_style() {
+        let prompt = "fix @src/auth/login.rs and see [Image #1], a line long enough to wrap twice\n\n\
+                      and a second paragraph";
+        let marks = image_marks(1);
+        for name in MessageStyle::NAMES {
+            let style: MessageStyle = name.parse().unwrap();
+            for level in LEVELS {
+                let theme = Theme::dark().with_glyphs(level);
+                for width in 0..=120 {
+                    for sent in [Some("14:05:01"), None] {
+                        let lines = message(style, prompt, width, &theme, &marks, sent);
+                        plain_width(&lines, width, level);
+                    }
+                }
+                let lines = message(style, prompt, 40, &theme, &marks, None);
+                let shown = plain(&lines).join("\n");
+                for word in ["fix", "[Image", "twice", "paragraph"] {
+                    assert!(shown.contains(word), "{name}: {shown}");
+                }
+                // The attached image keeps the accent in every style.
+                let accent = theme.fg(Role::Accent);
+                assert!(
+                    lines.iter().any(|line| line.contains(&format!("{accent}[Image"))),
+                    "{name}: {lines:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_without_a_time_leaves_the_column_blank() {
+        let theme = Theme::dark();
+        let shown = |sent| {
+            let lines = message(MessageStyle::Time, "hi", 60, &theme, &[], sent);
+            plain(&lines)[1].clone()
+        };
+        assert!(shown(Some("14:05:01")).starts_with("14:05:01  you     hi"));
+        let unknown = shown(None);
+        assert!(unknown.starts_with("          you     hi"), "{unknown:?}");
+    }
+
+    #[test]
+    fn secrets_stay_hidden_in_every_tool_style() {
+        use tool_styles::Style;
+
+        let theme = Theme::dark();
+        let key = "sk-ant-api03-A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6";
+        let command = json!({"command": format!("echo {key}")});
+        let path = json!({"path": ".env"});
+        let ran = ToolOutput::text(format!("KEY={key}"));
+        let failed = ToolOutput::error(format!("bad key {key}"));
+        let diff = format!("--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-KEY=\n+KEY={key}\n");
+        let edited = ToolOutput::text("edited").with_details(json!({ "diff": diff }));
+        let done = [
+            tool_step(call("shell", &command, &ran), SHUT, None, 100, &theme),
+            tool_step(call("shell", &command, &failed), SHUT, None, 100, &theme),
+            tool_step(call("edit", &path, &edited), SHUT, None, 100, &theme),
+        ];
+        let when = When {
+            began: Instant::now(),
+            at: jiff::Timestamp::UNIX_EPOCH,
+            ended: None,
+        };
+        let tail = [format!("token={key}")];
+        let live = running_step(None, "shell", &command, &tail, when, true, &theme);
+        for style in [
+            Style::Elbow,
+            Style::Grouped,
+            Style::Blocks,
+            Style::Rail,
+            Style::Metro,
+            Style::Timeline,
+            Style::Ledger,
+            Style::Line,
+            Style::Hidden,
+        ] {
+            let calls = done.iter().chain([&live]);
+            let shown = plain(&step_rows(style, calls, false, 100, &theme));
+            assert!(!shown.iter().any(|row| row.contains(key)), "{style:?}: {shown:?}");
+        }
+    }
+
+    #[test]
+    fn calls_that_arrive_in_a_burst_are_not_taken_to_have_run_together() {
+        let theme = Theme::dark();
+        let output = ToolOutput::text("1\ta");
+        let path = json!({"path": "a.rs"});
+        let base = Instant::now();
+        let ran = |began: u64, ended: u64| {
+            let when = When {
+                began: base + Duration::from_millis(began),
+                at: jiff::Timestamp::UNIX_EPOCH,
+                ended: Some(base + Duration::from_millis(ended)),
+            };
+            let call = timed("read", &path, &output, 500);
+            tool_step(call, SHUT, Some(when), 80, &theme)
+        };
+        // One after the other, both events of each arriving within a millisecond.
+        let apart = [ran(0, 1), ran(2, 3)];
+        let apart: Vec<&Drawn> = apart.iter().collect();
+        assert_eq!(
+            starts(&apart),
+            [Some(Duration::ZERO), Some(Duration::from_millis(500))]
+        );
+        // The second began before the first had ended.
+        let together = [ran(0, 500), ran(2, 502)];
+        let together: Vec<&Drawn> = together.iter().collect();
+        assert_eq!(starts(&together)[1], Some(Duration::from_millis(2)));
     }
 }

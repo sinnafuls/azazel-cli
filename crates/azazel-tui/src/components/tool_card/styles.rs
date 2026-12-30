@@ -328,8 +328,9 @@ impl Draw<'_> {
             CardState::Error => Role::DiffDelBg,
             CardState::Running | CardState::Warning => Role::Surface,
         };
+        let prompt = agent_word(step, "$");
         let name = match (step.kind, step.failed()) {
-            (Kind::Run, false) => "$",
+            (Kind::Run, false) => prompt.as_str(),
             _ => step.card.name,
         };
         let mark = match step.card.state {
@@ -506,10 +507,17 @@ impl Draw<'_> {
                 CardState::Success => self.paint(Role::Success, self.glyph(Glyph::Success)),
                 _ => self.mark(step, Glyph::Success),
             };
-            let shown = self.summary(step, Role::Muted, about.saturating_sub(1));
-            let shown = text::pad_right(&shown, about);
+            // What a failed call was about matters more than when it ran.
+            let wide = step.failed() && cells > 0 && text::width(&one_line(step.card.summary)) >= about;
+            let (column, room) = match (wide, cells) {
+                (true, _) => (about + cells, about + cells - 1),
+                (false, 0) => (about, about),
+                _ => (about, about - 1),
+            };
+            let shown = self.summary(step, Role::Muted, room);
+            let shown = text::pad_right(&shown, column);
             let bar = match (span, step.start, step.end()) {
-                _ if cells == 0 => String::new(),
+                _ if cells == 0 || wide => String::new(),
                 (Some(span), Some(start), Some(end)) => {
                     let at = |time: Duration| {
                         (time.as_secs_f64() / span.as_secs_f64() * cells as f64).round() as usize
@@ -735,4 +743,192 @@ pub fn render(style: Style, steps: &[Step], done: bool, width: usize, theme: &Th
         }
     }
     out
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glyphs::GlyphLevel;
+
+    const STYLES: [Style; 9] = [
+        Style::Elbow,
+        Style::Grouped,
+        Style::Blocks,
+        Style::Rail,
+        Style::Metro,
+        Style::Timeline,
+        Style::Ledger,
+        Style::Line,
+        Style::Hidden,
+    ];
+
+    /// A call; `times` are when it began and how long it took, in milliseconds.
+    fn step<'a>(
+        state: CardState,
+        kind: Kind,
+        name: &'a str,
+        summary: &'a str,
+        times: Option<(u64, u64)>,
+    ) -> Step<'a> {
+        Step {
+            card: Card {
+                state,
+                name,
+                summary,
+                link: None,
+                body: &[],
+                facts: &[],
+            },
+            kind,
+            verb: name,
+            result: "",
+            why: "",
+            start: times.map(|(start, _)| Duration::from_millis(start)),
+            took: times.map(|(_, took)| Duration::from_millis(took)),
+            clock: if times.is_some() { "14:05:01" } else { "" },
+        }
+    }
+
+    fn plain(rows: &[Line]) -> Vec<String> {
+        rows.iter().map(|row| text::strip_ansi(row)).collect()
+    }
+
+    /// Calls of every kind and state; the last still runs.
+    fn mixed<'a>(body: &'a [Line], facts: &'a [String], times: bool) -> Vec<Step<'a>> {
+        let at = |start, took| times.then_some((start, took));
+        let mut read = step(
+            CardState::Success,
+            Kind::Read,
+            "read",
+            "src/auth/login.rs",
+            at(0, 800),
+        );
+        read.result = "214 lines";
+        let mut search = step(CardState::Success, Kind::Search, "grep", "expires", at(200, 1100));
+        search.result = "6 matches";
+        let mut edit = step(
+            CardState::Success,
+            Kind::Edit,
+            "edit",
+            "src/auth/login.rs",
+            at(1700, 800),
+        );
+        edit.result = "+1 -1";
+        edit.card.body = body;
+        edit.card.facts = facts;
+        let mut failed = step(CardState::Error, Kind::Read, "read", "missing.rs", at(2600, 3));
+        failed.why = "no such file";
+        let mut refused = step(
+            CardState::Warning,
+            Kind::Run,
+            "shell",
+            "rm -rf target",
+            at(2700, 1),
+        );
+        refused.why = "permission denied by the user";
+        let mut running = step(
+            CardState::Running,
+            Kind::Run,
+            "[scout] shell",
+            "cargo test --workspace",
+            at(2800, 90_000),
+        );
+        running.card.body = body;
+        vec![read, search, edit, failed, refused, running]
+    }
+
+    #[test]
+    fn every_style_fits_every_width_at_every_glyph_level() {
+        let body = ["1 +a line of output that is long enough to be cut somewhere".to_string()];
+        let facts = ["1 secret redacted".to_string()];
+        for level in [GlyphLevel::Unicode, GlyphLevel::Nerd, GlyphLevel::Ascii] {
+            let theme = Theme::dark().with_glyphs(level);
+            for times in [true, false] {
+                let steps = mixed(&body, &facts, times);
+                for style in STYLES {
+                    for width in 0..=120 {
+                        for done in [true, false] {
+                            for row in render(style, &steps, done, width, &theme) {
+                                assert!(text::width(&row) <= width, "{style:?} {level} {width}: {row:?}");
+                                assert!(
+                                    level != GlyphLevel::Ascii || text::strip_ansi(&row).is_ascii(),
+                                    "{style:?} {width}: {row:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_that_failed_or_was_refused_is_shown_with_its_reason_in_every_style() {
+        let theme = Theme::dark();
+        let steps = mixed(&[], &[], true);
+        for style in STYLES {
+            for width in [40, 100] {
+                for done in [true, false] {
+                    let shown = plain(&render(style, &steps, done, width, &theme)).join("\n");
+                    for wanted in [
+                        "read",
+                        "missing.rs",
+                        "no such file",
+                        "shell",
+                        "rm -rf",
+                        "permission",
+                    ] {
+                        assert!(shown.contains(wanted), "{style:?} {width}: {wanted}\n{shown}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn calls_that_overlap_are_overlapping_bars_and_a_branch() {
+        let theme = Theme::dark();
+        let at = |name, start, took| step(CardState::Success, Kind::Other, name, "x", Some((start, took)));
+        let steps = [at("one", 0, 1000), at("two", 500, 1000), at("three", 1500, 500)];
+        let shown = plain(&render(Style::Timeline, &steps, true, 80, &theme));
+        let bar = |row: &str| {
+            let cells: Vec<usize> = row
+                .chars()
+                .enumerate()
+                .filter(|(_, c)| *c == '━')
+                .map(|(column, _)| column)
+                .collect();
+            (cells[0], cells[cells.len() - 1])
+        };
+        let (one, two, three) = (bar(&shown[1]), bar(&shown[2]), bar(&shown[3]));
+        assert!(two.0 > one.0 && two.0 <= one.1, "{shown:#?}");
+        assert!(three.0 > two.1, "{shown:#?}");
+        // The scale is that of the calls' own span.
+        assert!(
+            shown[0].contains("0s") && shown[0].contains("500ms"),
+            "{shown:#?}"
+        );
+
+        let metro = plain(&render(Style::Metro, &steps, true, 80, &theme));
+        let branches: Vec<&String> = metro.iter().filter(|row| row.starts_with('┣')).collect();
+        assert_eq!(branches.len(), 1, "{metro:#?}");
+        assert!(branches[0].contains("two"), "{metro:#?}");
+    }
+
+    #[test]
+    fn a_call_without_a_time_has_no_bar_and_no_clock() {
+        let theme = Theme::dark();
+        let steps = [step(CardState::Success, Kind::Read, "read", "a.rs", None)];
+        let timeline = plain(&render(Style::Timeline, &steps, true, 80, &theme));
+        assert_eq!(timeline.len(), 1, "{timeline:?}");
+        assert!(
+            !timeline[0].contains('━') && timeline[0].contains("a.rs"),
+            "{timeline:?}"
+        );
+        let ledger = plain(&render(Style::Ledger, &steps, true, 80, &theme));
+        assert!(ledger[0].starts_with("          read"), "{ledger:?}");
+        // Nor a total that would be made up.
+        let quiet = plain(&render(Style::Line, &steps, true, 80, &theme));
+        assert_eq!(quiet, ["1 step"]);
+        assert!(render(Style::Hidden, &steps, true, 80, &theme).is_empty());
+    }
 }

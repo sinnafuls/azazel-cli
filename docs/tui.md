@@ -422,6 +422,44 @@ together without a blank row.
 pressed again; inside tmux, screen or zellij it writes the calls of the group on screen again as full cards
 instead. The [transcript viewer](#transcript-viewer) always shows full cards.
 
+#### Other tool call styles
+
+`tui.tool_style` takes these too. A change applies at once.
+
+| Style | What a call looks like | Grouped |
+|---|---|---|
+| `elbow` | `● Read(src/main.rs)`, and under it on an elbow what it came to. Edits keep their diff, commands their last 3 lines | no |
+| `grouped` | Reads and searches that follow one another fold into one `Explored` step; edits keep their diff and commands their last 3 lines | yes |
+| `blocks` | A filled block for each call, in the colour of its state, with the diff or the last lines inside | no |
+| `rail` | One row beside a thin bar in the colour of the state; an edit says `+1 -1` | no |
+| `metro` | A station on one line for each call; calls made at the same time branch off it | yes |
+| `timeline` | A bar for each call on a shared time scale, so calls that overlapped show it | yes |
+| `ledger` | One entry with the time it began, what it came to and how long it took, and a total under the group | yes |
+| `line` | While the group runs, what runs now and how many calls are done; afterwards one line such as `4 steps, 7.6s` | yes |
+| `hidden` | Nothing for a call that worked. Pictures a tool returned are still shown | yes |
+
+In every style a call that failed, was refused or timed out is shown with its name, what it was about and why.
+Grouped styles behave like the compact style: the group grows above the input and is written when the agent says
+something else or the run ends, and `Ctrl+O` shows full cards. A call read back from a saved session has no
+start time, so `timeline` draws no bar for it and `ledger` leaves its time blank. Sub-agent panes and the
+[transcript viewer](#transcript-viewer) always show cards.
+
+### Your messages
+
+`tui.message_style` (or `/settings`, Appearance, your messages) chooses how what you send stands in the
+transcript. A change applies to the messages written from then on. Attached images and references keep their colour in every style.
+
+| Style | Look |
+|---|---|
+| `band` | A filled band (the default) |
+| `tall` | The band with a blank row above and below, and `›` before the message |
+| `padded` | The band with a blank row above and below |
+| `plain` | No band: the prompt mark and the message in bold |
+| `rail` | A thin bar down the left |
+| `time` | The time it was sent, `you`, then the message; the time is blank when it was not recorded |
+| `right` | Set against the right edge, closed by a bar |
+| `stop` | A station mark, as on the `metro` tool style |
+
 #### Hiding secrets
 
 With `tui.redact` on (the default), what looks like a secret is replaced by `[redacted:<kind>]` in tool cards

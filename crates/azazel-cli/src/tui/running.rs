@@ -112,6 +112,16 @@ fn top(field: &Field, key: &str) -> bool {
     field.depth == 1 && field.key == key
 }
 
+/// When a call was seen to begin and end.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct When {
+    pub began: Instant,
+    /// The same moment by the clock.
+    pub at: jiff::Timestamp,
+    /// When its end arrived; `None` while it runs.
+    pub ended: Option<Instant>,
+}
+
 /// The last lines of a text being written, as many as a collapsed card shows.
 fn last_lines(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = text
