@@ -2,10 +2,12 @@
 
 use std::borrow::Cow;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use azazel_agent::ToolOutput;
 use azazel_ai::{Block, Message, Role as MessageRole};
+use azazel_core::config::MessageStyle;
+use azazel_tui::components::tool_card::styles::{self as tool_styles, Kind};
 use azazel_tui::components::{
     code, diff, format_duration, format_elapsed, format_tokens, markdown, tool_card,
 };
@@ -135,11 +137,21 @@ pub fn image_marks(count: usize) -> Vec<String> {
 /// message) in the accent the editor draws them in. Only what the message really carries is
 /// passed, so the same words typed without an attachment stay plain.
 pub fn user_prompt_marked(prompt: &str, width: usize, theme: &Theme, marks: &[String]) -> Vec<Line> {
-    let mut lines = vec![String::new()];
-    let inner = width.saturating_sub(2).max(1);
+    message(MessageStyle::Band, prompt, width, theme, marks, None)
+}
+
+/// The clock time of `at` where the user is, as the `time` message style and the ledger of tool
+/// calls show it.
+pub fn clock(at: jiff::Timestamp) -> String {
+    let local = at.to_zoned(jiff::tz::TimeZone::system());
+    local.strftime("%H:%M:%S").to_string()
+}
+
+/// The message in the colour `base`, with marks, references and mentions in the accent. The
+/// colour is put back after each, not reset, so a band behind it stays.
+fn marked(prompt: &str, theme: &Theme, marks: &[String], base: Role) -> String {
     let body = text::sanitize(prompt);
-    // Spans of the marks and of references and mentions, coloured once each, so repeated or
-    // overlapping text is safe. The band's colours are put back after a span, not reset.
+    // Spans are coloured once each, so repeated or overlapping text is safe.
     let mut spans = text::reference_spans(&body);
     for mark in marks.iter().filter(|m| !m.is_empty()) {
         spans.extend(body.match_indices(mark.as_str()).map(|(i, m)| (i, i + m.len())));
@@ -155,16 +167,100 @@ pub fn user_prompt_marked(prompt: &str, width: usize, theme: &Theme, marks: &[St
             "{}{}{}",
             theme.fg(Role::Accent),
             &body[start..end],
-            theme.fg(Role::UserText)
+            theme.fg(base)
         ));
         at = end;
     }
     styled.push_str(&body[at..]);
-    let body = styled;
-    for raw in body.lines() {
-        for row in text::wrap(raw, inner) {
-            lines.push(theme.band(Role::UserBg, Role::UserText, &format!(" {row}"), width));
+    styled
+}
+
+/// A message of the user in one of the styles of `tui.message_style`: a blank row, then the
+/// message. `sent` is the clock time it was sent, when that is known.
+pub fn message(
+    style: MessageStyle,
+    prompt: &str,
+    width: usize,
+    theme: &Theme,
+    marks: &[String],
+    sent: Option<&str>,
+) -> Vec<Line> {
+    let accent = |text: &str| theme.paint(Role::Accent, text);
+    let filled = matches!(
+        style,
+        MessageStyle::Band | MessageStyle::Tall | MessageStyle::Padded
+    );
+    let base = if filled { Role::UserText } else { Role::Text };
+    let body = marked(prompt, theme, marks, base);
+    let bold = matches!(
+        style,
+        MessageStyle::Plain | MessageStyle::Time | MessageStyle::Right | MessageStyle::Stop
+    );
+    // What stands before the first row, what stands before the others, and the columns after.
+    let (first, rest, after) = match style {
+        MessageStyle::Band | MessageStyle::Padded => (" ".to_string(), " ".to_string(), 1),
+        MessageStyle::Tall => {
+            let mark = theme.glyph(Glyph::Step);
+            let indent = " ".repeat(text::width(mark) + 1);
+            (format!("\x1b[1m{mark}\x1b[22m "), indent, 1)
         }
+        MessageStyle::Plain | MessageStyle::Stop => {
+            let mark = theme.glyph(match style {
+                MessageStyle::Plain => Glyph::Prompt,
+                _ => Glyph::Station,
+            });
+            let indent = " ".repeat(text::width(mark) + 1);
+            (format!("{} ", accent(mark)), indent, 0)
+        }
+        MessageStyle::Rail => {
+            let bar = format!("{} ", accent(theme.glyph(Glyph::SideBar)));
+            (bar.clone(), bar, 0)
+        }
+        MessageStyle::Time => {
+            let time = format!("{:8}", sent.unwrap_or_default());
+            let time = theme.paint(Role::Muted, &time);
+            (format!("{time}  {}", accent("you     ")), " ".repeat(18), 0)
+        }
+        MessageStyle::Right => (String::new(), String::new(), 2),
+    };
+    // A window too narrow for what stands before the text gets the text alone.
+    let (first, rest) = match !filled && text::width(&first) + 8 > width {
+        true => (String::new(), String::new()),
+        false => (first, rest),
+    };
+    let inner = width.saturating_sub(text::width(&first) + after).max(1);
+    let mut rows = Vec::new();
+    for raw in body.lines() {
+        let raw = match (filled, bold) {
+            (true, _) => raw.to_string(),
+            (false, true) => format!("\x1b[1m{}{raw}", theme.fg(base)),
+            (false, false) => format!("{}{raw}", theme.fg(base)),
+        };
+        rows.extend(text::wrap(&raw, inner));
+    }
+    let band = |row: &str| theme.band(Role::UserBg, Role::UserText, row, width);
+    let tall = matches!(style, MessageStyle::Tall | MessageStyle::Padded);
+    let mut lines = vec![String::new()];
+    if tall {
+        lines.push(band(""));
+    }
+    let widest = rows.iter().map(|row| text::width(row)).max().unwrap_or(0);
+    for (index, row) in rows.iter().enumerate() {
+        let lead = if index == 0 { &first } else { &rest };
+        lines.push(match style {
+            MessageStyle::Band | MessageStyle::Tall | MessageStyle::Padded => band(&format!("{lead}{row}")),
+            // The message keeps its shape and stands flush right as a whole.
+            MessageStyle::Right => {
+                let pad = " ".repeat(width.saturating_sub(widest + 2));
+                let row = text::pad_right(row, widest);
+                let line = format!("{pad}{row} {}", accent(theme.glyph(Glyph::EndBar)));
+                text::truncate(&line, width, "")
+            }
+            _ => text::truncate(&format!("{lead}{row}"), width, ""),
+        });
+    }
+    if tall {
+        lines.push(band(""));
     }
     lines
 }
@@ -805,6 +901,8 @@ fn size_fact(said: &str) -> String {
 
 /// A tool call read for display: what its card or its compact row is made of.
 pub struct Drawn {
+    /// What the styles other than cards and compact rows need to know besides.
+    step: Stepped,
     state: CardState,
     name: String,
     summary: String,
@@ -942,6 +1040,7 @@ fn draw(call: &Call<'_>, show: Show<'_>, inner: usize, compact: bool, theme: &Th
         facts.splice(0..0, ended);
     }
     Drawn {
+        step: Stepped::default(),
         state,
         name: call.label().into_owned(),
         summary: hide(tool_summary(call.name, call.input)),
@@ -992,6 +1091,7 @@ pub fn running_row(
         })
         .collect();
     Drawn {
+        step: Stepped::default(),
         state: CardState::Running,
         name: name.to_string(),
         summary: redacted(tool_summary(name, input), redact),
@@ -1008,20 +1108,240 @@ pub fn tool_rows<'a>(calls: impl IntoIterator<Item = &'a Drawn>, width: usize, t
     tool_card::compact(&cards, width, theme)
 }
 
-/// A stored message as transcript lines, for showing where a resumed session left off.
-pub fn recap(message: &Message, width: usize, theme: &Theme) -> Vec<Line> {
-    let body = message.text();
+/// The parts of a call the other tool styles lay out.
+#[derive(Default)]
+struct Stepped {
+    kind: Kind,
+    verb: String,
+    result: String,
+    why: String,
+    started: Option<Instant>,
+    took: Option<Duration>,
+    clock: String,
+}
+
+/// Output rows of a command shown in the styles that show some.
+const TAIL_ROWS: usize = 3;
+
+fn kind_of(name: &str) -> Kind {
+    match name {
+        "read" => Kind::Read,
+        "grep" | "glob" | "web_grep" | "web_search" | "semantic_search" => Kind::Search,
+        "edit" | "write" | "patch" => Kind::Edit,
+        "shell" => Kind::Run,
+        _ => Kind::Other,
+    }
+}
+
+/// The name a call goes under in a sentence, with the sub-agent's before it.
+fn verb_of(agent: Option<&str>, name: &str) -> String {
+    let verb = match name {
+        "read" => "Read",
+        "grep" | "glob" => "Search",
+        "edit" => "Update",
+        "write" => "Write",
+        "shell" => "Shell",
+        other => other,
+    };
+    match agent {
+        Some(agent) => format!("[{agent}] {verb}"),
+        None => verb.to_string(),
+    }
+}
+
+fn counted(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// What a call that worked came to, in a few words.
+fn result_of(call: &Call<'_>, said: &str, diff: &str) -> String {
+    if !diff.is_empty() {
+        let changed = |mark: char, header: &str| {
+            diff.lines()
+                .filter(|line| line.starts_with(mark) && !line.starts_with(header))
+                .count()
+        };
+        return format!("+{} -{}", changed('+', "+++ "), changed('-', "--- "));
+    }
+    let lines = said.lines().count();
+    match call.name {
+        "read" => {
+            let lines = numbered_lines(said).map_or(lines, |(_, rows, _)| rows.len());
+            counted(lines, "line", "lines")
+        }
+        "grep" if said == "no matches" => said.to_string(),
+        "grep" if call.input.get("mode").is_none() => {
+            let context = call.input.get("context").and_then(Value::as_u64).unwrap_or(0) > 0;
+            let found = grep_hits(said, context)
+                .iter()
+                .filter(|hit| matches!(hit, code::Hit::Match { .. }))
+                .count();
+            counted(found, "match", "matches")
+        }
+        _ if lines == 0 => String::new(),
+        _ => counted(lines, "line", "lines"),
+    }
+}
+
+/// A finished call read for a tool style other than cards and compact rows. `started` is when it
+/// began, when that is known.
+pub fn tool_step(
+    call: Call<'_>,
+    show: Show<'_>,
+    started: Option<(Instant, jiff::Timestamp)>,
+    width: usize,
+    theme: &Theme,
+) -> Drawn {
+    let show = Show {
+        expanded: false,
+        ..show
+    };
+    let inner = width.saturating_sub(tool_styles::INDENT).max(1);
+    // Cards and compact rows agree with this on the state, the link and a diff.
+    let mut drawn = draw(&call, show, inner, true, theme);
+    let kind = kind_of(call.name);
+    let said = redacted(output_text(call.output), show.redact);
+    let details = call.output.details.as_ref();
+    let flag = |key: &str| details.and_then(|d| d.get(key));
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(secrets) = flag("redacted").and_then(Value::as_u64)
+        && secrets > 0
+    {
+        let secrets = usize::try_from(secrets).unwrap_or(usize::MAX);
+        notes.push(format!("{} redacted", counted(secrets, "secret", "secrets")));
+    }
+    let (mut result, mut why) = (String::new(), String::new());
+    if drawn.state == CardState::Success {
+        let diff = flag("diff")
+            .and_then(Value::as_str)
+            .map(without_file_header)
+            .unwrap_or_default();
+        result = result_of(&call, &said, diff);
+        // A command can end badly without the call having failed.
+        if let Some(code) = flag("exit_code").and_then(Value::as_i64)
+            && code != 0
+        {
+            notes.push(format!("exit {code}"));
+        }
+        if kind == Kind::Run {
+            let clean = text::sanitize(without_exit_line(&said));
+            let rows: Vec<&str> = clean.lines().filter(|row| !row.trim().is_empty()).collect();
+            let hidden = rows.len().saturating_sub(TAIL_ROWS);
+            let mut body = Vec::new();
+            if hidden > 0 {
+                let more = format!(
+                    "{} {hidden} more line{} (ctrl+o to expand)",
+                    theme.glyph(Glyph::Ellipsis),
+                    if hidden == 1 { "" } else { "s" }
+                );
+                body.push(theme.paint(Role::Muted, &more));
+            }
+            body.extend(rows[hidden..].iter().map(|row| theme.paint(Role::Muted, row)));
+            drawn.body = body;
+        }
+    } else {
+        let mut parts: Vec<String> = Vec::new();
+        if flag("timed_out").and_then(Value::as_bool) == Some(true) {
+            parts.push("timed out".to_string());
+        } else if let Some(code) = flag("exit_code").and_then(Value::as_i64) {
+            parts.push(format!("exit {code}"));
+        }
+        let first = said.lines().find(|line| !line.trim().is_empty());
+        parts.extend(first.map(|line| text::sanitize(line.trim())));
+        why = parts.join(theme.glyph(Glyph::Separator));
+        drawn.body = Vec::new();
+    }
+    drawn.facts = notes;
+    drawn.step = Stepped {
+        kind,
+        verb: verb_of(call.agent, call.name),
+        result,
+        why,
+        started: started.map(|(at, _)| at),
+        took: call.elapsed,
+        clock: started.map(|(_, at)| clock(at)).unwrap_or_default(),
+    };
+    drawn
+}
+
+/// A call in flight for a tool style other than cards and compact rows.
+pub fn running_step(
+    agent: Option<&str>,
+    name: &str,
+    input: &Value,
+    tail: &[String],
+    started: (Instant, jiff::Timestamp),
+    redact: bool,
+    theme: &Theme,
+) -> Drawn {
+    let label = match agent {
+        Some(agent) => format!("[{agent}] {name}"),
+        None => name.to_string(),
+    };
+    let tail = &tail[tail.len().saturating_sub(TAIL_ROWS)..];
+    let elapsed = started.0.elapsed();
+    let mut drawn = running_row(&label, input, tail, elapsed, redact, theme);
+    drawn.facts = Vec::new();
+    drawn.step = Stepped {
+        kind: kind_of(name),
+        verb: verb_of(agent, name),
+        started: Some(started.0),
+        took: Some(elapsed),
+        clock: clock(started.1),
+        ..Stepped::default()
+    };
+    drawn
+}
+
+/// Calls as the rows of `style`. `done` says the group is over, not still growing.
+pub fn step_rows<'a>(
+    style: tool_styles::Style,
+    calls: impl IntoIterator<Item = &'a Drawn>,
+    done: bool,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line> {
+    let calls: Vec<&Drawn> = calls.into_iter().collect();
+    let first = calls.iter().filter_map(|call| call.step.started).min();
+    let steps: Vec<tool_styles::Step<'_>> = calls
+        .iter()
+        .map(|call| tool_styles::Step {
+            card: call.card(),
+            kind: call.step.kind,
+            verb: &call.step.verb,
+            result: &call.step.result,
+            why: &call.step.why,
+            start: first
+                .zip(call.step.started)
+                .map(|(first, at)| at.saturating_duration_since(first)),
+            took: call.step.took,
+            clock: &call.step.clock,
+        })
+        .collect();
+    tool_styles::render(style, &steps, done, width, theme)
+}
+
+/// A stored message as transcript lines, for showing where a resumed session left off. `sent`
+/// is the clock time of a message of the user.
+pub fn recap(
+    stored: &Message,
+    style: MessageStyle,
+    sent: Option<&str>,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line> {
+    let body = stored.text();
     if body.trim().is_empty() {
         return Vec::new();
     }
-    match message.role {
+    match stored.role {
         MessageRole::User => {
-            let images = message
+            let images = stored
                 .content
                 .iter()
                 .filter(|b| matches!(b, Block::Image { .. }))
                 .count();
-            user_prompt_marked(&body, width, theme, &image_marks(images))
+            message(style, &body, width, theme, &image_marks(images), sent)
         }
         MessageRole::Assistant => markdown::render(&body, width, theme),
         MessageRole::Tool => Vec::new(),

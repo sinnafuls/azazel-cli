@@ -174,7 +174,7 @@ glyphs! {
     /// The coloured ends of the `field` input.
     FieldLeft => "▐", "▐", "[";
     FieldRight => "▌", "▌", "]";
-    /// The line of the `metro` input, and the stop it ends at.
+    /// The line of the `metro` input and tool calls, and the stop the input ends at.
     MetroLine => "┃", "┃", "|";
     MetroStop => "◎", "◎", "@";
     /// The part of the `fuse` that has burnt, where it burns, and its start when idle.
@@ -197,6 +197,20 @@ glyphs! {
     TreeMid => "├─", "├─", "|-";
     TreeLast => "└─", "└─", "`-";
     TreeLine => "│", "│", "|";
+    /// Leads to what a call came to, under its name.
+    Elbow => "⎿", "⎿", "`-";
+    /// The corner under a folded step of tool calls.
+    Corner => "└", "└", "`";
+    /// The thin bar beside a tool call or a message.
+    SideBar => "▎", "▎", "|";
+    /// The thin bar that closes a message set to the right.
+    EndBar => "▕", "▕", "|";
+    /// Marks a message where the metro line stopped for it.
+    Station => "◉", "◉", "@";
+    /// A branch off `MetroLine` for tool calls made at the same time, and the line beside what
+    /// a running one prints.
+    MetroBranch => "┣━━", "┣━━", "+--";
+    MetroOpen => "┊", "┊", ":";
     ProgressFull => "━", "━", "=";
     /// The track of a vertical scrollbar.
     ScrollTrack => "│", "│", "|";

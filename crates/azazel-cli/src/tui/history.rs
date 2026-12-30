@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::time::Instant;
 
-use azazel_tui::HistoryItem;
+use azazel_tui::{HistoryItem, Line};
 
 use super::calls::Finished;
 use super::{Tui, view};
@@ -63,6 +63,13 @@ impl History {
 }
 
 impl Tui {
+    /// A message sent now, as rows in the style of `tui.message_style`.
+    pub(super) fn prompt_lines(&self, prompt: &str, marks: &[String]) -> Vec<Line> {
+        let sent = view::clock(jiff::Timestamp::now());
+        let style = self.env.config.tui.message_style;
+        view::message(style, prompt, self.width(), &self.theme, marks, Some(&sent))
+    }
+
     /// Writes rows to the transcript and keeps them for drawing it again.
     pub(super) fn keep_rows(&mut self, items: Vec<HistoryItem>) {
         self.after_rows = false;
@@ -130,7 +137,7 @@ impl Tui {
 
     /// `ctrl+o`: tool output in full, or cut short again, everywhere in the transcript. Where
     /// the scrollback cannot be erased only what is written from now on changes; in the
-    /// compact style the last group of calls is written again as full cards.
+    /// other styles the last group of calls is written again as full cards.
     pub(super) fn toggle_tool_output(&mut self) {
         self.expand_tools = !self.expand_tools;
         if self.can_redraw() {

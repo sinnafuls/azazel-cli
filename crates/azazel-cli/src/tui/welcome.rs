@@ -5,7 +5,7 @@ use azazel_core::skills::{SkillSource, invocation_text, parse_skill};
 use azazel_tui::SelectItem;
 
 use super::overlay::{Action, Overlay};
-use super::{Internal, Tui, view};
+use super::{Internal, Tui};
 use crate::convert;
 
 /// What to do once a model is usable and nothing else has the screen.
@@ -59,7 +59,7 @@ impl Tui {
             .and_then(|(file, text)| parse_skill(&file, &text, SkillSource::Builtin));
         match skill {
             Ok(skill) => {
-                let echo = view::user_prompt(convert::COMMAND, self.width(), &self.theme);
+                let echo = self.prompt_lines(convert::COMMAND, &[]);
                 self.say(echo);
                 self.prompt_on(invocation_text(&skill, ""), None).await;
             }

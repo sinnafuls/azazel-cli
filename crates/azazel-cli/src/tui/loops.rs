@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use azazel_core::side::Side;
 
-use super::{Internal, Tui, view};
+use super::{Internal, Tui};
 use crate::loops::{self, Loop, Next, Parsed, Until, Verdict};
 
 /// Where a loop stands between two rounds.
@@ -105,7 +105,7 @@ impl Tui {
         looping.state = State::Running;
         let (prompt, about) = (looping.looped.prompt.clone(), looping.looped.describe());
         self.info(&format!("loop: {about} (esc stops it)"));
-        let lines = view::user_prompt(&prompt, self.width(), &self.theme);
+        let lines = self.prompt_lines(&prompt, &[]);
         self.say(lines);
         if let Err(reason) = self.backend.prompt(prompt, Vec::new()).await {
             self.fail(&format!("prompt rejected: {reason}"));
@@ -272,7 +272,7 @@ impl Tui {
                 if self.busy {
                     return self.queued.push(text, Vec::new());
                 }
-                let lines = view::user_prompt(&text, self.width(), &self.theme);
+                let lines = self.prompt_lines(&text, &[]);
                 self.say(lines);
                 if let Err(reason) = self.backend.prompt(text, Vec::new()).await {
                     self.fail(&format!("prompt rejected: {reason}"));

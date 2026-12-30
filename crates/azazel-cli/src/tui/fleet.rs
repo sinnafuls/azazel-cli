@@ -164,6 +164,7 @@ fn items_of(entries: Vec<Entry>) -> Vec<Item> {
                                         output,
                                         // Not recorded with the call.
                                         elapsed: Duration::ZERO,
+                                        started: None,
                                     })));
                                 }
                             }

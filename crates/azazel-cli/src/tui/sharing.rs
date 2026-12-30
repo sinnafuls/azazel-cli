@@ -170,7 +170,7 @@ impl Tui {
                 if !self.busy && !self.backend.has_model() {
                     return Err("no model is set up in this terminal yet".to_string());
                 }
-                let lines = view::user_prompt(&text, self.width(), &self.theme);
+                let lines = self.prompt_lines(&text, &[]);
                 self.say(lines);
                 if self.busy {
                     self.backend.steer(text, images);
@@ -180,7 +180,7 @@ impl Tui {
                 Ok(Value::Null)
             }
             Asked::FollowUp { text, request_id } => {
-                let lines = view::user_prompt(&text, self.width(), &self.theme);
+                let lines = self.prompt_lines(&text, &[]);
                 self.say(lines);
                 if self.busy {
                     match request_id {

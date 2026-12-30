@@ -9,7 +9,7 @@ use azazel_tui::{Glyph, GlyphLevel, Glyphs, Role, SelectItem, Theme};
 
 use super::backend::Go;
 use super::overlay::{Action, Kind, Overlay, RewindPoint};
-use super::{SHELL_NOTE, Tui, extras, first_line, view};
+use super::{SHELL_NOTE, Tui, extras, first_line};
 
 /// Matching lines listed per session by `/search`.
 pub(super) const SEARCH_LINES: usize = 3;
@@ -331,7 +331,7 @@ impl Tui {
             .iter()
             .find(|(alias, _)| *alias == name)
             .map_or(name, |(_, command)| command);
-        let echo = view::user_prompt(&format!("/{line}"), self.width(), &self.theme);
+        let echo = self.prompt_lines(&format!("/{line}"), &[]);
         self.say(echo);
         // What the commands read of the session is as the session is now.
         self.sync().await;

@@ -748,7 +748,7 @@ impl Tui {
         self.notice = None;
         self.prompts.push(text.clone());
         self.remember(&text);
-        let lines = view::user_prompt_marked(&text, self.width(), &self.theme, &marks);
+        let lines = self.prompt_lines(&text, &marks);
         self.say(lines);
         if let Err(reason) = sent {
             self.fail(&format!("prompt rejected: {reason}"));
@@ -1245,6 +1245,11 @@ impl Tui {
             ("tui.input", toml::Value::String(shape)) => {
                 if let Ok(shape) = shape.parse() {
                     tui.input = shape;
+                }
+            }
+            ("tui.message_style", toml::Value::String(style)) => {
+                if let Ok(style) = style.parse() {
+                    tui.message_style = style;
                 }
             }
             ("tui.redact", toml::Value::Boolean(on)) => tui.redact = *on,

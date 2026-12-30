@@ -6,6 +6,8 @@
 //! ╰── 1.4s · exit 0 ────────────────────────╯      └─ ✔ shell (cargo test) · 1.4s · exit 0
 //! ```
 
+pub mod styles;
+
 use std::time::Duration;
 
 use super::spinner::Spinner;

@@ -713,6 +713,7 @@ mod tests {
                 "tui.session_accent",
                 "tui.tool_style",
                 "tui.input",
+                "tui.message_style",
                 "tui.redact",
                 "tui.popups",
                 "tui.mouse",

@@ -644,6 +644,8 @@ config_table!(TuiConfig {
     tool_style: ToolStyle = ToolStyle::Card,
     /// How the input looks: two rules, or another shape.
     input: InputShape = InputShape::Rules,
+    /// How your own messages stand in the transcript.
+    message_style: MessageStyle = MessageStyle::Band,
     /// How `/diff` shows a file: old beside new (`split`), in one column (`unified`), or split
     /// from 140 columns on (`auto`).
     diff_view: DiffView = DiffView::Auto,
@@ -940,7 +942,38 @@ config_enum!(
         Orbit = "orbit",
     } default Shimmer
 );
-config_enum!(ToolStyle { Card = "card", Compact = "compact" } default Card);
+config_enum!(ToolStyle {
+    Card = "card",
+    Compact = "compact",
+    Elbow = "elbow",
+    Grouped = "grouped",
+    Blocks = "blocks",
+    Rail = "rail",
+    Metro = "metro",
+    Timeline = "timeline",
+    Ledger = "ledger",
+    Line = "line",
+    Hidden = "hidden"
+} default Card);
+impl ToolStyle {
+    /// Whether calls that follow one another are held and written as one group.
+    pub fn groups(self) -> bool {
+        !matches!(
+            self,
+            ToolStyle::Card | ToolStyle::Elbow | ToolStyle::Blocks | ToolStyle::Rail
+        )
+    }
+}
+config_enum!(MessageStyle {
+    Band = "band",
+    Tall = "tall",
+    Padded = "padded",
+    Plain = "plain",
+    Rail = "rail",
+    Time = "time",
+    Right = "right",
+    Stop = "stop"
+} default Band);
 config_enum!(DiffView { Auto = "auto", Split = "split", Unified = "unified" } default Auto);
 config_enum!(DigestMode { Off = "off", Smol = "smol" } default Off);
 config_enum!(

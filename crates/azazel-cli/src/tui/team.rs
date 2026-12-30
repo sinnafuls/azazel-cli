@@ -362,7 +362,7 @@ impl Tui {
         let Some(mentioned) = self.backend.mention(name, text).await else {
             return false;
         };
-        let lines = view::user_prompt(shown, self.width(), &self.theme);
+        let lines = self.prompt_lines(shown, &[]);
         self.say(lines);
         match mentioned {
             Ok(mentioned) if mentioned.started => self.info(&format!(

@@ -963,7 +963,16 @@ impl Tui {
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
-            .flat_map(|entry| view::recap(&entry.message, width, &self.theme))
+            .flat_map(|entry| {
+                // When it was sent; a summary was never sent by anyone.
+                let sent = (!entry.summary)
+                    .then(|| self.session.entry(&entry.id))
+                    .flatten()
+                    .and_then(|stored| stored.timestamp.parse().ok())
+                    .map(view::clock);
+                let style = self.env.config.tui.message_style;
+                view::recap(&entry.message, style, sent.as_deref(), width, &self.theme)
+            })
             .collect();
         self.say(tail);
     }
@@ -1117,7 +1126,7 @@ impl Tui {
                     "steer" => format!("(steer) {text}"),
                     _ => format!("(follow-up) {text}"),
                 };
-                let lines = view::user_prompt(&said, self.width(), &self.theme);
+                let lines = self.prompt_lines(&said, &[]);
                 self.say(lines);
             }
             Incoming::Closed(why) => {
@@ -2329,7 +2338,7 @@ impl Tui {
         }
         // `# note`: remembered for later sessions, and not a prompt.
         if let Some(note) = quick::memory_note(&entered) {
-            let lines = view::user_prompt(trimmed, self.width(), &self.theme);
+            let lines = self.prompt_lines(trimmed, &[]);
             self.say(lines);
             let Some(local) = self.backend.local() else {
                 self.here_only("a `# note` for the memory");
@@ -2362,7 +2371,7 @@ impl Tui {
         }
         self.prompts.push(entered.clone());
         self.remember(&entered);
-        let lines = view::user_prompt_marked(&shown, self.width(), &self.theme, &marks);
+        let lines = self.prompt_lines(&shown, &marks);
         self.say(lines);
         #[cfg(feature = "remote")]
         self.share_input(if self.busy { "steer" } else { "prompt" }, &entered);
@@ -2390,7 +2399,7 @@ impl Tui {
             return;
         }
         let echo = if share { "!" } else { "!!" };
-        let lines = view::user_prompt(&format!("{echo}{command}"), self.width(), &self.theme);
+        let lines = self.prompt_lines(&format!("{echo}{command}"), &[]);
         self.say(lines);
         self.notice = Some(format!(
             "running `{command}`{}",

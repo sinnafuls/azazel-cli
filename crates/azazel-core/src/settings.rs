@@ -13,9 +13,10 @@ use toml::{Table, Value};
 use crate::config::{
     AdvisorWhen, Autocomplete, BackgroundApproval, CacheWarming, CheckReport, CodeFirstListing, Config,
     DesktopNotify, DestructivePolicy, DiffView, DigestMode, EditorMode, GlyphSetting, ImageMode, Indicator,
-    InputShape, LspInstall, ModelRouting, PasteMode, PatchMode, PermissionMode, ProcessPriority,
-    ProfileReset, QueueMode, ReadGuard, RemoteAccess, ScreenDriver, ScreenForeground, SessionResume,
-    StatusPreset, StatusSeparator, TelemetryExporter, ToolStyle, WorktreeTarget, WriteSeverity,
+    InputShape, LspInstall, MessageStyle, ModelRouting, PasteMode, PatchMode, PermissionMode,
+    ProcessPriority, ProfileReset, QueueMode, ReadGuard, RemoteAccess, ScreenDriver, ScreenForeground,
+    SessionResume, StatusPreset, StatusSeparator, TelemetryExporter, ToolStyle, WorktreeTarget,
+    WriteSeverity,
 };
 
 /// A page of the settings screen.
@@ -277,9 +278,11 @@ settings! {
         "tui.todo_max": Number, "Todo rows above the input",
             "Rows the todo list above the input takes at most; 0 hides it.";
         "tui.tool_style": Choice(ToolStyle::NAMES), "Tool calls",
-            "card frames each tool call; compact shows a finished call on one row.", live;
+            "card frames each tool call; compact shows finished calls as a tree; the others are other layouts.", live;
         "tui.input": Choice(InputShape::NAMES), "Input shape",
             "How the input looks: rules is two lines around it; the other shapes frame it differently.", live;
+        "tui.message_style": Choice(MessageStyle::NAMES), "Your messages",
+            "How what you send stands in the transcript; band is a filled band.", live;
         "tui.diff_view": Choice(DiffView::NAMES), "Diff layout",
             "How /diff shows a file: split (old beside new), unified (one column), or auto (split from 140 columns on).";
         "tui.redact": Switch, "Hide secrets in what is shown",

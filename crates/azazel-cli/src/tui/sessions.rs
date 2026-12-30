@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use super::backend::Go;
 use super::overlay::{Action, Kind, Overlay};
 use super::pager::{self, Source, Start};
-use super::{Internal, Tui, first_line, view};
+use super::{Internal, Tui, first_line};
 use crate::handoff;
 use crate::history;
 use crate::retry;
@@ -808,7 +808,7 @@ impl Tui {
         match self.backend.retry(again).await {
             Ok(moved) => {
                 self.moved(moved, false).await;
-                let lines = view::user_prompt(&prompt, self.width(), &self.theme);
+                let lines = self.prompt_lines(&prompt, &[]);
                 self.say(lines);
             }
             Err(why) => {

@@ -32,6 +32,8 @@ pub(super) struct RunningTool {
     /// text it is putting into a file.
     pub tail: Vec<String>,
     pub started: Instant,
+    /// The same moment by the clock, for the styles that show it.
+    pub at: jiff::Timestamp,
     /// The model is writing the call, or has written it and it has not started yet.
     streamed: Option<Streamed>,
 }
@@ -138,6 +140,7 @@ pub(super) fn track(tools: &mut Vec<RunningTool>, event: &AgentEvent) -> Option<
             input: Value::Object(Map::new()),
             tail: Vec::new(),
             started: Instant::now(),
+            at: jiff::Timestamp::now(),
             streamed: Some(Streamed {
                 index: *index,
                 args: String::new(),
@@ -164,6 +167,7 @@ pub(super) fn track(tools: &mut Vec<RunningTool>, event: &AgentEvent) -> Option<
                 input: input.clone(),
                 tail: Vec::new(),
                 started: Instant::now(),
+                at: jiff::Timestamp::now(),
                 streamed: None,
             };
             // The card the model's writing made is the one that runs now.
