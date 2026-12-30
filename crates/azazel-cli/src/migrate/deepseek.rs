@@ -514,10 +514,10 @@ fn agents(found: &mut Found, dir: &Path, scope: &Scope) {
         let mut meta = Map::new();
         meta.insert("name".to_string(), json!(name));
         meta.insert("description".to_string(), json!(description));
-        if let (Some(model), Some(provider)) = (text(&agent, "model"), text(&agent, "provider")) {
-            if let Some(provider) = builtin(provider) {
-                meta.insert("model".to_string(), json!(format!("{provider}/{model}")));
-            }
+        if let (Some(model), Some(provider)) = (text(&agent, "model"), text(&agent, "provider"))
+            && let Some(provider) = builtin(provider)
+        {
+            meta.insert("model".to_string(), json!(format!("{provider}/{model}")));
         }
         let mut notes = Vec::new();
         match restrictions(&agent, name) {

@@ -267,11 +267,11 @@ fn read_config(found: &mut Found, file: &Path) -> Option<Map<String, Value>> {
     }
 }
 
+/// A configuration file and what it holds.
+pub(super) type ConfigFile = (PathBuf, Map<String, Value>);
+
 /// The files merged, and each one's own content, to say where something came from.
-pub(super) fn read_configs(
-    found: &mut Found,
-    files: Vec<PathBuf>,
-) -> (Map<String, Value>, Vec<(PathBuf, Map<String, Value>)>) {
+pub(super) fn read_configs(found: &mut Found, files: Vec<PathBuf>) -> (Map<String, Value>, Vec<ConfigFile>) {
     let mut merged = Map::new();
     let mut each = Vec::new();
     for file in files {
@@ -286,7 +286,7 @@ pub(super) fn read_configs(
 /// One scope's configuration.
 pub(super) struct Layers<'a> {
     pub(super) config: &'a Map<String, Value>,
-    pub(super) files: &'a [(PathBuf, Map<String, Value>)],
+    pub(super) files: &'a [ConfigFile],
     /// The permission rules that hold for every agent of the scope.
     pub(super) rules: Vec<Rule>,
 }
@@ -847,12 +847,10 @@ pub(super) fn keys(found: &mut Found, data: &Path, databases: &[PathBuf]) {
                     });
                 }
             }
-            Some(_) => {
-                if !found.logins.iter().any(|known| known.provider == provider) {
-                    found.logins.push(Login { provider, who: None });
-                }
+            Some(_) if !found.logins.iter().any(|known| known.provider == provider) => {
+                found.logins.push(Login { provider, who: None });
             }
-            None => {}
+            _ => {}
         }
     }
 }

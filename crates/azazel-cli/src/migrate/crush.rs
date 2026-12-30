@@ -245,7 +245,7 @@ fn table<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a Map<String, V
     map.get(key).and_then(Value::as_object)
 }
 
-fn strings<'a>(value: Option<&'a Value>) -> impl Iterator<Item = &'a str> {
+fn strings(value: Option<&Value>) -> impl Iterator<Item = &str> {
     value
         .and_then(Value::as_array)
         .into_iter()
@@ -1015,8 +1015,11 @@ mod db {
     use super::super::sqlite::{column, columns, open_database};
     use super::*;
 
+    /// The id and title of a session.
+    type Listed = (String, Option<String>);
+
     pub fn list(found: &mut Found, file: &Path, project: &Path) {
-        let read = || -> Result<(Vec<(String, Option<String>)>, usize), String> {
+        let read = || -> Result<(Vec<Listed>, usize), String> {
             let conn = open_database(file)?;
             let have = columns(&conn, "sessions");
             let sql = format!(
