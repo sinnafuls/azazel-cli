@@ -11,7 +11,7 @@ use azazel_ai::providers::cursor::CursorProvider;
 use azazel_ai::providers::http::http_client;
 use azazel_ai::{
     Block, Credential, Credentials, Message, ModelInfo, Provider, ProviderConfig, Request, Role, StallLimits,
-    StopReason, StreamEvent, ToolSpec, WireApi,
+    StopReason, StreamEvent, SystemPart, ToolSpec, WireApi,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -128,13 +128,23 @@ fn request_context() -> Vec<u8> {
     envelope(0, &len(2, &exec))
 }
 
+/// The server says how many calls the step has.
+fn calls_listed(calls: u64) -> Vec<u8> {
+    update(27, &int(1, calls))
+}
+
+/// A checkpoint that reports how many tokens the conversation takes up.
+fn context_used(tokens: u64) -> Vec<u8> {
+    envelope(0, &len(3, &len(5, &int(1, tokens))))
+}
+
 /// A call of `read` with `{"path": "a.txt"}`.
-fn tool_call() -> Vec<u8> {
+fn tool_call(id: &str) -> Vec<u8> {
     let entry = join(&[len(1, b"path"), len(2, &len(3, b"a.txt"))]);
     let args = join(&[
         len(1, b"read"),
         len(2, &entry),
-        len(3, b"call-1"),
+        len(3, id.as_bytes()),
         len(5, b"read"),
     ]);
     let exec = join(&[int(1, 2), len(15, b"e2"), len(11, &args)]);
@@ -346,10 +356,11 @@ async fn a_tool_call_is_handed_to_the_caller_and_the_tools_are_offered() {
             Step::Await(1),
             Step::Send(request_context()),
             Step::Await(2),
-            Step::Send(tool_call()),
-            Step::Await(2),
-            Step::Send(turn_ended()),
-            Step::Send(end_of_stream()),
+            Step::Send(context_used(500)),
+            Step::Send(tool_call("call-1")),
+            Step::Send(calls_listed(1)),
+            // The server keeps waiting for the result.
+            Step::Await(99),
         ],
         Vec::new(),
     )
@@ -374,7 +385,9 @@ async fn a_tool_call_is_handed_to_the_caller_and_the_tools_are_offered() {
         event,
         StreamEvent::BlockEnd { block: Block::ToolCall { input: got, .. }, .. } if *got == input
     )));
-    assert_eq!(done(&events).meta.as_ref().unwrap().stop, StopReason::ToolUse);
+    let meta = done(&events).meta.as_ref().unwrap();
+    assert_eq!(meta.stop, StopReason::ToolUse);
+    assert_eq!(meta.usage.input, 500);
 
     let seen = server.seen.lock().unwrap();
     // exec_client_message.request_context_result.success.request_context.tools
@@ -383,10 +396,56 @@ async fn a_tool_call_is_handed_to_the_caller_and_the_tools_are_offered() {
     assert_eq!(text_at(&tool, &[4]), "azazel");
     // The schema is a `Value` holding a struct.
     assert!(at(&tool, &[3, 5, 1]).is_some());
-    // exec_client_message.mcp_result.success.content.text.text
-    let reply = &seen.messages[2];
-    assert_eq!(at(reply, &[2, 1]).unwrap(), b"2");
-    assert!(text_at(reply, &[2, 11, 1, 1, 1, 1]).starts_with("Tool call received and handed off"));
+    // The run request and the context: the call itself is not answered.
+    assert_eq!(seen.seqnos, [0, 1]);
+}
+
+fn call_ids(message: &Message) -> Vec<&str> {
+    let ids = message.content.iter().filter_map(|block| match block {
+        Block::ToolCall { id, .. } => Some(id.as_str()),
+        _ => None,
+    });
+    ids.collect()
+}
+
+#[tokio::test]
+async fn all_calls_of_a_step_are_in_the_reply_and_nothing_after_them() {
+    let server = server(
+        vec![
+            Step::Await(1),
+            Step::Send(tool_call("call-1")),
+            Step::Send(calls_listed(2)),
+            Step::Send(tool_call("call-2")),
+            Step::Send(text_delta("the tool gave no result")),
+            Step::Await(99),
+        ],
+        Vec::new(),
+    )
+    .await;
+    let request = Request {
+        messages: vec![Message::user("read a.txt twice")],
+        tools: vec![read_tool()],
+        ..Request::default()
+    };
+    let events = run(&server, &request).await;
+    assert_eq!(call_ids(done(&events)), ["call-1", "call-2"]);
+    assert_eq!(done(&events).text(), "");
+}
+
+#[tokio::test]
+async fn a_call_the_server_waits_on_without_listing_it_ends_the_reply() {
+    let server = server(
+        vec![Step::Await(1), Step::Send(tool_call("call-1")), Step::Await(99)],
+        Vec::new(),
+    )
+    .await;
+    let request = Request {
+        messages: vec![Message::user("read a.txt")],
+        tools: vec![read_tool()],
+        ..Request::default()
+    };
+    let events = run(&server, &request).await;
+    assert_eq!(call_ids(done(&events)), ["call-1"]);
 }
 
 #[tokio::test]
@@ -426,6 +485,11 @@ async fn a_request_that_ends_in_a_tool_result_resumes_with_it_in_the_history() {
             },
         ],
         tools: vec![read_tool()],
+        tail: vec![SystemPart {
+            text: "Date: today".to_string(),
+            name: String::new(),
+            cache_boundary: false,
+        }],
         ..Request::default()
     };
     // The records of the history are asked for by their hash, as the server does it.
@@ -440,12 +504,17 @@ async fn a_request_that_ends_in_a_tool_result_resumes_with_it_in_the_history() {
         all(&at(&run_request, &[1]).unwrap(), 1)
     };
     let expected = [
-        json!({"role": "user", "content": [{"type": "text", "text": "read a.txt"}]}),
+        // The note goes with what the user said, not after the result as a request of its own.
+        json!({"role": "user", "content": [
+            {"type": "text", "text": "read a.txt"},
+            {"type": "text", "text": "<system-note>\nDate: today\n</system-note>"},
+        ]}),
         json!({"role": "assistant", "content": [{
-            "type": "tool-call", "toolCallId": "call-1", "toolName": "read", "args": {"path": "a.txt"},
+            "type": "tool-call", "toolCallId": "call-1", "toolName": "CallDynamicTool",
+            "args": {"namespace": "azazel", "toolName": "read", "arguments": {"path": "a.txt"}},
         }]}),
         json!({"role": "tool", "id": "call-1", "content": [{
-            "type": "tool-result", "toolName": "read", "toolCallId": "call-1", "result": "file contents",
+            "type": "tool-result", "toolName": "CallDynamicTool", "toolCallId": "call-1", "result": "file contents",
         }]}),
     ];
     let hashes: Vec<Vec<u8>> = expected

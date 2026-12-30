@@ -5,6 +5,15 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Changed
+
+- Agents are told to use the tool made for a job first, and to change files with `edit` or `patch` instead of a Python script, `sed` or a heredoc.
+
+### Fixed
+
+- Cursor models (`cursor/<model>`) now get the result of a tool call before they go on, instead of being told it comes later and answering without it.
+- Cursor models no longer lose track of azazel's tools after a tool call, which made them look the tools up again and repeat calls, and no longer take the date note for a new request.
+
 ## [0.54.1] - 2026-12-30
 
 ### Added

@@ -8,13 +8,18 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::messages::{tool_args, tool_success};
+use super::messages::{TOOL_PROVIDER, tool_args, tool_success};
 use super::proto::Writer;
 use crate::catalog::ModelInfo;
 use crate::types::{Block, Message, Request, Role};
 
 /// The blobs a run refers to, by their SHA-256.
 pub(super) type Blobs = HashMap<Vec<u8>, Vec<u8>>;
+
+/// The server's own tool through which the model calls the tools it is offered. Earlier calls are
+/// recorded as calls of it: recorded under their own names, the model looks for tools by those
+/// names, does not find them and starts over.
+const CALL_TOOL: &str = "CallDynamicTool";
 
 const IMAGE_IN_RESULT: &str = "[image omitted: tool results can only be sent as text]";
 
@@ -112,12 +117,12 @@ fn records(system: &[&str], history: &[Message]) -> Vec<Value> {
             results.insert(call_id, (content, *is_error));
         }
     }
-    let mut names: HashMap<&str, &str> = HashMap::new();
+    let mut called: HashSet<&str> = HashSet::new();
     let mut written: HashSet<String> = HashSet::new();
-    let result_record = |id: &str, name: &str, content: &[Block], is_error: bool| {
+    let result_record = |id: &str, content: &[Block], is_error: bool| {
         let mut part = json!({
             "type": "tool-result",
-            "toolName": name,
+            "toolName": CALL_TOOL,
             "toolCallId": id,
             "result": result_text(content),
         });
@@ -137,14 +142,14 @@ fn records(system: &[&str], history: &[Message]) -> Vec<Value> {
             Role::Assistant => {
                 // One step: what was said, then the calls it ended in, then their results.
                 let mut parts: Vec<Value> = Vec::new();
-                let mut calls: Vec<(&str, &str)> = Vec::new();
-                let mut flush = |parts: &mut Vec<Value>, calls: &mut Vec<(&str, &str)>| {
+                let mut calls: Vec<&str> = Vec::new();
+                let mut flush = |parts: &mut Vec<Value>, calls: &mut Vec<&str>| {
                     if !parts.is_empty() {
                         out.push(json!({"role": "assistant", "content": std::mem::take(parts)}));
                     }
-                    for (id, name) in calls.drain(..) {
+                    for id in calls.drain(..) {
                         if let Some((content, is_error)) = results.get(id) {
-                            out.push(result_record(id, name, content, *is_error));
+                            out.push(result_record(id, content, *is_error));
                             written.insert(id.to_string());
                         }
                     }
@@ -158,13 +163,13 @@ fn records(system: &[&str], history: &[Message]) -> Vec<Value> {
                             parts.push(json!({"type": "text", "text": text}));
                         }
                         Block::ToolCall { id, name, input, .. } => {
-                            names.insert(id, name);
-                            calls.push((id, name));
+                            called.insert(id);
+                            calls.push(id);
                             parts.push(json!({
                                 "type": "tool-call",
                                 "toolCallId": id,
-                                "toolName": name,
-                                "args": input,
+                                "toolName": CALL_TOOL,
+                                "args": {"namespace": TOOL_PROVIDER, "toolName": name, "arguments": input},
                             }));
                         }
                         _ => {}
@@ -185,10 +190,10 @@ fn records(system: &[&str], history: &[Message]) -> Vec<Value> {
                     if written.contains(call_id.as_str()) {
                         continue;
                     }
-                    out.push(match names.get(call_id.as_str()) {
-                        Some(name) => result_record(call_id, name, content, *is_error),
+                    out.push(match called.contains(call_id.as_str()) {
+                        true => result_record(call_id, content, *is_error),
                         // A result whose call is not there (a compacted history) as plain text.
-                        None => {
+                        false => {
                             let kind = if *is_error { "Tool Error" } else { "Tool Result" };
                             let text = format!("[{kind}]\n{}", result_text(content));
                             json!({"role": "assistant", "content": [{"type": "text", "text": text}]})
@@ -263,7 +268,14 @@ pub(super) fn run_request(model: &ModelInfo, req: &Request) -> (Vec<u8>, Blobs) 
     if active.is_none()
         && let Some(tail) = &tail
     {
-        records.push(json!({"role": "user", "content": [{"type": "text", "text": tail}]}));
+        // With what the user said last: as a message of its own after the tool results, the model
+        // takes it for a new request and answers it.
+        let note = json!({"type": "text", "text": tail});
+        let said = records.iter_mut().rev().filter(|record| record["role"] == "user");
+        match said.filter_map(|record| record["content"].as_array_mut()).next() {
+            Some(content) => content.push(note),
+            None => records.push(json!({"role": "user", "content": [note]})),
+        }
     }
     let mut state = Writer::new();
     for record in records {

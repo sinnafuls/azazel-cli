@@ -8,11 +8,6 @@ use crate::types::ToolSpec;
 /// The provider name the tools are offered under.
 pub(super) const TOOL_PROVIDER: &str = "azazel";
 
-/// What the model is told when it calls a tool: the call is run by the caller of the provider,
-/// and its result comes with the next request.
-pub(super) const HANDOFF: &str = "Tool call received and handed off to the external client for execution. \
-     Do not retry or call it again; end the turn. The result will be provided in the next request.";
-
 /// Token counts as the end of a turn reports them; `input` includes the cached tokens.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct TurnUsage {
@@ -48,6 +43,13 @@ pub(super) enum ServerMessage {
     ThinkingEnd,
     Tokens(u64),
     TurnEnded(TurnUsage),
+    /// A tool the server runs itself was called.
+    ServedCall,
+    /// All calls of the step have been made; this is how many.
+    CallsListed(u64),
+    /// How many tokens the conversation takes up.
+    Context(u64),
+    Heartbeat,
     Exec {
         id: u64,
         exec_id: String,
@@ -95,11 +97,30 @@ pub(super) fn server_message(bytes: &[u8]) -> Result<ServerMessage, Malformed> {
                 reasoning: end.uint(5),
             }));
         }
-        // Tool call announcements among them: a call is taken from its exec message only.
+        // A call of one of our tools is taken from its exec message only.
+        if let Some(started) = update.message(2)?
+            && let Some(call) = started.message(2)?
+            && call.message(15)?.is_none()
+        {
+            return Ok(ServerMessage::ServedCall);
+        }
+        if let Some(listed) = update.message(27)? {
+            return Ok(ServerMessage::CallsListed(listed.uint(1)));
+        }
+        if update.message(13)?.is_some() {
+            return Ok(ServerMessage::Heartbeat);
+        }
         return Ok(ServerMessage::Other);
     }
     if let Some(exec) = message.message(2)? {
         return exec_message(&exec);
+    }
+    if let Some(checkpoint) = message.message(3)? {
+        let used = checkpoint.message(5)?.map_or(0, |details| details.uint(1));
+        return Ok(match used {
+            0 => ServerMessage::Other,
+            used => ServerMessage::Context(used),
+        });
     }
     if let Some(kv) = message.message(4)? {
         let id = kv.uint(1);
@@ -223,12 +244,6 @@ pub(super) fn request_context_result(id: u64, exec_id: &str, system: &[&str], to
     }
     let success = Writer::new().message(1, context);
     exec_reply(id, exec_id, 10, Writer::new().message(1, success))
-}
-
-/// The answer to a tool call: it has been taken over.
-pub(super) fn tool_handoff(id: u64, exec_id: &str) -> Vec<u8> {
-    let result = Writer::new().message(1, tool_success(HANDOFF, false));
-    exec_reply(id, exec_id, 11, result)
 }
 
 /// The one server the offered tools belong to, when it is among those asked about.

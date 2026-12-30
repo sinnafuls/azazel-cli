@@ -28,6 +28,9 @@ const APPEND_PATH: &str = "/aiserver.v1.BidiService/BidiAppend";
 const CLIENT_VERSION: &str = "cli-2026.09.02-c22c1a3";
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const APPEND_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the server may stay quiet after a tool call before the reply ends with the calls
+/// made so far: it can wait for the result of one call before it makes or lists the next.
+const CALLS_QUIET: Duration = Duration::from_secs(1);
 /// How much of an error body is kept.
 const BODY_MAX: usize = 500;
 
@@ -201,7 +204,10 @@ struct Turn {
     calls: HashSet<String>,
     /// Output tokens counted as they arrived, for a reply that reports no total.
     tokens: u64,
-    usage: Usage,
+    /// Tokens the conversation takes up, as last reported.
+    context: u64,
+    /// The usage, once the end of the turn has reported it.
+    usage: Option<Usage>,
     started: Instant,
     queue: VecDeque<StreamEvent>,
 }
@@ -286,7 +292,7 @@ impl Turn {
     }
 
     fn end_usage(&mut self, end: TurnUsage) {
-        self.usage = Usage {
+        self.usage = Some(Usage {
             input: end
                 .input
                 .saturating_sub(end.cache_read)
@@ -296,7 +302,16 @@ impl Turn {
             cache_write: end.cache_write,
             reasoning: end.reasoning,
             ..Usage::default()
-        };
+        });
+    }
+
+    /// The reported usage, or an estimate for a reply that ended before there was one.
+    fn usage(&self) -> Usage {
+        self.usage.unwrap_or_else(|| Usage {
+            input: self.context.saturating_sub(self.tokens),
+            output: self.tokens,
+            ..Usage::default()
+        })
     }
 
     fn meta(&self, stop: StopReason) -> AssistantMeta {
@@ -304,7 +319,7 @@ impl Turn {
             provider: super::ID.to_string(),
             model: self.model.clone(),
             api: WireApi::CursorAgent,
-            usage: self.usage,
+            usage: self.usage(),
             stop,
             response_id: Some(self.response_id.clone()),
             duration_ms: self.started.elapsed().as_millis() as u64,
@@ -326,7 +341,6 @@ impl Turn {
     }
 
     fn fail(&mut self, error: AiError) {
-        self.usage.output = self.tokens;
         let partial = (!self.content.is_empty())
             .then(|| Message::assistant(self.content.clone(), self.meta(StopReason::Error)));
         self.queue.push_back(StreamEvent::Error { error, partial });
@@ -361,6 +375,12 @@ struct Run {
     credentials: Arc<Credentials>,
     account: Option<String>,
     turn: Turn,
+    /// Calls of this step the server runs itself.
+    served: u64,
+    /// How many calls the step has, once the server has said so.
+    listed: Option<u64>,
+    /// When to stop waiting for more calls; set while a call is waiting for its result.
+    quiet: Option<tokio::time::Instant>,
     finished: bool,
 }
 
@@ -431,10 +451,14 @@ pub(super) async fn start(start: Start, cancel: CancellationToken) -> Result<Eve
             open: false,
             calls: HashSet::new(),
             tokens: 0,
-            usage: Usage::default(),
+            context: 0,
+            usage: None,
             started,
             queue: VecDeque::from([StreamEvent::Start]),
         },
+        served: 0,
+        listed: None,
+        quiet: None,
         finished: false,
     };
     Ok(Box::pin(futures::stream::unfold(run, Run::next)))
@@ -449,6 +473,7 @@ impl Run {
             if self.finished {
                 return None;
             }
+            let quiet = self.quiet;
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => {
@@ -467,6 +492,12 @@ impl Run {
                     )),
                 },
                 Some(error) = self.failed.recv() => self.fail(error),
+                _ = async {
+                    match quiet {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => self.done(),
                 stalled = self.watchdog.expired() => self.fail(stalled),
             }
         }
@@ -518,6 +549,36 @@ impl Run {
     }
 
     fn handle(&mut self, message: ServerMessage) {
+        // A heartbeat does not mean that more calls are coming.
+        if matches!(message, ServerMessage::Heartbeat) {
+            return;
+        }
+        self.answer(message);
+        self.end_step();
+    }
+
+    /// Ends the reply once every call of the step is in. The calls stay unanswered: told
+    /// anything but their results, the model goes on without them or makes them again. The
+    /// results are in the history of the next request.
+    fn end_step(&mut self) {
+        if self.finished {
+            return;
+        }
+        let calls = self.turn.calls.len() as u64;
+        if self.listed.is_some_and(|listed| calls + self.served >= listed) {
+            if calls > 0 {
+                return self.done();
+            }
+            // The server ran the whole step itself.
+            self.listed = None;
+            self.served = 0;
+        }
+        if calls > 0 {
+            self.quiet = Some(tokio::time::Instant::now() + CALLS_QUIET);
+        }
+    }
+
+    fn answer(&mut self, message: ServerMessage) {
         match message {
             ServerMessage::Text(delta) => self.turn.text(delta),
             ServerMessage::Thinking(delta) => self.turn.thinking(delta),
@@ -527,6 +588,9 @@ impl Run {
                 self.turn.end_usage(usage);
                 self.done();
             }
+            ServerMessage::ServedCall => self.served += 1,
+            ServerMessage::CallsListed(calls) => self.listed = Some(calls),
+            ServerMessage::Context(tokens) => self.turn.context = tokens,
             ServerMessage::Exec { id, exec_id, exec } => match exec {
                 Exec::RequestContext => {
                     let system: Vec<&str> = self.system.iter().map(|part| part.text.as_str()).collect();
@@ -537,11 +601,8 @@ impl Run {
                         &self.tools,
                     ));
                 }
-                // Not run here: the call goes to the caller, and the server is told so.
-                Exec::Tool(call) => {
-                    self.turn.call(call);
-                    self.send(messages::tool_handoff(id, &exec_id));
-                }
+                // Not run here: the call goes to the caller.
+                Exec::Tool(call) => self.turn.call(call),
                 Exec::ToolServers(asked) => {
                     self.send(messages::tool_servers_result(id, &exec_id, &asked, &self.tools));
                 }
@@ -565,7 +626,7 @@ impl Run {
                     self.send(answer);
                 }
             }
-            ServerMessage::Other => {}
+            ServerMessage::Heartbeat | ServerMessage::Other => {}
         }
     }
 }
