@@ -106,6 +106,8 @@ pub(crate) use slash::{REWIND_NOTE, builtin_names as builtin_command_names, is_n
 const DOUBLE_PRESS: Duration = Duration::from_millis(1000);
 const MAX_COMPLETION_FILES: usize = 20_000;
 const COMPLETION_ROWS: usize = 8;
+/// Columns the working indicator may take besides its words: the wave, the track, the dots.
+const INDICATOR_ROOM: usize = 24;
 /// The most events of the session taken in before the next frame is drawn.
 const READY_BATCH: usize = 512;
 /// How the note about a `!command` the user ran starts in the agent's context.
@@ -473,6 +475,8 @@ pub struct Tui {
     busy_since: Instant,
     /// How fast the lead writes, for the status line.
     rate: rate::Rate,
+    /// Where the wave of the `tide` indicator is, moved on as it is drawn.
+    wave: std::cell::Cell<shimmer::Wave>,
     show_thinking: bool,
     expand_tools: bool,
     /// The images attached to the draft, each with the chip that stands for it there.
@@ -770,6 +774,7 @@ async fn run_on(mut backend: Box<dyn Backend>, env: Env, first_prompt: Option<St
         handoff_offered: None,
         busy_since: Instant::now(),
         rate: rate::Rate::default(),
+        wave: Default::default(),
         show_thinking: tui_config.show_thinking,
         expand_tools: tui_config.expand_tools,
         images: Vec::new(),
@@ -1031,7 +1036,7 @@ impl Tui {
                 }
                 // Only the spinner and the clocks of working agents animate; nothing is drawn
                 // while everything is idle. An open overlay is checked for an asker that left.
-                _ = sweep.tick(), if self.busy && self.indicator() != shimmer::Mode::Static => {}
+                _ = sweep.tick(), if self.busy && self.indicator().smooth() => {}
                 _ = ticker.tick(),
                     if self.busy
                         || self.agents_active()
@@ -1178,12 +1183,19 @@ impl Tui {
             azazel_core::config::Indicator::Shimmer => shimmer::Mode::Shimmer,
             azazel_core::config::Indicator::Kitt => shimmer::Mode::Kitt,
             azazel_core::config::Indicator::Static => shimmer::Mode::Static,
+            azazel_core::config::Indicator::Star => shimmer::Mode::Star,
+            azazel_core::config::Indicator::Bullet => shimmer::Mode::Bullet,
+            azazel_core::config::Indicator::Dots => shimmer::Mode::Dots,
+            azazel_core::config::Indicator::Tide => shimmer::Mode::Tide,
+            azazel_core::config::Indicator::Comet => shimmer::Mode::Comet,
+            azazel_core::config::Indicator::Breathe => shimmer::Mode::Breathe,
+            azazel_core::config::Indicator::Orbit => shimmer::Mode::Orbit,
         }
     }
 
     /// What the lead is doing, for the rule above the input; nothing while it is idle. The
     /// words say what it is at (`running shell`, `thinking`), or are the phrases of
-    /// `tui.indicator_text` in turn while no tool runs; a band of light passes over them.
+    /// `tui.indicator_text` in turn while no tool runs; `tui.indicator` says what moves.
     fn activity(&self) -> Option<String> {
         if !self.busy {
             return None;
@@ -1224,15 +1236,31 @@ impl Tui {
             shimmer::session_accent(&name)
         });
         let separator = self.theme.glyph(Glyph::Separator);
+        let mut wave = self.wave.get();
+        let angle = wave.advance(since, self.rate.current(Instant::now()));
+        self.wave.set(wave);
+        let calls = self.tools.iter().filter(|tool| !tool.writing()).count();
+        let agents = self.roster.iter().filter(|member| {
+            member.id != azazel_team::LEAD && matches!(member.state, azazel_team::MemberState::Running { .. })
+        });
+        let working = shimmer::Working {
+            mode,
+            tick,
+            pass: phase,
+            spinner: Spinner::now_in(self.theme.glyphs()),
+            wave: angle,
+            running: calls + agents.count(),
+            accent,
+        };
+        let tail = format!("{separator}{}{separator}esc to interrupt", format_elapsed(since));
+        // Ten columns go to the rule around the status; the time and the key stay in view.
+        let taken = azazel_tui::text::width(what) + azazel_tui::text::width(&tail) + 12;
+        let room = self.width().saturating_sub(taken).clamp(8, INDICATOR_ROOM);
+        let width = azazel_tui::text::width(what) + 2 + room;
         Some(format!(
-            "{} {}{}",
-            self.theme
-                .paint(Role::Accent, Spinner::now_in(self.theme.glyphs())),
-            shimmer::sweep(what, phase, mode, accent, &self.theme),
-            self.theme.paint(
-                Role::Muted,
-                &format!("{separator}{}{separator}esc to interrupt", format_elapsed(since))
-            ),
+            "{}{}",
+            working.line(what, width, &self.theme),
+            self.theme.paint(Role::Muted, &tail),
         ))
     }
 

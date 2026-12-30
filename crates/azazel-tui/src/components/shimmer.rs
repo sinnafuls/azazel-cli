@@ -1,4 +1,4 @@
-//! The working indicator: a band of light that passes over a short text.
+//! The working indicator: a symbol and a short text, one of which moves.
 //!
 //! Each cell of the text has a brightness between 0 and 1 that depends on how far the band is;
 //! the brightness falls into one of three tiers, and cells of one tier that follow each other
@@ -8,9 +8,18 @@
 //!   and leaves at its end, over and over.
 //! - `kitt`: one bright cell that runs to the end of the text and back, with a fading trail.
 //! - `static`: the text as it is.
+//! - `bullet`: a slower, narrower band behind a bullet.
+//! - `star`, `dots`: the text stays; the symbol before it turns.
+//! - `tide`: a wave that rolls faster the faster the model writes.
+//! - `comet`: a light that crosses a track after the text.
+//! - `breathe`: one dot that brightens and dims.
+//! - `orbit`: one dot circling for each thing that is running.
+//!
+//! [`Working::line`] puts symbol and text together.
 
 use std::time::Duration;
 
+use crate::glyphs::Glyph;
 use crate::text::{self, Segment};
 use crate::theme::{Color, RESET, Role, Theme};
 
@@ -31,7 +40,27 @@ const MID: f64 = 0.22;
 /// Ticks a phrase stays when nothing moves over it.
 const STATIC_DWELL: u64 = 90;
 
+/// Cells on each side of the centre that the band of `bullet` lights.
+const BULLET_BAND: f64 = 5.0;
+/// Ticks the band of `bullet` takes to move one cell.
+const BULLET_STEP: u64 = 2;
+/// Cells behind the head of `comet` that are still drawn, and how many of them in its colour.
+const TAIL: usize = 9;
+const BRIGHT_TAIL: usize = 4;
+/// Cells past the end of the track that `comet` travels before it starts over.
+const COMET_GAP: u64 = 12;
+/// Cells of the wave of `tide`.
+const WAVE_CELLS: u32 = 8;
+/// Radians per second the wave rolls when no writing speed is known, and at most.
+const SLOW_ROLL: f64 = 2.0;
+const FAST_ROLL: f64 = 14.0;
+/// Tokens per second that add one radian per second to the roll.
+const TOKENS_PER_RADIAN: f64 = 12.0;
+/// Places of the track of `orbit`; it grows when more things run.
+const ORBIT: usize = 7;
+
 const BOLD: &str = "\x1b[1m";
+const DIM: &str = "\x1b[2m";
 
 /// How the indicator moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -40,6 +69,156 @@ pub enum Mode {
     Shimmer,
     Kitt,
     Static,
+    Star,
+    Bullet,
+    Dots,
+    Tide,
+    Comet,
+    Breathe,
+    Orbit,
+}
+
+impl Mode {
+    /// Whether the movement needs a frame every [`INTERVAL`]. The others move slowly enough
+    /// for the redraws of a spinner.
+    pub fn smooth(self) -> bool {
+        matches!(
+            self,
+            Mode::Shimmer | Mode::Kitt | Mode::Bullet | Mode::Tide | Mode::Comet
+        )
+    }
+}
+
+/// Where the wave of `tide` is. It is moved on by the time that passed at the speed of that
+/// time, so a change of speed does not make it jump.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Wave {
+    angle: f64,
+    at: Duration,
+}
+
+impl Wave {
+    /// The angle at `now`, rolling since the last call at the pace of a model that writes
+    /// `tokens` per second. A `now` before the last call starts a new clock.
+    pub fn advance(&mut self, now: Duration, tokens: Option<f64>) -> f64 {
+        let pace = tokens.map_or(SLOW_ROLL, |tokens| {
+            (SLOW_ROLL + tokens / TOKENS_PER_RADIAN).min(FAST_ROLL)
+        });
+        let passed = now.saturating_sub(self.at).as_secs_f64();
+        self.angle = (self.angle + pace * passed) % std::f64::consts::TAU;
+        self.at = now;
+        self.angle
+    }
+}
+
+/// The indicator at one moment.
+#[derive(Debug, Clone, Copy)]
+pub struct Working<'a> {
+    pub mode: Mode,
+    /// Ticks since the run began, for what moves beside the text.
+    pub tick: u64,
+    /// Ticks into the pass over this text, for what moves over it.
+    pub pass: u64,
+    /// The spinner frame of the moment.
+    pub spinner: &'a str,
+    /// The angle of the wave, from [`Wave::advance`].
+    pub wave: f64,
+    /// Tool calls and agents at work.
+    pub running: usize,
+    /// Stands in for the theme's accent, for a session with a colour of its own.
+    pub accent: Option<Color>,
+}
+
+impl Working<'_> {
+    /// The symbol of the indicator and `words`, at most `width` columns. `comet` and `orbit`
+    /// use what the words leave of it.
+    pub fn line(&self, words: &str, width: usize, theme: &Theme) -> String {
+        let glyphs = theme.glyphs();
+        let accent = match self.accent {
+            Some(color) => theme.fg_color(color),
+            None => theme.fg(Role::Accent),
+        };
+        let lit = |text: &str| format!("{accent}{text}{RESET}");
+        let swept = || sweep(words, self.pass, self.mode, self.accent, theme);
+        let room = width.saturating_sub(text::width(words) + 2);
+        // Milliseconds since the run began.
+        let ms = self.tick.saturating_mul(INTERVAL.as_millis() as u64);
+        let line = match self.mode {
+            Mode::Shimmer | Mode::Kitt | Mode::Static => {
+                format!("{} {}", theme.paint(Role::Accent, self.spinner), swept())
+            }
+            Mode::Star => {
+                // Up through the frames and back down, eight a second.
+                let frames = glyphs.star();
+                let turn = 2 * (frames.len() - 1);
+                let step = (ms * 8 / 1000) as usize % turn;
+                let frame = frames[step.min(turn - step)];
+                format!(
+                    "{} {}",
+                    lit(frame),
+                    lit(&format!("{words}{}", theme.glyph(Glyph::Ellipsis)))
+                )
+            }
+            Mode::Bullet => format!("{} {}", theme.paint(Role::Muted, glyphs.bullets()[0]), swept()),
+            Mode::Dots => format!(
+                "{} {}",
+                lit(self.spinner),
+                theme.paint(Role::Muted, &format!("{words}..."))
+            ),
+            Mode::Tide => {
+                let levels: Vec<char> = theme.glyph(Glyph::Spark).chars().collect();
+                let half = (levels.len() - 1) as f64 / 2.0;
+                let wave: String = (0..WAVE_CELLS)
+                    .map(|cell| {
+                        let height = half + half * (self.wave - f64::from(cell) * 0.8).sin();
+                        levels[(height.round() as usize).min(levels.len() - 1)]
+                    })
+                    .collect();
+                format!("{}  {}", lit(&wave), swept())
+            }
+            Mode::Comet => {
+                // About a cell a tick, in from the left and out past the right end.
+                let head = (self.tick % (room as u64 + COMET_GAP)) as usize;
+                let track: String = (0..room)
+                    .map(|cell| match head.checked_sub(cell) {
+                        Some(0) => lit(theme.glyph(Glyph::Bullet)),
+                        Some(behind) if behind <= BRIGHT_TAIL => lit(theme.glyph(Glyph::ProgressFull)),
+                        Some(behind) if behind <= TAIL => {
+                            theme.paint(Role::Muted, theme.glyph(Glyph::ProgressFull))
+                        }
+                        _ => theme.paint(Role::BorderMuted, theme.glyph(Glyph::ProgressEmpty)),
+                    })
+                    .collect();
+                format!("{}  {track}", swept())
+            }
+            Mode::Breathe => {
+                // One breath in just under three seconds: dim, plain, bold. The weight shows
+                // it where the colours do not.
+                let level = (ms as f64 / 1000.0 * 2.2).sin();
+                let weight = match level {
+                    level if level < -0.4 => DIM,
+                    level if level > 0.4 => BOLD,
+                    _ => "",
+                };
+                format!("{weight}{} {}", lit(theme.glyph(Glyph::Bullet)), swept())
+            }
+            Mode::Orbit => {
+                let places = self.running.max(ORBIT).min(room.max(1));
+                let dots = self.running.clamp(1, places);
+                let turn = (ms * 9 / 1000) as usize;
+                let mut track = vec![theme.paint(Role::BorderMuted, theme.glyph(Glyph::Track)); places];
+                for dot in 0..dots {
+                    let symbol = theme.glyph(Glyph::Bullet);
+                    track[(turn + dot * places / dots) % places] = match dot % 2 {
+                        0 => lit(symbol),
+                        _ => theme.paint(Role::ModePlan, symbol),
+                    };
+                }
+                format!("{}  {}", track.concat(), swept())
+            }
+        };
+        text::truncate(&line, width, theme.glyph(Glyph::Ellipsis))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +241,11 @@ pub fn period(cells: usize, mode: Mode) -> u64 {
         Mode::Shimmer => LEAD_IN + cells + BAND as u64,
         // There and back again.
         Mode::Kitt => 2 * cells.saturating_sub(1).max(1),
-        Mode::Static => STATIC_DWELL,
+        Mode::Bullet => BULLET_STEP * (cells + 2 * BULLET_BAND as u64),
+        // Nothing passes over the text: it stays for a while.
+        Mode::Static | Mode::Star | Mode::Dots | Mode::Tide | Mode::Comet | Mode::Breathe | Mode::Orbit => {
+            STATIC_DWELL
+        }
     }
 }
 
@@ -87,7 +270,14 @@ pub fn phrase(phrases: &[String], phase: u64, mode: Mode) -> Option<(&str, u64)>
 /// How bright the cell at column `cell` of a text `cells` wide is at tick `phase`.
 fn brightness(cell: u64, cells: u64, phase: u64, mode: Mode) -> f64 {
     match mode {
-        Mode::Static => 0.0,
+        Mode::Static | Mode::Star | Mode::Dots | Mode::Tide | Mode::Comet | Mode::Breathe | Mode::Orbit => {
+            0.0
+        }
+        Mode::Bullet => {
+            let step = phase % period(cells as usize, mode) / BULLET_STEP;
+            let centre = step as f64 - BULLET_BAND;
+            (1.0 - (cell as f64 - centre).abs() / BULLET_BAND).max(0.0)
+        }
         Mode::Shimmer => {
             let centre = (phase % period(cells as usize, mode)) as f64 - LEAD_IN as f64;
             let distance = (cell as f64 - centre).abs();
@@ -147,6 +337,8 @@ pub fn sweep(text: &str, phase: u64, mode: Mode, accent: Option<Color>, theme: &
             "{BOLD}{}",
             match accent {
                 Some(color) => theme.fg_color(color),
+                // The band of `bullet` is bright text, not a second colour.
+                None if mode == Mode::Bullet => theme.fg(Role::Text),
                 None => theme.fg(Role::Accent),
             }
         ),
@@ -237,6 +429,8 @@ fn oklch_to_srgb(lightness: f64, chroma: f64, hue_degrees: f64) -> (u8, u8, u8) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::spinner::Spinner;
+    use crate::glyphs::GlyphLevel;
 
     /// One letter per cell: `-` low, `+` middle, `#` high.
     fn tiers(cells: u64, phase: u64, mode: Mode) -> String {
@@ -284,6 +478,118 @@ mod tests {
         assert_eq!(period(1, Mode::Kitt), 2);
         assert_eq!(period(0, Mode::Kitt), 2);
         assert_eq!(tiers(1, 0, Mode::Kitt), "#");
+    }
+
+    const EVERY: [Mode; 10] = [
+        Mode::Shimmer,
+        Mode::Kitt,
+        Mode::Static,
+        Mode::Star,
+        Mode::Bullet,
+        Mode::Dots,
+        Mode::Tide,
+        Mode::Comet,
+        Mode::Breathe,
+        Mode::Orbit,
+    ];
+
+    /// The line `tick` ticks into a run, with the spinner and the wave of that moment.
+    fn line(mode: Mode, tick: u64, words: &str, width: usize, running: usize, theme: &Theme) -> String {
+        let at = INTERVAL * u32::try_from(tick).unwrap();
+        let working = Working {
+            mode,
+            tick,
+            pass: tick,
+            spinner: Spinner::frame_in(theme.glyphs(), Spinner::tick_at(at)),
+            wave: Wave::default().advance(at, None),
+            running,
+            accent: None,
+        };
+        working.line(words, width, theme)
+    }
+
+    #[test]
+    fn every_indicator_fits_keeps_its_words_and_moves_at_every_glyph_level() {
+        for level in GlyphLevel::ALL {
+            let theme = Theme::dark().with_glyphs(level);
+            for mode in EVERY {
+                let mut frames = std::collections::HashSet::new();
+                for tick in 0..150 {
+                    for width in [0, 1, 5, 12, 20, 40] {
+                        let shown = line(mode, tick, "running shell", width, 3, &theme);
+                        assert!(
+                            text::width(&shown) <= width,
+                            "{mode:?} {level} {width}: {shown:?}"
+                        );
+                    }
+                    let shown = line(mode, tick, "running shell", 39, 3, &theme);
+                    let plain = text::strip_ansi(&shown);
+                    assert!(plain.contains("running shell"), "{mode:?} {level}: {plain:?}");
+                    if level == GlyphLevel::Ascii {
+                        assert!(plain.is_ascii(), "{mode:?}: {plain:?}");
+                    }
+                    frames.insert(shown);
+                }
+                // `static` has only the spinner.
+                if mode == Mode::Static {
+                    assert_eq!(
+                        frames.len(),
+                        theme
+                            .glyphs()
+                            .spinner()
+                            .iter()
+                            .collect::<std::collections::HashSet<_>>()
+                            .len()
+                    );
+                } else {
+                    assert!(frames.len() > 2, "{mode:?} {level} stands still");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_of_speed_does_not_make_the_tide_jump() {
+        let frame = Duration::from_millis(33);
+        let mut wave = Wave::default();
+        let mut before = wave.advance(frame, None);
+        // The speed changes from none to very fast and back: each frame still moves the wave
+        // by no more than one frame of the fastest roll.
+        for (number, tokens) in [None, Some(1000.0), Some(20.0), Some(500.0), None]
+            .into_iter()
+            .cycle()
+            .take(200)
+            .enumerate()
+        {
+            let now = frame * u32::try_from(number + 2).unwrap();
+            let angle = wave.advance(now, tokens);
+            let moved = (angle - before).rem_euclid(std::f64::consts::TAU);
+            assert!(
+                moved > 0.0 && moved <= FAST_ROLL * frame.as_secs_f64() + 1e-9,
+                "{moved}"
+            );
+            before = angle;
+        }
+        let step = |tokens| Wave::default().advance(Duration::from_millis(100), tokens);
+        assert!(step(Some(120.0)) > step(Some(12.0)) && step(Some(12.0)) > step(None));
+    }
+
+    #[test]
+    fn orbit_has_a_dot_for_each_thing_that_runs_as_far_as_there_is_room() {
+        let theme = Theme::dark();
+        let dots = |running, width, tick| {
+            let shown = line(Mode::Orbit, tick, "working", width, running, &theme);
+            text::strip_ansi(&shown)
+                .matches(theme.glyph(Glyph::Bullet))
+                .count()
+        };
+        for tick in 0..40 {
+            assert_eq!(dots(0, 40, tick), 1);
+            assert_eq!(dots(3, 40, tick), 3);
+            assert_eq!(dots(11, 40, tick), 11);
+            // `working` and the gap take 9 of 14 columns.
+            assert_eq!(dots(11, 14, tick), 5);
+        }
     }
 
     #[test]

@@ -193,6 +193,8 @@ glyphs! {
     TodoActive => "\u{f192}", "◉", "[~]";
     TodoDone => "\u{f00c}", "✓", "[x]";
     Bullet => "●", "●", "*";
+    /// A place nothing is at, on the track of the `orbit` indicator.
+    Track => "·", "·", ".";
     MoreUp => "↑", "↑", "^";
     MoreDown => "↓", "↓", "v";
     Ellipsis => "…", "…", "...";
@@ -282,6 +284,9 @@ const BRAILLE: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧
 /// No `-` or `|`: next to the `--` rule and the `|` between segments they read as more of either.
 const ASCII_SPINNER: &[&str] = &[".", "o", "O", "o"];
 
+const STAR: &[&str] = &["·", "✢", "✳", "✶", "✻", "✽"];
+const ASCII_STAR: &[&str] = &[".", ":", "+", "*", "x", "X"];
+
 /// The symbol table of one [`GlyphLevel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Glyphs {
@@ -326,6 +331,14 @@ impl Glyphs {
         match self.level {
             GlyphLevel::Ascii => ASCII_SPINNER,
             _ => BRAILLE,
+        }
+    }
+
+    /// The frames of the `star` indicator, smallest first.
+    pub fn star(self) -> &'static [&'static str] {
+        match self.level {
+            GlyphLevel::Ascii => ASCII_STAR,
+            _ => STAR,
         }
     }
 
@@ -401,6 +414,13 @@ mod tests {
         }
         let ascii = Glyphs::new(GlyphLevel::Ascii);
         assert!(ascii.spinner().iter().all(|frame| frame.is_ascii()));
+        assert!(ascii.star().iter().all(|frame| frame.is_ascii()));
+        assert!(
+            Glyphs::default()
+                .star()
+                .iter()
+                .all(|frame| text::width(frame) == 1)
+        );
         assert!(ascii.bullets().iter().all(|bullet| bullet.is_ascii()));
         assert!(ascii.border().top_left.is_ascii() && ascii.table().middle[1].is_ascii());
     }

@@ -913,7 +913,20 @@ impl StatusPreset {
 }
 config_enum!(StatusSeparator { Dot = "dot", Bar = "bar", Powerline = "powerline", Space = "space" } default Dot);
 config_enum!(GlyphSetting { Auto = "auto", Unicode = "unicode", Nerd = "nerd", Ascii = "ascii" } default Auto);
-config_enum!(Indicator { Shimmer = "shimmer", Kitt = "kitt", Static = "static" } default Shimmer);
+config_enum!(
+    Indicator {
+        Shimmer = "shimmer",
+        Kitt = "kitt",
+        Static = "static",
+        Star = "star",
+        Bullet = "bullet",
+        Dots = "dots",
+        Tide = "tide",
+        Comet = "comet",
+        Breathe = "breathe",
+        Orbit = "orbit",
+    } default Shimmer
+);
 config_enum!(ToolStyle { Card = "card", Compact = "compact" } default Card);
 config_enum!(DiffView { Auto = "auto", Split = "split", Unified = "unified" } default Auto);
 config_enum!(DigestMode { Off = "off", Smol = "smol" } default Off);
