@@ -3323,6 +3323,27 @@ async fn a_message_end_carries_the_context_as_it_was_when_the_reply_landed() {
     assert_eq!(figures[1].0, session.agent.status().context_tokens);
 }
 
+#[tokio::test]
+async fn a_reply_that_counts_only_its_output_does_not_shrink_the_context() {
+    let mut session = start(Setup::default());
+    let counted = Usage {
+        input: 50_000,
+        output: 10,
+        ..Usage::default()
+    };
+    let output_only = Usage {
+        output: 10,
+        ..Usage::default()
+    };
+    session.mock.push("a", MockStep::text("one").with_usage(counted));
+    session
+        .mock
+        .push("a", MockStep::text("two").with_usage(output_only));
+    session.run("go").await;
+    session.run("go on").await;
+    assert!(session.agent.status().context_tokens > 50_000);
+}
+
 /// Entries of 1600 bytes (~400 tokens) that alternate between user and assistant.
 fn bulk(n: usize) -> Vec<ContextEntry> {
     (0..n)

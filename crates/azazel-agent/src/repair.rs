@@ -94,7 +94,7 @@ pub(crate) fn prepare(call_id: String, name: String, mut input: Value, tools: &[
     }
     // Arguments that were not JSON at all are refused whole, not guessed at.
     if input.get(INVALID_JSON_KEY).is_none() {
-        repair(&schema, &mut input, &mut repairs);
+        repair_call(tool.name(), &schema, &mut input, &mut repairs);
     }
     Prepared {
         call_id,
@@ -104,6 +104,63 @@ pub(crate) fn prepare(call_id: String, name: String, mut input: Value, tools: &[
         schema,
         repairs,
     }
+}
+
+/// `repair`, and for `edit` the names other harnesses give its fields.
+fn repair_call(tool: &str, schema: &Value, input: &mut Value, repairs: &mut Vec<String>) {
+    repair(schema, input, repairs);
+    if tool == "edit" && edit_fields(input, repairs) {
+        // The fields have the names of the schema now, so their values can be mended too.
+        repair(schema, input, repairs);
+    }
+}
+
+/// Other names of the fields of a replacement, and the field each stands for.
+const EDIT_FIELDS: [(&str, &str); 6] = [
+    ("oldText", "old"),
+    ("old_text", "old"),
+    ("old_string", "old"),
+    ("newText", "new"),
+    ("new_text", "new"),
+    ("new_string", "new"),
+];
+
+/// Gives the fields of an `edit` call their own names, and puts a single replacement sent beside
+/// `path` into `edits`. A field that is there under its own name is left alone. Says whether
+/// anything changed.
+fn edit_fields(input: &mut Value, repairs: &mut Vec<String>) -> bool {
+    let Some(object) = input.as_object_mut() else {
+        return false;
+    };
+    let before = repairs.len();
+    if !object.contains_key("edits") {
+        let mut single = Map::new();
+        let names = EDIT_FIELDS.iter().map(|(other, _)| *other);
+        for name in names.chain(["old", "new", "replace_all"]) {
+            if let Some(value) = object.remove(name) {
+                single.insert(name.to_string(), value);
+            }
+        }
+        if !single.is_empty() {
+            object.insert("edits".to_string(), Value::Array(vec![Value::Object(single)]));
+            repairs.push("the replacement was not in `edits`, moved there".to_string());
+        }
+    }
+    let edits = object.get_mut("edits").and_then(Value::as_array_mut);
+    for edit in edits.into_iter().flatten().filter_map(Value::as_object_mut) {
+        for (other, real) in EDIT_FIELDS {
+            if !edit.contains_key(real)
+                && let Some(value) = edit.remove(other)
+            {
+                edit.insert(real.to_string(), value);
+                let note = format!("`{other}` in `edits` is called `{real}`");
+                if !repairs.contains(&note) {
+                    repairs.push(note);
+                }
+            }
+        }
+    }
+    repairs.len() > before
 }
 
 /// Mends `input` against `schema`, adding a line to `repairs` for each change.
@@ -116,7 +173,7 @@ pub(crate) fn repair(schema: &Value, input: &mut Value, repairs: &mut Vec<String
 pub fn checked_input(tool: &dyn Tool, mut input: Value) -> Result<Value, String> {
     let schema = tool.schema();
     empty_lists(&schema, &mut input);
-    repair(&schema, &mut input, &mut Vec::new());
+    repair_call(tool.name(), &schema, &mut input, &mut Vec::new());
     match mismatch(tool.name(), &schema, &input) {
         Some(message) => Err(message),
         None => Ok(input),
@@ -442,6 +499,33 @@ mod tests {
         // Nested values are the tool's own to judge.
         assert!(say(json!({"path": "a", "edits": [{"old": "x"}]})).is_none());
         assert!(say(json!({"path": "a", "edits": [], "extra": 1})).is_none());
+    }
+
+    #[test]
+    fn an_edit_with_the_field_names_of_other_harnesses_is_mended() {
+        let mended = |mut input: Value| {
+            let mut repairs = Vec::new();
+            repair_call("edit", &edit_schema(), &mut input, &mut repairs);
+            (input, repairs.len())
+        };
+        let right = json!({"path": "a", "edits": [{"old": "x", "new": "y"}]});
+        for (old, new) in [
+            ("oldText", "newText"),
+            ("old_text", "new_text"),
+            ("old_string", "new_string"),
+        ] {
+            let listed = json!({"path": "a", "edits": [{old: "x", new: "y"}]});
+            assert_eq!(mended(listed), (right.clone(), 2));
+            let single = json!({"path": "a", old: "x", new: "y"});
+            assert_eq!(mended(single), (right.clone(), 3));
+        }
+        assert_eq!(mended(right.clone()), (right, 0));
+        // Both names at once: which one is meant is not guessed.
+        let both = json!({"path": "a", "edits": [{"old": "x", "oldText": "z", "new": "y"}]});
+        assert_eq!(mended(both.clone()), (both, 0));
+        // The value under another name is mended like any other.
+        let text = json!({"path": "a", "old_string": "x", "new_string": "y", "replace_all": "true"});
+        assert_eq!(mended(text).0["edits"][0]["replace_all"], json!(true));
     }
 
     #[test]

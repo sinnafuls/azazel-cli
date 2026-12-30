@@ -796,6 +796,29 @@ async fn a_refused_refresh_token_is_kept_with_the_providers_words_and_is_not_sen
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
 
+#[tokio::test]
+async fn a_renewal_answered_with_a_logout_asks_for_a_new_sign_in_and_is_not_sent_again() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "access_token": "", "shouldLogout": true })),
+        )
+        .mount(&server)
+        .await;
+    let provider = provider(Some(settings(&server, OAuthFlow::Pkce)));
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = store(dir.path(), Duration::ZERO);
+    for _ in 0..2 {
+        let error = credentials.resolve(&provider).await.unwrap_err();
+        assert!(
+            matches!(&error, AiError::Auth(said) if said.contains("run `azazel login gateway`")),
+            "{error:?}"
+        );
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
 /// An answer of the token endpoint with an `error` member.
 fn answer(status: u16, code: &str) -> ResponseTemplate {
     ResponseTemplate::new(status).set_body_json(json!({ "error": code }))

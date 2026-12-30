@@ -628,6 +628,14 @@ pub(crate) async fn token_request(
     map: &CredentialMap,
 ) -> Result<Tokens, OAuthError> {
     let body = post(http, call).await?;
+    // Cursor answers a session it will not renew with a success, an empty token and this flag.
+    if body.get("shouldLogout").and_then(Value::as_bool) == Some(true) {
+        return Err(OAuthError::Refused {
+            status: None,
+            code: "invalid_grant".to_string(),
+            description: "the provider has ended this sign-in".to_string(),
+        });
+    }
     map.read(&body)
         .ok_or_else(|| OAuthError::Protocol("the answer has no access_token".to_string()))
 }

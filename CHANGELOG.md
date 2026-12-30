@@ -5,6 +5,12 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Fixed
+
+- The context size shown for Cursor models, which also decides when a conversation is compacted, no longer drops to almost nothing after a tool call.
+- When Cursor ends a sign-in, azazel says so and names the command to sign in again, instead of reporting a network problem and trying again.
+- An `edit` call that names its fields the way other harnesses do (`oldText`, `old_string`, …) is carried out instead of refused.
+
 ## [0.54.2] - 2026-12-30
 
 ### Changed

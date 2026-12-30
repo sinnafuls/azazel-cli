@@ -1381,13 +1381,14 @@ impl Core {
             tokio::time::Instant::now(),
             self.cache_ttl.unwrap_or(DEFAULT_CACHE_TTL_SECS),
         ));
-        let tokens = meta.usage.context_tokens();
-        if tokens > 0 {
-            self.anchor = Some((self.entries.len() + 1, tokens));
+        let input = meta.usage.input + meta.usage.cache_read + meta.usage.cache_write;
+        // A reply that counts only its output says nothing about the size of the conversation:
+        // the anchor before it, or a pure estimate, is nearer.
+        if input > 0 {
+            self.anchor = Some((self.entries.len() + 1, meta.usage.context_tokens()));
         }
         // The request this answers now has a model and, when the provider counts, a size.
         let answered = locked(&self.last_request).as_ref().map(|sent| {
-            let input = meta.usage.input + meta.usage.cache_read + meta.usage.cache_write;
             Arc::new(RequestRecord {
                 model: Some(format!("{}/{}", meta.provider, meta.model)),
                 reported: (input > 0).then_some(input),
