@@ -11,6 +11,7 @@ mod antigravity;
 mod chat;
 mod claude;
 mod cline;
+mod cloudroom;
 mod codex;
 mod continue_dev;
 mod convert;
@@ -99,6 +100,7 @@ pub fn root_of(source: Source, env: &Env) -> PathBuf {
         Source::Openclaw => openclaw::root(env),
         Source::Antigravity => antigravity::root(env),
         Source::Copilot => copilot::root(env),
+        Source::Cloudroom => cloudroom::root(env),
     }
 }
 
@@ -131,6 +133,7 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
             Source::Openclaw => openclaw::scan(env, project),
             Source::Antigravity => antigravity::scan(env, project),
             Source::Copilot => copilot::scan(env, project),
+            Source::Cloudroom => cloudroom::scan(env, project),
         })
         .collect()
 }
@@ -163,6 +166,7 @@ fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         Source::Openclaw => openclaw::scan_project(env, project, found),
         Source::Antigravity => antigravity::scan_project(env, project, found),
         Source::Copilot => copilot::scan_project(env, project, found),
+        Source::Cloudroom => cloudroom::scan_project(env, project, found),
     }
     for note in &mut found.lossy {
         note.project = Some(project.to_path_buf());
@@ -194,6 +198,7 @@ fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
         Source::Openclaw => openclaw::read_chat(reference),
         Source::Antigravity => antigravity::read_chat(reference),
         Source::Copilot => copilot::read_chat(reference),
+        Source::Cloudroom => cloudroom::read_chat(reference),
     }
 }
 

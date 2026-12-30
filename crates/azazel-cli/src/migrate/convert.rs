@@ -1436,6 +1436,8 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
         // Its chats are not read.
         Source::Openclaw => return None,
         Source::Antigravity => return None,
+        // It keeps no conversations of its own.
+        Source::Cloudroom => return None,
         // The aliases Copilot CLI names in custom agents; `search` and `web` are narrowed to one.
         Source::Copilot => match name {
             "search" => "grep",

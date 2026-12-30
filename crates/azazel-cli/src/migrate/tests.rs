@@ -4047,6 +4047,27 @@ async fn copilot_brings_its_setup_without_printing_a_secret() {
     assert!(!report.render().contains("test-key-"), "{}", report.render());
 }
 
+// ---------------------------------------------------------------- Cloudroom
+
+#[tokio::test]
+async fn cloudroom_brings_its_skills_once_and_names_where_chats_come_from() {
+    let sandbox = Sandbox::new("cloudroom");
+    let found = sandbox.found(Source::Cloudroom);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    assert_eq!(found.count(Kind::Skills), 2);
+    let deploy = found.files.iter().find(|f| f.to.ends_with("deploy")).unwrap();
+    assert!(
+        deploy.from.starts_with(sandbox.path("home/.cloudroom")),
+        "{deploy:?}"
+    );
+    assert!(lossy(&found, "OpenCode"), "{:?}", found.lossy);
+    let report = sandbox.migrate(Source::Cloudroom, &everything()).await;
+    assert_eq!(
+        report.of(Source::Cloudroom, Kind::Skills, Status::Imported).len(),
+        2
+    );
+}
+
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.
