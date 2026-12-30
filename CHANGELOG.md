@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.54.0] - 2026-12-30
+
 ### Added
 
 - `/style` picks one of 17 ready-made looks with a preview, and `/style <name>` switches to one; add `colours` to take its theme too.
