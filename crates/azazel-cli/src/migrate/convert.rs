@@ -1421,6 +1421,7 @@ pub fn tool_name(source: Source, name: &str) -> Option<&'static str> {
         Source::Aider => return None,
         // Its chats are not read.
         Source::Openclaw => return None,
+        Source::Antigravity => return None,
         Source::Roo => match name {
             "read_file" => "read",
             "write_to_file" | "write_file" => "write",

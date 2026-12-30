@@ -7,6 +7,7 @@
 //! reports on every thing. The sources are only ever read.
 
 mod aider;
+mod antigravity;
 mod chat;
 mod claude;
 mod cline;
@@ -95,6 +96,7 @@ pub fn root_of(source: Source, env: &Env) -> PathBuf {
         Source::Editors => editors::root(env),
         Source::Aider => aider::root(env),
         Source::Openclaw => openclaw::root(env),
+        Source::Antigravity => antigravity::root(env),
     }
 }
 
@@ -125,6 +127,7 @@ pub fn scan(env: &Env, project: &Path, sources: &[Source]) -> Vec<Found> {
             Source::Editors => editors::scan(env, project),
             Source::Aider => aider::scan(env, project),
             Source::Openclaw => openclaw::scan(env, project),
+            Source::Antigravity => antigravity::scan(env, project),
         })
         .collect()
 }
@@ -155,6 +158,7 @@ fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         Source::Editors => editors::scan_project(env, project, found),
         Source::Aider => aider::scan_project(env, project, found),
         Source::Openclaw => openclaw::scan_project(env, project, found),
+        Source::Antigravity => antigravity::scan_project(env, project, found),
     }
     for note in &mut found.lossy {
         note.project = Some(project.to_path_buf());
@@ -184,6 +188,7 @@ fn read_chat(found: &Found, reference: &ChatRef) -> Result<Chat, String> {
         Source::Editors => Err("the chats of these programs are not read".to_string()),
         Source::Aider => aider::read_chat(reference),
         Source::Openclaw => openclaw::read_chat(reference),
+        Source::Antigravity => antigravity::read_chat(reference),
     }
 }
 

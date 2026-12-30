@@ -1,0 +1,13 @@
+{
+  // Made up for the tests.
+  "mcpServers": {
+    "docs": {
+      "command": "docs-server",
+      "env": { "DOCS_TOKEN": "test-key-mcp" },
+      "enabledTools": ["search"],
+      "disabledTools": ["delete"],
+      "timeoutSeconds": 30,
+      "tools": { "eager": true },
+    },
+  },
+}

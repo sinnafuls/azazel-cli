@@ -131,7 +131,7 @@ azazel --model <provider>/<model-id>
 If the project contains configuration that can run commands (hooks, extensions, MCP servers and similar), azazel
 asks once whether you trust it. See [trust](configuration.md#trust).
 
-Coming from pi, omp, jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI, Continue, Crush, Goose, Cline, Roo Code, Kilo Code, Aider or OpenClaw? `azazel migrate --dry-run` shows what `azazel migrate`
+Coming from pi, omp, jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI, Continue, Crush, Goose, Cline, Roo Code, Kilo Code, Aider, OpenClaw or Antigravity CLI? `azazel migrate --dry-run` shows what `azazel migrate`
 would bring over: models and roles, API keys, skills, commands, agents, MCP servers, rules, settings,
 conversations and memory. `azazel convert` does the same with the agent's help, and also deals with what
 `azazel migrate` leaves out. A new azazel home that finds one of these asks once in the terminal UI whether to bring

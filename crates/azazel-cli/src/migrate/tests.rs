@@ -3936,6 +3936,66 @@ async fn openclaw_brings_its_setup_and_workspace_without_printing_a_secret() {
     assert!(!report.render().contains("test-key-"), "{}", report.render());
 }
 
+// ---------------------------------------------------------------- Antigravity CLI
+
+#[tokio::test]
+async fn antigravity_brings_its_own_files_without_printing_a_secret() {
+    let sandbox = Sandbox::new("antigravity");
+    let found = sandbox.found(Source::Antigravity);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    for to in [
+        "rules/antigravity-agents.md",
+        "rules/antigravity/style.md",
+        "rules/antigravity-agent/old.md",
+        "skills/tidy",
+        "skills/ship",
+        "skills/old",
+    ] {
+        file_to(&found, to);
+    }
+    // Its copy of the file Gemini CLI reads is not taken again.
+    assert!(
+        !found
+            .files
+            .iter()
+            .any(|f| f.to.ends_with("antigravity-gemini.md"))
+    );
+    // `trigger` would be a regular expression to azazel.
+    assert!(!text_of(&found, "rules/antigravity/tests.md").contains("trigger"));
+    let docs = &found.servers[0];
+    assert_eq!(docs.timeout, Some(30));
+    assert_eq!(docs.entry["includeTools"][0], "search");
+    assert_eq!(docs.entry["excludeTools"][0], "delete");
+    for named in ["keyring", "conversations", "hooks", "permissions", "tools"] {
+        assert!(lossy(&found, named), "{named}: {:?}", found.lossy);
+    }
+    let report = sandbox.migrate(Source::Antigravity, &everything()).await;
+    assert_eq!(report.count(Status::Failed), 0, "{}", report.render());
+    assert!(!report.render().contains("test-key-"), "{}", report.render());
+}
+
+#[test]
+fn antigravity_and_gemini_cli_share_a_directory_and_nothing_else() {
+    let sandbox = Sandbox::new("antigravity");
+    let gemini = sandbox.found(Source::Gemini);
+    let ours = sandbox.found(Source::Antigravity);
+    for file in &gemini.files {
+        assert!(
+            !ours.files.iter().any(|other| other.from == file.from),
+            "{file:?}"
+        );
+    }
+    assert!(
+        ours.servers
+            .iter()
+            .all(|s| !gemini.servers.iter().any(|g| g.name == s.name))
+    );
+
+    std::fs::remove_dir_all(sandbox.path("home/.gemini/config")).unwrap();
+    std::fs::remove_dir_all(sandbox.path("home/.gemini/antigravity-cli")).unwrap();
+    assert!(antigravity::scan(&sandbox.env(), &sandbox.project()).is_none());
+}
+
 // ---------------------------------------------------------------- several projects
 
 /// A project with a command of its own for pi.
