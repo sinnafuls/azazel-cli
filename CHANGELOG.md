@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.53.0] - 2026-12-30
+
 ### Added
 
 - `azazel migrate` brings over Kilo Code too (`--from kilo`): its providers and models, API keys, skills, commands and workflows, agents and custom modes, rules, MCP servers, approval mode and chats.
