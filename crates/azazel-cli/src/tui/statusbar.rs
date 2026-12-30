@@ -291,7 +291,7 @@ impl Tui {
             cost.filter(|_| self.facts.billing == Billing::Metered),
             self.env.config.limits.warn_cost_usd,
             self.context_fill(),
-            self.overlay.is_some() || !self.waiting.is_empty() || self.queued.len() > 0,
+            self.overlay.is_some() || !self.waiting.is_empty() || !self.queued.is_empty(),
         )
     }
 
