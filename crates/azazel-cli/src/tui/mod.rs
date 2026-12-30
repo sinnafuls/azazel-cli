@@ -1366,11 +1366,16 @@ impl Tui {
                 max_rows: composer::max_rows(height),
             };
             let theme = painted.as_ref().unwrap_or(&self.theme);
-            let (lines, (row, column)) = composer::render(&self.editor, &composer, width, theme);
+            let room = height.saturating_sub(bottom.len());
+            let (lines, (row, column)) = self.input_lines(&composer, width, room, theme);
             cursor = Some((bottom.len() as u16 + row, column));
             bottom.extend(lines);
         }
-        bottom.push(self.status_line(width));
+        // The input has its status line; a box in its place gets it below.
+        let replaced = self.overlay.is_some() || self.term_open() || self.btw.is_some();
+        if replaced && self.status_wanted() {
+            bottom.push(self.status_line(width));
+        }
 
         // The roster takes the keyboard only while the input has it to give.
         if self.overlay.is_some() || self.btw.is_some() || self.term_open() {

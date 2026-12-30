@@ -6,7 +6,11 @@
 //! ──────────────────────────────────────────────────────────
 //! ```
 
-use super::editor::Editor;
+mod shapes;
+
+pub use shapes::{Footer, Panel, Scene, Shape, render_shape};
+
+use super::editor::{Editor, EditorView};
 use crate::glyphs::Glyph;
 use crate::render::Line;
 use crate::text;
@@ -41,15 +45,7 @@ pub fn max_rows(rows: usize) -> usize {
 /// on its side (`↑ 3 more`).
 pub fn render(editor: &Editor, composer: &Composer, width: usize, theme: &Theme) -> (Vec<Line>, (u16, u16)) {
     let prompt = theme.paint(composer.prompt_role, composer.prompt);
-    let mut view = editor.view(width, composer.max_rows, theme, &prompt);
-    if editor.is_empty() && editor.ghost().is_none() && !composer.placeholder.is_empty() {
-        let room = width.saturating_sub(usize::from(view.cursor.1));
-        let hint = text::truncate(composer.placeholder, room, theme.glyph(Glyph::Ellipsis));
-        if let Some(first) = view.lines.first_mut() {
-            first.push_str(&theme.paint(Role::Muted, &hint));
-        }
-    }
-    let more = |arrow: &str, hidden: usize| (hidden > 0).then(|| format!("{arrow} {hidden} more"));
+    let mut view = input(editor, composer, width, &prompt, theme);
     let mut lines = Vec::with_capacity(view.lines.len() + 2);
     lines.push(rule(
         width,
@@ -67,6 +63,24 @@ pub fn render(editor: &Editor, composer: &Composer, width: usize, theme: &Theme)
         theme,
     ));
     (lines, (view.cursor.0.saturating_add(1), view.cursor.1))
+}
+
+/// The visible rows of the input behind `prompt`, with the placeholder while there is nothing.
+fn input(editor: &Editor, composer: &Composer, width: usize, prompt: &str, theme: &Theme) -> EditorView {
+    let mut view = editor.view(width, composer.max_rows, theme, prompt);
+    if editor.is_empty() && editor.ghost().is_none() && !composer.placeholder.is_empty() {
+        let room = width.saturating_sub(usize::from(view.cursor.1));
+        let hint = text::truncate(composer.placeholder, room, theme.glyph(Glyph::Ellipsis));
+        if let Some(first) = view.lines.first_mut() {
+            first.push_str(&theme.paint(Role::Muted, &hint));
+        }
+    }
+    view
+}
+
+/// `↑ 3 more`: the rows of input scrolled out of view on one side, when there are any.
+fn more(arrow: &str, hidden: usize) -> Option<String> {
+    (hidden > 0).then(|| format!("{arrow} {hidden} more"))
 }
 
 /// A full-width rule (`─`, or `-` at the `ascii` glyph level) in the colour of `role`.

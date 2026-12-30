@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
 
-use azazel_tui::components::composer;
+use azazel_tui::components::composer::{self, Shape};
 use azazel_tui::modal::{self, Modal, Screen};
 use azazel_tui::{HistoryItem, text};
 
@@ -37,6 +37,11 @@ pub(super) struct Backdrop {
 }
 
 impl Backdrop {
+    /// Nothing has been written to the transcript.
+    pub(super) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
     /// Remembers what a frame writes to the transcript.
     pub(super) fn record(&mut self, history: &[HistoryItem]) {
         let mut rows = Vec::new();
@@ -187,8 +192,15 @@ impl Tui {
         let zone = height.saturating_sub(self.pinned_rows.max(2));
         let backdrop = behind(&self.backdrop.rows, &popup.waiting, &live, zone);
         let activity = self.voice_status().or_else(|| self.rule_status());
-        let working = composer::rule(width, activity.as_deref(), None, self.rule_role(), &self.theme);
-        let status = self.status_line(width);
+        // Only the two rules keep the working status in a rule; the other shapes give it a row.
+        let working = match self.input_shape() {
+            Shape::Rules => composer::rule(width, activity.as_deref(), None, self.rule_role(), &self.theme),
+            _ => activity.clone().unwrap_or_default(),
+        };
+        let status = match self.status_wanted() {
+            true => self.status_line(width),
+            false => String::new(),
+        };
         let painted = popup.screen.render(
             self.renderer.get_mut(),
             &Screen {

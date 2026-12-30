@@ -4,16 +4,25 @@
 
 use std::time::{Duration, Instant};
 
-use azazel_core::config::{StatusPreset, StatusSeparator, StatuslineConfig};
+use azazel_core::PermissionMode;
+use azazel_core::config::{InputShape, StatusPreset, StatusSeparator, StatuslineConfig};
 use azazel_core::process::{RunOptions, Shell, run as run_command};
 use azazel_tools::TodoStatus;
-use azazel_tui::{Line, text};
+use azazel_tui::components::composer::{self, Composer, Footer, Panel, Scene, Shape};
+use azazel_tui::components::format_elapsed;
+use azazel_tui::components::status::{self, Segment};
+use azazel_tui::{Glyph, Line, Theme, text};
 
+use super::backend::Billing;
 use super::overlay::{Action, Overlay};
 use super::statusedit::StatusEditor;
 use super::statusline::{self, Layout, Name};
-use super::{Internal, Tui};
+use super::{Internal, Tui, view};
 
+/// The context share, in percent, from which the `hush` input shows the status line.
+const HUSH_FULL: u64 = 85;
+/// Columns of the running call's summary in the `cockpit` input.
+const STEP_WIDTH: usize = 20;
 /// The program of `statusline.command` is ended when it takes longer than this.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 /// The program runs when what it is given has changed, and no more often than this.
@@ -82,6 +91,21 @@ impl StatusBar {
     }
 }
 
+/// Whether the `hush` input shows the status line: no guard is left, the money spent (`cost`,
+/// with an API key) passed the warning at `limit`, the context is nearly full, or something
+/// waits.
+fn needs_the_user(
+    mode: PermissionMode,
+    cost: Option<f64>,
+    limit: f64,
+    context: Option<(u64, u64)>,
+    waiting: bool,
+) -> bool {
+    let costly = limit > 0.0 && cost.is_some_and(|cost| cost >= limit);
+    let full = context.is_some_and(|(used, window)| used.saturating_mul(100) / window >= HUSH_FULL);
+    mode == PermissionMode::Bypass || costly || full || waiting
+}
+
 /// The first line `command` prints when it is given `payload` on its standard input.
 async fn first_line(shell: Shell, command: String, cwd: std::path::PathBuf, payload: String) -> CommandLine {
     // Only what the program prints on its standard output is its answer.
@@ -148,6 +172,24 @@ impl Tui {
     /// Session facts on the left, the model and its thinking level against the right edge, or
     /// whatever `[statusline]` asks for.
     pub(super) fn status_line(&self, width: usize) -> Line {
+        let (left, right) = self.status_sides(width);
+        Footer {
+            left: &left,
+            right: &right,
+            separator: self.status.layout.separator,
+            context: self.context_fill(),
+        }
+        .line(width, &self.theme)
+    }
+
+    /// Tokens in the context window and its size, while the size is known.
+    pub(super) fn context_fill(&self) -> Option<(u64, u64)> {
+        let status = self.backend.status();
+        (status.context_window > 0).then_some((status.context_tokens, status.context_window))
+    }
+
+    /// The segments of the two sides of a status line `width` columns wide.
+    pub(super) fn status_sides(&self, width: usize) -> (Vec<Segment>, Vec<Segment>) {
         let status = self.backend.status();
         let facts = &self.facts;
         let layout = &self.status.layout;
@@ -213,7 +255,100 @@ impl Tui {
             profile: facts.profile.as_deref(),
             thinking: &status.thinking.to_string(),
         }
-        .render(layout, self.status.command.line.as_deref(), width, &self.theme)
+        .sides(layout, self.status.command.line.as_deref(), width, &self.theme)
+    }
+
+    /// The shape `tui.input` names.
+    pub(super) fn input_shape(&self) -> Shape {
+        match self.env.config.tui.input {
+            InputShape::Rules => Shape::Rules,
+            InputShape::Claude => Shape::Claude,
+            InputShape::Codex => Shape::Codex,
+            InputShape::Pi => Shape::Pi,
+            InputShape::Band => Shape::Band,
+            InputShape::Box => Shape::Box,
+            InputShape::Bare => Shape::Bare,
+            InputShape::Dock => Shape::Dock,
+            InputShape::Field => Shape::Field,
+            InputShape::Rail => Shape::Rail,
+            InputShape::Fuse => Shape::Fuse,
+            InputShape::Metro => Shape::Metro,
+            InputShape::Ledger => Shape::Ledger,
+            InputShape::Hush => Shape::Hush,
+            InputShape::Cockpit => Shape::Cockpit,
+        }
+    }
+
+    /// Whether the status line is drawn. The `hush` input has one only when something needs the
+    /// user: no guard is left, money or context runs short, or something waits.
+    pub(super) fn status_wanted(&self) -> bool {
+        if self.env.config.tui.input != InputShape::Hush {
+            return true;
+        }
+        let cost = self.backend.status().usage.cost_usd;
+        needs_the_user(
+            self.backend.mode(),
+            cost.filter(|_| self.facts.billing == Billing::Metered),
+            self.env.config.limits.warn_cost_usd,
+            self.context_fill(),
+            self.overlay.is_some() || !self.waiting.is_empty() || self.queued.len() > 0,
+        )
+    }
+
+    /// What the running call is at and for how long, for the `cockpit` input.
+    fn current_step(&self) -> Option<String> {
+        let tool = self.tools.last()?;
+        let summary = view::tool_summary(&tool.name, &tool.input);
+        let summary = view::redacted(summary, self.env.config.tui.redact);
+        let summary = text::truncate(&summary, STEP_WIDTH, self.theme.glyph(Glyph::Ellipsis));
+        Some(format!("{summary} {}", format_elapsed(tool.started.elapsed())))
+    }
+
+    /// The input in the shape `tui.input` names, with the status line where that shape has it,
+    /// in `height` rows of a window `width` columns wide.
+    pub(super) fn input_lines(
+        &self,
+        composer: &Composer,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+    ) -> (Vec<Line>, (u16, u16)) {
+        let shape = self.input_shape();
+        let (left, right) = match self.status_wanted() {
+            true => self.status_sides(width),
+            false => Default::default(),
+        };
+        let context = self.context_fill();
+        let usage = self.backend.status().usage;
+        let step = (shape == Shape::Cockpit).then(|| self.current_step()).flatten();
+        let speed = self.rate.current(Instant::now()).filter(|_| self.busy);
+        let mut speeds: Vec<f64> = self.rate.history().collect();
+        speeds.extend(speed);
+        let cost = usage
+            .cost_usd
+            .filter(|_| self.facts.billing == Billing::Metered)
+            .map(|cost| status::cost(cost, theme));
+        let now = jiff::Zoned::now();
+        let scene = Scene {
+            footer: self.status_wanted().then_some(Footer {
+                left: &left,
+                right: &right,
+                separator: self.status.layout.separator,
+                context,
+            }),
+            context,
+            busy: self.busy,
+            above: !self.transcript.is_empty() || !self.backdrop.is_empty(),
+            clock: (now.hour() as u8, now.minute() as u8),
+            panel: Panel {
+                step: step.as_deref(),
+                speed,
+                speeds: &speeds,
+                tokens: (usage.input + usage.cache_read + usage.cache_write, usage.output),
+                cost: cost.as_deref(),
+            },
+        };
+        composer::render_shape(shape, &self.editor, composer, &scene, width, height, theme)
     }
 
     /// Starts what feeds the status line, where it is due: the program of
@@ -227,7 +362,9 @@ impl Tui {
     /// on, or the program of `statusline.command` may run again.
     pub(super) fn status_deadline(&self) -> Option<Instant> {
         let layout = &self.status.layout;
-        let clock = layout.shows(Name::Time).then(|| {
+        // The `ledger` input writes the time beside what is being typed.
+        let ledger = self.env.config.tui.input == InputShape::Ledger;
+        let clock = (layout.shows(Name::Time) || ledger).then(|| {
             let now = jiff::Zoned::now();
             let second = Duration::from_secs(1);
             let into_second = Duration::from_nanos(u64::try_from(now.subsec_nanosecond()).unwrap_or(0));
@@ -408,10 +545,7 @@ impl Tui {
     /// `/statusline`: the popup that picks a preset and a separator and puts segments on the
     /// line, takes them off and orders them.
     pub(super) fn open_statusline(&mut self) {
-        let subscription = matches!(
-            self.backend.facts().billing,
-            super::backend::Billing::Subscription { .. }
-        );
+        let subscription = matches!(self.backend.facts().billing, Billing::Subscription { .. });
         let editor = StatusEditor::new(&self.env.config.statusline, subscription);
         self.overlay = Some(Overlay::status(editor, Action::Statusline));
     }
@@ -479,6 +613,20 @@ mod tests {
             payload.to_string(),
         )
         .await
+    }
+
+    #[test]
+    fn the_hush_input_has_a_status_line_only_when_something_needs_the_user() {
+        use PermissionMode::{Auto, Bypass};
+        let calm = |context| needs_the_user(Auto, Some(0.5), 1.0, context, false);
+        assert!(!calm(Some((84, 100))));
+        assert!(!calm(None));
+        assert!(calm(Some((85, 100))));
+        assert!(needs_the_user(Bypass, None, 0.0, None, false));
+        assert!(needs_the_user(Auto, Some(1.0), 1.0, None, false));
+        // No limit warns of no cost.
+        assert!(!needs_the_user(Auto, Some(100.0), 0.0, None, false));
+        assert!(needs_the_user(Auto, None, 0.0, None, true));
     }
 
     #[test]

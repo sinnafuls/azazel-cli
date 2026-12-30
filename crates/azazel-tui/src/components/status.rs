@@ -35,6 +35,16 @@ pub enum Separator {
     Space,
     /// Every segment is a block of colour; with a Nerd Font an arrow ends each block.
     Powerline,
+    /// ` / `
+    Slash,
+    /// A thin chevron with a Nerd Font, else as [`Separator::Dot`].
+    Chevron,
+    /// Blocks of colour with round ends.
+    Round,
+    /// Each segment on its own, on a quiet background with round ends.
+    Pills,
+    /// The line is a bar that fills with the context window; see [`gauge`].
+    Gauge,
 }
 
 /// One piece of the status line.
@@ -147,6 +157,7 @@ struct Style<'a> {
     between: &'static str,
     between_width: usize,
     blocks: bool,
+    kind: Separator,
 }
 
 impl<'a> Style<'a> {
@@ -155,22 +166,38 @@ impl<'a> Style<'a> {
             Separator::Dot => theme.glyph(Glyph::Separator),
             Separator::Bar => theme.glyph(Glyph::SeparatorBar),
             Separator::Space => "  ",
-            Separator::Powerline => "",
+            Separator::Slash => theme.glyph(Glyph::SeparatorSlash),
+            Separator::Chevron => theme.glyph(Glyph::SeparatorChevron),
+            Separator::Pills => " ",
+            Separator::Gauge => "   ",
+            Separator::Powerline | Separator::Round => "",
         };
         Style {
             theme,
             between,
             between_width: text::width(between),
-            blocks: separator == Separator::Powerline,
+            blocks: matches!(separator, Separator::Powerline | Separator::Round),
+            kind: separator,
         }
     }
 
     /// The arrow that ends a block on `side`; empty where the symbols have none.
     fn arrow(&self, side: Side) -> &'static str {
-        self.theme.glyph(match side {
-            Side::Left => Glyph::PowerRight,
-            Side::Right => Glyph::PowerLeft,
+        self.theme.glyph(match (self.kind, side) {
+            (Separator::Round, Side::Left) => Glyph::RoundRight,
+            (Separator::Round, Side::Right) => Glyph::RoundLeft,
+            (_, Side::Left) => Glyph::PowerRight,
+            (_, Side::Right) => Glyph::PowerLeft,
         })
+    }
+
+    /// The round end at the outer edge of a side, which no arrow gives it.
+    fn cap(&self, side: Side) -> &'static str {
+        match (self.kind, side) {
+            (Separator::Round, Side::Left) => self.theme.glyph(Glyph::RoundLeft),
+            (Separator::Round, Side::Right) => self.theme.glyph(Glyph::RoundRight),
+            _ => "",
+        }
     }
 
     /// Whether `segments[at]` shares the block (or the place between two separators) of the
@@ -192,9 +219,18 @@ impl<'a> Style<'a> {
                 if segment.styled.is_none() {
                     width += 2 + arrow;
                 }
-            } else if at > 0 {
-                width += self.between_width;
+            } else {
+                if at > 0 {
+                    width += self.between_width;
+                }
+                // The two ends of a pill, or the spaces that stand for them.
+                if self.kind == Separator::Pills && segment.styled.is_none() {
+                    width += 2;
+                }
             }
+        }
+        if segments.iter().any(|segment| segment.styled.is_none()) {
+            width += text::width(self.cap(side));
         }
         width
     }
@@ -213,6 +249,9 @@ impl<'a> Style<'a> {
         if self.blocks {
             return self.draw_blocks(segments, side);
         }
+        if self.kind == Separator::Pills {
+            return self.draw_pills(segments);
+        }
         let between = self.theme.paint(Role::Muted, self.between);
         let mut line = String::new();
         for (at, segment) in segments.iter().enumerate() {
@@ -224,6 +263,44 @@ impl<'a> Style<'a> {
             line.push_str(&segment.paint(self.theme));
         }
         line
+    }
+
+    fn draw_pills(&self, segments: &[&Segment]) -> String {
+        let theme = self.theme;
+        let color = theme.color(Role::SelectedBg);
+        let end = |glyph: Glyph| match theme.glyph(glyph) {
+            "" => format!("{} {RESET}", theme.bg_color(color)),
+            cap => format!("{}{cap}{RESET}", theme.fg_color(color)),
+        };
+        let mut line = String::new();
+        for (at, segment) in segments.iter().enumerate() {
+            let joins = Self::joins(segments, at);
+            if at > 0 && !joins {
+                line.push(' ');
+            }
+            if segment.styled.is_some() {
+                line.push_str(&segment.paint(theme));
+                continue;
+            }
+            if joins {
+                // The pill of the segment before it goes on: take its end off again.
+                let closed = end(Glyph::RoundRight);
+                line.truncate(line.len() - closed.len());
+                line.push_str(&theme.bg_color(color));
+                line.push(' ');
+            } else {
+                line.push_str(&end(Glyph::RoundLeft));
+            }
+            line.push_str(&theme.bg_color(color));
+            for (role, text) in &segment.spans {
+                let role = if *role == Role::Muted { Role::Text } else { *role };
+                line.push_str(&theme.fg(role));
+                line.push_str(text);
+            }
+            line.push_str(RESET);
+            line.push_str(&end(Glyph::RoundRight));
+        }
+        close(line)
     }
 
     /// The background of the block that starts with `first`, the `nth` block of its side.
@@ -270,6 +347,11 @@ impl<'a> Style<'a> {
             };
             let before = nth.checked_sub(1).and_then(|nth| blocks[nth].1);
             let after = blocks.get(nth + 1).and_then(|(_, color)| *color);
+            let cap = self.cap(side);
+            if side == Side::Left && before.is_none() && !cap.is_empty() {
+                line.push_str(&theme.fg_color(color));
+                line.push_str(cap);
+            }
             if side == Side::Right && !arrow.is_empty() {
                 line.push_str(&background(before));
                 line.push_str(&theme.fg_color(color));
@@ -295,6 +377,11 @@ impl<'a> Style<'a> {
                 line.push_str(&background(after));
                 line.push_str(&theme.fg_color(color));
                 line.push_str(arrow);
+            }
+            if side == Side::Right && after.is_none() && !cap.is_empty() {
+                line.push_str(&background(None));
+                line.push_str(&theme.fg_color(color));
+                line.push_str(cap);
             }
         }
         close(line)
@@ -353,6 +440,9 @@ pub fn render(
     if width == 0 {
         return String::new();
     }
+    if separator == Separator::Gauge {
+        return gauge(left, right, None, width, theme);
+    }
     let style = Style::new(separator, theme);
     let mut left: Vec<&Segment> = left.iter().filter(|segment| segment.width > 0).collect();
     let mut right: Vec<&Segment> = right.iter().filter(|segment| segment.width > 0).collect();
@@ -370,6 +460,95 @@ pub fn render(
     let right = text::truncate(&style.draw(&right, Side::Right), room, ellipsis);
     line.extend(std::iter::repeat_n(' ', width - used - text::width(&right)));
     line.push_str(&right);
+    line
+}
+
+/// The columns `segments` take as the left side of a line, or as its right side.
+pub fn side_width(segments: &[Segment], separator: Separator, right: bool, theme: &Theme) -> usize {
+    let side = if right { Side::Right } else { Side::Left };
+    let segments: Vec<&Segment> = segments.iter().filter(|segment| segment.width > 0).collect();
+    Style::new(separator, theme).width(&segments, side)
+}
+
+/// The status line as a bar the whole width of the line, filled as far as the context window
+/// is full: `fill` is the tokens in it and its size. A plain bar while the size is unknown.
+pub fn gauge(
+    left: &[Segment],
+    right: &[Segment],
+    fill: Option<(u64, u64)>,
+    width: usize,
+    theme: &Theme,
+) -> Line {
+    let style = Style::new(Separator::Gauge, theme);
+    let mut left: Vec<&Segment> = left.iter().filter(|segment| segment.width > 0).collect();
+    let mut right: Vec<&Segment> = right.iter().filter(|segment| segment.width > 0).collect();
+    // A column of margin at each end.
+    while style.wanted(&left, &right) + 2 > width && drop_one(&mut left, &mut right) {}
+
+    let spans = |segments: &[&Segment]| {
+        let mut out: Vec<(Role, String)> = Vec::new();
+        for (at, segment) in segments.iter().enumerate() {
+            if Style::joins(segments, at) {
+                out.push((Role::Text, " ".to_string()));
+            } else if at > 0 {
+                out.push((Role::Text, style.between.to_string()));
+            }
+            match &segment.styled {
+                Some(styled) => out.push((Role::Text, text::strip_ansi(styled))),
+                None => out.extend(segment.spans.iter().cloned()),
+            }
+        }
+        out
+    };
+    let mut cells = vec![(Role::Text, " ".to_string())];
+    cells.extend(spans(&left));
+    let used = 1 + style.width(&left, Side::Left);
+    let pad = width.saturating_sub(used + style.width(&right, Side::Right) + 1);
+    cells.push((Role::Text, " ".repeat(pad)));
+    cells.extend(spans(&right));
+
+    let percent = fill.and_then(|(used, window)| (used * 100).checked_div(window));
+    let filled = percent.map_or(0, |percent| width * percent.min(100) as usize / 100);
+    let accent = percent.and_then(context_role).unwrap_or(Role::Accent);
+    let ink = match theme.color(Role::Surface) {
+        Color::Default if theme.is_light() => Color::Rgb(255, 255, 255),
+        Color::Default => Color::Rgb(0, 0, 0),
+        color => color,
+    };
+    let ellipsis = theme.glyph(Glyph::Ellipsis);
+    let mut line = String::new();
+    let mut at = 0;
+    let mut painted = None;
+    let whole = cells.iter().map(|(_, text)| text::width(text)).sum::<usize>();
+    // The last span stands for the margin at the right end.
+    cells.push((Role::Text, " ".repeat(width.saturating_sub(whole))));
+    for (role, span) in &cells {
+        let mut buffer = [0u8; 4];
+        for c in span.chars() {
+            let cell = text::width(c.encode_utf8(&mut buffer));
+            if at + cell > width {
+                break;
+            }
+            let now = (at < filled, *role);
+            if painted != Some(now) {
+                if now.0 {
+                    line.push_str(&theme.bg_color(theme.color(accent)));
+                    line.push_str(&theme.fg_color(ink));
+                } else {
+                    line.push_str(&theme.bg(Role::SelectedBg));
+                    line.push_str(&theme.fg(*role));
+                }
+                painted = Some(now);
+            }
+            line.push(c);
+            at += cell;
+        }
+    }
+    let cut = whole > width;
+    line.push_str(RESET);
+    if cut {
+        return text::truncate(&line, width, ellipsis);
+    }
     line
 }
 
@@ -715,6 +894,40 @@ mod tests {
     }
 
     #[test]
+    fn the_new_separators_set_segments_apart() {
+        let left = muted(&["ask", "~/src"]);
+        let line = |separator, theme: &Theme| shown(&left, &[], separator, 40, theme);
+        assert_eq!(line(Separator::Slash, &Theme::dark()), "ask / ~/src");
+        assert_eq!(line(Separator::Chevron, &nerd()), "ask \u{e0b1} ~/src");
+        assert_eq!(line(Separator::Chevron, &Theme::dark()), "ask · ~/src");
+        assert_eq!(
+            line(Separator::Round, &nerd()),
+            "\u{e0b6} ask \u{e0b4} ~/src \u{e0b4}"
+        );
+        assert_eq!(line(Separator::Round, &ascii()), " ask  ~/src ");
+        assert_eq!(
+            line(Separator::Pills, &nerd()),
+            "\u{e0b6}ask\u{e0b4} \u{e0b6}~/src\u{e0b4}"
+        );
+        assert_eq!(line(Separator::Pills, &ascii()), " ask   ~/src ");
+    }
+
+    #[test]
+    fn the_gauge_fills_as_far_as_the_context_is_full() {
+        let theme = Theme::dark();
+        let left = muted(&["ask"]);
+        let right = muted(&["m"]);
+        let filled = theme.bg_color(theme.color(Role::Accent));
+        let empty = gauge(&left, &right, None, 20, &theme);
+        assert_eq!(text::strip_ansi(&empty), " ask              m ");
+        assert!(!empty.contains(&filled), "{empty:?}");
+        let half = gauge(&left, &right, Some((50, 100)), 20, &theme);
+        let at = half.find(&theme.bg(Role::SelectedBg)).unwrap();
+        assert!(half.starts_with(&filled), "{half:?}");
+        assert_eq!(text::width(&half[..at]), 10);
+    }
+
+    #[test]
     fn text_with_its_own_colours_is_shown_as_it_is() {
         let theme = Theme::dark();
         let left = [Segment::styled("\x1b[32mmain\x1b[0m ~/src")];
@@ -747,6 +960,11 @@ mod tests {
                 Separator::Bar,
                 Separator::Space,
                 Separator::Powerline,
+                Separator::Slash,
+                Separator::Chevron,
+                Separator::Round,
+                Separator::Pills,
+                Separator::Gauge,
             ] {
                 for width in 0..=200 {
                     let line = render(&left, &right, separator, width, &theme);
@@ -754,6 +972,12 @@ mod tests {
                         text::width(&line) <= width,
                         "{level} {separator:?} at {width}: {line:?}"
                     );
+                    if level == GlyphLevel::Ascii {
+                        // The test's own segments hold symbols; what is added must not.
+                        let added =
+                            text::strip_ansi(&line).replace(['⑂', '◫', '⬢', '⚑', '·', '━', '╸', '─'], "");
+                        assert!(added.is_ascii(), "{separator:?} at {width}: {added:?}");
+                    }
                     if width >= 30 {
                         assert_eq!(text::width(&line), width, "{level} {separator:?} at {width}");
                     }

@@ -8,6 +8,7 @@ GitHub are its section here.
 ### Added
 
 - Seven more working indicators for `tui.indicator` (`star`, `bullet`, `dots`, `tide`, `comet`, `breathe`, `orbit`) and four themes for `tui.theme` (`clay`, `slate`, `violet`, `phosphor`).
+- The input has fifteen shapes: set `tui.input` or pick Input shape in `/settings`. The status line gains the separators `slash`, `chevron`, `round`, `pills` and `gauge`, and the presets `claude`, `codex` and `pi`.
 
 ## [0.53.0] - 2026-12-30
 

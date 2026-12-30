@@ -13,9 +13,9 @@ use toml::{Table, Value};
 use crate::config::{
     AdvisorWhen, Autocomplete, BackgroundApproval, CacheWarming, CheckReport, CodeFirstListing, Config,
     DesktopNotify, DestructivePolicy, DiffView, DigestMode, EditorMode, GlyphSetting, ImageMode, Indicator,
-    LspInstall, ModelRouting, PasteMode, PatchMode, PermissionMode, ProcessPriority, ProfileReset, QueueMode,
-    ReadGuard, RemoteAccess, ScreenDriver, ScreenForeground, SessionResume, StatusPreset, StatusSeparator,
-    TelemetryExporter, ToolStyle, WorktreeTarget, WriteSeverity,
+    InputShape, LspInstall, ModelRouting, PasteMode, PatchMode, PermissionMode, ProcessPriority,
+    ProfileReset, QueueMode, ReadGuard, RemoteAccess, ScreenDriver, ScreenForeground, SessionResume,
+    StatusPreset, StatusSeparator, TelemetryExporter, ToolStyle, WorktreeTarget, WriteSeverity,
 };
 
 /// A page of the settings screen.
@@ -278,6 +278,8 @@ settings! {
             "Rows the todo list above the input takes at most; 0 hides it.";
         "tui.tool_style": Choice(ToolStyle::NAMES), "Tool calls",
             "card frames each tool call; compact shows a finished call on one row.", live;
+        "tui.input": Choice(InputShape::NAMES), "Input shape",
+            "How the input looks: rules is two lines around it; the other shapes frame it differently.", live;
         "tui.diff_view": Choice(DiffView::NAMES), "Diff layout",
             "How /diff shows a file: split (old beside new), unified (one column), or auto (split from 140 columns on).";
         "tui.redact": Switch, "Hide secrets in what is shown",

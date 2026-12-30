@@ -1909,7 +1909,7 @@ mod tests {
             f.home_text()
         );
         // A heading takes no press.
-        let heading = spot(&screen, "Notifications");
+        let heading = spot(&screen, "Interface");
         screen.on_mouse(MouseKind::Press, Some(heading));
         assert_eq!(selected_name(&screen), "tui.session_accent");
 
@@ -1970,6 +1970,8 @@ mod tests {
         // The headings are in the list.
         let shown = rows(&screen, 100, 30);
         assert!(shown.contains(&"Interface".to_string()), "{shown:#?}");
+        screen.go_to("notify.bell");
+        let shown = rows(&screen, 100, 30);
         assert!(shown.contains(&"Notifications".to_string()), "{shown:#?}");
     }
 

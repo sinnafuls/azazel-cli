@@ -642,6 +642,8 @@ config_table!(TuiConfig {
     /// such as `target/` and `node_modules/` are still skipped).
     complete_ignored: bool = false,
     tool_style: ToolStyle = ToolStyle::Card,
+    /// How the input looks: two rules, or another shape.
+    input: InputShape = InputShape::Rules,
     /// How `/diff` shows a file: old beside new (`split`), in one column (`unified`), or split
     /// from 140 columns on (`auto`).
     diff_view: DiffView = DiffView::Auto,
@@ -904,14 +906,25 @@ config_enum!(TelemetryExporter { Off = "off", Otlp = "otlp", Langsmith = "langsm
 config_enum!(RemoteAccess { Cloudflare = "cloudflare", Tailscale = "tailscale" } default Cloudflare);
 config_enum!(QueueMode { One = "one", All = "all" } default One);
 config_enum!(Autocomplete { Words = "words", Off = "off" } default Words);
-config_enum!(StatusPreset { Default = "default", Minimal = "minimal", Powerline = "powerline", Lean = "lean", Full = "full" } default Default);
+config_enum!(StatusPreset {
+    Default = "default", Minimal = "minimal", Powerline = "powerline", Lean = "lean", Full = "full",
+    Claude = "claude", Codex = "codex", Pi = "pi",
+} default Default);
 impl StatusPreset {
     /// Whether the preset is drawn as blocks of colour unless another separator is chosen.
     pub fn blocks(self) -> bool {
         matches!(self, StatusPreset::Powerline)
     }
 }
-config_enum!(StatusSeparator { Dot = "dot", Bar = "bar", Powerline = "powerline", Space = "space" } default Dot);
+config_enum!(StatusSeparator {
+    Dot = "dot", Bar = "bar", Powerline = "powerline", Space = "space", Slash = "slash",
+    Chevron = "chevron", Round = "round", Pills = "pills", Gauge = "gauge",
+} default Dot);
+config_enum!(InputShape {
+    Rules = "rules", Claude = "claude", Codex = "codex", Pi = "pi", Band = "band", Box = "box",
+    Bare = "bare", Dock = "dock", Field = "field", Rail = "rail", Fuse = "fuse", Metro = "metro",
+    Ledger = "ledger", Hush = "hush", Cockpit = "cockpit",
+} default Rules);
 config_enum!(GlyphSetting { Auto = "auto", Unicode = "unicode", Nerd = "nerd", Ascii = "ascii" } default Auto);
 config_enum!(
     Indicator {

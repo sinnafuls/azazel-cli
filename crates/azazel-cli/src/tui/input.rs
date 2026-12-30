@@ -1242,6 +1242,11 @@ impl Tui {
                     tui.tool_style = style;
                 }
             }
+            ("tui.input", toml::Value::String(shape)) => {
+                if let Ok(shape) = shape.parse() {
+                    tui.input = shape;
+                }
+            }
             ("tui.redact", toml::Value::Boolean(on)) => tui.redact = *on,
             ("tui.popups", toml::Value::Boolean(on)) => tui.popups = *on,
             ("tui.mouse", toml::Value::Boolean(on)) => tui.mouse = *on,

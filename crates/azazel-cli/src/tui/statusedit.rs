@@ -52,6 +52,11 @@ fn separators(preset: StatusPreset) -> &'static [StatusSeparator] {
             StatusSeparator::Powerline,
             StatusSeparator::Bar,
             StatusSeparator::Space,
+            StatusSeparator::Slash,
+            StatusSeparator::Chevron,
+            StatusSeparator::Round,
+            StatusSeparator::Pills,
+            StatusSeparator::Gauge,
         ],
         _ => StatusSeparator::ALL,
     }
@@ -408,15 +413,17 @@ mod tests {
         press(&mut editor, KeyCode::Right);
         assert_eq!(editor.separator, StatusSeparator::Bar);
         assert_eq!(editor.config().separator, StatusSeparator::Bar);
-        press(&mut editor, KeyCode::Right);
-        press(&mut editor, KeyCode::Right);
+        // Through the rest of them and round to the first.
+        for _ in 1..StatusSeparator::ALL.len() - 1 {
+            press(&mut editor, KeyCode::Right);
+        }
         assert_eq!(editor.separator, StatusSeparator::Powerline);
         // Going back round, and the cursor stays where it is.
         press(&mut editor, KeyCode::Up);
         press(&mut editor, KeyCode::Left);
         press(&mut editor, KeyCode::Left);
         press(&mut editor, KeyCode::Left);
-        assert_eq!(editor.preset, StatusPreset::Full);
+        assert_eq!(editor.preset, StatusPreset::Pi);
         assert_eq!(editor.separator, StatusSeparator::Dot);
         assert_eq!(editor.list.selected(), Some(0));
     }

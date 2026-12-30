@@ -4,6 +4,7 @@
 //! is an estimate from the characters that have arrived; when it ends, the tokens the provider
 //! counted (reasoning included) take the estimate's place.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// Characters that make one token, near enough for an estimate.
@@ -14,6 +15,8 @@ const SETTLE: Duration = Duration::from_millis(300);
 const SETTLE_CHARS: u64 = 48;
 /// A message that arrived whole was not streamed: there is nothing to time.
 const SHORTEST: Duration = Duration::from_millis(50);
+/// Measured speeds that are kept.
+const HISTORY: usize = 12;
 
 #[derive(Debug, Default)]
 pub(super) struct Rate {
@@ -21,12 +24,18 @@ pub(super) struct Rate {
     stream: Option<(Instant, u64)>,
     /// Tokens per second of the last message that ended.
     last: Option<f64>,
+    /// The speeds of the last messages that ended, oldest first, over all prompts.
+    history: VecDeque<f64>,
 }
 
 impl Rate {
     /// A new prompt: the speed of the turn before it is no longer shown.
     pub fn reset(&mut self) {
-        *self = Rate::default();
+        let history = std::mem::take(&mut self.history);
+        *self = Rate {
+            history,
+            ..Rate::default()
+        };
     }
 
     /// Text or thinking of the message being streamed arrived at `now`; the first of it starts
@@ -57,7 +66,17 @@ impl Rate {
         } else {
             chars as f64 / CHARS_PER_TOKEN
         };
-        self.last = Some(tokens / took.as_secs_f64());
+        let speed = tokens / took.as_secs_f64();
+        self.last = Some(speed);
+        if self.history.len() == HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(speed);
+    }
+
+    /// The speeds measured lately, oldest first.
+    pub fn history(&self) -> impl Iterator<Item = f64> {
+        self.history.iter().copied()
     }
 
     /// The message being streamed is given up (a retry, a rule): it is not measured.

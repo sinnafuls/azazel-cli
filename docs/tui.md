@@ -446,6 +446,35 @@ The file a `read`, `write` or `edit` card names is a link to that file in termin
 [links](#links), and a picture a tool returns is shown under its card where the terminal draws
 [images](#images).
 
+### Input shapes
+
+`tui.input` (or `/settings`, Appearance, input shape) picks how the input looks. It takes effect at once.
+
+| Value | Looks like |
+|---|---|
+| `rules` | The default: two rules, with what the agent is doing in the upper one and the status line below |
+| `claude` | Two rules, the status line indented below |
+| `codex` | A filled band |
+| `pi` | Two rules and no prompt mark |
+| `band` | The status line on top, hooking down into the input |
+| `box` | A rounded box whose top edge is the status line |
+| `bare` | No frame: the input and the status line |
+| `dock` | One rule on top with the right side of the status line set into it, the left side below |
+| `field` | One filled row with coloured ends |
+| `rail` | A coloured edge on the left |
+| `fuse` | The rule above the input is the context window burning down, with the tokens left below |
+| `metro` | The input is the next stop of a line |
+| `ledger` | The time beside the input, like the next entry of a log |
+| `hush` | The text alone. The status line shows only in bypass mode, once the cost passes `limits.warn_cost_usd`, when the context is at least 85 % full, or while something waits for you or is queued |
+| `cockpit` | A panel above the input with the running step, the writing speed, the context window and the cost |
+
+In every shape the permission mode colours the frame or the prompt mark, and rows of input scrolled out of
+view are counted (`↑ 3 more`). Apart from `rules` and `cockpit`, a shape shows what the agent is doing on a
+row above the input. A window too narrow or too low for a shape gets `rules` until it is larger. Round and
+chevron symbols need `tui.glyphs = "nerd"`; at the `ascii` level everything drawn is ASCII.
+
+To give a shape the status line it is named after, set `statusline.preset` to `claude`, `codex` or `pi` too.
+
 ### Status line
 
 The status line is made of named segments, some against the left edge and some against the right. Which ones,
@@ -492,16 +521,22 @@ The symbols follow [`tui.glyphs`](#symbols): at the `ascii` level the line is pl
 | `powerline` | `mode`, `branch`, `git_dirty`, `path`, `context`, `agents`, `extensions` | `cost`, `usage`, `thinking`, `model` |
 | `lean` | `mode`, `agent`, `branch`, `path`, `rate` | `model`, `thinking`, `context` |
 | `full` | `mode`, `agent`, `branch`, `git_dirty`, `path`, `context`, `bar`, `rate`, `cost`, `usage`, `cache`, `agents`, `goal`, `todo`, `checked`, `queue`, `extensions` | `session`, `account`, `model`, `profile`, `tier`, `thinking`, `time` |
+| `claude` | `mode`, `agents` | `model` |
+| `codex` | `mode`, `model`, `thinking`, `path`, `context` | none |
+| `pi` | `mode`, `path`, `branch`, `session`, `cache`, `cost`, `usage`, `context` | `model`, `thinking` |
 
 `statusline.left` and `statusline.right` name the segments of a side yourself; an empty list takes the
 preset's, less what the other list took, and `["none"]` is a side with nothing on it. A segment stands once: named
 on both sides, it stays where it is named first and a warning says so, as it does for a name that is no segment.
 
 **Separators.** `statusline.separator` is what stands between two segments: `dot` (` · `), `bar` (` │ `),
-`space` (two spaces) or `powerline`. With `powerline` every segment is a block of colour: the mode in the colour
+`space` (two spaces), `slash` (` / `), `chevron` (a thin chevron with `tui.glyphs = "nerd"`, else as `dot`),
+`pills` (each segment on a quiet background of its own), `gauge` (the whole line is a bar that fills as the
+context window does; a plain bar while its size is unknown), `round` or `powerline`. `round` is `powerline`
+with round ends. With `powerline` every segment is a block of colour: the mode in the colour
 of the mode, the model in the accent colour, the others on two quiet backgrounds in turn. With
 `tui.glyphs = "nerd"` an arrow (``, ``) ends each block; without a Nerd Font the blocks stand side by side.
-The `powerline` preset is drawn in blocks unless you choose `bar` or `space` for it.
+The `powerline` preset is drawn in blocks unless you choose another separator for it.
 
 **Segment options.** `[statusline.segments.<name>]` sets how one segment is written:
 
@@ -574,7 +609,7 @@ that are off (the sample shows some of them).
 | `Enter` | | Saves `preset`, `separator`, `left` and `right` under `[statusline]` in `~/.azazel/config.toml`. A side that is the preset's is not written, so it follows the preset |
 | `Esc` | | Puts the line back as it was |
 
-`/statusline minimal` (or `default`, `powerline`, `lean`, `full`) takes a preset at once and saves it. The Status line
+`/statusline minimal` (or `default`, `powerline`, `lean`, `full`, `claude`, `codex`, `pi`) takes a preset at once and saves it. The Status line
 group on the Appearance page of [`/settings`](#settings) edits the same keys, the segment options and the command included.
 
 #### Your own command
@@ -1510,7 +1545,7 @@ With the feature:
 |---|---|
 | Accounts | Sign in with a subscription, add an API key, sign out or forget a key, the credentials in use, the order accounts are tried in |
 | Models | The default model and the model of every role, favourite models\*, the advisor, per-agent overrides, retries and stalls, prompt cache warming |
-| Appearance | Theme\*, symbols\*, working indicator\* and its phrases, session colour for the indicator\*, tool call style\*, hiding secrets\*, popups\*, the mouse in popups\*, inline images, show thinking\*, full tool output\*; bell, desktop notifications, terminal title, tab progress, shortest run that notifies, keep awake; the status line: preset\*, left and right segments\*, separator\*, segment options\*, command\* ([`/statusline`](#setting-it-up) sets the same line up with the segments in a list) |
+| Appearance | Theme\*, symbols\*, working indicator\* and its phrases, session colour for the indicator\*, tool call style\*, input shape\*, hiding secrets\*, popups\*, the mouse in popups\*, inline images, show thinking\*, full tool output\*; bell, desktop notifications, terminal title, tab progress, shortest run that notifies, keep awake; the status line: preset\*, left and right segments\*, separator\*, segment options\*, command\* ([`/statusline`](#setting-it-up) sets the same line up with the segments in a list) |
 | Input | Emacs or Vim keys\*, external editor command\*, paste fold length\*, queued messages; transcription and speech models, voice, language, send at once, longest recording, the commands that record, transcribe and play |
 | Permissions | The mode sessions start in, what destructive commands need, allow, ask and deny rules, additional directories, secret files; the guards |
 | Tools | Disabled tools, result size, shell and its time limit, redaction for the model; formatters and checkers after a write, the findings report, the read guard, the secret scan; language servers; MCP; web search and the browser; media models; verification and goals |

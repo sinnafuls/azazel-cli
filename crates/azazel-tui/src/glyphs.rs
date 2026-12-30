@@ -161,6 +161,28 @@ glyphs! {
     PowerRight => "\u{e0b0}", "", "";
     /// Starts a colour block on the right side of a `powerline` status line.
     PowerLeft => "\u{e0b2}", "", "";
+    /// The `slash` separator of the status line.
+    SeparatorSlash => " / ", " / ", " / ";
+    /// The `chevron` separator of the status line; a plain separator without a Nerd Font.
+    SeparatorChevron => " \u{e0b1} ", " · ", " | ";
+    /// Ends a `round` block or pill on its right; blocks are plain without a Nerd Font.
+    RoundRight => "\u{e0b4}", "", "";
+    /// Starts a `round` block or pill on its left.
+    RoundLeft => "\u{e0b6}", "", "";
+    /// The coloured edge of the `rail` input.
+    InputRail => "▎", "▎", "|";
+    /// The coloured ends of the `field` input.
+    FieldLeft => "▐", "▐", "[";
+    FieldRight => "▌", "▌", "]";
+    /// The line of the `metro` input, and the stop it ends at.
+    MetroLine => "┃", "┃", "|";
+    MetroStop => "◎", "◎", "@";
+    /// The part of the `fuse` that has burnt, where it burns, and its start when idle.
+    FuseBurnt => "┄", "┄", ".";
+    FuseSpark => "✦", "✦", "*";
+    FuseEnd => "╺", "╺", "<";
+    /// The rule above the `ledger` input.
+    DoubleRule => "═", "═", "=";
     /// Before the count of todo items done.
     Tasks => "\u{f0ae}", "☑", "todo";
     /// Before the session's name.

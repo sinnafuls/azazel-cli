@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use azazel_core::PermissionMode;
 use azazel_core::config::{StatusPreset, StatusSeparator, StatuslineConfig};
+use azazel_tui::components::composer::Footer;
 use azazel_tui::components::format_tokens;
 use azazel_tui::components::status::{self, Segment, Separator};
 use azazel_tui::{Color, Glyph, Line, Role, Theme, text};
@@ -219,6 +220,12 @@ pub(crate) fn preset(preset: StatusPreset) -> (&'static [Name], &'static [Name])
             &[Mode, Branch, GitDirty, Path, Context, Agents, Extensions],
             &[Cost, Usage, Thinking, Model],
         ),
+        StatusPreset::Claude => (&[Mode, Agents], &[Model]),
+        StatusPreset::Codex => (&[Mode, Model, Thinking, Path, Context], &[]),
+        StatusPreset::Pi => (
+            &[Mode, Path, Branch, Session, Cache, Cost, Usage, Context],
+            &[Model, Thinking],
+        ),
         // Who acts and where on the left, what answers and how full it is on the right.
         StatusPreset::Lean => (&[Mode, Agent, Branch, Path, Rate], &[Model, Thinking, Context]),
         StatusPreset::Full => (
@@ -412,6 +419,11 @@ impl Layout {
             StatusSeparator::Bar => Separator::Bar,
             StatusSeparator::Space => Separator::Space,
             StatusSeparator::Powerline => Separator::Powerline,
+            StatusSeparator::Slash => Separator::Slash,
+            StatusSeparator::Chevron => Separator::Chevron,
+            StatusSeparator::Round => Separator::Round,
+            StatusSeparator::Pills => Separator::Pills,
+            StatusSeparator::Gauge => Separator::Gauge,
         };
         let options = Options::read(&config.segments, &mut problems);
         (
@@ -497,6 +509,24 @@ impl StatusLine<'_> {
     /// The line in `layout`, `width` columns wide. `command` is the output of
     /// `statusline.command`, which stands in for the left side.
     pub fn render(&self, layout: &Layout, command: Option<&str>, width: usize, theme: &Theme) -> Line {
+        let (left, right) = self.sides(layout, command, width, theme);
+        Footer {
+            left: &left,
+            right: &right,
+            separator: layout.separator,
+            context: self.context,
+        }
+        .line(width, theme)
+    }
+
+    /// The segments of the left and of the right side, for a line `width` columns wide.
+    pub fn sides(
+        &self,
+        layout: &Layout,
+        command: Option<&str>,
+        width: usize,
+        theme: &Theme,
+    ) -> (Vec<Segment>, Vec<Segment>) {
         let side = |names: &[Name]| {
             let mut segments = Vec::with_capacity(names.len() + 1);
             for (at, name) in names.iter().enumerate() {
@@ -510,7 +540,7 @@ impl StatusLine<'_> {
             Some(line) => vec![Segment::styled(line).priority(u8::MAX)],
             None => side(&layout.left),
         };
-        status::render(&left, &side(&layout.right), layout.separator, width, theme)
+        (left, side(&layout.right))
     }
 
     /// Adds what `name` shows to `out`; nothing when its fact is missing.
