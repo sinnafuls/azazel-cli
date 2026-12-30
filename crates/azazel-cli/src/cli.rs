@@ -1288,7 +1288,7 @@ fn global_options_of(subcommand: &str) -> Option<&'static [&'static str]> {
 /// help lists every option.
 #[cfg(test)]
 const SESSION_RUNNERS: &[&str] = &[
-    "goal", "rpc", "acp", "host", "bg", "attach", "remote", "serve", "schedule", "mcp", "open",
+    "goal", "rpc", "acp", "host", "bg", "attach", "remote", "serve", "schedule", "mcp", "open", "convert",
 ];
 const HOST_COMMANDS: &[&str] = &["ps", "logs", "kill"];
 const SESSION_COMMANDS: &[&str] = &["sessions", "context", "export"];
