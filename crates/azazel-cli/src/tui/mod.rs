@@ -47,6 +47,7 @@ mod stats;
 mod statusbar;
 mod statusedit;
 mod statusline;
+mod style;
 #[cfg(feature = "remote")]
 pub(crate) use statusline::display_path;
 mod team;
@@ -834,7 +835,7 @@ async fn run_on(mut backend: Box<dyn Backend>, env: Env, first_prompt: Option<St
         tui.info(
             "Welcome! azazel needs a model before it can work. Sign in with a Claude or ChatGPT \
              subscription, or add an API key, then pick the default model. You can come back \
-             any time with /settings.",
+             any time with /settings, and /style picks another look.",
         );
         tui.other_command("settings", "");
     }
@@ -1188,18 +1189,7 @@ impl Tui {
 
     /// How the working indicator moves, as `tui.indicator` says.
     fn indicator(&self) -> shimmer::Mode {
-        match self.env.config.tui.indicator {
-            azazel_core::config::Indicator::Shimmer => shimmer::Mode::Shimmer,
-            azazel_core::config::Indicator::Kitt => shimmer::Mode::Kitt,
-            azazel_core::config::Indicator::Static => shimmer::Mode::Static,
-            azazel_core::config::Indicator::Star => shimmer::Mode::Star,
-            azazel_core::config::Indicator::Bullet => shimmer::Mode::Bullet,
-            azazel_core::config::Indicator::Dots => shimmer::Mode::Dots,
-            azazel_core::config::Indicator::Tide => shimmer::Mode::Tide,
-            azazel_core::config::Indicator::Comet => shimmer::Mode::Comet,
-            azazel_core::config::Indicator::Breathe => shimmer::Mode::Breathe,
-            azazel_core::config::Indicator::Orbit => shimmer::Mode::Orbit,
-        }
+        indicator_mode(self.env.config.tui.indicator)
     }
 
     /// What the lead is doing, for the rule above the input; nothing while it is idle. The
@@ -2460,6 +2450,21 @@ impl Tui {
             });
             return;
         }
+        // The names of `/style`. Not while there is none yet: `/style ` and enter open the picker.
+        if let Some(name) = typed.strip_prefix("/style ")
+            && !name.is_empty()
+            && !name.contains(char::is_whitespace)
+        {
+            let mut list = SelectList::new(style::completions());
+            list.set_filter(&typed[1..]);
+            self.completion = (!list.is_empty()).then_some(Completion {
+                list,
+                slash: true,
+                dirs: false,
+                indexing: false,
+            });
+            return;
+        }
         let token = self.editor.token_before_cursor().to_string();
         let Some(partial) = token.strip_prefix('@') else {
             self.completion = None;
@@ -2626,6 +2631,12 @@ impl Tui {
             Action::Statusline => {
                 if let overlay::Kind::Status(editor) = kind {
                     self.save_statusline(editor.config());
+                }
+            }
+            Action::Style => {
+                if let overlay::Kind::Style(picker) = kind {
+                    let (chosen, colours) = picker.choice();
+                    self.apply_style(chosen, colours);
                 }
             }
             Action::Thinking => {
@@ -2934,6 +2945,22 @@ impl Tui {
             .with_glyphs(glyphs);
         self.theme_name = name.to_string();
         true
+    }
+}
+
+/// What moves for `tui.indicator`.
+fn indicator_mode(indicator: azazel_core::config::Indicator) -> shimmer::Mode {
+    match indicator {
+        azazel_core::config::Indicator::Shimmer => shimmer::Mode::Shimmer,
+        azazel_core::config::Indicator::Kitt => shimmer::Mode::Kitt,
+        azazel_core::config::Indicator::Static => shimmer::Mode::Static,
+        azazel_core::config::Indicator::Star => shimmer::Mode::Star,
+        azazel_core::config::Indicator::Bullet => shimmer::Mode::Bullet,
+        azazel_core::config::Indicator::Dots => shimmer::Mode::Dots,
+        azazel_core::config::Indicator::Tide => shimmer::Mode::Tide,
+        azazel_core::config::Indicator::Comet => shimmer::Mode::Comet,
+        azazel_core::config::Indicator::Breathe => shimmer::Mode::Breathe,
+        azazel_core::config::Indicator::Orbit => shimmer::Mode::Orbit,
     }
 }
 

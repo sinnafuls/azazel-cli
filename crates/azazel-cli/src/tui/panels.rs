@@ -707,6 +707,7 @@ pub(super) fn is_text_input(overlay: &Overlay) -> bool {
         | Kind::Secrets(_)
         | Kind::Settings(_)
         | Kind::Status(_)
+        | Kind::Style(_)
         | Kind::Report(_)
         | Kind::Models(_) => false,
     }

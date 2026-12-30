@@ -7,6 +7,7 @@ GitHub are its section here.
 
 ### Added
 
+- `/style` picks one of 17 ready-made looks with a preview, and `/style <name>` switches to one; add `colours` to take its theme too.
 - Seven more working indicators for `tui.indicator` (`star`, `bullet`, `dots`, `tide`, `comet`, `breathe`, `orbit`) and four themes for `tui.theme` (`clay`, `slate`, `violet`, `phosphor`).
 - The input has fifteen shapes: set `tui.input` or pick Input shape in `/settings`. The status line gains the separators `slash`, `chevron`, `round`, `pills` and `gauge`, and the presets `claude`, `codex` and `pi`.
 - Nine more tool call styles for `tui.tool_style` (`elbow`, `grouped`, `blocks`, `rail`, `metro`, `timeline`, `ledger`, `line`, `hidden`) and a new `tui.message_style` setting for how your own messages look (`band`, `tall`, `padded`, `plain`, `rail`, `time`, `right`, `stop`), both also in `/settings` under Appearance.

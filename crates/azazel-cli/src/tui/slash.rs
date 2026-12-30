@@ -152,6 +152,10 @@ const BUILTIN: &[(&str, &str)] = &[
     ),
     ("theme", "Pick the colour theme, or set it: /theme light"),
     (
+        "style",
+        "Pick a ready-made look, or switch to one: /style fuse; /style fuse colours takes its colours too",
+    ),
+    (
         "glyphs",
         "Pick the symbols the UI draws with, or set them: /glyphs nerd|unicode|ascii|auto",
     ),
@@ -416,6 +420,8 @@ impl Tui {
             "bug" => self.bug_command(args),
             "theme" if args.is_empty() => self.open_theme_picker(),
             "theme" => self.set_theme(args),
+            "style" if args.is_empty() => self.open_style_picker(),
+            "style" => self.style_command(args),
             "glyphs" if args.is_empty() => self.open_glyph_picker(),
             "glyphs" => match glyph_choice(args) {
                 Some(level) => self.choose_glyphs(level),

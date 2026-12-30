@@ -118,37 +118,50 @@ fn edit_config_if(config: &Path, change: impl FnOnce(&mut DocumentMut) -> Result
 /// tables on the way are created for a value; a removal with a table missing has nothing to
 /// remove and writes nothing.
 pub fn set_config_value(config: &Path, path: &[&str], value: Option<Item>) -> Result<()> {
+    edit_config_if(config, |doc| set_in(doc, config, path, value))
+}
+
+/// [`set_config_value`] for several keys in one write: all of them reach the file, or none.
+pub(crate) fn set_config_values(config: &Path, values: Vec<(Vec<&str>, Item)>) -> Result<()> {
+    edit_config(config, |doc| {
+        for (path, value) in values {
+            set_in(doc, config, &path, Some(value))?;
+        }
+        Ok(())
+    })
+}
+
+/// Sets or removes one key of `doc`, the text of `config`. False when there was nothing to do.
+fn set_in(doc: &mut DocumentMut, config: &Path, path: &[&str], value: Option<Item>) -> Result<bool> {
     let Some((key, tables)) = path.split_last() else {
         bail!("no setting named");
     };
-    edit_config_if(config, |doc| {
-        let mut table = doc.as_table_mut() as &mut dyn toml_edit::TableLike;
-        for (depth, name) in tables.iter().enumerate() {
-            if value.is_none() && !table.contains_key(name) {
-                return Ok(false);
-            }
-            table = table
-                .entry(name)
-                .or_insert(Item::Table(Table::new()))
-                .as_table_like_mut()
-                .ok_or_else(|| {
-                    anyhow!(
-                        "`{}` in {} is not a table",
-                        tables[..=depth].join("."),
-                        config.display()
-                    )
-                })?;
+    let mut table = doc.as_table_mut() as &mut dyn toml_edit::TableLike;
+    for (depth, name) in tables.iter().enumerate() {
+        if value.is_none() && !table.contains_key(name) {
+            return Ok(false);
         }
-        match value {
-            Some(value) => {
-                table.insert(key, value);
-            }
-            None => {
-                table.remove(key);
-            }
+        table = table
+            .entry(name)
+            .or_insert(Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or_else(|| {
+                anyhow!(
+                    "`{}` in {} is not a table",
+                    tables[..=depth].join("."),
+                    config.display()
+                )
+            })?;
+    }
+    match value {
+        Some(value) => {
+            table.insert(key, value);
         }
-        Ok(true)
-    })
+        None => {
+            table.remove(key);
+        }
+    }
+    Ok(true)
 }
 
 /// Sets `roles.<role>` to `model` in the config file at `config`, or removes it when `model` is

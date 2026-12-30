@@ -23,6 +23,7 @@ use super::form::{Form, Step};
 use super::secrets::{SecretFields, SecretStep};
 use super::sessions::{PickFor, SideRun, TreeFilter};
 use super::statusedit::{StatusEditor, Step as EditorStep};
+use super::style::StylePicker;
 
 /// A point the session can be rewound to.
 #[derive(Debug, Clone)]
@@ -209,6 +210,7 @@ pub enum Action {
     },
     /// `/statusline`: the line is kept as the popup has it.
     Statusline,
+    Style,
     /// `/usage`: what each subscription has left; its key asks the providers again.
     Usage(std::sync::Arc<super::usage::Shown>),
     /// `/stats`: tokens and cost over time; its keys change the tab and the grouping.
@@ -280,6 +282,8 @@ pub enum Kind {
     Settings(Box<crate::settings::Screen>),
     /// `/statusline`: the segments of the status line, with the line they make.
     Status(Box<StatusEditor>),
+    /// `/style`: the ready-made looks, with a preview of the one under the cursor.
+    Style(Box<StylePicker>),
     /// Rows to read, not to choose from.
     Report(Report),
     /// `/models`: the roles and the models of every provider.
@@ -744,6 +748,16 @@ impl Overlay {
         Overlay::new("Settings".to_string(), Vec::new(), Kind::Settings(screen), action)
     }
 
+    /// `/style`: a look being picked.
+    pub fn style(picker: StylePicker, current: String) -> Self {
+        Overlay::new(
+            "Style".to_string(),
+            vec![current],
+            Kind::Style(Box::new(picker)),
+            Action::Style,
+        )
+    }
+
     /// `/statusline`: the status line being set up.
     pub fn status(editor: StatusEditor, action: Action) -> Self {
         Overlay::new(
@@ -769,6 +783,7 @@ impl Overlay {
             | Kind::Select { .. }
             | Kind::Settings(_)
             | Kind::Status(_)
+            | Kind::Style(_)
             | Kind::Report(_)
             | Kind::Models(_) => None,
         }
@@ -838,6 +853,13 @@ impl Overlay {
                     EditorStep::Save => Outcome::Chosen(0),
                 };
             }
+            Kind::Style(picker) => {
+                return match picker.on_key(key) {
+                    EditorStep::Pending => Outcome::Pending,
+                    EditorStep::Cancelled => Outcome::Cancelled,
+                    EditorStep::Save => Outcome::Chosen(0),
+                };
+            }
             Kind::Models(screen) => {
                 let outcome = models_outcome(screen.on_key(key));
                 self.title = screen.title();
@@ -860,6 +882,7 @@ impl Overlay {
                 | Kind::Pane(_)
                 | Kind::Settings(_)
                 | Kind::Status(_)
+                | Kind::Style(_)
                 | Kind::Report(_)
                 | Kind::Models(_) => Outcome::Hotkey { index: 0, key },
             };
@@ -948,6 +971,7 @@ impl Overlay {
             | Kind::Pane(_)
             | Kind::Settings(_)
             | Kind::Status(_)
+            | Kind::Style(_)
             | Kind::Models(_) => Outcome::Pending,
         }
     }
@@ -1007,6 +1031,11 @@ impl Overlay {
                 EditorStep::Cancelled => Outcome::Cancelled,
                 EditorStep::Save => Outcome::Chosen(0),
             },
+            Kind::Style(picker) => match picker.on_mouse(mouse.kind, row) {
+                EditorStep::Pending => Outcome::Pending,
+                EditorStep::Cancelled => Outcome::Cancelled,
+                EditorStep::Save => Outcome::Chosen(0),
+            },
             Kind::Models(screen) => {
                 let outcome = models_outcome(screen.on_mouse(mouse));
                 self.title = screen.title();
@@ -1044,7 +1073,7 @@ impl Overlay {
             Kind::Pane(pane) => pane.on_paste(pasted),
             Kind::Settings(screen) => screen.on_paste(pasted),
             Kind::Models(screen) => screen.on_paste(pasted),
-            Kind::Status(_) => {}
+            Kind::Status(_) | Kind::Style(_) => {}
         }
     }
 
@@ -1086,6 +1115,7 @@ impl Overlay {
             Kind::Settings(screen) => return screen.hints(theme),
             Kind::Models(screen) => return screen.hints(theme),
             Kind::Status(editor) => return editor.hints(theme),
+            Kind::Style(picker) => return picker.hints(theme),
             Kind::Report(report) => {
                 let (visible, total) = report.shown.get();
                 if total > visible {
@@ -1183,9 +1213,12 @@ impl Overlay {
             Kind::Input { .. } => 3,
             Kind::Form(form) => form.kept() + peek.len(),
             Kind::Secrets(fields) => fields.kept(),
-            Kind::Pane(_) | Kind::Settings(_) | Kind::Status(_) | Kind::Report(_) | Kind::Models(_) => {
-                interior
-            }
+            Kind::Pane(_)
+            | Kind::Settings(_)
+            | Kind::Status(_)
+            | Kind::Style(_)
+            | Kind::Report(_)
+            | Kind::Models(_) => interior,
         };
         let has_body = !body.is_empty() || !warning.is_empty();
         let lines = body.len() + warning.len();
@@ -1304,6 +1337,13 @@ impl Overlay {
                 cursor = view.cursor.map(|(row, column)| (rows.len() + row, column));
                 frame.scrollbar = view.scroll.map(|(first, scroll)| (rows.len() + first, scroll));
                 rows.extend(view.lines);
+            }
+            Kind::Style(picker) => {
+                let room = total.saturating_sub(rows.len()).max(1);
+                let widget = picker.widget(inner, room, theme);
+                frame.scrollbar = widget.scroll.map(|(first, scroll)| (rows.len() + first, scroll));
+                areas.widget = (top + rows.len(), widget.lines.len());
+                rows.extend(widget.lines);
             }
             Kind::Status(editor) => {
                 let room = total.saturating_sub(rows.len()).max(1);

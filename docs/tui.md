@@ -1136,6 +1136,7 @@ Session and display:
 | `/stats [days]` | A box with the [usage log](sessions-and-checkpoints.md#usage-statistics) over every project: tabs Today, 7 days, 30 days, Month, Year and All (`←`/`→` or `tab`), a chart of fresh tokens per bucket, and rows with a bar per provider and model, project or agent (`g` changes the grouping). A number of days opens a tab of its own. In a session in another process it prints text |
 | `/context` | What the lead's last request was made of, tokens per category; `enter` reads a category's exact text. See [the context inspector](#the-context-inspector) |
 | `/theme [name]` | Pick or set the colour theme; each row of the picker shows the theme's accent, success, warning and error colours |
+| `/style [name [colours]]` | Pick a ready-made look, or switch to one; see [styles](#styles) |
 | `/glyphs [name]` | Pick or set the symbols the UI draws with: `unicode`, `nerd`, `ascii` or `auto`. Each row of the picker is drawn in its own symbols; the choice is saved as `tui.glyphs` and applies at once |
 | `/statusline [preset]` | Set up the [status line](#status-line): pick a preset and a separator, put segments on the line, take them off and order them, with the line they make in view. `/statusline minimal` takes a preset at once |
 | `/keys` | List key bindings, the keys [extensions](extensions.md#in-the-terminal-ui) bound, and the [key conflicts](#changing-keys) found: keys given to two actions, keys the terminal keeps for itself, keys it cannot tell apart |
@@ -1734,6 +1735,40 @@ sets the same role, which wins over the home config, the row says so. Choosing t
 `lead`) also puts the running session back on it. The mouse works too: the wheel moves in the part under it,
 a click selects, a click on the selected row does what `Enter` does, and a click on a chip of the strip picks
 it.
+
+## Styles
+
+A style is a ready-made look. `/style` opens the picker, which previews the style under the cursor on a small
+example and marks the one your settings make now, if any. `/style <name>` switches at once. A style is a
+shortcut, not a setting of its own: picking one writes the settings below to `~/.azazel/config.toml`, and
+you can change any of them afterwards. A key that a project's config, the environment or `--set` also sets
+keeps that value, and azazel says so.
+
+Colours are left alone unless you ask: press `c` in the picker, or add `colours` (`/style fuse colours`),
+which also sets `tui.theme`.
+
+| Style | `tui.input` | `tui.tool_style` | `tui.indicator` | `statusline.separator` | `tui.message_style` | `statusline.preset` | `tui.theme` with colours |
+|---|---|---|---|---|---|---|---|
+| `azazel` | `rules` | `card` | `shimmer` | `dot` | `band` |  | `dark` |
+| `claude` | `claude` | `elbow` | `star` | `dot` | `band` | `claude` | `clay` |
+| `codex` | `codex` | `grouped` | `bullet` | `dot` | `tall` | `codex` | `slate` |
+| `pi` | `pi` | `blocks` | `dots` | `dot` | `padded` | `pi` | `violet` |
+| `band` | `band` | `compact` | `shimmer` | `round` | `band` |  | `dark` |
+| `box` | `box` | `card` | `shimmer` | `chevron` | `band` |  | `nord` |
+| `borderless` | `bare` | `compact` | `kitt` | `slash` | `plain` |  | `slate` |
+| `top-rule` | `dock` | `elbow` | `shimmer` | `dot` | `plain` |  | `gruvbox-dark` |
+| `field` | `field` | `rail` | `dots` | `bar` | `rail` |  | `dracula` |
+| `rail` | `rail` | `rail` | `shimmer` | `powerline` | `rail` |  | `dark` |
+| `fuse` | `fuse` | `compact` | `breathe` | `dot` | `plain` |  | `gruvbox-dark` |
+| `metro` | `metro` | `metro` | `orbit` | `pills` | `stop` |  | `dark` |
+| `timeline` | `bare` | `timeline` | `comet` | `gauge` | `plain` |  | `nord` |
+| `cockpit` | `cockpit` | `rail` | `dots` | `dot` | `plain` |  | `slate` |
+| `ledger` | `ledger` | `ledger` | `breathe` | `bar` | `time` |  | `phosphor` |
+| `hush` | `hush` | `line` | `breathe` | `dot` | `right` |  | `light` |
+| `drift` | `claude` | `line` | `tide` | `pills` | `band` |  | `dark` |
+
+A style with no preset leaves yours as it is, except `claude`, `codex` and `pi`, which only those styles
+set: it goes back to `default`. Your own `left` and `right` segment lists are never removed.
 
 ## Symbols
 
