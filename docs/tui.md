@@ -314,22 +314,31 @@ show them.
 
 ### Working indicator
 
-A band of light passes over the words of the working indicator, so a glance tells a run that is alive from a
-terminal that hangs. `tui.indicator` (or `/settings`, Appearance) chooses how it moves:
+Something moves while the agent works, so a glance tells a run that is alive from a terminal that hangs.
+`tui.indicator` (or `/settings`, Appearance) chooses what:
 
 | `tui.indicator` | Movement |
 |---|---|
-| `shimmer` (default) | A soft band enters from the left, crosses the words one cell per frame and leaves, over and over |
-| `kitt` | One bright cell runs to the end of the words and back, with a fading trail |
+| `shimmer` (default) | A spinner, and a soft band that enters from the left, crosses the words one cell per frame and leaves, over and over |
+| `kitt` | A spinner, and one bright cell that runs to the end of the words and back, with a fading trail |
 | `static` | Nothing moves but the spinner |
+| `star` | A star that grows and shrinks before the words |
+| `bullet` | A bullet, and a slow band of bright text across the words |
+| `dots` | A spinner, the words and `...` |
+| `tide` | A wave that rolls faster the faster the model writes, and slowly while no speed is measured |
+| `comet` | A light that crosses a short track after the words |
+| `breathe` | One dot that slowly brightens and dims, for those who dislike motion |
+| `orbit` | One circling dot for each running tool call and working sub-agent, as many as fit |
 
-The words are muted, the edge of the band is in the text colour and its centre is bold in the accent colour.
-The band is redrawn about 30 times a second, and only while the agent works; `static` keeps the spinner's 12.
+With every choice the words say what the agent is doing, followed by the elapsed time and `esc to interrupt`.
+With the `ascii` [symbols](#symbols) the same shapes are drawn in plain characters. The indicator is redrawn
+only while the agent works: about 30 times a second for `shimmer`, `kitt`, `bullet`, `tide` and `comet`, and
+about 12 for the others.
 
 | Key in `[tui]` | Effect |
 |---|---|
-| `indicator_text = ["Working", "Still at it"]` | Phrases shown in turn, one pass of the band each, in place of `working` / `thinking`. A running tool is still named (`running shell`) |
-| `session_accent = true` | The centre of the band takes a colour derived from the session's name instead of the theme's accent: the same name always gives the same colour, so two terminals with two sessions are told apart at a glance. Renaming the session changes it. Every such colour has the same lightness and saturation, and hues that read badly on a dark background (yellow-green, cyan) are left out |
+| `indicator_text = ["Working", "Still at it"]` | Phrases shown in turn, one pass of the band each (a few seconds each where no band passes), in place of `working` / `thinking`. A running tool is still named (`running shell`) |
+| `session_accent = true` | The centre of the band, or the moving symbol where no band passes, takes a colour derived from the session's name instead of the theme's accent: the same name always gives the same colour, so two terminals with two sessions are told apart at a glance. Renaming the session changes it. Every such colour has the same lightness and saturation, and hues that read badly on a dark background (yellow-green, cyan) are left out |
 
 ### Tool cards
 
@@ -1689,6 +1698,10 @@ These themes are built in:
 | `github` | `github-dark` | `github-light` | GitHub's [Primer](https://primer.style/foundations/primitives/color) colours |
 | `ayu` | `ayu-dark` | `ayu-light` | [ayu-colors](https://github.com/ayu-theme/ayu-colors) |
 | `monokai` | `monokai` | | Monokai's original colours |
+| `clay` | `clay` | | azazel: warm greys with a terracotta accent |
+| `slate` | `slate` | | azazel: neutral greys with a cyan accent |
+| `violet` | `violet` | | azazel: a lilac accent with blue rules and bands |
+| `phosphor` | `phosphor` | | azazel: the greens of an old screen |
 
 Set one for good in [configuration](configuration.md):
 

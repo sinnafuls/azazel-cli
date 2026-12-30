@@ -140,6 +140,26 @@ pub(super) const FAMILIES: &[Family] = &[
         dark: variant("monokai", || from(&MONOKAI)),
         light: None,
     },
+    Family {
+        name: "clay",
+        dark: variant("clay", || from(&CLAY)),
+        light: None,
+    },
+    Family {
+        name: "slate",
+        dark: variant("slate", || from(&SLATE)),
+        light: None,
+    },
+    Family {
+        name: "violet",
+        dark: variant("violet", || from(&VIOLET)),
+        light: None,
+    },
+    Family {
+        name: "phosphor",
+        dark: variant("phosphor", || from(&PHOSPHOR)),
+        light: None,
+    },
 ];
 
 /// Catppuccin Mocha, <https://catppuccin.com/palette>.
@@ -308,4 +328,32 @@ const MONOKAI: Palette = [
     0xf8f8f2, 0xa59f85, 0xae81ff, 0xa6e22e, 0xe6db74, 0xf92672, 0x75715e, 0x1e1f1c, 0xa6e22e, 0xf92672,
     0x3e3d32, 0xf8f8f2, 0x49483e, 0x3e3d32, 0x435125, 0x552834, 0x66d9ef, 0xfd971f, 0x66d9ef, 0xa6e22e,
     0xfd971f, 0x272822, 0x75715e,
+];
+
+/// azazel's own: warm greys with a terracotta accent, for a dark background.
+const CLAY: Palette = [
+    0xeceae6, 0xa9a59e, 0xd97757, 0x7fb069, 0xe0b050, 0xe56a6a, 0x77726b, 0x232220, 0x7fb069, 0xe56a6a,
+    0x36332f, 0xeceae6, 0x2b2926, 0x4d4944, 0x222b1b, 0x3a2320, 0xb0a18f, 0xe58bb0, 0x89a7d8, 0x7fb069,
+    0xe8925a, 0x282624, 0x5c5853,
+];
+
+/// azazel's own: neutral greys with a cyan accent, for a dark background.
+const SLATE: Palette = [
+    0xe4e7ea, 0x949da5, 0x6cc7d9, 0x76c893, 0xe3c26f, 0xef7b7b, 0x5a636b, 0x171a1d, 0x76c893, 0xef7b7b,
+    0x24292d, 0xe4e7ea, 0x2b3238, 0x40474d, 0x1b2d23, 0x351f22, 0x93a3b8, 0xe88bc4, 0x89b4fa, 0x76c893,
+    0xf0a060, 0x1c2023, 0x4f575e,
+];
+
+/// azazel's own: a lilac accent with blue rules and bands, for a dark background.
+const VIOLET: Palette = [
+    0xe1e2e6, 0xa7aab3, 0xc58fe6, 0x63bd93, 0xe0ae4a, 0xee8076, 0x7f9ce0, 0x222329, 0x63bd93, 0xee8076,
+    0x29335a, 0xe1e2e6, 0x2b3054, 0x555963, 0x1b3729, 0x44262b, 0xa99bc4, 0xf07ab8, 0x84a3ea, 0x63bd93,
+    0xeb955f, 0x33353c, 0x555963,
+];
+
+/// azazel's own: the greens of an old screen, for a dark background.
+const PHOSPHOR: Palette = [
+    0xa8f0c0, 0x64ae80, 0x3dfc8a, 0x3dfc8a, 0xe8f07a, 0xff8d7a, 0x3f7d58, 0x0b1c12, 0x3dfc8a, 0xff8d7a,
+    0x12301f, 0xa8f0c0, 0x163a25, 0x24493a, 0x12301f, 0x33180f, 0x7fc9a0, 0xff8fc8, 0x7ae8d8, 0x3dfc8a,
+    0xffb454, 0x0e2318, 0x33604a,
 ];

@@ -374,7 +374,7 @@ Hook events: `pre_tool_use`, `post_tool_use`, `post_tool_use_failure`, `user_pro
 | | `popups` | `true` | Menus, pickers and questions open as a box in the middle of the window |
 | | `mouse` | `true` | Click, hover and scroll in a popup; see [the mouse in popups](tui.md#the-mouse-in-popups). `false` leaves the mouse to the terminal at all times |
 | | `complete_ignored` | `false` | `@` also offers files that `.gitignore` leaves out; `.git/`, `target/` and `node_modules/` are still skipped |
-| | `indicator` | `"shimmer"` | How the [working indicator](tui.md#working-indicator) moves: `shimmer`, `kitt` or `static` |
+| | `indicator` | `"shimmer"` | How the [working indicator](tui.md#working-indicator) moves: `shimmer`, `kitt`, `static`, `star`, `bullet`, `dots`, `tide`, `comet`, `breathe` or `orbit` |
 | | `indicator_text` | `[]` | Phrases the working indicator shows in turn; empty shows what the agent is doing. A running tool is always named |
 | | `session_accent` | `false` | Tint the working indicator with a colour derived from the session's name |
 | | `todo_max` | `8` | Rows the todo list above the input takes at most. A longer list folds the finished items into one row (`✓ 11 done`), shows the item in progress and the next ones, and counts the rest (`… 3 more`); `0` hides the list |

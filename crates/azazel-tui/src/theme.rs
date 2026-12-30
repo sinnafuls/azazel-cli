@@ -826,6 +826,45 @@ mod tests {
     }
 
     #[test]
+    fn the_text_of_azazels_own_palettes_is_readable_on_every_background_it_stands_on() {
+        use Role::*;
+        let text = [
+            Text, Muted, Accent, Success, Warning, Error, Thinking, Bash, ModePlan, ModeEdits, ModeAuto,
+        ];
+        // The window's own background, which a palette does not set, and what each is drawn over it.
+        for (name, window) in [
+            ("clay", 0x1b1a19u32),
+            ("slate", 0x101214),
+            ("violet", 0x17171c),
+            ("phosphor", 0x07120c),
+        ] {
+            let theme = Theme::builtin(name).expect("built in");
+            let rgb = |role| theme.color(role).to_rgb().expect("an RGB colour");
+            let [_, r, g, b] = window.to_be_bytes();
+            let mut pairs: Vec<(Role, &str, (u8, u8, u8))> =
+                text.iter().map(|role| (*role, "window", (r, g, b))).collect();
+            for background in [CodeBg, Surface, SelectedBg, UserBg] {
+                let on = [Text, Muted].into_iter();
+                pairs.extend(on.map(|role| (role, background.name(), rgb(background))));
+            }
+            for background in [SelectedBg, Surface] {
+                let on = [Accent, Success, Warning, Error].into_iter();
+                pairs.extend(on.map(|role| (role, background.name(), rgb(background))));
+            }
+            pairs.push((UserText, "user_bg", rgb(UserBg)));
+            for (background, sign) in [(DiffAddBg, DiffAdd), (DiffDelBg, DiffDel)] {
+                let on = [Text, Muted, sign].into_iter();
+                pairs.extend(on.map(|role| (role, background.name(), rgb(background))));
+            }
+            for (role, on, background) in pairs {
+                let (a, b) = (luminance(rgb(role)), luminance(background));
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(ratio >= 4.5, "{name}: {} on {on} is {ratio:.2}:1", role.name());
+            }
+        }
+    }
+
+    #[test]
     fn a_theme_with_both_palettes_follows_the_background_unless_pinned() {
         let dark = Theme::builtin("catppuccin-dark").unwrap();
         let light = Theme::builtin("catppuccin-light").unwrap();

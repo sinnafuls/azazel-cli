@@ -5,6 +5,10 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Added
+
+- Seven more working indicators for `tui.indicator` (`star`, `bullet`, `dots`, `tide`, `comet`, `breathe`, `orbit`) and four themes for `tui.theme` (`clay`, `slate`, `violet`, `phosphor`).
+
 ## [0.53.0] - 2026-12-30
 
 ### Added
