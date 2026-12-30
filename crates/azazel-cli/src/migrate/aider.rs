@@ -53,7 +53,7 @@ pub fn scan(env: &Env, project: &Path) -> Option<Found> {
     config_keys(&mut found, &config, CONFIG);
     unread(&mut found, &file, &config);
     if let Some(text) = read_text(&mut found, &env.home.join(".env")) {
-        dotenv(&mut found, &text, "~/.env", false);
+        dotenv(&mut found, &text, "~/.env");
     }
     // Aider's own file: it is a sign-in, so it is not so much as opened.
     if root.join("oauth-keys.env").is_file() {
@@ -104,8 +104,16 @@ pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         }
         config_keys_left(found, &ours);
         unread(found, &project.join(CONFIG), &ours);
-        if let Some(text) = read_text(found, &project.join(".env")) {
-            dotenv(found, &text, "the project's .env", true);
+        // Keys are stored for every project, so one that a project brings along is not taken.
+        if let Some(text) = read_text(found, &project.join(".env"))
+            && env_lines(&text)
+                .iter()
+                .any(|(name, _)| name.starts_with("AIDER_"))
+        {
+            found.lossy(
+                Kind::Keys,
+                "the project's .env: its keys and variables for Aider are not carried over",
+            );
         }
         model_files(found, project);
     }
@@ -273,19 +281,15 @@ fn config_keys_left(found: &mut Found, config: &Map<String, Value>) {
     }
 }
 
-/// An `.env` Aider loads, which other programs share: only provider keys are taken, and from a
-/// project's only the ones named for Aider, as the rest belong to the project.
-fn dotenv(found: &mut Found, text: &str, origin: &str, project: bool) {
+/// The user's `.env`, which other programs share: only provider keys are taken.
+fn dotenv(found: &mut Found, text: &str, origin: &str) {
     let mut left = 0usize;
     let mut lines = env_lines(text);
     // The variables named for Aider win over the general ones.
     lines.sort_by_key(|(name, _)| !name.starts_with("AIDER_"));
     for (name, value) in lines {
-        let taken = match name.strip_prefix("AIDER_") {
-            Some(rest) => key(found, rest, &value, origin),
-            None => !project && key(found, &name, &value, origin),
-        };
-        if !taken {
+        let name = name.strip_prefix("AIDER_").unwrap_or(&name);
+        if !key(found, name, &value, origin) {
             left += 1;
         }
     }

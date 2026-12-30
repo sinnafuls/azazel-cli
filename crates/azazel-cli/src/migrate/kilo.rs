@@ -226,6 +226,9 @@ pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
         rules: shared,
     };
 
+    if ignore_file.is_file() || opencode::rules_of(&config).iter().any(|rule| !rule.allows()) {
+        opencode::stricter(found, &global);
+    }
     opencode::servers(found, &config, &here);
     // `.kilo` wins over `.kilocode`, and the configuration over both.
     for dir in dirs.iter().rev() {
@@ -454,10 +457,21 @@ fn custom_mode(
     let groups = groups.map_or(&[][..], Vec::as_slice);
     for (index, group) in groups.iter().enumerate() {
         // A group is a name, or a name with what it is limited to, as a pair or as the next item.
-        let (name, options) = match group {
-            Value::String(name) => (Some(name.as_str()), groups.get(index + 1)),
-            Value::Array(pair) => (pair.first().and_then(Value::as_str), pair.get(1)),
-            _ => (None, None),
+        // Kilo Code asks before every use of one whose options it cannot tell.
+        let (name, restricted) = match group {
+            Value::String(name) => (
+                Some(name.as_str()),
+                groups.get(index + 1).is_some_and(Value::is_object),
+            ),
+            Value::Array(pair) => (
+                pair.first().and_then(Value::as_str),
+                match pair.get(1) {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Object(options)) => options.keys().any(|key| key != "description"),
+                    Some(_) => true,
+                },
+            ),
+            _ => (None, false),
         };
         let Some(name) = name else { continue };
         let actions: &[&str] = match name {
@@ -469,9 +483,6 @@ fn custom_mode(
                 continue;
             }
         };
-        let restricted = options
-            .and_then(Value::as_object)
-            .is_some_and(|options| options.keys().any(|key| key != "description"));
         match restricted {
             true => limited.extend(actions),
             false => allowed.extend(actions),
@@ -509,11 +520,13 @@ fn custom_mode(
         &FLAVOR,
     );
     for item in &mut found.files[before..] {
-        // Everything but its groups was denied to it already: that is nothing it loses.
         item.notes.retain(|note| note != opencode::TAKEN_AWAY);
+        item.notes.push(
+            "it gets the tools of its groups only, not those for the web, tasks and to-dos".to_string(),
+        );
         if !limited.is_empty() {
             item.notes
-                .push("a tool it could use only on some files is taken away".to_string());
+                .push("a tool it could use only on some files, or had to ask for, is taken away".to_string());
         }
         if !unknown.is_empty() {
             item.notes

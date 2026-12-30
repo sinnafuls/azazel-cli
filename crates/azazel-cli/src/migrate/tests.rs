@@ -3641,10 +3641,9 @@ fn kilo_is_found_in_its_directories_and_converted() {
     let mut servers: Vec<&str> = found.servers.iter().map(|s| s.name.as_str()).collect();
     servers.sort_unstable();
     assert_eq!(servers, ["legacy", "notes", "tickets"]);
-    assert_eq!(
-        setting(&found, "permissions.mode").and_then(toml::Value::as_str),
-        Some("auto")
-    );
+    // The user's settings ask nothing, but the project's .kilocodeignore denies paths.
+    assert!(setting(&found, "permissions.mode").is_none());
+    assert!(lossy(&found, "the project allows less"), "{:?}", found.lossy);
 
     // A mode never gets what was limited to some files, nor what it did not have.
     let writer = text_of(&found, "agents/docs-writer.md");
@@ -3691,9 +3690,76 @@ fn kilo_is_found_in_its_directories_and_converted() {
 #[test]
 fn kilo_takes_no_mode_that_keeps_less_than_it_had() {
     let sandbox = Sandbox::new("kilo");
+    std::fs::remove_file(sandbox.path("project/.kilocodeignore")).unwrap();
+    assert_eq!(
+        setting(&sandbox.found(Source::Kilo), "permissions.mode").and_then(toml::Value::as_str),
+        Some("auto")
+    );
     std::fs::write(sandbox.path("home/.kilocode/.kilocodeignore"), "private/\n").unwrap();
     let found = sandbox.found(Source::Kilo);
     assert!(setting(&found, "permissions.mode").is_none());
+}
+
+#[test]
+fn a_kilo_group_with_options_it_cannot_tell_gives_no_tool() {
+    let sandbox = Sandbox::new("kilo");
+    for groups in [
+        "[read, command, {description: git only}]",
+        "[read, command, {}]",
+        "[read, [command, git only]]",
+        "[read, [command, {other: 1}]]",
+    ] {
+        std::fs::write(
+            sandbox.path("project/.kilocodemodes"),
+            format!("customModes:\n  - {{slug: auditor, roleDefinition: You audit., groups: {groups}}}\n"),
+        )
+        .unwrap();
+        let auditor = text_of(&sandbox.found(Source::Kilo), "agents/auditor.md");
+        assert!(
+            auditor.contains("read") && !auditor.contains("shell"),
+            "{groups}: {auditor}"
+        );
+    }
+}
+
+#[test]
+fn a_projects_rule_file_brings_only_the_projects_own_files() {
+    let sandbox = Sandbox::new("kilo");
+    let absolute = sandbox.path("home/.local/share/kilo/auth.json");
+    std::fs::write(
+        sandbox.path("project/.kilocoderules"),
+        format!(
+            "@docs/style.md\n@~/.local/share/kilo/auth.json\n@../home/.local/share/kilo/auth.json\n@{}\n",
+            absolute.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let style = std::fs::read_to_string(sandbox.path("project/docs/style.md")).unwrap();
+    let found = sandbox.found(Source::Kilo);
+    let text = text_of(&found, "rules/kilocoderules.md");
+    assert!(text.contains(style.trim()), "{text}");
+    assert!(!text.contains("test-key") && !text.contains("\"type\""), "{text}");
+    let notes = &file_to(&found, "rules/kilocoderules.md").notes;
+    assert!(notes.iter().any(|note| note.contains("3 `@path`")), "{notes:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_in_a_project_brings_nothing_from_outside_it() {
+    let sandbox = Sandbox::new("kilo");
+    let outside = sandbox.path("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("private.md"), "Private.\n").unwrap();
+    let rules = sandbox.path("project/.kilocode/rules");
+    std::os::unix::fs::symlink(outside.join("private.md"), rules.join("linked.md")).unwrap();
+    // A whole directory that is a link, whose files are none themselves.
+    std::os::unix::fs::symlink(&outside, sandbox.path("project/.kilo/rules")).unwrap();
+    let report = sandbox.migrate(Source::Kilo, &everything()).await.render();
+    assert!(report.contains("a link out of the project"), "{report}");
+    let rules = sandbox.path("project/.azazel/rules/kilo");
+    assert!(rules.join("api.md").is_file());
+    assert!(!rules.join("linked.md").exists());
+    assert!(!rules.join("private.md").exists());
 }
 
 #[test]
@@ -3738,12 +3804,20 @@ async fn kilo_conversations_and_setup_come_over_once() {
         INSERT INTO part VALUES ('prt_1', 'msg_1', 'ses_k', '{"type":"text","text":"read a.txt"}');
         INSERT INTO message VALUES ('msg_2', 'ses_k', 2, '{"role":"assistant","providerID":"kilo","modelID":"m"}');
         INSERT INTO part VALUES ('prt_2', 'msg_2', 'ses_k',
-            '{"type":"tool","callID":"call_1","tool":"bash","state":{"status":"completed","input":{"command":"cat a.txt"},"output":"hello"}}');"#,
+            '{"type":"tool","callID":"call_1","tool":"bash","state":{"status":"completed","input":{"command":"cat a.txt"},"output":"hello"}}');
+        INSERT INTO session VALUES ('ses_new', NULL, '/work/new', 'Newer', NULL, 1767225600000);
+        INSERT INTO session_message VALUES ('msg_n1', 'ses_new', 'user', NULL, '{"text":"only here"}');"#,
     )
     .unwrap();
     drop(conn);
 
-    let found = sandbox.found(Source::Kilo);
+    let mut found = sandbox.found(Source::Kilo);
+    let newer = found.chats.iter().position(|chat| chat.id == "ses_new").unwrap();
+    let newer = found.chats.remove(newer);
+    assert_eq!(
+        spoken(&read_chat(&found, &newer).unwrap().turns),
+        ["user: only here"]
+    );
     assert_eq!(found.chats.len(), 1, "{:?}", found.chats);
     assert_eq!(found.chats[0].title.as_deref(), Some("read a.txt"));
     let chat = read_chat(&found, &found.chats[0]).unwrap();
@@ -3756,7 +3830,8 @@ async fn kilo_conversations_and_setup_come_over_once() {
     assert!(text.contains(r#""name":"shell""#), "{text}");
 
     let again = sandbox.migrate(Source::Kilo, &everything()).await;
-    assert_eq!(again.count(Status::Imported), 0, "{}", again.render());
+    // The session taken out above.
+    assert_eq!(again.count(Status::Imported), 1, "{}", again.render());
     assert_eq!(again.count(Status::Failed), 1, "{}", again.render());
 }
 
@@ -3796,8 +3871,14 @@ fn aider_is_found_in_the_home_and_the_project() {
     assert_eq!(found.roles[0].chain, ["anthropic/claude-sonnet-4-5"]);
     let mut keys: Vec<&str> = found.keys.iter().map(|k| k.provider.as_str()).collect();
     keys.sort_unstable();
-    // The project's own `OPENAI_API_KEY` is not taken, only the one named for Aider.
-    assert_eq!(keys, ["anthropic", "deepseek", "openai"]);
+    // A project's keys would be stored for every project: none is taken.
+    assert_eq!(keys, ["deepseek", "openai"]);
+    assert!(
+        found
+            .keys
+            .iter()
+            .all(|k| k.key.expose() != "test-key-the-projects-own")
+    );
     assert_eq!(found.logins[0].provider, "openrouter");
     assert!(text_of(&found, "rules/aider-style.md").contains("Use short names."));
     // Aider follows no includes.
@@ -3806,6 +3887,7 @@ fn aider_is_found_in_the_home_and_the_project() {
         "dark-mode",
         "auto-commits",
         "the project's `model`",
+        "the project's .env",
         "outside the project",
         ".aider.model.settings.yml",
     ] {
@@ -3972,6 +4054,42 @@ async fn antigravity_brings_its_own_files_without_printing_a_secret() {
     let report = sandbox.migrate(Source::Antigravity, &everything()).await;
     assert_eq!(report.count(Status::Failed), 0, "{}", report.render());
     assert!(!report.render().contains("test-key-"), "{}", report.render());
+}
+
+#[test]
+fn a_tool_limit_that_cannot_be_read_leaves_the_server_out() {
+    let sandbox = Sandbox::new("antigravity");
+    for limit in [
+        r#""enabledTools": []"#,
+        r#""enabledTools": null"#,
+        r#""enabledTools": "search""#,
+        r#""enabledTools": [1]"#,
+        r#""disabledTools": "delete""#,
+    ] {
+        std::fs::write(
+            sandbox.path("home/.gemini/config/mcp_config.json"),
+            format!(r#"{{ "mcpServers": {{ "docs": {{ "command": "docs-server", {limit} }} }} }}"#),
+        )
+        .unwrap();
+        let found = sandbox.found(Source::Antigravity);
+        assert!(found.servers.is_empty(), "{limit}");
+        assert!(lossy(&found, "server docs"), "{limit}: {:?}", found.lossy);
+    }
+
+    let sandbox = Sandbox::new("openclaw");
+    let server = |filter: &str| {
+        std::fs::write(
+            sandbox.path("home/.openclaw/openclaw.json"),
+            format!(
+                r#"{{ "mcp": {{ "servers": {{ "docs": {{ "command": "d", "toolFilter": {filter} }} }} }} }}"#
+            ),
+        )
+        .unwrap();
+        sandbox.found(Source::Openclaw).servers.pop()
+    };
+    let docs = server(r#"{ "exclude": [" delete "] }"#).unwrap();
+    assert_eq!(docs.entry["excludeTools"], serde_json::json!(["delete"]));
+    assert!(server(r#"{ "exclude": ["delete?"] }"#).is_none());
 }
 
 #[test]

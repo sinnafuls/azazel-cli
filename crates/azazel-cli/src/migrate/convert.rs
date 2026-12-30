@@ -1031,6 +1031,12 @@ pub fn add_agents(found: &mut Found, dir: &Path, scope: &Scope, providers: &Prov
                                 .as_array()
                                 .is_some_and(|list| list.iter().any(|tool| tool == "*"));
                     if !all {
+                        let names = frontmatter::string_or_list(Some(value)).unwrap_or_default();
+                        if found.source == Source::Copilot && names.iter().any(|name| name.contains('/')) {
+                            notes.push(
+                                "tools of MCP servers (`server/tool`) are not carried over".to_string(),
+                            );
+                        }
                         kept.insert(key.clone(), tool_list(value, found.source));
                     }
                 }
@@ -1101,11 +1107,13 @@ pub fn add_agents(found: &mut Found, dir: &Path, scope: &Scope, providers: &Prov
 
 /// `text` with the lines that only name a file (`@path`) replaced by that file, as Claude Code
 /// and omp read their context files. A copy no longer sits beside the files it names, so they
-/// come along. Returns how many includes could not be followed.
+/// come along. With `within`, only files below that directory do: what a project names must not
+/// bring the user's own files into it. Returns how many includes could not be followed.
 fn inline_includes(
     text: &str,
     dir: &Path,
     home: &Path,
+    within: Option<&Path>,
     depth: usize,
     seen: &mut Vec<PathBuf>,
 ) -> (String, usize) {
@@ -1128,14 +1136,21 @@ fn inline_includes(
             Some(below_home) => home.join(below_home),
             None => dir.join(named),
         };
-        let included = (depth > 0 && !seen.contains(&path))
-            .then(|| std::fs::read_to_string(&path).ok())
-            .flatten();
+        let included =
+            (depth > 0 && !seen.contains(&path) && within.is_none_or(|root| is_below(&path, root)))
+                .then(|| std::fs::read_to_string(&path).ok())
+                .flatten();
         match included {
             Some(included) => {
                 seen.push(path.clone());
-                let (included, below) =
-                    inline_includes(&included, path.parent().unwrap_or(dir), home, depth - 1, seen);
+                let (included, below) = inline_includes(
+                    &included,
+                    path.parent().unwrap_or(dir),
+                    home,
+                    within,
+                    depth - 1,
+                    seen,
+                );
                 missing += below;
                 out.push_str(included.trim_end());
                 out.push('\n');
@@ -1151,9 +1166,25 @@ fn inline_includes(
     (out, missing)
 }
 
+/// Whether `path` is below `root` once links are followed.
+pub fn is_below(path: &Path, root: &Path) -> bool {
+    azazel_core::paths::canonical(path).starts_with(azazel_core::paths::canonical(root))
+}
+
 /// Adds a context file (an `AGENTS.md`, a `CLAUDE.md`) that azazel does not read where it is,
 /// as a rule that always applies. `name` is the file's name below `rules/`.
 pub fn add_context_file(found: &mut Found, file: &Path, scope: &Scope, name: &str, env: &Env) {
+    let within = match scope {
+        Scope::Home => None,
+        Scope::Project(project) => Some(project.as_path()),
+    };
+    if within.is_some_and(|root| file.is_file() && !is_below(file, root)) {
+        found.lossy(
+            Kind::Rules,
+            format!("{}: a link out of the project is not followed", file.display()),
+        );
+        return;
+    }
     let Some(text) = read_text(found, file) else {
         return;
     };
@@ -1163,7 +1194,7 @@ pub fn add_context_file(found: &mut Found, file: &Path, scope: &Scope, name: &st
     let mut notes = Vec::new();
     let mut seen = vec![file.to_path_buf()];
     let dir = file.parent().unwrap_or(Path::new(""));
-    let (text, missing) = inline_includes(&text, dir, &env.home, 4, &mut seen);
+    let (text, missing) = inline_includes(&text, dir, &env.home, within, 4, &mut seen);
     if seen.len() > 1 {
         notes.push(format!("{} included files are written into it", seen.len() - 1));
     }

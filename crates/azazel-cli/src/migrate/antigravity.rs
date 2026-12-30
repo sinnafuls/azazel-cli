@@ -248,6 +248,21 @@ fn servers(found: &mut Found, file: &Path) {
                 format!("server {name}: not carried over: {}", dropped.join(", ")),
             );
         }
+        // A limit azazel cannot read would offer every tool.
+        let unreadable = ["enabledTools", "disabledTools"].into_iter().find(|key| {
+            entry.get(*key).is_some_and(|tools| {
+                tools.as_array().is_none_or(|list| {
+                    !list.iter().all(Value::is_string) || (*key == "enabledTools" && list.is_empty())
+                })
+            })
+        });
+        if let Some(key) = unreadable {
+            found.lossy(
+                Kind::Mcp,
+                format!("server {name}: its `{key}` is not a list of tool names; it is left out"),
+            );
+            continue;
+        }
         for (theirs, ours) in [
             ("enabledTools", "includeTools"),
             ("disabledTools", "excludeTools"),

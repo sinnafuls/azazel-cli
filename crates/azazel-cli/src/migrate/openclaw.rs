@@ -383,9 +383,32 @@ fn servers(found: &mut Found, config: &Map<String, Value>) {
             );
             continue;
         }
+        let patterns = |key: &str| -> Vec<&str> {
+            filter
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .collect()
+        };
+        // Only `*` is special to OpenClaw; azazel's patterns know more.
+        if ["include", "exclude"]
+            .iter()
+            .flat_map(|key| patterns(key))
+            .any(|pattern| pattern.contains(['?', '[', ']', '{', '}', '\\', '!']))
+        {
+            found.lossy(
+                Kind::Mcp,
+                format!("server {name}: its `toolFilter` means something else to azazel; it is left out"),
+            );
+            continue;
+        }
         for (theirs, ours) in [("include", "includeTools"), ("exclude", "excludeTools")] {
-            if let Some(patterns) = filter.get(theirs) {
-                entry.insert(ours.to_string(), patterns.clone());
+            let patterns = patterns(theirs);
+            if !patterns.is_empty() {
+                entry.insert(ours.to_string(), patterns.into());
             }
         }
         let timeout = entry

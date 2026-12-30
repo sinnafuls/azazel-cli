@@ -27,7 +27,7 @@ full screen. `/migrate` never replaces what is there; for that, run `azazel migr
 | `--dry-run` | Print the report of what would be done and write nothing. Configuration changes are checked against a copy of your files, so the report is what a real run would say. Conversations are listed, not read |
 | `--overwrite` | Replace what is already there (a role, a setting, a provider, a key, a file, an MCP server) instead of leaving it. A stored sign-in is never replaced by a key, and an imported conversation is never imported twice |
 | `--fix-chats` | Repair conversations imported by an earlier version; takes no other flag (see [Conversations](#conversations)) |
-| `--project <DIR>` | A project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.kimi/`, `.vibe/`, `.codewhale/`, `.kilo/`, `.kilocode/`, Aider's files) are read and whose `.azazel/` they go to; may be given several times. Default: the project you are in |
+| `--project <DIR>` | A project whose own files (`.pi/`, `.omp/`, `.jcode/`, `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.kimi/`, `.vibe/`, `.codewhale/`, `.kilo/`, `.kilocode/`, `.copilot/`, `.github/`, `.agents/`, `.agent/`, Aider's files) are read and whose `.azazel/` they go to; may be given several times. Default: the project you are in |
 | `--all-projects` | The own files of every project the sources know of, instead of naming them; not with `--project` |
 
 The exit code is 1 when something failed, and when a source named with `--from` is not installed.
@@ -439,7 +439,7 @@ Its own files are these:
 
 | Kind | From | To, and what is left |
 |---|---|---|
-| `models`, `keys`, `mcp`, `settings` | `config.json`, `kilo.json` and `.jsonc`, `opencode.json` and `.jsonc` of `~/.config/kilo`, `~/.kilo`, `~/.kilocode` and the project; `auth.json` | Sign-ins, the Kilo Gateway one among them, are listed (a `kilocodeToken` in the configuration is named); `mcp-auth.json` is named |
+| `models`, `keys`, `mcp`, `settings` | `kilo.json` and `.jsonc`, `opencode.json` and `.jsonc` of `~/.config/kilo` (`config.json` there too), `~/.kilo`, `~/.kilocode` and the project; `auth.json` | Sign-ins, the Kilo Gateway one among them, are listed (a `kilocodeToken` in the configuration is named); `mcp-auth.json` is named |
 | `mcp` | `.kilo/mcp.json` and `.kilocode/mcp.json` of the project | A server the configuration also names comes from the configuration; `alwaysAllow` is named |
 | `agents` | `agent/`, `agents/`, `mode/`, `modes/` of those directories, and the custom modes of `.kilocodemodes` and `~/.kilocode/cli/global/settings/custom_modes.yaml` | A mode gets only what its groups give in full: one limited to some files is taken away. `browser` and `mcp` groups and changes to built-in modes are named |
 | `commands` | `command/`, `commands/`, `workflows/` | |
@@ -562,7 +562,7 @@ are read where they are ([rules](rules.md)). The chats, settings and sign-ins of
 | Kind | From | To, and what is left |
 |---|---|---|
 | `models` | `model` of `~/.aider.conf.yml` | The `default` role, when it is `provider/model`, or a `claude-`, `gpt-` or `o` model. Short names (`sonnet`), a project's `model`, `.aider.model.settings.yml` and `.aider.model.metadata.json` are named |
-| `keys` | `api-key`, `set-env`, `openai-api-key`, `anthropic-api-key` of `~/.aider.conf.yml`; `~/.env` and the project's `.env` | Only keys of providers azazel knows. From a project's `.env` only those named `AIDER_…`; its other variables are the project's |
+| `keys` | `api-key`, `set-env`, `openai-api-key`, `anthropic-api-key` of `~/.aider.conf.yml`; `~/.env` | Only keys of providers azazel knows. A project's keys are not taken, as azazel would use them in every project |
 | sign-ins | `~/.aider/oauth-keys.env` (OpenRouter) | Listed; the file is not opened |
 | `rules` | The files of `read:` | `rules/aider-*.md`. A project's `AGENTS.md` and `CLAUDE.md` are read where they are. A project cannot name a file outside itself |
 | `chats` | `.aider.chat.history.md` of a project | One conversation for each start of Aider that something was typed in. What Aider printed is kept beside it. A history holds no model, tool calls or token counts |
@@ -582,7 +582,7 @@ reported and left unread.
 | `models` | `models.providers`, `agents.defaults.model` | Providers, and the `default` role with its fallbacks. `headers` that name a variable are left out, and a `!command` key is not run |
 | `keys` | `apiKey` of a provider, `.env`, `env` | Keys of providers azazel knows or that come over |
 | sign-ins | `auth.profiles` | Listed. The keys and tokens in each agent's SQLite file are not read |
-| `mcp` | `mcp.servers` | With `toolFilter` and `requestTimeoutMs`; a server that excludes a tool as `server__tool` is left out. Other fields of a server are named |
+| `mcp` | `mcp.servers` | With `toolFilter` and `requestTimeoutMs`; a server that excludes a tool as `server__tool`, or in a pattern azazel reads otherwise, is left out. Other fields of a server are named |
 | `rules` | The workspace's `AGENTS.md`, `SOUL.md`, `TOOLS.md`, `IDENTITY.md` | `rules/openclaw-*.md`, applied to every project |
 | `memory` | The workspace's `USER.md`, `MEMORY.md`, `memory/` | One memory for each list item and paragraph |
 | `skills` | `skills/` of the state directory and of the workspace, the workspace's `.agents/skills` | `~/.agents/skills` is read where it is |
@@ -596,7 +596,7 @@ It shares `~/.gemini` with Gemini CLI. What Gemini CLI reads there comes with `-
 |---|---|---|
 | `rules` | `config/AGENTS.md`, `config/GEMINI.md`, `config/rules/`, a project's `.agents/rules/` and `.agent/rules/` | `rules/`. A rule with a `trigger` is read on request. A file that is the same as `GEMINI.md` of Gemini CLI is left to it |
 | `skills` | `config/skills/`, `antigravity-cli/skills/`, a project's `.agent/skills/` | `.agents/skills` is read where it is |
-| `mcp` | `config/mcp_config.json` | With `enabledTools`, `disabledTools` and `timeoutSeconds`. A project's `mcp_config.json` and the old `antigravity-cli/mcp_config.json` are named |
+| `mcp` | `config/mcp_config.json` | With `enabledTools`, `disabledTools` and `timeoutSeconds`; a server whose list of tools cannot be read is left out. A project's `mcp_config.json` and the old `antigravity-cli/mcp_config.json` are named |
 | `keys` | none | The sign-in is in the system keyring; use `azazel login` |
 | `models`, `agents`, `commands`, `settings`, `chats` | none | The names in `config.json` and `settings.json`, agents, workflows, hooks, plugins and the conversations are reported |
 

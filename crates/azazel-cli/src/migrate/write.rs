@@ -610,6 +610,19 @@ fn file(run: &mut Run<'_>, item: &FileItem, root: &Path, builtins: &Builtins) {
         (Scope::Home, Err(_)) => item.from.as_path(),
     };
     let what = format!("{} -> {}", from.display(), to.display());
+    // A link in a project must not bring the user's own files into it.
+    if let Scope::Project(project) = &item.scope
+        && !super::convert::is_below(&item.from, project)
+    {
+        return run.say(
+            item.kind,
+            Status::Lossy,
+            format!(
+                "{}: a link out of the project is not followed",
+                item.from.display()
+            ),
+        );
+    }
     if builtins.has(item) {
         return run.say(
             item.kind,

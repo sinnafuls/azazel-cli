@@ -205,6 +205,9 @@ pub fn scan_project(env: &Env, project: &Path, found: &mut Found) {
     let catalog = models(&mut scratch, env, &global, &FLAVOR);
     let mut rules = rules_of(&global);
     rules.extend(rules_of(&config));
+    if rules_of(&config).iter().any(|rule| !rule.allows()) {
+        stricter(found, &global);
+    }
     servers(found, &config, &here);
     let layers = Layers {
         config: &config,
@@ -333,7 +336,7 @@ impl Rule {
         }
     }
 
-    fn allows(&self) -> bool {
+    pub(super) fn allows(&self) -> bool {
         self.effect == "allow"
     }
 
@@ -945,6 +948,23 @@ pub(super) fn settings(found: &mut Found, config: &Map<String, Value>) {
             from: "permission".to_string(),
         });
     }
+}
+
+/// Drops the mode that asks nothing, which `global` would give azazel in every project: the
+/// project being read allows less.
+pub(super) fn stricter(found: &mut Found, global: &Map<String, Value>) {
+    let mut users = Found::new(found.source, &found.root);
+    settings(&mut users, global);
+    let auto = |setting: &Setting| setting.value.as_str() == Some("auto");
+    if !users.settings.iter().any(auto) {
+        return;
+    }
+    found.settings.retain(|setting| !auto(setting));
+    found.lossy(
+        Kind::Settings,
+        "the project allows less than your own settings, which ask nothing: keep `permissions.mode` at `manual` \
+         there, or add its limits as azazel's permission rules",
+    );
 }
 
 /// Names every key that was not read, never its value.
@@ -1747,7 +1767,8 @@ mod db {
     fn messages_of(conn: &Connection, id: &str, session: &Session) -> Option<&'static str> {
         let tables: &[&str] = match session.table {
             "session_v2" => &["session_message", "message"],
-            _ => &["message"],
+            // Kilo Code can keep a session in the newer table alone.
+            _ => &["message", "session_message"],
         };
         tables.iter().copied().find(|table| {
             conn.query_row(
@@ -1764,7 +1785,7 @@ mod db {
         let sql = match table {
             "session_message" => {
                 "SELECT json_extract(data, '$.text') FROM session_message
-                 WHERE session_id = ?1 AND type = 'user' ORDER BY seq LIMIT 1"
+                 WHERE session_id = ?1 AND type = 'user' ORDER BY seq, id LIMIT 1"
             }
             _ => {
                 "SELECT json_extract(p.data, '$.text') FROM part p JOIN message m ON m.id = p.message_id
@@ -2003,8 +2024,8 @@ mod db {
             .and_then(|revert| serde_json::from_str::<Value>(revert).ok())
             .unwrap_or_default();
         let reverted = reverted_from(&revert, chat);
-        let mut statement =
-            conn.prepare("SELECT id, type, data FROM session_message WHERE session_id = ?1 ORDER BY seq")?;
+        let mut statement = conn
+            .prepare("SELECT id, type, data FROM session_message WHERE session_id = ?1 ORDER BY seq, id")?;
         let mut rows = statement.query([id])?;
         while let Some(row) = rows.next()? {
             let message: String = row.get(0)?;
