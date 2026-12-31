@@ -683,8 +683,8 @@ tree is killed.
 
 With `background: true` the call returns a job id (`job-1`, ...) at once. `job output` returns the last `tail`
 lines (default 100, a job keeps its last 2000) and the job's state. Background jobs are killed when the session
-ends. When a job's command exits, what it left running in its process group ends with it; on Linux and macOS
-commands also end when azazel itself is killed or its terminal is closed.
+ends. On Linux and macOS, what a job's command left running in its process group ends when the command exits,
+and commands also end when azazel itself is killed or its terminal is closed.
 
 A background Luau script (`eval` with `background: true`) is a job too: `job output` shows what it printed and its
 state, `job kill` stops it, and it is stopped when the agent that started it ends. See [`eval`](#eval).

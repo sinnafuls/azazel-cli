@@ -1137,6 +1137,21 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn a_helper_program_never_gets_the_machine_secret() {
+        let shell = Shell::resolve("");
+        let script = if shell.is_posix() {
+            "echo \"[$AZAZEL_MACHINE_SECRET]\""
+        } else {
+            "Write-Output \"[$env:AZAZEL_MACHINE_SECRET]\""
+        };
+        let command = helper_command(&shell.program, |c| {
+            c.args(shell.args(script)).env(MACHINE_SECRET_ENV, "secret");
+        });
+        let out = helper_output(command).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[]");
+    }
+
     #[test]
     fn a_shell_path_is_quoted_as_a_literal() {
         let shell = |program: &str, kind| Shell {
