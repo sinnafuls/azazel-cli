@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::ToolsConfig;
 use crate::frontmatter;
-use crate::paths::{Paths, canonical};
+use crate::paths::{Paths, canonical, resolve};
+use crate::skill_state::{LOCK_TRIES, locked, write_json};
 
 /// A file of one of these names means a project uses eslint, which loads it as code.
 pub const ESLINT_CONFIGS: [&str; 12] = [
@@ -78,6 +79,8 @@ pub fn fingerprint(definition: &serde_json::Value) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
 
+type Decisions = BTreeMap<String, Decision>;
+
 /// `~/.azazel/trust.json`: canonical project path to the user's decision.
 pub struct TrustStore {
     file: PathBuf,
@@ -92,11 +95,49 @@ impl TrustStore {
         TrustStore { file }
     }
 
-    fn load(&self) -> BTreeMap<String, Decision> {
+    fn load(&self) -> Decisions {
         std::fs::read_to_string(&self.file)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
+    }
+
+    /// Reads, changes and replaces the file under a lock, so that no two processes lose each
+    /// other's decisions. `change` says whether there is anything to save, which is returned.
+    fn update(&self, change: impl FnOnce(&mut Decisions) -> bool) -> std::io::Result<bool> {
+        locked(&self.file.with_extension("json.lock"), LOCK_TRIES, || {
+            // A file that is a link stays one: its target is read, set aside and replaced.
+            let file = resolve(&self.file).unwrap_or_else(|_| self.file.clone());
+            // One that cannot be read is not written over.
+            let bytes = match std::fs::read(&file) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            let (mut decisions, damage) = match bytes.map(|b| serde_json::from_slice::<Decisions>(&b)) {
+                Some(Ok(decisions)) => (decisions, None),
+                Some(Err(e)) => (Decisions::new(), Some(e)),
+                None => (Decisions::new(), None),
+            };
+            if !change(&mut decisions) {
+                return Ok(false);
+            }
+            // A file that does not parse is kept under another name, so that saving does not
+            // destroy what it holds.
+            if let Some(e) = damage {
+                let mut aside = file.clone().into_os_string();
+                aside.push(format!(".invalid-{}", jiff::Timestamp::now().as_millisecond()));
+                let aside = PathBuf::from(aside);
+                std::fs::rename(&file, &aside)?;
+                tracing::warn!(
+                    "{}: {e}; it was kept as {} and a new file is started",
+                    file.display(),
+                    aside.display()
+                );
+            }
+            write_json(&file, &decisions)?;
+            Ok(true)
+        })
     }
 
     /// `None` when the user has not decided about this project.
@@ -105,29 +146,24 @@ impl TrustStore {
     }
 
     pub fn set(&self, project: &Path, trusted: bool) -> std::io::Result<()> {
-        let mut decisions = self.load();
-        // A project that is trusted again keeps what was decided about its servers.
-        let servers = decisions
-            .remove(&key(project))
-            .map(|decision| decision.servers)
-            .unwrap_or_default();
-        decisions.insert(
-            key(project),
-            Decision {
-                trusted,
-                at: jiff::Timestamp::now().to_string(),
-                servers,
-                setup: false,
-            },
-        );
-        self.save(&decisions)
-    }
-
-    fn save(&self, decisions: &BTreeMap<String, Decision>) -> std::io::Result<()> {
-        if let Some(dir) = self.file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&self.file, serde_json::to_vec_pretty(decisions)?)
+        self.update(|decisions| {
+            // A project that is trusted again keeps what was decided about its servers.
+            let servers = decisions
+                .remove(&key(project))
+                .map(|decision| decision.servers)
+                .unwrap_or_default();
+            decisions.insert(
+                key(project),
+                Decision {
+                    trusted,
+                    at: jiff::Timestamp::now().to_string(),
+                    servers,
+                    setup: false,
+                },
+            );
+            true
+        })
+        .map(|_| ())
     }
 
     /// What the user decided about the project's MCP server `name` as it is defined now (`hash`
@@ -141,34 +177,34 @@ impl TrustStore {
     /// Records decisions about the project's MCP servers as `(name, fingerprint, approved)`.
     /// False when the project has no trust decision to keep them with (a `--trust` run).
     pub fn set_servers(&self, project: &Path, servers: &[(String, String, bool)]) -> std::io::Result<bool> {
-        let mut decisions = self.load();
-        let Some(decision) = decisions.get_mut(&key(project)) else {
-            return Ok(false);
-        };
-        for (name, hash, approved) in servers {
-            decision.servers.insert(
-                name.clone(),
-                ServerDecision {
-                    hash: hash.clone(),
-                    approved: *approved,
-                },
-            );
-        }
-        self.save(&decisions).map(|()| true)
+        self.update(|decisions| {
+            let Some(decision) = decisions.get_mut(&key(project)) else {
+                return false;
+            };
+            for (name, hash, approved) in servers {
+                decision.servers.insert(
+                    name.clone(),
+                    ServerDecision {
+                        hash: hash.clone(),
+                        approved: *approved,
+                    },
+                );
+            }
+            true
+        })
     }
 
     /// True the first time it is asked about a project that is trusted: the moment for the
     /// `setup` event. The answer is remembered.
     pub fn take_setup(&self, project: &Path) -> bool {
-        let mut decisions = self.load();
-        let Some(decision) = decisions.get_mut(&key(project)) else {
-            return false;
-        };
-        if !decision.trusted || decision.setup {
-            return false;
-        }
-        decision.setup = true;
-        self.save(&decisions).is_ok()
+        self.update(|decisions| match decisions.get_mut(&key(project)) {
+            Some(decision) if decision.trusted && !decision.setup => {
+                decision.setup = true;
+                true
+            }
+            _ => false,
+        })
+        .unwrap_or(false)
     }
 }
 
@@ -291,6 +327,65 @@ mod tests {
         assert_eq!(reopened.decision(&paths.project_root), Some(true));
         assert_eq!(reopened.decision(&tmp.path().join("other")), Some(false));
         assert_eq!(reopened.decision(&tmp.path().join("third")), None);
+    }
+
+    #[test]
+    fn saves_at_the_same_time_lose_no_decision() {
+        let (tmp, paths) = project();
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let (file, other) = (paths.trust_file(), tmp.path().join(format!("p{n}")));
+                scope.spawn(move || TrustStore::new(file).set(&other, true).unwrap());
+            }
+        });
+        let store = TrustStore::new(paths.trust_file());
+        for n in 0..8 {
+            assert_eq!(
+                store.decision(&tmp.path().join(format!("p{n}"))),
+                Some(true),
+                "p{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_kept_aside() {
+        let (_tmp, paths) = project();
+        std::fs::create_dir_all(&paths.home).unwrap();
+        std::fs::write(paths.trust_file(), "{\"cut").unwrap();
+        let store = TrustStore::new(paths.trust_file());
+        assert_eq!(store.decision(&paths.project_root), None);
+        // With nothing to save, the file stays where it is.
+        assert!(!store.take_setup(&paths.project_root));
+        assert_eq!(std::fs::read_to_string(paths.trust_file()).unwrap(), "{\"cut");
+        store.set(&paths.project_root, true).unwrap();
+        assert_eq!(store.decision(&paths.project_root), Some(true));
+        let kept: Vec<String> = std::fs::read_dir(&paths.home)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains("trust.json.invalid-"))
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        assert_eq!(kept, ["{\"cut"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_that_does_not_parse_keeps_its_link() {
+        let (tmp, paths) = project();
+        std::fs::create_dir_all(&paths.home).unwrap();
+        let target = tmp.path().join("dotfiles-trust.json");
+        std::fs::write(&target, "{\"cut").unwrap();
+        std::os::unix::fs::symlink(&target, paths.trust_file()).unwrap();
+        let store = TrustStore::new(paths.trust_file());
+        store.set(&paths.project_root, true).unwrap();
+        assert!(paths.trust_file().is_symlink());
+        assert_eq!(store.decision(&paths.project_root), Some(true));
+        let kept = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .any(|name| name.starts_with("dotfiles-trust.json.invalid-"));
+        assert!(kept);
     }
 
     #[test]

@@ -55,6 +55,9 @@ Fields marked `?` are optional.
 - A directory lists up to 500 entries: `name/` for directories, `name<tab>N bytes` for files.
 - `~/` is expanded. Relative paths start at the agent's working directory.
 
+`write`, `edit` and `patch` write through a symbolic link: the link stays and the file it leads to is changed. A link
+that leads to no file, or into a loop, is an error.
+
 ### Office and mail files
 
 `read` of a `.docx`, `.pptx`, `.xlsx`, `.msg` or `.eml` file (also `.docm`, `.pptm`, `.xlsm`) converts it into a

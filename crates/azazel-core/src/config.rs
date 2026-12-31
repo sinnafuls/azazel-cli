@@ -1837,7 +1837,8 @@ pub fn concatenates(path: &[String]) -> bool {
 
 /// What a project's configuration may set only once the project is trusted, as `(table, key)`; no
 /// key means the whole table. Each of these names a program to run or widens permissions.
-/// `permissions.mode` joins them when it is `bypass`; see [`gated_settings`].
+/// `permissions.mode` is held back too when it is looser than the layers below give; see
+/// [`TIGHTEN_ONLY`].
 const TRUST_GATED: [(&str, Option<&str>); 46] = [
     ("hooks", None),
     // They choose which models, and so which providers and accounts, the work is sent to.
@@ -1908,7 +1909,7 @@ const TRUST_GATED: [(&str, Option<&str>); 46] = [
 ];
 
 /// Every trust-gated setting as the docs name it (`hooks`, `permissions.allow`), `permissions.mode`
-/// included, which is gated only for `bypass`. For `cargo xtask docs-check`.
+/// included, which is gated only when it loosens. For `cargo xtask docs-check`.
 pub fn trust_gated_names() -> Vec<String> {
     let mut names: Vec<String> = TRUST_GATED
         .iter()
@@ -1922,7 +1923,7 @@ pub fn trust_gated_names() -> Vec<String> {
 }
 
 /// Whether the key `table.key` (or anything below it) is trust-gated: a project's configuration
-/// may set it only once the project is trusted. `permissions.mode` counts, as it can be `bypass`.
+/// may set it only once the project is trusted. `permissions.mode` counts, as it can loosen.
 pub fn is_trust_gated(path: &str) -> bool {
     let (table, key) = match path.split_once('.') {
         Some((table, key)) => (table, Some(key)),
@@ -1979,9 +1980,14 @@ pub fn gated_settings(table: &Table) -> Vec<String> {
             None => name.to_string(),
         })
         .collect();
-    // A mode is the project's to choose, except the one that lifts every guard.
+    // A mode looser than the default asks for trust. What an untrusted project's mode may be
+    // depends on the layers below it, which `tighten` judges.
     let mode = table.get("permissions").and_then(|inner| inner.get("mode"));
-    if mode.and_then(Value::as_str) == Some(PermissionMode::Bypass.as_str()) {
+    if mode
+        .and_then(Value::as_str)
+        .and_then(|mode| mode.parse().ok())
+        .is_some_and(|mode| looseness(mode) > looseness(PermissionMode::default()))
+    {
         gated.push("permissions.mode".to_string());
     }
     gated
@@ -1996,9 +2002,22 @@ enum Tighten {
     On,
     /// A limit, where 0 is none: it can be set or lowered.
     Cap,
+    /// The permission mode: a stricter one can be chosen, not a looser one.
+    Mode,
 }
 
-const TIGHTEN_ONLY: [(&str, &str, Tighten); 6] = [
+/// Where `mode` stands from the strictest, `plan`, to the loosest, `bypass`: the order of
+/// [`PermissionMode::ALL`].
+fn looseness(mode: PermissionMode) -> usize {
+    // A mode missing from the list counts as the loosest.
+    PermissionMode::ALL
+        .iter()
+        .position(|m| *m == mode)
+        .unwrap_or(PermissionMode::ALL.len())
+}
+
+const TIGHTEN_ONLY: [(&str, &str, Tighten); 7] = [
+    ("permissions", "mode", Tighten::Mode),
     ("tools", "disabled", Tighten::Join),
     ("permissions", "secret_paths", Tighten::Join),
     ("tools", "redact_output", Tighten::On),
@@ -2043,6 +2062,12 @@ fn tighten(below: &Table, layer: &mut Table, written: &mut Table, file: &Path, i
                 // Not `new >= old`: a `nan` must not pass.
                 old > 0.0 && new != old && !(new > 0.0 && new < old)
             }
+            Tighten::Mode => {
+                let mode = |value: &Value| value.as_str().and_then(|s| s.parse::<PermissionMode>().ok());
+                let old = below.and_then(mode).unwrap_or_default();
+                // What is not a mode is left, for the load to refuse.
+                mode(value).is_some_and(|new| looseness(new) > looseness(old))
+            }
         };
         if loosens {
             for table_of in [&mut *layer, &mut *written] {
@@ -2064,6 +2089,10 @@ fn strip_untrusted(table: &mut Table, file: &Path, ignored: &mut Vec<String>) {
         verify.remove("commands");
     }
     for setting in gated_settings(table) {
+        // Judged against the layers below, by `tighten`.
+        if setting == "permissions.mode" {
+            continue;
+        }
         match setting.split_once('.') {
             None => {
                 table.remove(&setting);
@@ -2813,7 +2842,7 @@ allow = [\"run_code\"]
     }
 
     #[test]
-    fn a_project_may_choose_any_mode_but_bypass_before_it_is_trusted() {
+    fn a_project_may_only_make_the_mode_stricter_before_it_is_trusted() {
         let f = fixture("", "[permissions]\nmode = \"bypass\"\n", "");
         let loaded = Config::load(&f.paths, &LoadOptions::default()).unwrap();
         assert_eq!(loaded.config.permissions.mode, PermissionMode::Manual);
@@ -2826,11 +2855,25 @@ allow = [\"run_code\"]
         let loaded = Config::load(&f.paths, &trusted()).unwrap();
         assert_eq!(loaded.config.permissions.mode, PermissionMode::Bypass);
 
-        // Any other mode narrows or is asked about, so it needs no trust.
-        let f = fixture("", "[permissions]\nmode = \"auto\"\n", "");
-        let loaded = Config::load(&f.paths, &LoadOptions::default()).unwrap();
-        assert_eq!(loaded.config.permissions.mode, PermissionMode::Auto);
-        assert!(loaded.ignored.is_empty());
+        // A looser mode than the layers below give is left out, a stricter one applies.
+        let mode = |user: &str, project: &str, local: &str| {
+            let file = |mode: &str| match mode {
+                "" => String::new(),
+                mode => format!("[permissions]\nmode = \"{mode}\"\n"),
+            };
+            let f = fixture(&file(user), &file(project), &file(local));
+            let loaded = Config::load(&f.paths, &LoadOptions::default()).unwrap();
+            (loaded.config.permissions.mode, loaded.ignored.len())
+        };
+        use PermissionMode::{AcceptEdits, Auto, Manual, Plan};
+        assert_eq!(mode("", "auto", ""), (Manual, 1));
+        assert_eq!(mode("", "accept-edits", ""), (Manual, 1));
+        assert_eq!(mode("", "plan", ""), (Plan, 0));
+        assert_eq!(mode("plan", "manual", ""), (Plan, 1));
+        assert_eq!(mode("auto", "accept-edits", ""), (AcceptEdits, 0));
+        assert_eq!(mode("auto", "", "manual"), (Manual, 0));
+        assert_eq!(mode("auto", "plan", "auto"), (Plan, 1));
+        assert_eq!(mode("auto", "auto", ""), (Auto, 0));
 
         // The user's own file and environment are theirs to set.
         let f = fixture("[permissions]\nmode = \"bypass\"\n", "", "");

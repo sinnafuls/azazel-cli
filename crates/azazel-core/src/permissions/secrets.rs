@@ -127,6 +127,7 @@ mod tests {
             "id_ed25519",
             "id_ed25519_work",
             "..env.azazel-tmp",
+            "..env.4711-3.azazel-tmp",
         ] {
             assert!(secret_name(name), "{name}");
         }

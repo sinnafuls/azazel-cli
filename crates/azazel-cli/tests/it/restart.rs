@@ -66,6 +66,7 @@ fn restart_opens_the_session_again_in_the_same_terminal_and_hands_on_the_exit_co
     let project = dir.path().join("project");
     std::fs::create_dir_all(project.join(".azazel")).unwrap();
     std::fs::create_dir_all(dir.path().join("home")).unwrap();
+    crate::common::decline_trust(&dir.path().join("home"), &project);
     let script = dir.path().join("script.json");
     // The process that starts again reads the script from its start.
     std::fs::write(

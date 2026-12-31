@@ -10,6 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use azazel_agent::{Access, Tool, ToolCtx, ToolOutput};
 use azazel_core::frontmatter;
+use azazel_core::paths::canonical;
 use azazel_core::skill_state::{self, CreatedBy, SkillState};
 use azazel_core::skills::{self, SkillRegistry, SkillRoot, SkillSource, parse_skill, valid_name};
 use azazel_core::{ExtError, Extension, FileTracker, Freshness, Registrar};
@@ -287,6 +288,22 @@ pub fn create_blocking(
     })
 }
 
+/// Whether a link below the project leads `file`, `<project>/.azazel/skills/<name>/SKILL.md`,
+/// somewhere else.
+fn through_link(file: &Path) -> bool {
+    let Some(project) = file.ancestors().nth(4) else {
+        return true;
+    };
+    let Ok(below) = file.strip_prefix(project) else {
+        return true;
+    };
+    let fold = |path: PathBuf| match cfg!(windows) {
+        true => path.to_string_lossy().to_lowercase(),
+        false => path.to_string_lossy().into_owned(),
+    };
+    fold(canonical(file)) != fold(canonical(project).join(below))
+}
+
 /// Writes `patched` over `file` (which `text` was read from) and seals it under the state lock,
 /// after the lock rules are checked again on the state as it is now: a pin or a change by hand
 /// since the caller looked is honoured. The old text goes back only when this call wrote the file
@@ -310,6 +327,14 @@ pub fn patch_blocking(
         }
         if std::fs::read_to_string(file).ok().as_deref() != Some(text) {
             return Err(format!("skill `{name}` changed since you read it; read it again"));
+        }
+        // Writing would follow a link, the file's or a folder's, out of the skills folder, which
+        // this tool alone may write without a question.
+        if through_link(file) {
+            return Err(format!(
+                "skill `{name}`: {} is reached through a link; edit the file it leads to",
+                file.display()
+            ));
         }
         wrote = true;
         write_atomic(file, patched.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -626,6 +651,45 @@ mod tests {
         assert!(out.is_error && out.text_content().contains("exists already"));
         let out = f.run(create("Bad Name")).await;
         assert!(out.is_error && out.text_content().contains("not a skill name"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_skill_file_that_is_a_link_is_not_patched() {
+        let f = fixture();
+        f.run(create("ship-it")).await;
+        let file = f.skills.join("ship-it").join("SKILL.md");
+        let elsewhere = f.skills.with_file_name("elsewhere.md");
+        std::fs::rename(&file, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        f.registry.refresh();
+        f.read("ship-it");
+        let before = std::fs::read_to_string(&elsewhere).unwrap();
+        let patch = json!({"action": "patch", "name": "ship-it", "old": "1. build", "new": "1. test"});
+        let out = f.run(patch).await;
+        assert!(out.is_error, "{}", out.text_content());
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_skill_in_a_linked_folder_is_not_patched() {
+        let f = fixture();
+        f.run(create("ship-it")).await;
+        let dir = f.skills.join("ship-it");
+        let elsewhere = f.skills.with_file_name("elsewhere");
+        std::fs::rename(&dir, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        f.registry.refresh();
+        f.read("ship-it");
+        let before = std::fs::read_to_string(elsewhere.join("SKILL.md")).unwrap();
+        let patch = json!({"action": "patch", "name": "ship-it", "old": "1. build", "new": "1. test"});
+        let out = f.run(patch).await;
+        assert!(out.is_error, "{}", out.text_content());
+        assert_eq!(
+            std::fs::read_to_string(elsewhere.join("SKILL.md")).unwrap(),
+            before
+        );
     }
 
     #[tokio::test]

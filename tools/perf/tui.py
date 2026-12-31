@@ -18,7 +18,7 @@ try:
 except Exception: deltas = big
 env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}
 env.update(AZAZEL_HOME=home, TERM="xterm-256color")
-args = ["--no-memory", "--set", "session.auto_name=false", "--mode", "auto", "--cwd", proj]
+args = ["--no-memory", "--set", "session.auto_name=false", "--mode", "auto", "--trust", "--cwd", proj]
 class Pty:
     def __init__(s, scr, cols=120, rows=40):
         e = dict(env, AZAZEL_MOCK_SCRIPT=scr)

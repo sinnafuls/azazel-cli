@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::common::{call, text};
+use crate::common::{call, decline_trust, text};
 
 const LIMIT: Duration = Duration::from_secs(60);
 const QUESTION: &str = "Bring it over?";
@@ -37,6 +37,7 @@ impl Sandbox {
         std::fs::create_dir_all(dir.path().join("project/.azazel")).unwrap();
         let script = json!({ "lead": [text("Looking around.")] });
         std::fs::write(dir.path().join("script.json"), script.to_string()).unwrap();
+        decline_trust(&dir.path().join("azazel"), &dir.path().join("project"));
         Sandbox { dir }
     }
 
@@ -205,6 +206,34 @@ impl Drop for Terminal {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// A folder nothing was decided about is asked about before the UI starts, also with nothing in
+/// it that needs trust, and once only. A run without a person never asks.
+#[test]
+fn a_project_with_no_decision_is_asked_once() {
+    const TRUST: &str = "Trust this project?";
+    let sandbox = Sandbox::new();
+    let decisions = sandbox.path("azazel/trust.json");
+    std::fs::remove_file(&decisions).unwrap();
+
+    let mut print = sandbox.start(&["-p", "hi"], true);
+    print.wait("Looking around.");
+    assert!(!print.raw.contains(TRUST), "{}", print.shown());
+    drop(print);
+    assert!(!decisions.exists());
+
+    let mut first = sandbox.start(&["say hello"], true);
+    first.wait(TRUST);
+    first.send("n\r");
+    first.wait("mock/lead");
+    drop(first);
+    let kept = std::fs::read_to_string(&decisions).unwrap();
+    assert!(kept.contains("\"trusted\": false"), "{kept}");
+
+    let mut again = sandbox.start(&["say hello"], true);
+    again.wait("Looking around.");
+    assert!(!again.raw.contains(TRUST), "{}", again.shown());
 }
 
 #[test]

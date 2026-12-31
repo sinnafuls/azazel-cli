@@ -133,7 +133,8 @@ worktree's crates into another's build. Removing the worktree deletes its `targe
 
 Never test against your own `~/.azazel`. Give the run a scratch home and a scratch project, both under
 `tmp/` (which git ignores), and delete them afterwards. The scratch project needs a `.azazel/` directory
-of its own: without one its project root is this repository, and the UI asks whether to trust it.
+of its own: without one its project root is this repository. The UI asks whether to trust a project it has not
+seen; pass `--trust` to skip the question.
 
 ```sh
 cargo build -p azazel-cli --features test-support

@@ -462,7 +462,7 @@ ones are not. `azazel doctor` says where traces go, whether text goes with them 
 ## Trust
 
 A project's files can make azazel run programs, so the parts that could are held back until you trust the
-project. A project needs a trust decision when it has any of:
+project. Trust is what lets a project use any of:
 
 - files in `.azazel/extensions/`
 - `.azazel/mcp.json` or `.mcp.json`
@@ -474,7 +474,7 @@ project. A project needs a trust decision when it has any of:
   see [tools](tools.md#checkers-that-run-the-projects-code)
 
 Gated settings: `hooks`, `roles`, `profiles`, `presets`, `providers`, `permissions.allow`, `permissions.destructive`, `permissions.mode` when it
-is `bypass`, `lsp`, `debug.adapters`, `verify.commands`,
+is looser than what your own settings give, `lsp`, `debug.adapters`, `verify.commands`,
 `tools.shell`, `tools.format`, `tools.format_on_write`, `tools.check`, `tools.scan`, `tools.eval`, `browser.path`, `editor.command`,
 `connect.folders`, `connect.allow`, `voice.record_command`, `voice.stt_command`, `voice.stt`, `voice.play_command`, `advisor`, `telemetry`, `statusline.command`,
 `triggers.mode`, `triggers.github_authors`, `triggers.slack_users`, `triggers.slack_url`, `remote`, `skills.agent_write`, `review.enabled`, `review.skills`, `serve`, `screen.allow_apps`, `screen.overlay`, `screen.driver`, `screen.foreground`, `permissions.additional_dirs`, `session.retention_days`, `team.agent_retention_days`, `swarm.max_parallel`, `swarm.max_part_minutes`, `swarm.retries`.
@@ -484,15 +484,24 @@ nothing is not mentioned: an empty table, or an empty list that is appended (`pe
 One more case is silent: an empty `verify.commands`, which earlier versions of `azazel init` wrote where they
 detected no command. It asks for no trust and is not reported, and it does not replace your commands.
 
+A project's `permissions.mode` is judged against the layers under it, from the strictest to the loosest: `plan`,
+`manual`, `accept-edits`, `auto`, `bypass`. An untrusted project can choose a stricter mode than yours, not a looser
+one.
+
 Some settings are not gated, but an untrusted project can only make them stricter. Its `tools.disabled` and
 `permissions.secret_paths` entries are added to yours, it can turn `tools.redact_output` on but not off, and its
 `limits.max_cost_usd`, `limits.max_turns` and `swarm.max_cost_usd` apply only when they are lower than yours (0 is no limit). What has
 no effect for this reason is reported like the other ignored settings. A trusted project, the environment and
 `--set` replace these values as usual.
 
-The interactive UI asks once per project, before it starts: `Trust this project? Its config can run commands.
-[y/N]`. The answer is stored in `~/.azazel/trust.json`. In the UI, `/trust` shows the decision and what it
-covers, and `/trust yes` or `/trust no` changes it; the change applies from the next start.
+The first time the interactive UI is opened in a project it asks, before it starts: `Trust this project? Its config
+can run commands. [y/N]`. It asks in every folder, your home folder and a folder without a project included, and
+names what trust would turn on when there is something. Both answers are stored in `~/.azazel/trust.json`, so each
+project is asked about once; with no, azazel goes on as in an untrusted project. `/cd` to a folder with no answer
+asks there, and a worktree azazel makes takes the project's answer. In the UI, `/trust` shows the decision and what
+it covers, and `/trust yes` or `/trust no` changes it; the change applies from the next start. A `trust.json` that
+cannot be parsed is kept as `trust.json.invalid-<time>` at the next save.
+
 Print mode, RPC mode and the subcommands never ask. They treat an undecided project as untrusted unless you pass
 `--trust`, which trusts it for that run only.
 

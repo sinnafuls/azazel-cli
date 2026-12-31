@@ -2704,3 +2704,108 @@ fn a_device_path_outside_the_project_counts_as_a_share() {
     }
     assert!(!f.state.is_outside_share(&f.paths.project_root.join("x.env")));
 }
+
+#[test]
+fn the_files_that_name_servers_and_models_are_protected() {
+    let f = fixture("");
+    f.state.set_mode(PermissionMode::Auto);
+    for path in [".azazel/models.yml", ".azazel/mcp.json", ".mcp.json"] {
+        for tool in ["write", "edit", "patch"] {
+            let v = verdict(&f, tool, Access::Write, path);
+            assert!(prompts(&v), "{tool} {path}: {v:?}");
+        }
+    }
+    for path in ["models.yml", "mcp.json", "docs/.mcp.json"] {
+        let v = verdict(&f, "write", Access::Write, path);
+        assert!(allowed(&v), "{path}: {v:?}");
+    }
+}
+
+/// Windows creates `config.toml` for each of these. Elsewhere they are other files.
+#[test]
+fn other_spellings_of_a_protected_name_count_on_windows() {
+    let f = fixture("");
+    f.state.set_mode(PermissionMode::Auto);
+    for path in [
+        ".azazel/config.local.toml.",
+        ".azazel/config.local.toml::$DATA",
+        ".azazel./config.local.toml",
+        ".azazel /models.yml",
+        ".mcp.json.",
+        ".git./hooks/pre-commit",
+    ] {
+        let v = verdict(&f, "write", Access::Write, path);
+        assert_eq!(prompts(&v), cfg!(windows), "{path}: {v:?}");
+    }
+    // The file tools trim a path everywhere, so this one names the file itself on any system.
+    let v = verdict(&f, "write", Access::Write, ".azazel/config.local.toml  ");
+    assert!(prompts(&v), "{v:?}");
+}
+
+/// A file tool writes through a link, so a rule that lets a write through has to cover the file
+/// the link leads to.
+#[cfg(unix)]
+#[test]
+fn an_allow_rule_does_not_reach_through_a_link() {
+    let f = fixture("[permissions]\nallow = [\"write(src/**)\"]\n");
+    let root = &f.paths.project_root;
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/real"), "x").unwrap();
+    std::fs::write(root.join("other"), "x").unwrap();
+    std::os::unix::fs::symlink("real", root.join("src/inside")).unwrap();
+    std::os::unix::fs::symlink("../other", root.join("src/outside")).unwrap();
+    assert!(allowed(&verdict(&f, "write", Access::Write, "src/real")));
+    assert!(allowed(&verdict(&f, "write", Access::Write, "src/inside")));
+    assert!(prompts(&verdict(&f, "write", Access::Write, "src/outside")));
+}
+
+#[test]
+fn an_allow_rule_does_not_reach_through_a_linked_folder() {
+    let f = fixture("[permissions]\nallow = [\"write(docs/**)\", \"write(src/**)\"]\n");
+    let root = &f.paths.project_root;
+    let outside = root.with_file_name("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    link_dir(&outside, &root.join("docs"));
+    assert!(allowed(&verdict(&f, "write", Access::Write, "src/new.txt")));
+    // The rule that is offered covers the same write the next time.
+    let Verdict::Prompt { rule: Some(rule) } = verdict(&f, "write", Access::Write, "docs/x.txt") else {
+        panic!("a write through the linked folder is asked about, with a rule to offer");
+    };
+    f.state.allow_for_session(&rule.parse().unwrap());
+    assert!(
+        allowed(&verdict(&f, "write", Access::Write, "docs/x.txt")),
+        "{rule}"
+    );
+}
+
+#[test]
+fn an_absolute_allow_rule_may_name_the_project_through_a_link() {
+    let f = fixture("");
+    let root = &f.paths.project_root;
+    let alias = root.with_file_name("alias");
+    link_dir(root, &alias);
+    let outside = root.with_file_name("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    link_dir(&outside, &root.join("docs"));
+    for pattern in ["write({}/**)", "write({}/docs/**)"] {
+        let pattern = pattern.replace("{}", &alias.to_string_lossy().replace('\\', "/"));
+        f.state.allow_for_session(&pattern.parse().unwrap());
+    }
+    assert!(allowed(&verdict(&f, "write", Access::Write, "src/new.txt")));
+    // Also through the rule that names the linked folder: that link is the project's.
+    assert!(prompts(&verdict(&f, "write", Access::Write, "docs/x.txt")));
+}
+
+/// The file tools fold `..` by name before they open a path, so that is the file to judge.
+#[test]
+fn dot_dot_after_a_linked_folder_is_judged_as_the_file_tools_open_it() {
+    let f = fixture("");
+    f.state.set_mode(PermissionMode::AcceptEdits);
+    let root = &f.paths.project_root;
+    let deep = root.join("a").join("b");
+    std::fs::create_dir_all(&deep).unwrap();
+    link_dir(&deep, &root.join("sub"));
+    // Followed as a program would, this is `<root>/x`; the file tools write beside the root.
+    assert!(prompts(&verdict(&f, "write", Access::Write, "sub/../../x")));
+}
