@@ -1300,6 +1300,20 @@ impl Sessions for TerminalSessions {
         all
     }
 
+    async fn dormant(&self, id: &str) -> bool {
+        match &self.background {
+            Some(background) if id != ID => background.dormant(id).await,
+            _ => false,
+        }
+    }
+
+    async fn watch(&self, id: &str) -> Result<Conn, String> {
+        match &self.background {
+            Some(background) if id != ID => background.watch(id).await,
+            _ => self.open(id).await,
+        }
+    }
+
     async fn open(&self, id: &str) -> Result<Conn, String> {
         if id != ID {
             return match &self.background {

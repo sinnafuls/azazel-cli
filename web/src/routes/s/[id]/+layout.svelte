@@ -315,7 +315,9 @@
 			<span
 				>{info?.state === 'lost'
 					? 'This session was lost: its process is gone.'
-					: 'This session is not running any more.'}</span
+					: info?.state === 'interrupted'
+						? 'This session stopped in the middle of a run. A device with full control starts it again by opening it.'
+						: 'This session is not running any more.'}</span
 			>
 			{#if info?.state === 'lost' && !info.machine}
 				<Button

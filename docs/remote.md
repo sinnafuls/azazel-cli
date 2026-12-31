@@ -259,7 +259,7 @@ page does goes through the routes below.
 | `POST /api/sessions` | a control device | Starts a session in a folder. |
 | `POST /api/sessions/{id}/resume` | a control device | Starts a `lost` session again from its saved session, with the limits of starting one; answers `{"id": "<new id>"}`. Another state is `400`. |
 | `POST /api/folders` | a control device | The folders a session may be started in, or those inside one. |
-| `POST /api/links` | a device | Makes a new pairing link. |
+| `POST /api/links` | a control device | Makes a new pairing link. |
 | `POST /api/logout` | a device | Signs this device out. |
 | `GET /api/push` | a device | The key the page subscribes to push with (`key`) and whether this device is subscribed (`subscribed`). `404` when the server keeps no push key. |
 | `POST /api/push` | a device | Keeps the push endpoint of this device, `{"endpoint": "https://…"}`: one per device, and only an https address of a named host (no IP address, no `.local`). Needs `X-Azazel: 1`. |
@@ -423,7 +423,8 @@ have secrets hidden when `remote.redact` is on. A view device gets `403`.
 
 #### `POST /api/links`
 
-Request: `{"access": "view" | "control"}`. A device with view access can make only view links (`403` otherwise).
+Request: `{"access": "view" | "control"}`. A view device gets `403`: a link is a new device with a new end, so it
+could renew its own access with one.
 
 Answer `200`: `{"url": "<origin>/#pair=<secret>", "access": "view", "expires": "<RFC 3339>"}`. The link works once
 and for `remote.link_minutes`. The page shows it as text and as a QR code.
@@ -463,6 +464,9 @@ request with a wrong `Host` or `Origin` gets the plain HTTP answer (`421`, `403`
 is accepted and, when it fails, closed with a code, because a browser cannot read the status of a refused upgrade:
 no device is `4401`, an unknown session `4404`, too many sockets `4409`.
 
+Opening the socket of an `interrupted` session (its process died in the middle of a run) starts it again, which
+only a control device does, within the limit of starts; a view device is closed with `4403`.
+
 Once upgraded:
 
 1. The server sends the session's `hello` frame as the first message.
@@ -488,6 +492,7 @@ A frame carries `"at"`, the position in the session's log. A client that was cut
 | `1003` | A binary message was sent. | A bug of the client. |
 | `1009` | A message was longer than 12 MiB. | Tells the user to send less. |
 | `4401` | Not signed in, or the device was revoked, signed out or has expired. | Shows the pairing screen. Does not retry. |
+| `4403` | A view device opened an `interrupted` session, which only a control device starts again. | Says so. Does not retry. |
 | `4404` | No session has this id (it may have ended). | Goes back to the list. |
 | `4408` | The client fell behind: 4096 frames were waiting to be sent. | Reconnects at once and attaches with `since`. |
 | `4409` | Too many connections: 4 per device, 16 in all. | Waits, then retries with backoff. |
@@ -512,7 +517,8 @@ Ten failed pairing attempts in a row void every open link; a new one has to be m
 
 | What | Limit |
 |---|---|
-| Failed pairings | 5 a minute per address, 20 a minute in all; after 10 in a row every link is void |
+| Failed pairings | 5 a minute per address (an IPv6 client counts as its /64), 20 a minute in all; after 10 in a row every link is void |
+| Wrong machine codes | 5 a minute per address, 6000 a minute in all, so that strangers cannot keep you from pairing a PC |
 | WebSockets | 4 per device, 16 in all |
 | Commands | 20 a second per connection, burst 40 |
 | Message size | 12 MiB |

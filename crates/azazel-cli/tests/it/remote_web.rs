@@ -440,6 +440,59 @@ async fn the_first_of_two_browsers_to_answer_wins_and_the_other_is_told() {
 }
 
 #[tokio::test]
+async fn only_a_control_device_starts_an_interrupted_session_and_only_once() {
+    let sandbox = Sandbox::new();
+    std::fs::write(
+        sandbox.dir.path().join("script.json"),
+        json!({ "lead": [{ "delay_ms": 600_000, "reply": { "text": "too late" } }] }).to_string(),
+    )
+    .unwrap();
+    let id = sandbox
+        .ok(&[
+            "--set",
+            "session.resume_runs=false",
+            "--mode",
+            "auto",
+            "bg",
+            "wait",
+        ])
+        .trim()
+        .to_string();
+    sandbox.wait_for_state(&id, "working");
+    let pid = sandbox.running()[0]["pid"].as_u64().unwrap();
+    crate::background::kill_process(pid);
+    sandbox.wait_for_state(&id, "interrupted");
+
+    let mut remote = sandbox.remote(&["--view"], &[]);
+    let view = remote.pair_with(&remote.secret()).await;
+    let mut watcher = connect(remote.port(), &id, Some(&view), &remote.base()).await;
+    assert_eq!(close_code(&mut watcher).await, 4403);
+    sandbox.wait_for_state(&id, "interrupted");
+
+    // With `--json` the first link is also on standard error; read past it to the next one.
+    remote.said("pair=");
+    {
+        let stdin = remote.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "l").unwrap();
+        stdin.flush().unwrap();
+    }
+    let said = remote.said("pair=");
+    let secret = said.last().unwrap().split_once("#pair=").unwrap().1.trim();
+    let token = remote.pair_with(secret).await;
+    // Two at once: the second must not take the process the first started for a dead one.
+    let (port, base) = (remote.port(), remote.base());
+    let (mut one, mut two) = tokio::join!(
+        connect(port, &id, Some(&token), &base),
+        connect(port, &id, Some(&token), &base)
+    );
+    assert_eq!(next(&mut one).await["type"], "hello");
+    assert_eq!(next(&mut two).await["type"], "hello");
+    let rows = sandbox.running();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_ne!(rows[0]["pid"].as_u64().unwrap(), pid);
+}
+
+#[tokio::test]
 async fn a_view_link_watches_and_cannot_steer_and_a_control_link_cannot_reach_the_machine() {
     let sandbox = Sandbox::new();
     let id = sandbox.bg("manual");
