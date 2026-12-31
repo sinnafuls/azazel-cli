@@ -1,10 +1,10 @@
 //! The session transcript: an append-only JSONL tree with an in-memory leaf pointer.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::UNIX_EPOCH;
 
 use azazel_agent::compaction::{apply_context_edit, summary_message};
@@ -561,9 +561,92 @@ struct Inner {
     /// raw value). A branch never changes once written, so the answer for an entry holds for
     /// good, and the next look walks only up to it.
     profile_memo: Option<(String, Option<String>)>,
+    /// Lines the file has not taken yet, oldest first: an entry is never written before the
+    /// one it follows.
+    unsaved: VecDeque<String>,
+    /// The file may not end in a newline (it was just opened, or a write failed).
+    torn: bool,
+    /// Why the last write failed.
+    failure: String,
+    /// The watcher was told that saving fails and has not been told that it works again.
+    told: bool,
+    watcher: Option<Arc<SaveWatcher>>,
+}
+
+/// What hears that the session can no longer be saved, and that it can again.
+pub type SaveWatcher = dyn Fn(&str) + Send + Sync;
+
+/// Whether what `file` holds ends in the middle of a line. A file that cannot be looked at
+/// counts as one: an empty line is skipped when it is read.
+fn ends_open(mut file: &File) -> bool {
+    let mut last = [0];
+    match file.metadata() {
+        Ok(meta) if meta.len() == 0 => false,
+        _ => {
+            let read = file
+                .seek(SeekFrom::End(-1))
+                .and_then(|_| file.read_exact(&mut last));
+            read.is_err() || last != *b"\n"
+        }
+    }
+}
+
+/// Writes `line` and its newline in one call, so that a failure leaves at most one fragment.
+fn write_line(mut file: &File, line: &str, new_line: bool) -> io::Result<()> {
+    let mut bytes = Vec::with_capacity(line.len() + 2);
+    if new_line {
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(line.as_bytes());
+    bytes.push(b'\n');
+    file.write_all(&bytes)
 }
 
 impl Inner {
+    /// Writes what waits to be written, as far as the file takes it.
+    fn flush(&mut self) {
+        let Some(file) = &self.file else {
+            self.unsaved.clear();
+            return;
+        };
+        while let Some(line) = self.unsaved.front() {
+            match write_line(file, line, self.torn && ends_open(file)) {
+                Ok(()) => {
+                    self.torn = false;
+                    self.unsaved.pop_front();
+                }
+                Err(e) => {
+                    self.torn = true;
+                    self.failure = e.to_string();
+                    tracing::error!("could not write to {}: {e}", self.path.display());
+                    return;
+                }
+            }
+        }
+    }
+
+    /// What the watcher is to hear now: once when saving stops working, once when it works
+    /// again.
+    fn report(&mut self) -> Option<(Arc<SaveWatcher>, String)> {
+        let watcher = self.watcher.clone()?;
+        let failing = !self.unsaved.is_empty();
+        if failing == self.told {
+            return None;
+        }
+        self.told = failing;
+        let path = self.path.display();
+        let text = if failing {
+            format!(
+                "the session cannot be saved to {path}: {}. The chat goes on in memory only; saving is tried \
+                 again with every message.",
+                self.failure
+            )
+        } else {
+            format!("the session is saved again, with what could not be written before: {path}")
+        };
+        Some((watcher, text))
+    }
+
     /// What the entries so far say of the name and the pin, newest first.
     fn settings(entries: &[Entry]) -> (Option<String>, bool) {
         let name = entries.iter().rev().find_map(|e| match &e.kind {
@@ -588,6 +671,16 @@ impl Inner {
 
 pub struct SessionStore {
     inner: Mutex<Inner>,
+}
+
+impl Drop for SessionStore {
+    fn drop(&mut self) {
+        // The last chance for what a full disk or the like kept back.
+        self.inner
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .flush();
+    }
 }
 
 fn now() -> String {
@@ -639,8 +732,13 @@ impl SessionStore {
             cwd: cwd.to_string_lossy().into_owned(),
             parent_session: parent_session.map(|p| p.to_string_lossy().into_owned()),
         };
-        let mut file = File::options().create_new(true).append(true).open(path)?;
-        writeln!(file, "{}", serde_json::to_string(&header)?)?;
+        // Read as well, to look at how the file ends before writing after a failure.
+        let file = File::options()
+            .create_new(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        write_line(&file, &serde_json::to_string(&header)?, false)?;
         Ok(SessionStore {
             inner: Mutex::new(Inner {
                 path: path.to_path_buf(),
@@ -652,6 +750,11 @@ impl SessionStore {
                 name: None,
                 pinned: false,
                 profile_memo: None,
+                unsaved: VecDeque::new(),
+                torn: false,
+                failure: String::new(),
+                told: false,
+                watcher: None,
             }),
         })
     }
@@ -660,7 +763,7 @@ impl SessionStore {
     /// Lines that do not parse are skipped and left in place.
     pub fn open(path: &Path) -> io::Result<Self> {
         let (header, entries) = read_file(path)?;
-        let file = File::options().append(true).open(path)?;
+        let file = File::options().read(true).append(true).open(path)?;
         let index = entries
             .iter()
             .enumerate()
@@ -684,6 +787,11 @@ impl SessionStore {
                 name,
                 pinned,
                 profile_memo: None,
+                unsaved: VecDeque::new(),
+                torn: true,
+                failure: String::new(),
+                told: false,
+                watcher: None,
             }),
         })
     }
@@ -709,6 +817,11 @@ impl SessionStore {
                 name,
                 pinned,
                 profile_memo: None,
+                unsaved: VecDeque::new(),
+                torn: false,
+                failure: String::new(),
+                told: false,
+                watcher: None,
             }),
         }
     }
@@ -719,6 +832,18 @@ impl SessionStore {
 
     pub fn id(&self) -> String {
         self.lock().header.id.clone()
+    }
+
+    /// The id in the header of the session file at `path`, read without the rest of it.
+    pub fn id_of(path: &Path) -> Option<String> {
+        let mut first = Vec::new();
+        BufReader::new(File::open(path).ok()?)
+            .read_until(b'\n', &mut first)
+            .ok()?;
+        serde_json::from_slice::<Header>(&first)
+            .ok()
+            .map(|header| header.id)
+            .filter(|id| crate::artifacts::is_loadable_id(id))
     }
 
     pub fn path(&self) -> PathBuf {
@@ -817,8 +942,9 @@ impl SessionStore {
     }
 
     /// Appends below the current leaf, which then moves to the new entry; an entry of a run's
-    /// journal leaves the leaf where it is. Returns the entry's id. A write failure is logged
-    /// and the entry is kept in memory so the session can go on.
+    /// journal leaves the leaf where it is. Returns the entry's id. An entry the file does not
+    /// take is kept in memory, so the session can go on, and written with a later one; the
+    /// watcher of [`SessionStore::watch_saving`] is told.
     pub fn append(&self, kind: EntryKind) -> String {
         self.append_stamped(kind, now())
     }
@@ -844,15 +970,12 @@ impl SessionStore {
             timestamp,
             kind,
         };
-        let written =
-            serde_json::to_string(&entry)
-                .map_err(io::Error::from)
-                .and_then(|line| match &mut inner.file {
-                    Some(file) => writeln!(file, "{line}"),
-                    None => Ok(()),
-                });
-        if let Err(e) = written {
-            tracing::error!("could not write to {}: {e}", inner.path.display());
+        if inner.file.is_some() {
+            match serde_json::to_string(&entry) {
+                Ok(line) => inner.unsaved.push_back(line),
+                Err(e) => tracing::error!("could not write to {}: {e}", inner.path.display()),
+            }
+            inner.flush();
         }
         let position = inner.entries.len();
         inner.index.insert(id.clone(), position);
@@ -861,7 +984,28 @@ impl SessionStore {
         if !aside {
             inner.leaf = Some(id.clone());
         }
+        let tell = inner.report();
+        drop(inner);
+        if let Some((watcher, text)) = tell {
+            watcher(&text);
+        }
         id
+    }
+
+    /// Has `watcher` told when the session stops being saved and when it is saved again, once
+    /// each, with the entry that finds it so. `None` ends the watch.
+    pub fn watch_saving(&self, watcher: Option<Arc<SaveWatcher>>) {
+        let mut inner = self.lock();
+        // Whoever watches now has not been told of a failure.
+        inner.told = false;
+        inner.watcher = watcher;
+    }
+
+    /// Tries once more to write what waits; returns how many entries still do.
+    pub fn save_pending(&self) -> usize {
+        let mut inner = self.lock();
+        inner.flush();
+        inner.unsaved.len()
     }
 
     /// The snapshot of every checkpoint that has one, by the checkpoint's entry id: those named
@@ -1101,8 +1245,8 @@ impl SessionStore {
     fn extend(&self, entries: Vec<Entry>) -> io::Result<()> {
         let mut inner = self.lock();
         for entry in entries {
-            if let Some(file) = &mut inner.file {
-                writeln!(file, "{}", serde_json::to_string(&entry)?)?;
+            if let Some(file) = &inner.file {
+                write_line(file, &serde_json::to_string(&entry)?, false)?;
             }
             if !entry.kind.is_journal() {
                 inner.leaf = Some(entry.id.clone());
@@ -1120,9 +1264,13 @@ impl SessionStore {
     /// sub-agents go with it. Returns where the file is now. The header is rewritten in place
     /// when `dir` is where the file already is.
     pub fn relocate(path: &Path, dir: &Path, cwd: &Path) -> io::Result<PathBuf> {
-        let text = std::fs::read_to_string(path)?;
-        let (first, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
-        let mut header: Header = serde_json::from_str(first).map_err(|_| {
+        let text = std::fs::read(path)?;
+        let end = text.iter().position(|byte| *byte == b'\n');
+        let (first, rest) = match end {
+            Some(end) => (&text[..end], &text[end + 1..]),
+            None => (&text[..], &[][..]),
+        };
+        let mut header: Header = serde_json::from_slice(first).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{}: not a session file", path.display()),
@@ -1148,7 +1296,11 @@ impl SessionStore {
         let temp = target.with_extension(format!("jsonl.{}.tmp", std::process::id()));
         let written = serde_json::to_string(&header)
             .map_err(io::Error::from)
-            .and_then(|line| std::fs::write(&temp, format!("{line}\n{rest}")))
+            .and_then(|line| {
+                let mut whole = format!("{line}\n").into_bytes();
+                whole.extend_from_slice(rest);
+                std::fs::write(&temp, whole)
+            })
             .and_then(|()| std::fs::rename(&temp, &target));
         if let Err(e) = written {
             let _ = std::fs::remove_file(&temp);
@@ -1773,35 +1925,62 @@ pub fn parse_lines(text: &str) -> (Option<Header>, Vec<Entry>, usize) {
     (header, entries, skipped)
 }
 
+/// Reads a session file a line at a time, as bytes: a line that was cut short, in the middle
+/// of a character too, costs that line only.
 fn read_file(path: &Path) -> io::Result<(Header, Vec<Entry>)> {
-    let text = std::fs::read_to_string(path)?;
-    let mut lines = text.lines();
-    let header: Header = lines
-        .next()
-        .and_then(|line| serde_json::from_str(line).ok())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{}: not a session file", path.display()),
-            )
-        })?;
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line)?;
+    let header: Header = serde_json::from_slice(&line).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: not a session file", path.display()),
+        )
+    })?;
     if !crate::artifacts::is_loadable_id(&header.id) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{}: not a valid session id", path.display()),
         ));
     }
-    let mut entries = Vec::new();
-    for (n, line) in lines.enumerate() {
-        if line.trim().is_empty() {
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut n = 1;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        n += 1;
+        if line.trim_ascii().is_empty() {
             continue;
         }
-        match serde_json::from_str::<Entry>(line) {
+        match serde_json::from_slice::<Entry>(&line) {
+            // A line that lacked only its newline is written again in full.
+            Ok(entry) if entries.last().is_some_and(|last| last.id == entry.id) => {}
             Ok(entry) => entries.push(entry),
-            Err(e) => tracing::warn!("{}:{}: skipping unreadable entry: {e}", path.display(), n + 2),
+            Err(e) => tracing::warn!("{}:{n}: skipping unreadable entry: {e}", path.display()),
         }
     }
+    mend(&mut entries);
     Ok((header, entries))
+}
+
+/// Hangs an entry whose parent was lost from the entry before it in the file, so that the
+/// branch it is on does not end there. A file that has every parent is left as it is.
+fn mend(entries: &mut [Entry]) {
+    let orphans: Vec<usize> = {
+        let ids: HashSet<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        (0..entries.len())
+            .filter(|&at| {
+                let parent = entries[at].parent_id.as_deref();
+                parent.is_some_and(|parent| !ids.contains(parent))
+            })
+            .collect()
+    };
+    for at in orphans {
+        let before = entries[..at].iter().rev().find(|entry| !entry.kind.is_journal());
+        entries[at].parent_id = before.map(|entry| entry.id.clone());
+    }
 }
 
 impl TranscriptSink for SessionStore {
@@ -2072,6 +2251,78 @@ mod tests {
 
     fn texts(context: &[ContextEntry]) -> Vec<String> {
         context.iter().map(|c| c.message.text()).collect()
+    }
+
+    fn say(store: &SessionStore, text: &str) {
+        store.message(&Message::user(text));
+    }
+
+    /// What a session reopened from `path` has to say.
+    fn reopened(path: &Path) -> Vec<String> {
+        texts(&SessionStore::open(path).unwrap().build_context(None))
+    }
+
+    fn add_bytes(path: &Path, bytes: &[u8]) {
+        let mut file = File::options().append(true).open(path).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn a_save_cut_short_costs_its_own_line_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        say(&store, "one");
+        let path = store.path();
+        drop(store);
+        // Cut in the middle of a character, without its newline.
+        add_bytes(&path, b"{\"type\":\"message\",\"id\":\"caf\xc3");
+        let store = SessionStore::open(&path).unwrap();
+        say(&store, "two");
+        assert_eq!(reopened(&path), ["one", "two"]);
+    }
+
+    #[test]
+    fn a_lost_line_in_the_middle_does_not_cut_off_what_came_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        for text in ["one", "two", "three"] {
+            say(&store, text);
+        }
+        let path = store.path();
+        drop(store);
+        let whole = std::fs::read_to_string(&path).unwrap();
+        let damaged: Vec<&str> = whole
+            .lines()
+            .map(|line| if line.contains("\"two\"") { "{\"type" } else { line })
+            .collect();
+        std::fs::write(&path, damaged.join("\n") + "\n").unwrap();
+        assert_eq!(reopened(&path), ["one", "three"]);
+    }
+
+    #[test]
+    fn what_could_not_be_saved_is_written_later_in_order_and_told_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        let path = store.path();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let hears = heard.clone();
+        store.watch_saving(Some(Arc::new(move |text: &str| {
+            hears.lock().unwrap().push(text.to_string());
+        })));
+        say(&store, "one");
+        // A handle that cannot write stands in for a full disk.
+        let working = store.lock().file.replace(File::open(&path).unwrap());
+        say(&store, "two");
+        say(&store, "three");
+        assert_eq!(heard.lock().unwrap().len(), 1);
+        assert_eq!(store.save_pending(), 2);
+        add_bytes(&path, b"{\"half");
+        store.lock().file = working;
+        say(&store, "four");
+        let heard = heard.lock().unwrap();
+        assert_eq!(heard.len(), 2, "{heard:?}");
+        assert!(heard[1].contains("saved again"), "{heard:?}");
+        assert_eq!(reopened(&path), ["one", "two", "three", "four"]);
     }
 
     /// `cargo test -p azazel-core --release --lib session::tests::bench_long -- --ignored --nocapture`

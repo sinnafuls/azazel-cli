@@ -294,7 +294,7 @@ fn latest_session(
 /// The id of the background session that has the session file `how` names open, when one does.
 fn background_host(home: &Path, how: &Open) -> Option<String> {
     let Open::File(path) = how else { return None };
-    let id = SessionStore::open(path).ok()?.id();
+    let id = SessionStore::id_of(path)?;
     running::host_of(home, &id)
 }
 
@@ -2072,6 +2072,9 @@ impl App {
             },
             compaction: (&self.config.compaction).into(),
         });
+        // Whoever watches the lead hears when the chat stops being saved.
+        let told = lead.clone();
+        session.watch_saving(Some(Arc::new(move |text: &str| told.notice(text))));
         if let Some(team) = services.get::<Team>() {
             team.attach(lead.clone(), session.clone());
         }
@@ -2326,6 +2329,16 @@ impl App {
         active.lead.shutdown().await;
         if let Some(trace) = &active.trace {
             trace.close().await;
+        }
+        let mut notes = notes;
+        let unsaved = active.session.save_pending();
+        // The watcher holds the lead that has just ended.
+        active.session.watch_saving(None);
+        if unsaved > 0 {
+            notes.push(format!(
+                "{unsaved} entries of this chat are still not saved to {}",
+                active.session.path().display()
+            ));
         }
         notes
     }

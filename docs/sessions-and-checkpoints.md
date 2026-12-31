@@ -72,8 +72,14 @@ continues from one, so the conversation reads the same with or without them (an 
 them).
 
 The entries form a tree. Going back and continuing from an earlier point adds a new branch; nothing is rewritten
-or deleted, so every branch stays in the file. A line that cannot be parsed is skipped with a warning in the log
-and left in place.
+or deleted, so every branch stays in the file. A line that cannot be parsed, such as one a crash or a full disk cut
+short, is skipped with a warning in the log and left in place, and the next entry starts on a line of its own. An
+entry whose `parentId` names a line that was lost continues from the entry before it in the file, so what came
+before stays in the conversation.
+
+When the file cannot be written, azazel says so once, keeps the new entries in memory and writes them, in order,
+with the next entry that goes through; it says when saving works again. Entries that are still not saved when the
+session is closed are reported then and are lost with the process.
 
 ## Resuming
 
