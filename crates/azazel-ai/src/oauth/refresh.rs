@@ -486,6 +486,9 @@ mod tests {
             async |cancel: &CancellationToken| fresh_login(&credentials, &provider, "p", cancel).await;
         let never = CancellationToken::new();
 
+        // What is only worth keeping is skipped rather than waited for.
+        assert!(credentials.set_login_field("p", "project", "x").is_err());
+
         // A token that still works is used.
         assert_eq!(renewal(&never).await.unwrap().0, "current");
 

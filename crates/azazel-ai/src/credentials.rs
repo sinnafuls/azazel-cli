@@ -603,8 +603,13 @@ impl Credentials {
 
     /// Keeps `field` beside the stored login under `key` (see [`account_key`]), where the next
     /// request finds it among the login's account fields. Nothing happens when there is no login.
+    ///
+    /// It only saves a lookup and is called on the way to a request, so a lock somebody else holds
+    /// is not waited for.
     pub fn set_login_field(&self, key: &str, field: &str, value: &str) -> io::Result<()> {
-        self.modify(|entries| {
+        let lock = lock_of(&self.auth_file)?;
+        lock.try_lock()?;
+        self.modify_locked(lock, |entries| {
             if let Some(Credential::OAuth { extra, .. }) = entries.get_mut(key) {
                 extra.insert(field.to_string(), serde_json::Value::String(value.to_string()));
             }
@@ -626,7 +631,14 @@ impl Credentials {
 
     /// Read-modify-write under the advisory lock, so concurrent processes never lose an update.
     pub fn modify(&self, f: impl FnOnce(&mut BTreeMap<String, Credential>)) -> io::Result<()> {
-        let lock = open_lock(&self.auth_file)?;
+        self.modify_locked(open_lock(&self.auth_file)?, f)
+    }
+
+    fn modify_locked(
+        &self,
+        lock: std::fs::File,
+        f: impl FnOnce(&mut BTreeMap<String, Credential>),
+    ) -> io::Result<()> {
         let mut entries = read_auth_file(&self.auth_file);
         f(&mut entries);
         let result = self.write_entries(&entries);
