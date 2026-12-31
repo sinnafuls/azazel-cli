@@ -752,7 +752,10 @@ The agent then works with it through `pty`:
 
 #### Limits
 
-- At most eight programs run in terminals at once. They are ended when the session ends.
+- At most eight programs run in terminals at once. They are ended when the session ends. The screens of the 16
+  that ended last are kept; the `id` of a `pty` call may be left out while one program is running.
+- `stop` sends a hangup; on Linux and macOS a program that goes on for a second after it is killed, with its
+  process group.
 - `timeout_secs` of `shell` does not apply to an interactive command, and `background` cannot be combined with
   `interactive`: the program goes on after the call returns anyway.
 - An agent whose definition lists its tools needs `pty` beside `shell` to work with what it starts, as it needs
