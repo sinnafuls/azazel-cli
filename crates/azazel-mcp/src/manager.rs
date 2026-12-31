@@ -490,6 +490,9 @@ async fn idle(weak: &Weak<Inner>, name: &str, after: Option<Duration>) {
             if idle_for >= after {
                 entry.peer = None;
                 entry.state = State::Idle;
+                // It stopped in good order: the next start is a first one.
+                entry.failures = 0;
+                entry.reported = None;
             }
             idle_for
         };
@@ -1499,6 +1502,35 @@ mod tests {
         };
         ResponseTemplate::new(200)
             .set_body_json(serde_json::json!({ "jsonrpc": "2.0", "id": message["id"], "result": result }))
+    }
+
+    #[tokio::test]
+    async fn stopping_an_idle_server_forgets_its_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mcp.json");
+        let entry = serde_json::json!({ "mcpServers": { "lazy": { "command": "none" } } });
+        std::fs::write(&file, entry.to_string()).unwrap();
+        let manager = McpManager::new(
+            config::load(&[file], dir.path(), &|_| None),
+            Arc::new(Services::new()),
+            vec![dir.path().to_path_buf()],
+            Arc::new(Credentials::new(dir.path().join("auth.json"))),
+            Options {
+                startup_wait: Duration::ZERO,
+                defer_threshold: 40,
+                idle_timeout: None,
+                cache_dir: None,
+            },
+        );
+        manager.0.update("lazy", |entry| {
+            entry.state = State::Ready;
+            entry.failures = 7;
+            entry.reported = Some("boom".to_string());
+        });
+        idle(&Arc::downgrade(&manager.0), "lazy", Some(Duration::ZERO)).await;
+        let servers = manager.0.write();
+        let entry = &servers["lazy"];
+        assert_eq!((entry.failures, entry.reported.as_deref()), (0, None));
     }
 
     #[test]
