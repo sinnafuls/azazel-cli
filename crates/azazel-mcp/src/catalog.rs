@@ -29,6 +29,10 @@ pub(crate) struct Cached {
     /// changed, and with it possibly the program behind it.
     pub fingerprint: String,
     pub tools: Vec<CachedTool>,
+    /// The server answered for `tools`, so a list without any is what it has. Files of earlier
+    /// versions lack this: they could hold a list that had only failed.
+    #[serde(default)]
+    pub listed: bool,
     #[serde(default)]
     pub prompts: Vec<Prompt>,
     #[serde(default)]

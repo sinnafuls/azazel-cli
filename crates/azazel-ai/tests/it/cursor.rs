@@ -722,3 +722,40 @@ async fn client_messages_are_numbered_from_zero() {
     done(&run(&server, &request).await);
     assert_eq!(server.seen.lock().unwrap().seqnos, [0, 1]);
 }
+
+#[tokio::test]
+async fn a_key_that_is_turned_down_at_the_start_of_a_run_is_asked_for_again() {
+    let server = MockServer::start().await;
+    Mock::given(path("/agent.v1.AgentService/RunSSE"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let config = ProviderConfig {
+        api_key_command: Some(format!("echo run>>{}&& echo key-1", runs.display())),
+        ..ProviderConfig::new("cursor", WireApi::CursorAgent, server.uri())
+    };
+    let credentials = Credentials::with_env(dir.path().join("auth.json"), Arc::new(|_: &str| None));
+    let provider = CursorProvider::new(
+        config,
+        http_client(),
+        Arc::new(credentials),
+        Vec::new(),
+        StallLimits::default(),
+    );
+    let model = ModelInfo::unknown("cursor", "grok-test");
+    for _ in 0..2 {
+        let request = Request {
+            messages: vec![Message::user("hi")],
+            ..Request::default()
+        };
+        let refused = provider.stream(&model, &request, CancellationToken::new()).await;
+        assert!(matches!(refused, Err(AiError::Auth(_))));
+    }
+    assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 2);
+}

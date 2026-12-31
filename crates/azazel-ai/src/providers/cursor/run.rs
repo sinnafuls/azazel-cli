@@ -433,6 +433,10 @@ pub(super) async fn start(start: Start, cancel: CancellationToken) -> Result<Eve
         Ok(response) => response,
         Err(error) => {
             writer.abort();
+            // As `Run::fail`: a key from `api_key_command` that was turned down is asked for anew.
+            if matches!(error, AiError::Auth(_)) {
+                start.credentials.invalidate(super::ID);
+            }
             return Err(error);
         }
     };

@@ -347,7 +347,7 @@ config_table!(ToolsConfig {
     /// How many times a call that only reads (web, LSP, read-only MCP tools) is run again after a
     /// transient failure: a timeout, a reset connection, HTTP 429 or 5xx.
     retries: u32 = 2,
-    /// Seconds a call of a tool with no limit of its own (web, LSP, MCP) may take; 0 is no limit.
+    /// Seconds a call of a tool with no limit of its own (web, LSP) may take; 0 is no limit.
     call_timeout_secs: u64 = 120,
     /// Empty means auto-resolve.
     shell: String = String::new(),

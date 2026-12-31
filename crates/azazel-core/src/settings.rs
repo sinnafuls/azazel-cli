@@ -399,7 +399,7 @@ settings! {
         "tools.shell_timeout_secs": Number, "Shell time limit", "The default time limit of a shell call, in seconds.";
         "tools.cache_reads": Switch, "Cache repeated reads", "Answer a repeated read, grep or glob with a short note while the earlier result is still in the context.";
         "tools.retries": Number, "Tool retries", "How often a read-only web, LSP or MCP call is run again after a transient failure.";
-        "tools.call_timeout_secs": Number, "Tool call time limit", "Seconds a web, LSP or MCP call may take; 0 is no limit.";
+        "tools.call_timeout_secs": Number, "Tool call time limit", "Seconds a web or LSP call may take; 0 is no limit.";
         "tools.shell": Text, "Shell", "The shell program; empty finds one (bash, sh; on Windows Git's bash, pwsh, powershell).";
         "tools.priority": Choice(ProcessPriority::NAMES), "Process priority",
             "Operating-system priority of what agents run (shell, jobs, terminals, eval, checks, hooks): low, idle or normal.";

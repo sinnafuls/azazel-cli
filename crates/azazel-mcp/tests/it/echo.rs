@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use azazel_agent::{
     Agent, AgentConfig, AgentEvent, AgentHandle, AgentInfo, AllowAll, CompactionSettings, Limits, NullSink,
-    Services, ToolSource, UserInput,
+    Services, ToolSettings, ToolSource, UserInput,
 };
 use azazel_ai::testing::{MockProvider, MockStep};
 use azazel_ai::{Block, Catalog, Credentials, Provider, Request, RetryPolicy, Role, Router};
@@ -44,6 +44,7 @@ struct Bench {
     manager: McpManager,
     registry: Arc<Registry>,
     mock: Arc<MockProvider>,
+    services: Arc<Services>,
     agent: AgentHandle,
     events: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
 }
@@ -183,7 +184,7 @@ impl Bench {
             router,
             gate: Arc::new(AllowAll),
             bus: registry.agent_hooks(),
-            services,
+            services: services.clone(),
             cwd: dir.path().to_path_buf(),
             initial_messages: Vec::new(),
             sink: Arc::new(NullSink::default()),
@@ -198,6 +199,7 @@ impl Bench {
             manager,
             registry,
             mock,
+            services,
             agent,
             events,
         }
@@ -684,6 +686,40 @@ async fn a_server_started_on_demand_is_stopped_when_idle_and_started_again_by_th
     assert_eq!(kept.state().0, State::Ready);
     assert!(alive(&pid));
     kept.manager.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_is_limited_by_the_servers_timeout_and_not_by_the_one_for_other_tools() {
+    let shared = tempfile::tempdir().unwrap();
+    let pid_file = shared.path().join("pid");
+    for (timeout, delay, expected) in [
+        (30, "600", "slow"),
+        (1, "5000", "`echo` on MCP server `echo` did not finish within 1 s"),
+    ] {
+        let mut bench = Bench::with(Setup {
+            defer_threshold: 40,
+            entry: json!({
+                "lifecycle": "eager",
+                "timeout": timeout,
+                "env": { "MCP_ECHO_PID_FILE": &pid_file, "MCP_ECHO_DELAY_MS": delay }
+            }),
+            idle_timeout: None,
+            cache_dir: None,
+            pid_file: Some(pid_file.clone()),
+        })
+        .await;
+        bench.until(State::Ready).await;
+        // `tools.call_timeout_secs`, set shorter than the call takes.
+        bench.services.insert(Arc::new(ToolSettings {
+            call_timeout: Some(Duration::from_millis(100)),
+            ..ToolSettings::default()
+        }));
+        assert_eq!(
+            bench.call("mcp__echo__echo", json!({ "text": "slow" })).await,
+            expected
+        );
+        bench.manager.shutdown();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

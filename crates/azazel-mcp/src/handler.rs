@@ -30,6 +30,8 @@ const SAMPLING_ROLE: &str = "smol";
 #[derive(Clone)]
 pub(crate) struct Handler {
     pub server: String,
+    /// Which connection this answers for.
+    pub connection: u64,
     pub inner: Weak<Inner>,
 }
 
@@ -208,7 +210,7 @@ impl ClientHandler for Handler {
 
     async fn on_progress(&self, params: ProgressNotificationParam, _: NotificationContext<RoleClient>) {
         let Some(inner) = self.inner.upgrade() else { return };
-        let Some(sink) = inner.progress_sink(&params.progress_token) else {
+        let Some(sink) = inner.progress_sink(&self.server, self.connection, &params.progress_token) else {
             return;
         };
         let amount = match params.total {

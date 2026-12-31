@@ -10,7 +10,7 @@ use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{ClientHandler, ServiceExt};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::config::{ServerConfig, Transport};
 use crate::sse::SseError;
@@ -31,6 +31,22 @@ fn handshake_error(error: rmcp::service::ClientInitializeError) -> ConnectError 
         ConnectError::NeedsAuth
     } else {
         ConnectError::Retry(error.to_string())
+    }
+}
+
+/// The most of one line of a server's stderr that is held; the rest of it follows as more lines.
+const STDERR_LINE: u64 = 8 * 1024;
+
+/// Hands each line of `stderr` to `log` until the stream ends. Reading must not stop for what a
+/// server writes: a closed pipe fails or kills the server.
+async fn drain_lines(mut stderr: impl AsyncBufRead + Unpin, mut log: impl FnMut(&str)) {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut stderr).take(STDERR_LINE).read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => log(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n'])),
+        }
     }
 }
 
@@ -56,12 +72,9 @@ async fn connect_process<H: ClientHandler>(
         .map_err(|e| ConnectError::Fatal(format!("could not start `{command}`: {e}")))?;
     if let Some(stderr) = stderr {
         let server = server.to_string();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!("mcp server {server} stderr: {line}");
-            }
-        });
+        tokio::spawn(drain_lines(BufReader::new(stderr), move |line| {
+            tracing::debug!("mcp server {server} stderr: {line}");
+        }));
     }
     handler.serve(transport).await.map_err(handshake_error)
 }
@@ -157,5 +170,28 @@ pub async fn connect<H: ClientHandler + Clone>(
             "no answer to the handshake within {} s",
             config.timeout.as_secs()
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stderr_is_read_to_its_end_whatever_it_holds() {
+        let long = "x".repeat(STDERR_LINE as usize + 3);
+        let written = [b"one\r\n\xff\xfe\n".as_slice(), long.as_bytes(), b"\nlast"].concat();
+        let mut lines = Vec::new();
+        drain_lines(written.as_slice(), |line| lines.push(line.to_string())).await;
+        assert_eq!(
+            lines,
+            [
+                "one",
+                "\u{fffd}\u{fffd}",
+                &long[..STDERR_LINE as usize],
+                "xxx",
+                "last"
+            ]
+        );
     }
 }
