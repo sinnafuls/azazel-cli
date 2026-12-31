@@ -382,8 +382,11 @@ impl BackgroundSessions {
 /// resolves a file there from `cwd`: relative inside `cwd`, absolute elsewhere.
 pub(crate) fn uploads_folder(home: &Paths, cwd: &str) -> Option<(std::path::PathBuf, String)> {
     let paths = Paths::discover(std::path::Path::new(cwd), Some(&home.home.to_string_lossy()));
-    let dir = if paths.project_root.join(".azazel").is_dir() {
-        paths.project_root.join(".azazel").join("uploads")
+    // Not through a link or a junction: a clone could carry one that leads out of the project.
+    let ours = paths.project_root.join(".azazel");
+    let plain = std::fs::symlink_metadata(&ours).is_ok_and(|meta| meta.is_dir());
+    let dir = if plain {
+        ours.join("uploads")
     } else {
         std::fs::create_dir_all(&paths.project_data).ok()?;
         paths.project_data.join("uploads")
@@ -1222,6 +1225,32 @@ fn hide(value: &mut Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn uploads_do_not_follow_a_linked_azazel_folder_out_of_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let paths = Paths::discover(tmp.path(), Some(&home.to_string_lossy()));
+        let root = azazel_core::paths::canonical(tmp.path());
+        let (repo, outside) = (root.join("repo"), root.join("outside"));
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = repo.join(".azazel");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        // A junction needs no privilege, unlike a symlink.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([&link, &outside])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (dir, _) = uploads_folder(&paths, &repo.to_string_lossy()).unwrap();
+        assert!(dir.starts_with(home.join("projects")), "{dir:?}");
+    }
 
     #[test]
     fn uploads_never_make_a_folder_a_project_of_its_own() {
