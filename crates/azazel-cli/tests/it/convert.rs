@@ -281,7 +281,8 @@ fn a_new_home_is_asked_once_and_not_now_says_how_to_do_it_later() {
     // A command is answered well after the scan of so small a home is done.
     again.send("/help ");
     again.send("\r");
-    again.wait("/compact");
+    // The end of the help: what comes before it may have scrolled off the screen already.
+    again.wait("@path attaches a file");
     assert!(!again.raw.contains(QUESTION), "{}", again.shown());
 }
 
