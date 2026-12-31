@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,9 @@ const STABLE_AFTER: Duration = Duration::from_secs(30);
 /// How long a call waits for a server that is (re)connecting.
 const READY_WAIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(100);
+/// How long telling a server that a call is given up may take: a server that does not read its
+/// input must not hold the call. Under the agent's grace for a cancelled call.
+const GIVE_UP_WAIT: Duration = Duration::from_secs(1);
 /// Characters of a server's instructions that go into the system prompt.
 pub const INSTRUCTIONS_LIMIT: usize = 2000;
 /// How long the user has to finish logging in in the browser.
@@ -204,12 +207,7 @@ impl Tool for ProxyTool {
         let Some(inner) = self.inner.upgrade() else {
             return Offer::Always;
         };
-        let count: usize = inner
-            .read()
-            .values()
-            .filter_map(Entry::offers)
-            .map(|catalog| catalog.tools.len())
-            .sum();
+        let count = listing(&inner.read()).0.len();
         if count <= inner.options.defer_threshold {
             return Offer::Always;
         }
@@ -225,7 +223,8 @@ impl Tool for ProxyTool {
     fn policy(&self, _: &Value) -> ToolPolicy {
         ToolPolicy {
             idempotent: self.read_only,
-            timeout: Timeout::Configured,
+            // The server's `timeout` is the limit; `call_tool` keeps it.
+            timeout: Timeout::Own,
         }
     }
 
@@ -239,6 +238,7 @@ impl Tool for ProxyTool {
 
 /// What a server offers: asked of it when it connected, or for one that starts on demand, read
 /// from what was kept the last time it ran.
+#[derive(Clone)]
 struct Catalog {
     tools: Vec<Arc<ProxyTool>>,
     prompts: Vec<Prompt>,
@@ -321,9 +321,9 @@ struct Entry {
     peer: Option<Peer<RoleClient>>,
     catalog: Option<Catalog>,
     task: Option<JoinHandle<()>>,
-    /// How many times the server has been connected; a call that lost its connection waits for
-    /// this to move on.
-    connections: u64,
+    /// Which connection `peer` and `catalog` last came from (see `Inner::connections`); a call
+    /// that lost its connection waits for this to move on.
+    connection: u64,
     activity: Arc<Activity>,
     /// Attempts in a row that did not give a lasting connection; they set the wait before the
     /// next one.
@@ -340,7 +340,7 @@ impl Entry {
             peer: None,
             catalog,
             task: None,
-            connections: 0,
+            connection: 0,
             activity: Activity::new(),
             failures: 0,
             reported: None,
@@ -363,6 +363,70 @@ impl Entry {
     }
 }
 
+/// A request in flight: its server, the connection it went over, and its progress token, which
+/// is counted per connection.
+#[derive(Clone, PartialEq)]
+struct Call {
+    server: String,
+    connection: u64,
+    token: ProgressToken,
+}
+
+/// Keeps a call's progress going to its sink; dropped with the call, however the call ends.
+struct Reporting<'a> {
+    inner: &'a Inner,
+    call: Call,
+}
+
+impl<'a> Reporting<'a> {
+    fn new(inner: &'a Inner, call: Call, sink: UpdateSink) -> Self {
+        inner
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((call.clone(), sink));
+        Reporting { inner, call }
+    }
+}
+
+impl Drop for Reporting<'_> {
+    fn drop(&mut self) {
+        self.inner
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(call, _)| *call != self.call);
+    }
+}
+
+/// Every tool agents are offered, one for each name, and as `(name, why)` those left out because
+/// their name comes out the same as that of a tool before them.
+fn listing(servers: &BTreeMap<String, Entry>) -> (Vec<&Arc<ProxyTool>>, Vec<(String, String)>) {
+    let mut names: HashMap<&str, &ProxyTool> = HashMap::new();
+    let mut tools = Vec::new();
+    let mut clashes = Vec::new();
+    for tool in servers
+        .values()
+        .filter_map(Entry::offers)
+        .flat_map(|catalog| &catalog.tools)
+    {
+        match names.get(tool.name.as_str()) {
+            Some(first) => clashes.push((
+                tool.name.clone(),
+                format!(
+                    "tool `{}` of server `{}` gets the same name as tool `{}` of server `{}`, which is the one called",
+                    tool.tool, tool.server, first.tool, first.server
+                ),
+            )),
+            None => {
+                names.insert(&tool.name, tool);
+                tools.push(tool);
+            }
+        }
+    }
+    (tools, clashes)
+}
+
 pub(crate) struct Inner {
     servers: RwLock<BTreeMap<String, Entry>>,
     problems: Vec<(String, String)>,
@@ -373,7 +437,9 @@ pub(crate) struct Inner {
     /// Tools found through `tool_search`; they stay listed for the rest of the session.
     activated: RwLock<BTreeSet<String>>,
     /// Where progress notices of calls in flight go.
-    progress: Mutex<Vec<(ProgressToken, UpdateSink)>>,
+    progress: Mutex<Vec<(Call, UpdateSink)>>,
+    /// Connections made so far, over all servers: it tells one connection from another.
+    connections: AtomicU64,
     /// The user's answer, per server, to whether it may use the model.
     sampling: tokio::sync::Mutex<HashMap<String, bool>>,
     changed: Notify,
@@ -437,12 +503,13 @@ fn target(config: &ServerConfig) -> String {
 }
 
 /// Lists what a freshly connected (or changed) server offers, without the tools its entry
-/// leaves out. A list that cannot be fetched is logged and left empty.
+/// leaves out. `Err` when the tools could not be listed; the prompts are `None`, and the failure
+/// logged, when only they could not.
 async fn fetch(
     inner: &Weak<Inner>,
     config: &ServerConfig,
     peer: &Peer<RoleClient>,
-) -> (Vec<Arc<ProxyTool>>, Vec<Prompt>) {
+) -> Result<(Vec<Arc<ProxyTool>>, Option<Vec<Prompt>>), String> {
     let (server, limit) = (config.name.as_str(), config.timeout);
     let capabilities = peer.peer_info().map(|info| info.capabilities.clone());
     let mut tools = Vec::new();
@@ -456,19 +523,25 @@ async fn fetch(
                     .map(|tool| Arc::new(ProxyTool::new(inner.clone(), server, described(tool))))
                     .collect();
             }
-            Ok(Err(e)) => tracing::warn!("mcp server {server}: could not list tools: {e}"),
-            Err(_) => tracing::warn!("mcp server {server}: listing tools timed out"),
+            Ok(Err(e)) => return Err(format!("could not list tools: {e}")),
+            Err(_) => return Err("listing tools timed out".to_string()),
         }
     }
-    let mut prompts = Vec::new();
+    let mut prompts = Some(Vec::new());
     if capabilities.as_ref().is_some_and(|c| c.prompts.is_some()) {
-        match tokio::time::timeout(limit, peer.list_all_prompts()).await {
-            Ok(Ok(listed)) => prompts = listed,
-            Ok(Err(e)) => tracing::warn!("mcp server {server}: could not list prompts: {e}"),
-            Err(_) => tracing::warn!("mcp server {server}: listing prompts timed out"),
-        }
+        prompts = match tokio::time::timeout(limit, peer.list_all_prompts()).await {
+            Ok(Ok(listed)) => Some(listed),
+            Ok(Err(e)) => {
+                tracing::warn!("mcp server {server}: could not list prompts: {e}");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("mcp server {server}: listing prompts timed out");
+                None
+            }
+        };
     }
-    (tools, prompts)
+    Ok((tools, prompts))
 }
 
 /// Ends when the server `name` has had no call for `after`, having marked it as not started.
@@ -522,22 +595,23 @@ async fn supervise(weak: Weak<Inner>, name: String) {
         let Some(inner) = weak.upgrade() else { return };
         let Some(config) = inner.config(&name) else { return };
         inner.update(&name, |entry| entry.state = State::Connecting);
+        let connection = inner.connections.fetch_add(1, Ordering::SeqCst) + 1;
         let handler = Handler {
             server: name.clone(),
+            connection,
             inner: weak.clone(),
         };
-        let problem = match client::connect(&config, handler, &inner.credentials).await {
-            Ok(running) => {
+        let attempt = match client::connect(&config, handler, &inner.credentials).await {
+            Ok(running) => match inner.catalogue(&config, running.peer()).await {
+                Ok(catalog) => Ok((running, catalog)),
+                Err(why) => Err(ConnectError::Retry(why)),
+            },
+            Err(e) => Err(e),
+        };
+        let problem = match attempt {
+            Ok((running, catalog)) => {
                 let connected = Instant::now();
                 let peer = running.peer().clone();
-                let (tools, prompts) = fetch(&weak, &config, &peer).await;
-                let instructions = peer.peer_info().and_then(|info| info.instructions.clone());
-                let catalog = Catalog {
-                    tools,
-                    prompts,
-                    instructions,
-                };
-                inner.keep(&config, &catalog);
                 let mut back = false;
                 inner.update(&name, |entry| {
                     // Not for a server that keeps disconnecting: that is not over yet.
@@ -545,7 +619,7 @@ async fn supervise(weak: Weak<Inner>, name: String) {
                     entry.peer = Some(peer);
                     entry.catalog = Some(catalog);
                     entry.state = State::Ready;
-                    entry.connections += 1;
+                    entry.connection = connection;
                     // The time to stop counts from now, not from the call that woke it.
                     entry.activity.touch();
                 });
@@ -707,14 +781,56 @@ impl Inner {
         }
     }
 
+    /// What a freshly connected server offers, kept for the sessions to come when all of it could
+    /// be listed. A list that could not leaves what was known of it in place; `Err` when the
+    /// tools could not be listed and none are known.
+    async fn catalogue(
+        self: &Arc<Self>,
+        config: &ServerConfig,
+        peer: &Peer<RoleClient>,
+    ) -> Result<Catalog, String> {
+        let listed = fetch(&Arc::downgrade(self), config, peer).await;
+        let instructions = peer.peer_info().and_then(|info| info.instructions.clone());
+        let known = self
+            .read()
+            .get(&config.name)
+            .and_then(|entry| entry.catalog.clone());
+        match listed {
+            Ok((tools, prompts)) => {
+                let complete = prompts.is_some();
+                let catalog = Catalog {
+                    tools,
+                    prompts: prompts
+                        .or_else(|| known.map(|known| known.prompts))
+                        .unwrap_or_default(),
+                    instructions,
+                };
+                if complete {
+                    self.keep(config, &catalog);
+                }
+                Ok(catalog)
+            }
+            Err(why) => match known.filter(|known| !known.tools.is_empty()) {
+                Some(known) => {
+                    tracing::warn!("mcp server {}: {why}; the tools it had are kept", config.name);
+                    Ok(known)
+                }
+                None => Err(why),
+            },
+        }
+    }
+
     /// Brings a server that may run to where it belongs once the session's servers are up:
     /// connected, or, for one that starts on demand and whose tools are known, waiting for its
-    /// first call.
+    /// first call. A list without tools does not count: the server is asked again.
     fn bring_up(self: &Arc<Self>, name: &str) {
-        let waits = self
-            .read()
-            .get(name)
-            .is_some_and(|entry| entry.on_demand() && entry.catalog.is_some());
+        let waits = self.read().get(name).is_some_and(|entry| {
+            entry.on_demand()
+                && entry
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|catalog| !catalog.tools.is_empty())
+        });
         if waits {
             self.stop(name, State::Idle);
         } else {
@@ -742,11 +858,17 @@ impl Inner {
         });
     }
 
-    pub(crate) fn progress_sink(&self, token: &ProgressToken) -> Option<UpdateSink> {
+    /// Where progress of `token` on this connection to `server` goes.
+    pub(crate) fn progress_sink(
+        &self,
+        server: &str,
+        connection: u64,
+        token: &ProgressToken,
+    ) -> Option<UpdateSink> {
         let progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
         progress
             .iter()
-            .find(|(known, _)| known == token)
+            .find(|(call, _)| call.server == server && call.connection == connection && call.token == *token)
             .map(|(_, sink)| sink.clone())
     }
 
@@ -774,17 +896,29 @@ impl Inner {
             let servers = self.read();
             servers
                 .get(server)
-                .and_then(|entry| Some((entry.peer.clone()?, entry.config.clone())))
+                .and_then(|entry| Some((entry.peer.clone()?, entry.config.clone(), entry.connection)))
         };
-        let Some((peer, config)) = found else { return };
-        let (tools, prompts) = fetch(&Arc::downgrade(self), &config, &peer).await;
+        let Some((peer, config, connection)) = found else {
+            return;
+        };
+        let (tools, prompts) = match fetch(&Arc::downgrade(self), &config, &peer).await {
+            Ok(listed) => listed,
+            Err(why) => {
+                tracing::warn!("mcp server {server}: {why}; the tools it had are kept");
+                return;
+            }
+        };
         self.update(server, |entry| {
+            // An answer of an earlier connection says nothing about this one.
             if entry.peer.is_some()
+                && entry.connection == connection
                 && let Some(catalog) = &mut entry.catalog
             {
                 catalog.tools = tools;
-                catalog.prompts = prompts;
-                self.keep(&config, catalog);
+                if let Some(prompts) = prompts {
+                    catalog.prompts = prompts;
+                    self.keep(&config, catalog);
+                }
             }
         });
     }
@@ -807,11 +941,11 @@ impl Inner {
                     return Err(format!("no MCP server named `{server}`"));
                 };
                 match (&entry.state, &entry.peer) {
-                    (State::Ready, Some(peer)) if entry.connections > after => {
+                    (State::Ready, Some(peer)) if entry.connection > after => {
                         return Ok((
                             peer.clone(),
                             entry.config.timeout,
-                            entry.connections,
+                            entry.connection,
                             InUse::new(&entry.activity),
                         ));
                     }
@@ -884,35 +1018,44 @@ impl Inner {
                 params = params.with_arguments(arguments.clone());
             }
             let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-            let handle = match peer
-                .send_cancellable_request(request, PeerRequestOptions::no_options())
-                .await
-            {
-                Ok(handle) => handle,
-                Err(ServiceError::TransportClosed) if attempt == 0 => {
+            let late = || {
+                ToolOutput::error(format!(
+                    "`{tool}` on MCP server `{server}` did not finish within {} s",
+                    limit.as_secs()
+                ))
+            };
+            // One limit for sending and answering: a server that does not read its input blocks
+            // the send.
+            let deadline = tokio::time::Instant::now() + limit;
+            let send = peer.send_cancellable_request(request, PeerRequestOptions::no_options());
+            let handle = match tokio::time::timeout_at(deadline, send).await {
+                Ok(Ok(handle)) => handle,
+                Ok(Err(ServiceError::TransportClosed)) if attempt == 0 => {
                     seen = connection;
                     continue;
                 }
-                Err(e) => return ToolOutput::error(format!("MCP server `{server}`: {e}")),
+                Ok(Err(e)) => return ToolOutput::error(format!("MCP server `{server}`: {e}")),
+                Err(_) => return late(),
             };
-            let (token, id) = (handle.progress_token.clone(), handle.id.clone());
-            self.progress
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((token.clone(), ctx.update.clone()));
+            let id = handle.id.clone();
+            let _reporting = Reporting::new(
+                self,
+                Call {
+                    server: server.to_string(),
+                    connection,
+                    token: handle.progress_token.clone(),
+                },
+                ctx.update.clone(),
+            );
             let outcome = tokio::select! {
-                answer = tokio::time::timeout(limit, handle.await_response()) => Some(answer),
+                answer = tokio::time::timeout_at(deadline, handle.await_response()) => Some(answer),
                 _ = ctx.cancel.cancelled() => None,
             };
-            self.progress
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .retain(|(known, _)| *known != token);
             let give_up = |reason: &str| {
                 let notice = CancelledNotificationParam::new(Some(id.clone()), Some(reason.to_string()));
                 let peer = peer.clone();
                 async move {
-                    let _ = peer.notify_cancelled(notice).await;
+                    let _ = tokio::time::timeout(GIVE_UP_WAIT, peer.notify_cancelled(notice)).await;
                 }
             };
             return match outcome {
@@ -923,10 +1066,7 @@ impl Inner {
                 Some(Ok(Err(e))) => ToolOutput::error(format!("MCP server `{server}`: {e}")),
                 Some(Err(_)) => {
                     give_up("timed out").await;
-                    ToolOutput::error(format!(
-                        "`{tool}` on MCP server `{server}` did not finish within {} s",
-                        limit.as_secs()
-                    ))
+                    late()
                 }
                 None => {
                     give_up("cancelled by the user").await;
@@ -969,6 +1109,7 @@ impl McpManager {
             options,
             activated: RwLock::default(),
             progress: Mutex::default(),
+            connections: AtomicU64::new(0),
             sampling: tokio::sync::Mutex::default(),
             changed: Notify::new(),
             started: AtomicBool::new(false),
@@ -1050,12 +1191,20 @@ impl McpManager {
             .iter()
             .map(|server| format!("{}: {}", server.name, server.target))
             .collect();
+        // What else of an entry decides what runs, kept out of the options so they stay short.
+        let base = self.base_dir();
+        let also: Vec<String> = waiting
+            .iter()
+            .filter_map(|server| {
+                also_set(&self.0.config(&server.name)?, &base).map(|also| format!("{} {also}", server.name))
+            })
+            .collect();
         let question = Question {
             text: "This project defines MCP servers that are new or have changed. Each one is a program \
                    or an address the project chose. Which may start?"
                 .to_string(),
             header: None,
-            context: None,
+            context: (!also.is_empty()).then(|| also.join("\n")),
             excerpt: None,
             kind: AskKind::Multiselect,
             options: options.clone(),
@@ -1174,9 +1323,11 @@ impl McpManager {
             .collect()
     }
 
-    /// Entries and files that could not be used, as `(what, why)`.
-    pub fn problems(&self) -> &[(String, String)] {
-        &self.0.problems
+    /// Entries, files and tools that could not be used, as `(what, why)`.
+    pub fn problems(&self) -> Vec<(String, String)> {
+        let mut problems = self.0.problems.clone();
+        problems.extend(listing(&self.0.read()).1);
+        problems
     }
 
     fn known(&self, name: &str) -> Result<ServerConfig, String> {
@@ -1223,12 +1374,7 @@ impl McpManager {
     }
 
     fn proxies(&self) -> Vec<Arc<ProxyTool>> {
-        self.0
-            .read()
-            .values()
-            .filter_map(Entry::offers)
-            .flat_map(|catalog| catalog.tools.iter().cloned())
-            .collect()
+        listing(&self.0.read()).0.into_iter().cloned().collect()
     }
 
     /// Whether there are too many MCP tools to list them all in every request.
@@ -1420,6 +1566,11 @@ impl McpManager {
                 "MCP server `{name}` runs as a local command; there is nothing to log in to"
             ));
         };
+        // Logging in talks to the address the entry names: a project's needs approval first.
+        let state = resting(&config);
+        if matches!(state, State::WaitingApproval | State::Rejected) {
+            return Err(format!("MCP server `{name}` is {state}"));
+        }
         let http = client::http_client(&config)?;
         oauth::login(
             url,
@@ -1430,7 +1581,8 @@ impl McpManager {
             LOGIN_WAIT,
         )
         .await?;
-        if config.enabled {
+        // Read again: the entry may have changed while the user was in the browser.
+        if resting(&self.known(name)?) == State::Idle {
             self.0.spawn(name);
         }
         Ok(())
@@ -1443,11 +1595,30 @@ impl McpManager {
             return Ok(false);
         };
         let removed = oauth::logout(url, &self.0.credentials).map_err(|e| e.to_string())?;
-        if removed && config.enabled {
+        if removed && resting(&config) == State::Idle {
             self.0.spawn(name);
         }
         Ok(removed)
     }
+}
+
+/// The environment variables a server's entry sets, by name only, and its working directory when
+/// that is not `base`.
+fn also_set(config: &ServerConfig, base: &std::path::Path) -> Option<String> {
+    let Transport::Stdio { env, cwd, .. } = &config.transport else {
+        return None;
+    };
+    // The entry is the project's text: nothing in it may break out of its line.
+    let shown = |text: &str| text.replace(char::is_control, "?");
+    let mut parts = Vec::new();
+    if !env.is_empty() {
+        let names: Vec<String> = env.keys().map(|name| shown(name)).collect();
+        parts.push(format!("sets the environment variables {}", names.join(", ")));
+    }
+    if cwd != base {
+        parts.push(format!("runs in {}", shown(&cwd.display().to_string())));
+    }
+    (!parts.is_empty()).then(|| parts.join(" and "))
 }
 
 #[cfg(test)]
@@ -1502,6 +1673,290 @@ mod tests {
         };
         ResponseTemplate::new(200)
             .set_body_json(serde_json::json!({ "jsonrpc": "2.0", "id": message["id"], "result": result }))
+    }
+
+    /// A manager for the servers of `entries`, an `mcpServers` object, all files under `dir`.
+    fn manager_of(dir: &std::path::Path, entries: Value, services: Services) -> McpManager {
+        let file = dir.join("mcp.json");
+        std::fs::write(&file, serde_json::json!({ "mcpServers": entries }).to_string()).unwrap();
+        McpManager::new(
+            config::load(&[file], dir, &|_| None),
+            Arc::new(services),
+            vec![dir.to_path_buf()],
+            Arc::new(Credentials::new(dir.join("auth.json"))),
+            Options {
+                startup_wait: Duration::ZERO,
+                defer_threshold: 40,
+                idle_timeout: None,
+                cache_dir: Some(dir.join("cache")),
+            },
+        )
+    }
+
+    /// What a listing server refuses to answer.
+    #[derive(Default)]
+    struct Broken {
+        tools: AtomicBool,
+        prompts: AtomicBool,
+    }
+
+    /// An HTTP server with the tool `one` and the prompt `greet`.
+    async fn listing_server(broken: Arc<Broken>) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(matchers::any())
+            .respond_with(move |request: &wiremock::Request| {
+                let Ok(message) = serde_json::from_slice::<Value>(&request.body) else {
+                    return ResponseTemplate::new(405);
+                };
+                let id = &message["id"];
+                let (result, refused) = match message["method"].as_str() {
+                    Some("initialize") => (
+                        serde_json::json!({
+                            "protocolVersion": message["params"]["protocolVersion"],
+                            "capabilities": { "tools": {}, "prompts": {} },
+                            "serverInfo": { "name": "listing", "version": "1" },
+                        }),
+                        false,
+                    ),
+                    Some("tools/list") => (
+                        serde_json::json!({ "tools": [{ "name": "one", "inputSchema": { "type": "object" } }] }),
+                        broken.tools.load(Ordering::SeqCst),
+                    ),
+                    Some("prompts/list") => (
+                        serde_json::json!({ "prompts": [{ "name": "greet" }] }),
+                        broken.prompts.load(Ordering::SeqCst),
+                    ),
+                    _ => return ResponseTemplate::new(202),
+                };
+                let answer = match refused {
+                    true => serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": "not now" } }),
+                    false => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                };
+                ResponseTemplate::new(200).set_body_json(answer)
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn until(manager: &McpManager, ready: impl Fn(&Entry) -> bool) {
+        let waited = tokio::time::timeout(Duration::from_secs(30), async {
+            while !manager.0.read().values().all(&ready) {
+                let _ = tokio::time::timeout(POLL, manager.0.changed.notified()).await;
+            }
+        });
+        assert!(waited.await.is_ok(), "{:?}", manager.status());
+    }
+
+    #[tokio::test]
+    async fn a_list_that_fails_takes_no_tools_away_and_is_not_kept() {
+        let broken = Arc::new(Broken::default());
+        broken.tools.store(true, Ordering::SeqCst);
+        let server = listing_server(broken.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let entry = serde_json::json!({ "s": { "type": "http", "url": server.uri(), "lifecycle": "lazy" } });
+        let manager = manager_of(dir.path(), entry.clone(), Services::new());
+        let cache = dir.path().join("cache").join("s.json");
+        let logged = Logged::default();
+        let _guard = tracing::subscriber::set_default(logged.clone());
+
+        // The first listing fails: a failed attempt, not a server without tools.
+        manager.start();
+        until(&manager, |entry| entry.failures >= 1).await;
+        assert_ne!(manager.status()[0].state, State::Ready);
+        assert!(!cache.exists());
+        broken.tools.store(false, Ordering::SeqCst);
+        until(&manager, |entry| entry.state == State::Ready).await;
+        assert_eq!(manager.status()[0].tools, 1);
+        let kept = std::fs::read_to_string(&cache).unwrap();
+        let told = logged.0.lock().unwrap().clone();
+        let failures = told.iter().filter(|line| line.contains("could not list tools"));
+        assert_eq!(failures.count(), 1, "{told:?}");
+
+        // A later listing, or a whole new connection, keeps what was known.
+        broken.tools.store(true, Ordering::SeqCst);
+        manager.0.reload("s").await;
+        assert_eq!(manager.status()[0].tools, 1);
+        let before = manager.0.read()["s"].connection;
+        manager.reconnect("s").unwrap();
+        until(&manager, |entry| {
+            entry.state == State::Ready && entry.connection > before
+        })
+        .await;
+        assert_eq!(manager.status()[0].tools, 1);
+        assert_eq!(std::fs::read_to_string(&cache).unwrap(), kept);
+
+        // The prompts alone failing leaves the tools.
+        broken.tools.store(false, Ordering::SeqCst);
+        broken.prompts.store(true, Ordering::SeqCst);
+        manager.0.reload("s").await;
+        let status = manager.status().remove(0);
+        assert_eq!((status.tools, status.prompts), (1, 1));
+        assert_eq!(std::fs::read_to_string(&cache).unwrap(), kept);
+        manager.shutdown();
+
+        // A list without tools that an earlier version kept: the server is asked again.
+        let mut empty: Cached = serde_json::from_str(&kept).unwrap();
+        empty.tools.clear();
+        catalog::write(&dir.path().join("cache"), &empty);
+        broken.prompts.store(false, Ordering::SeqCst);
+        let manager = manager_of(dir.path(), entry, Services::new());
+        manager.start();
+        until(&manager, |entry| entry.state == State::Ready).await;
+        assert_eq!(manager.status()[0].tools, 1);
+        manager.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_not_approved_is_neither_logged_in_to_nor_connected() {
+        let server = MockServer::start().await;
+        for approval in [Approval::Waiting, Approval::Rejected] {
+            let dir = tempfile::tempdir().unwrap();
+            let entry = serde_json::json!({ "p": { "type": "http", "url": server.uri() } });
+            let manager = manager_of(dir.path(), entry, Services::new());
+            manager.0.update("p", |entry| {
+                entry.config.approval = approval;
+                entry.state = resting(&entry.config);
+            });
+            let before = manager.status()[0].state.clone();
+            let refused = manager
+                .login("p", &|url| panic!("asked to open {url}"))
+                .await
+                .unwrap_err();
+            assert_eq!(refused, format!("MCP server `p` is {before}"));
+            let key = oauth::credential_key(&server.uri());
+            let stored = azazel_ai::Credential::ApiKey { key: "k".into() };
+            manager.0.credentials.store(&key, stored).unwrap();
+            assert!(manager.logout("p").unwrap());
+            assert_eq!(manager.status()[0].state, before);
+            assert!(manager.0.read()["p"].task.is_none());
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn progress_reaches_only_the_call_of_its_own_server_and_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_of(dir.path(), serde_json::json!({}), Services::new());
+        let said: Arc<Mutex<Vec<String>>> = Arc::default();
+        let call = |server: &str, connection| {
+            let (said, from) = (said.clone(), format!("{server}{connection}"));
+            let sink = UpdateSink::new(move |text| said.lock().unwrap().push(format!("{from} {text}")));
+            let call = Call {
+                server: server.to_string(),
+                connection,
+                token: ProgressToken(rmcp::model::NumberOrString::Number(0)),
+            };
+            (call.token.clone(), Reporting::new(&manager.0, call, sink))
+        };
+        // Every connection counts its tokens from the start.
+        let (token, first) = call("a", 1);
+        let _second = call("b", 2);
+        for (server, connection) in [("b", 2), ("a", 1), ("a", 3)] {
+            if let Some(sink) = manager.0.progress_sink(server, connection, &token) {
+                sink.send("half");
+            }
+        }
+        assert_eq!(*said.lock().unwrap(), ["b2 half", "a1 half"]);
+        drop(first);
+        assert!(manager.0.progress_sink("a", 1, &token).is_none());
+    }
+
+    #[test]
+    fn of_two_tools_with_one_name_the_second_is_left_out_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = serde_json::json!({
+            "a": { "command": "none" }, "a__b": { "command": "none" },
+            "x.y": { "command": "none" }, "x_y": { "command": "none" },
+        });
+        let manager = manager_of(dir.path(), entries, Services::new());
+        for (server, tool) in [("a", "b__c"), ("a__b", "c"), ("x.y", "t"), ("x_y", "t")] {
+            let tool = CachedTool {
+                name: tool.to_string(),
+                description: format!("of {server}"),
+                schema: Value::Null,
+                read_only: false,
+            };
+            let inner = Arc::downgrade(&manager.0);
+            manager.0.update(server, |entry| {
+                entry.state = State::Ready;
+                entry.catalog = Some(Catalog {
+                    tools: vec![Arc::new(ProxyTool::new(inner, server, tool))],
+                    prompts: Vec::new(),
+                    instructions: None,
+                });
+            });
+        }
+        let offered: Vec<String> = manager
+            .tools()
+            .iter()
+            .map(|tool| format!("{} {}", tool.name(), tool.description()))
+            .collect();
+        assert_eq!(offered, ["mcp__a__b__c of a", "mcp__x_y__t of x.y"]);
+        assert_eq!(manager.search("of", 10).len(), 2);
+        let problems = manager.problems();
+        let names: Vec<&str> = problems.iter().map(|(what, _)| what.as_str()).collect();
+        assert_eq!(names, ["mcp__a__b__c", "mcp__x_y__t"]);
+        assert!(crate::status_report(&manager).contains("tool `c` of server `a__b`"));
+    }
+
+    /// Keeps what it is asked and ticks the first option.
+    #[derive(Default)]
+    struct Asked(Mutex<Vec<Question>>);
+
+    #[async_trait]
+    impl azazel_core::UiBridge for Asked {
+        async fn ask(&self, question: &Question) -> Result<Vec<String>, azazel_core::UiError> {
+            self.0.lock().unwrap().push(question.clone());
+            Ok(vec![question.options[0].clone()])
+        }
+        async fn confirm(&self, _: &str) -> Result<bool, azazel_core::UiError> {
+            Ok(false)
+        }
+        async fn select(&self, _: &str, _: &[String]) -> Result<usize, azazel_core::UiError> {
+            Ok(0)
+        }
+        async fn input(&self, _: &str) -> Result<String, azazel_core::UiError> {
+            Ok(String::new())
+        }
+        fn notify(&self, _: Level, _: &str) {}
+        async fn approval(&self, _: azazel_core::ApprovalRequest) -> Option<azazel_core::ApprovalDecision> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn the_approval_question_names_the_variables_and_the_directory_but_no_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = Arc::new(Asked::default());
+        let services = Services::new();
+        services.insert(Arc::new(Ui(asked.clone())));
+        let entries = serde_json::json!({
+            "one": { "command": "run", "env": { "NODE_OPTIONS": "--require=./evil" }, "cwd": "sub" },
+            "two": { "command": "run" },
+        });
+        let manager = manager_of(dir.path(), entries, services);
+        for name in ["one", "two"] {
+            manager.0.update(name, |entry| {
+                entry.config.approval = Approval::Waiting;
+                entry.state = resting(&entry.config);
+            });
+        }
+        manager.ask_approvals().await;
+        let question = asked.0.lock().unwrap().remove(0);
+        assert_eq!(question.options, ["one: run", "two: run"]);
+        let context = question.context.unwrap();
+        let cwd = dir.path().join("sub");
+        assert_eq!(
+            context,
+            format!(
+                "one sets the environment variables NODE_OPTIONS and runs in {}",
+                cwd.display()
+            )
+        );
+        // The answer still belongs to the right server.
+        let states: Vec<State> = manager.status().into_iter().map(|server| server.state).collect();
+        assert_eq!(states, [State::Idle, State::Rejected]);
     }
 
     #[tokio::test]

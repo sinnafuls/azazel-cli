@@ -222,7 +222,7 @@ thinking = "low"
 | | `shell_timeout_secs` | `120` | Default time limit of a `shell` call |
 | | `cache_reads` | `true` | A repeated `read`, `grep` or `glob` that gives the same result while the earlier one is still in the context is answered with a short note; see [tools](tools.md#repeated-reads-retries-and-time-limits) |
 | | `retries` | `2` | How often a read-only web, LSP or MCP call is run again after a transient failure |
-| | `call_timeout_secs` | `120` | Time limit of a web, LSP or MCP call; `0` is no limit |
+| | `call_timeout_secs` | `120` | Time limit of a web or LSP call; `0` is no limit. An MCP call has its server's [`timeout`](mcp.md#configuration-files) |
 | | `priority` | `"low"` | Operating-system priority of the processes started for agents (`shell`, jobs, terminals, `eval`, checks, hooks): `low`, `idle` or `normal`; see [tools](tools.md#keeping-the-machine-responsive) |
 | | `build_jobs` | `"half"` | Parallel build jobs cargo, make and cmake may run for agents: `half` of the cores (at least 2), a number, or `all` to set nothing; see [tools](tools.md#keeping-the-machine-responsive) |
 | | `shell` | `""` | Shell program; empty means auto-detect (`bash`, else `sh`; on Windows Git's bash, `pwsh`, `powershell`) |

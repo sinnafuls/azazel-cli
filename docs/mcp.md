@@ -58,7 +58,7 @@ An entry in a later file replaces the whole entry of the same name. Each file ho
 | `cwd` | stdio | Working directory, relative to the project root. Default: the project root |
 | `url` | http, sse | The server's address |
 | `headers` | http, sse | Headers sent with every request |
-| `timeout` | all | Seconds one request may take. Default 60 |
+| `timeout` | all | Seconds one request may take, a tool call included; `tools.call_timeout_secs` does not apply to a server's tools. Default 60 |
 | `oauth` | http, sse | `clientId` (empty: register a client dynamically), `scope` (space separated), `callbackPort` (0: any free port) |
 | `enabled` | all | `false` keeps the entry but does not start it. Default true |
 | `lifecycle` | all | When the server starts: `eager`, `lazy` or `lazy-keep-alive`; see [when servers start](#when-servers-start). Default `lazy` for `stdio`, `eager` for `http` and `sse` |
@@ -158,7 +158,11 @@ with their schemas, prompts, instructions) in `~/.azazel/cache/mcp/<server>.json
 listed and found by `tool_search`, the prompts are slash commands and the instructions are in the system prompt,
 all without starting anything. The file holds for one version of the entry: a server whose entry changed, or that
 has no file yet, is started once when the session starts, asked, and from then on treated as its lifecycle says.
-Every connection refreshes the file.
+Every connection that can list the server's tools and prompts refreshes the file.
+
+A list that cannot be fetched takes nothing away: the server keeps the tools and prompts it had, and the file is not
+written. A server whose tools cannot be listed and that had none counts as a failed connection and is retried like
+one. A file without tools is not enough to leave a server stopped: it is asked again when the session starts.
 
 Eager servers start connecting in the background when a session starts. The first request of the session waits at
 most `startup_wait_ms` for them; servers that come up later add their tools to a later request. A server that fails
@@ -178,7 +182,9 @@ the server is connected again. `--debug` adds what the MCP library logs about ea
 ## Tools
 
 Each server tool becomes a tool named `mcp__<server>__<tool>`; characters outside `A-Z a-z 0-9 _ -` in either part
-become `_`. The server's input schema is passed through unchanged.
+become `_`. The server's input schema is passed through unchanged. When two tools end up with the same name
+(servers `a.b` and `a_b`, say), only the first, in the order of the server names, is offered; `/mcp` and
+`azazel mcp list` report the other.
 
 - A tool whose `readOnlyHint` annotation is true counts as a read; every other MCP tool counts as `exec`, so in
   `manual` and `accept-edits` mode you are asked before it runs. To allow tools without a prompt, add rules by
@@ -187,7 +193,7 @@ become `_`. The server's input schema is passed through unchanged.
   directory and the path returned. `structuredContent` is appended as JSON when the result has no text. `isError`
   marks the result as an error.
 - Progress notifications show up as live output of the tool call. Aborting the call sends the server a
-  cancellation.
+  cancellation, and so does a call that passes the server's `timeout`, which is not run again.
 - When a server announces that its tool or prompt list changed, the lists are fetched again.
 - A server's `instructions` are added to the system prompt, up to 2000 characters per server.
 - `includeTools` and `excludeTools` in the server's entry choose which of its tools exist for agents at all. A tool
@@ -233,6 +239,9 @@ When an HTTP server answers 401, its state becomes `needs login` and you are tol
 4. The tokens are stored in `~/.azazel/auth.json` under `mcp:<server url>` and refreshed automatically. The server
    then reconnects.
 
+Only one Azazel process at a time refreshes a login, holding `~/.azazel/mcp-refresh-<hash>.lock`; another waits up
+to 30 seconds and then fails with an error that names the file. A server that is not approved cannot be logged in to.
+
 `logout` deletes the stored tokens. Stdio servers have nothing to log in to.
 
 ## Sampling, elicitation and roots
@@ -270,7 +279,9 @@ the server's name, a hash of its entry and your decision. A server that is new, 
 is `waiting for approval` and does not start.
 
 - The terminal UI asks at the start of a session, with one list of the waiting servers: tick the ones that may
-  start. The others are recorded as rejected and you are not asked about them again until they change.
+  start. The others are recorded as rejected and you are not asked about them again until they change. Above the
+  list it names the environment variables an entry sets (not their values) and a working directory that is not the
+  project's.
 - Headless runs (`-p`, `goal`) leave waiting servers off. `azazel mcp list` and `azazel doctor` name them.
 - `azazel mcp approve <name>...`, `azazel mcp approve --all` and `azazel mcp reject <name>` decide from the shell;
   `/mcp approve <server>` and `/mcp reject <server>` decide in a session, where an approved server starts at once.

@@ -1376,10 +1376,11 @@ agents start, never to your own `!` commands.
 - **Build cache of worktrees.** `[team] worktree_target`; see [build output of
   worktrees](team.md#build-output-of-worktrees).
 
-**Time limit.** A call of a tool that has no limit of its own (web, `http`, `lsp`, MCP tools) is stopped after
+**Time limit.** A call of a tool that has no limit of its own (web, `http`, `lsp`) is stopped after
 `call_timeout_secs` (default 120; `0` is no limit) with an error that says it timed out, which counts as transient
-for a call that is retried. `shell`, `eval`, `pty` and sub-agents keep their own limits. `Esc` cancels a call at
-once, during a retry wait too.
+for a call that is retried. `shell`, `eval`, `pty`, sub-agents and MCP tools (the server's
+[`timeout`](mcp.md#configuration-files)) keep their own limits. `Esc` cancels a call at once, during a retry wait
+too.
 
 ## Output truncation and artifacts
 
@@ -1537,7 +1538,7 @@ background_pause_secs = 0             # longest a paused script waits for an ans
 | `shell_timeout_secs` | `120` | Timeout of a `shell` call without `timeout_secs` |
 | `cache_reads` | `true` | Answers a repeated `read`, `grep` or `glob` with a note; see [repeated reads, retries and time limits](#repeated-reads-retries-and-time-limits) |
 | `retries` | `2` | Times a read-only web, LSP or MCP call is run again after a transient failure |
-| `call_timeout_secs` | `120` | Time limit of a web, LSP or MCP call; `0` is no limit |
+| `call_timeout_secs` | `120` | Time limit of a web or LSP call; `0` is no limit |
 | `priority` | `"low"` | Operating-system priority of the processes started for agents: `low`, `idle` or `normal`; see [keeping the machine responsive](#keeping-the-machine-responsive) |
 | `build_jobs` | `"half"` | Build jobs cargo, make and cmake may run at once for agents: `half` of the cores (at least 2), a number, or `all` to set nothing |
 | `shell` | `""` | Shell to use instead of the resolved one. In a project config this is honoured only when the project is trusted |

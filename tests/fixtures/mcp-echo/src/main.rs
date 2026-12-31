@@ -2,6 +2,7 @@
 //! prompt `greet`. When `MCP_ECHO_PID_FILE` is set, the process id is written there at startup so
 //! a test can kill the server. When `MCP_ECHO_STRICT` is set, an `initialize` asking for a
 //! protocol version newer than 2025-11-25 is refused with -32022, as some deployed servers do.
+//! `MCP_ECHO_DELAY_MS` makes every tool call take that long.
 
 use std::sync::Arc;
 
@@ -84,6 +85,12 @@ impl ServerHandler for Echo {
         request: CallToolRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if let Some(delay) = std::env::var("MCP_ECHO_DELAY_MS")
+            .ok()
+            .and_then(|delay| delay.parse().ok())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
         let arguments = request.arguments.unwrap_or_default();
         let failed = |problem: &str| CallToolResult::error(vec![ContentBlock::text(problem)]);
         let result = match request.name.as_ref() {
