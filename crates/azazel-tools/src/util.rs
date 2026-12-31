@@ -210,38 +210,68 @@ fn write_atomic_with(path: &Path, bytes: &[u8], private: bool) -> io::Result<()>
     } else {
         static WRITES: AtomicU64 = AtomicU64::new(0);
         let n = WRITES.fetch_add(1, Ordering::Relaxed);
+        sweep(path, &name);
         path.with_file_name(format!(".{name}.{}-{n}.azazel-tmp", std::process::id()))
     };
+    replace(&tmp, path, bytes, private)
+}
+
+/// Removes what a crash left of earlier writes of `path`: the temporary files of processes that
+/// are gone.
+fn sweep(path: &Path, name: &str) {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let prefix = format!(".{name}.");
+    for entry in std::fs::read_dir(dir.unwrap_or(Path::new(".")))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let pid = entry.file_name().to_str().and_then(|file| {
+            let (pid, n) = file
+                .strip_prefix(&prefix)?
+                .strip_suffix(".azazel-tmp")?
+                .split_once('-')?;
+            n.parse::<u64>().ok()?;
+            pid.parse::<u32>().ok()
+        });
+        if pid.is_some_and(|pid| !azazel_core::process::pid_alive(pid)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Writes `bytes` to the new file `tmp` and renames it over `path`.
+fn replace(tmp: &Path, path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     let written = (|| {
         if private {
             use std::io::Write;
             let mut options = std::fs::OpenOptions::new();
             // Never through a link somebody left under this name.
-            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp);
             options.write(true).create_new(true);
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let mut file = options.open(&tmp)?;
+            let mut file = options.open(tmp)?;
             file.write_all(bytes)?;
             // On disk before it takes the old file's place.
             file.sync_all()?;
         } else {
             use std::io::Write;
             // Never through a link somebody left under this name.
-            let _ = std::fs::remove_file(&tmp);
-            let mut file = std::fs::File::create_new(&tmp)?;
+            let _ = std::fs::remove_file(tmp);
+            let mut file = std::fs::File::create_new(tmp)?;
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
             if let Ok(meta) = std::fs::metadata(path) {
-                let _ = std::fs::set_permissions(&tmp, meta.permissions());
+                let _ = std::fs::set_permissions(tmp, meta.permissions());
             }
         }
-        std::fs::rename(&tmp, path)
+        std::fs::rename(tmp, path)
     })();
     // Whatever failed, no temporary file stays in the folder.
     written.inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp);
     })
 }
 
@@ -303,17 +333,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let outside = dir.path().join("outside");
         std::fs::write(&outside, "mine").unwrap();
-        // The first name is the private form's; the others are what the other form takes.
-        let pid = std::process::id();
-        let names = (0..64).map(|n| format!(".a.{pid}-{n}.azazel-tmp"));
-        for name in names.chain([".a.azazel-tmp".to_string()]) {
-            std::os::unix::fs::symlink(&outside, dir.path().join(name)).unwrap();
-        }
-        for write in [write_atomic, write_atomic_private] {
-            write(&dir.path().join("a"), b"theirs").unwrap();
+        // The name is handed in, as the other form's cannot be foreseen.
+        let (tmp, file) = (dir.path().join(".a.azazel-tmp"), dir.path().join("a"));
+        for private in [false, true] {
+            std::os::unix::fs::symlink(&outside, &tmp).unwrap();
+            replace(&tmp, &file, b"theirs", private).unwrap();
             assert_eq!(std::fs::read_to_string(&outside).unwrap(), "mine");
-            assert!(!dir.path().join("a").is_symlink());
+            assert!(!file.is_symlink());
         }
+    }
+
+    #[test]
+    fn a_write_removes_what_a_process_that_is_gone_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        // No process has this pid; this one is running.
+        let gone = dir.path().join(".a.999999999-0.azazel-tmp");
+        let ours = dir
+            .path()
+            .join(format!(".a.{}-999999.azazel-tmp", std::process::id()));
+        let other = dir.path().join(".b.999999999-0.azazel-tmp");
+        for file in [&gone, &ours, &other] {
+            std::fs::write(file, "left").unwrap();
+        }
+        write_atomic(&dir.path().join("a"), b"new").unwrap();
+        assert!(!gone.exists());
+        assert!(ours.exists() && other.exists());
     }
 
     #[test]

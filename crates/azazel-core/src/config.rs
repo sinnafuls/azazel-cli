@@ -2009,7 +2009,11 @@ enum Tighten {
 /// Where `mode` stands from the strictest, `plan`, to the loosest, `bypass`: the order of
 /// [`PermissionMode::ALL`].
 fn looseness(mode: PermissionMode) -> usize {
-    PermissionMode::ALL.iter().position(|m| *m == mode).unwrap_or(0)
+    // A mode missing from the list counts as the loosest.
+    PermissionMode::ALL
+        .iter()
+        .position(|m| *m == mode)
+        .unwrap_or(PermissionMode::ALL.len())
 }
 
 const TIGHTEN_ONLY: [(&str, &str, Tighten); 7] = [

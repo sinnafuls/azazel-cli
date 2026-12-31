@@ -125,8 +125,8 @@ fn glob(pattern: &str, literal_separator: bool) -> Option<GlobMatcher> {
         .map(|g| g.compile_matcher())
 }
 
-/// Forward slashes, `.`/`..` folded, no trailing slash.
-fn normal(path: &Path) -> String {
+/// `.` and `..` folded by name, as the file tools do before they open a path.
+fn folded(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -137,7 +137,63 @@ fn normal(path: &Path) -> String {
             other => out.push(other),
         }
     }
-    out.to_string_lossy()
+    out
+}
+
+/// An allow pattern that spells a path out in full, with the folders before its first wildcard
+/// made canonical, so that `/tmp/proj/**` still covers a file when `/tmp` is a link. Links below
+/// the project root are not followed: they are the repository's, not the user's way of naming it.
+/// A relative pattern is left as it is.
+fn followed(pattern: &str, ctx: &MatchCtx<'_>) -> String {
+    let text = pattern.replace('\\', "/");
+    let expanded = match (text.strip_prefix("~/"), ctx.home) {
+        (Some(rest), Some(home)) => format!("{}/{rest}", normal(home)),
+        _ => text,
+    };
+    // A share is not looked at, which would talk to its server.
+    if !Path::new(&expanded).is_absolute() || expanded.starts_with("//") {
+        return pattern.to_string();
+    }
+    let parts: Vec<&str> = expanded.split('/').collect();
+    let wild = parts
+        .iter()
+        .position(|part| part.contains(['*', '?', '[', '{']))
+        .unwrap_or(parts.len());
+    let mut fixed = parts[..wild].join("/");
+    // `C:` and the empty root are not the folder they stand for without their separator.
+    if !fixed.contains('/') {
+        fixed.push('/');
+    }
+    let fixed = Path::new(&fixed);
+    // The outermost way to the root: a link below it that leads back does not count.
+    let root = fixed
+        .ancestors()
+        .filter(|a| canonical(a) == ctx.project_root)
+        .last();
+    let real = match root.and_then(|root| fixed.strip_prefix(root).ok()) {
+        Some(rest) => ctx.project_root.join(rest),
+        None => canonical(fixed),
+    };
+    let mut out = globset::escape(&normal(&real));
+    for part in &parts[wild..] {
+        out.push('/');
+        out.push_str(part);
+    }
+    out
+}
+
+/// Whether this subject of the call is a file of this machine that the call writes.
+fn writes_file(call: &Call<'_>, subject: &str) -> bool {
+    call.access == Access::Write
+        && subject_kind(call.tool) == SubjectKind::Path
+        && !subject.starts_with(PC_PATH)
+        && local_name(subject).is_none()
+}
+
+/// Forward slashes, `.`/`..` folded, no trailing slash.
+fn normal(path: &Path) -> String {
+    folded(path)
+        .to_string_lossy()
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_string()
@@ -359,13 +415,21 @@ impl MatchCtx<'_> {
         canonical(&self.absolute(subject))
     }
 
-    /// Both forms of a path subject, as written and canonical. What is known by its name (a
-    /// rule, a secret file, a protected one) is matched against either: the name a link has is
-    /// gone from where it leads, and a path written through a link has not the name it leads to.
-    pub fn forms(&self, subject: &str) -> [PathBuf; 2] {
+    /// The file a file tool opens for this subject: `..` is folded by name first, then links are
+    /// followed.
+    pub fn opened(&self, subject: &str) -> PathBuf {
+        canonical(&folded(&self.absolute(subject)))
+    }
+
+    /// The forms of a path subject: as written, canonical as a program would follow it, and as a
+    /// file tool opens it. What is known by its name (a rule, a secret file, a protected one) is
+    /// matched against any: the name a link has is gone from where it leads, and a path written
+    /// through a link has not the name it leads to.
+    pub fn forms(&self, subject: &str) -> [PathBuf; 3] {
         let written = self.absolute(subject);
         let real = canonical(&written);
-        [written, real]
+        let opened = self.opened(subject);
+        [written, real, opened]
     }
 }
 
@@ -392,18 +456,16 @@ impl Rule {
     }
 
     /// [`Rule::matches_subject`] for a rule that lets the call through. A file tool writes
-    /// through a link, so for a write the file the link leads to has to be covered, not the name
-    /// of the link.
+    /// through links, the file's own or a folder's, so for a write the rule has to cover where
+    /// they lead, not the way there.
     fn permits(&self, call: &Call<'_>, subject: &str, ctx: &MatchCtx<'_>) -> bool {
-        let through_link = call.access == Access::Write
-            && subject_kind(call.tool) == SubjectKind::Path
-            && !subject.starts_with(PC_PATH)
-            && ctx.absolute(subject).is_symlink();
-        if through_link {
-            let real = ctx.resolve(subject).to_string_lossy().into_owned();
-            return self.matches_subject(call.tool, &real, ctx);
+        if !writes_file(call, subject) {
+            return self.matches_subject(call.tool, subject, ctx);
         }
-        self.matches_subject(call.tool, subject, ctx)
+        self.matches_tool(call.tool)
+            && self.pattern.as_ref().is_none_or(|pattern| {
+                path_matches(&followed(pattern, ctx), &normal(&ctx.opened(subject)), ctx)
+            })
     }
 
     /// Whether this rule covers one subject of a call to `tool`. A rule without a pattern covers
@@ -1440,9 +1502,11 @@ impl PermissionState {
         words
             .into_iter()
             .filter_map(|word| {
-                let [written, real] = ctx.forms(&word);
-                let secret = |path: &Path| secrets::is_secret(path, &self.secret_patterns, &self.home, ctx);
-                (secret(&written) || secret(&real)).then_some((word, real))
+                let forms = ctx.forms(&word);
+                let secret =
+                    |path: &PathBuf| secrets::is_secret(path, &self.secret_patterns, &self.home, ctx);
+                let [_, _, opened] = &forms;
+                forms.iter().any(secret).then(|| (word, opened.clone()))
             })
             .collect()
     }
@@ -1508,7 +1572,7 @@ impl PermissionState {
                 && call
                     .subjects
                     .iter()
-                    .all(|s| Self::under(&ctx.resolve(s), &self.plans_dir));
+                    .all(|s| Self::under(&ctx.opened(s), &self.plans_dir));
             return if plan_file || local || call.tool == "plan_submit" {
                 Verdict::Allow
             } else {
@@ -1541,7 +1605,7 @@ impl PermissionState {
                 || call
                     .subjects
                     .iter()
-                    .all(|s| !s.starts_with(PC_PATH) && self.inside_roots(&ctx.resolve(s)))
+                    .all(|s| !s.starts_with(PC_PATH) && self.inside_roots(&ctx.opened(s)))
         };
         let by_mode = match (mode, call.access) {
             _ if local => true,
@@ -1604,7 +1668,11 @@ impl PermissionState {
                 let [subject] = call.subjects else {
                     return None;
                 };
-                let path = ctx.absolute(subject);
+                // For a write, the rule has to cover where links lead (see `Rule::permits`).
+                let path = match writes_file(call, subject) {
+                    true => ctx.opened(subject),
+                    false => ctx.absolute(subject),
+                };
                 let dir = normal(path.parent()?);
                 let root = normal(&self.project_root);
                 Some(match dir.strip_prefix(&root) {

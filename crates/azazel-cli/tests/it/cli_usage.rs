@@ -156,6 +156,18 @@ fn config_set_refuses_an_unknown_key_a_bad_value_and_an_untrusted_project() {
     assert_eq!(sandbox.home_config(), "");
 }
 
+/// `azazel < file` must not have a line of the file taken as the answer to the trust question.
+#[test]
+fn piped_input_never_answers_the_trust_question() {
+    let sandbox = Sandbox::new();
+    for args in [&[][..], &["fix", "the", "bug"]] {
+        let out = sandbox.command().args(args).write_stdin("y\n").output().unwrap();
+        assert!(stderr(&out).contains("needs a terminal"), "{}", stderr(&out));
+        assert!(!stdout(&out).contains("Trust this project?"), "{}", stdout(&out));
+    }
+    assert!(!sandbox.dir.path().join("home/trust.json").exists());
+}
+
 #[test]
 fn a_lone_word_close_to_a_subcommand_is_a_typo_and_anything_else_is_a_prompt() {
     let sandbox = Sandbox::new();

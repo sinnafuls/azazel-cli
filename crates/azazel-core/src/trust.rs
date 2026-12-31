@@ -102,42 +102,39 @@ impl TrustStore {
             .unwrap_or_default()
     }
 
-    /// What a change starts from. A file that does not parse is kept under another name, so
-    /// that saving does not destroy what it holds; one that cannot be read is not written over.
-    fn load_to_change(&self) -> std::io::Result<Decisions> {
-        let bytes = match std::fs::read(&self.file) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Decisions::new()),
-            Err(e) => return Err(e),
-        };
-        match serde_json::from_slice(&bytes) {
-            Ok(decisions) => Ok(decisions),
-            Err(e) => {
-                let aside = self.file.with_extension(format!(
-                    "json.invalid-{}",
-                    jiff::Timestamp::now().as_millisecond()
-                ));
-                std::fs::rename(&self.file, &aside)?;
-                tracing::warn!(
-                    "{}: {e}; it was kept as {} and a new file is started",
-                    self.file.display(),
-                    aside.display()
-                );
-                Ok(Decisions::new())
-            }
-        }
-    }
-
     /// Reads, changes and replaces the file under a lock, so that no two processes lose each
     /// other's decisions. `change` says whether there is anything to save, which is returned.
     fn update(&self, change: impl FnOnce(&mut Decisions) -> bool) -> std::io::Result<bool> {
         locked(&self.file.with_extension("json.lock"), LOCK_TRIES, || {
-            let mut decisions = self.load_to_change()?;
+            // A file that is a link stays one: its target is read, set aside and replaced.
+            let file = resolve(&self.file).unwrap_or_else(|_| self.file.clone());
+            // One that cannot be read is not written over.
+            let bytes = match std::fs::read(&file) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            let (mut decisions, damage) = match bytes.map(|b| serde_json::from_slice::<Decisions>(&b)) {
+                Some(Ok(decisions)) => (decisions, None),
+                Some(Err(e)) => (Decisions::new(), Some(e)),
+                None => (Decisions::new(), None),
+            };
             if !change(&mut decisions) {
                 return Ok(false);
             }
-            // A file that is a link stays one.
-            let file = resolve(&self.file).unwrap_or_else(|_| self.file.clone());
+            // A file that does not parse is kept under another name, so that saving does not
+            // destroy what it holds.
+            if let Some(e) = damage {
+                let mut aside = file.clone().into_os_string();
+                aside.push(format!(".invalid-{}", jiff::Timestamp::now().as_millisecond()));
+                let aside = PathBuf::from(aside);
+                std::fs::rename(&file, &aside)?;
+                tracing::warn!(
+                    "{}: {e}; it was kept as {} and a new file is started",
+                    file.display(),
+                    aside.display()
+                );
+            }
             write_json(&file, &decisions)?;
             Ok(true)
         })
@@ -358,6 +355,9 @@ mod tests {
         std::fs::write(paths.trust_file(), "{\"cut").unwrap();
         let store = TrustStore::new(paths.trust_file());
         assert_eq!(store.decision(&paths.project_root), None);
+        // With nothing to save, the file stays where it is.
+        assert!(!store.take_setup(&paths.project_root));
+        assert_eq!(std::fs::read_to_string(paths.trust_file()).unwrap(), "{\"cut");
         store.set(&paths.project_root, true).unwrap();
         assert_eq!(store.decision(&paths.project_root), Some(true));
         let kept: Vec<String> = std::fs::read_dir(&paths.home)
@@ -367,6 +367,25 @@ mod tests {
             .map(|path| std::fs::read_to_string(path).unwrap())
             .collect();
         assert_eq!(kept, ["{\"cut"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_that_does_not_parse_keeps_its_link() {
+        let (tmp, paths) = project();
+        std::fs::create_dir_all(&paths.home).unwrap();
+        let target = tmp.path().join("dotfiles-trust.json");
+        std::fs::write(&target, "{\"cut").unwrap();
+        std::os::unix::fs::symlink(&target, paths.trust_file()).unwrap();
+        let store = TrustStore::new(paths.trust_file());
+        store.set(&paths.project_root, true).unwrap();
+        assert!(paths.trust_file().is_symlink());
+        assert_eq!(store.decision(&paths.project_root), Some(true));
+        let kept = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .any(|name| name.starts_with("dotfiles-trust.json.invalid-"));
+        assert!(kept);
     }
 
     #[test]

@@ -2758,3 +2758,54 @@ fn an_allow_rule_does_not_reach_through_a_link() {
     assert!(allowed(&verdict(&f, "write", Access::Write, "src/inside")));
     assert!(prompts(&verdict(&f, "write", Access::Write, "src/outside")));
 }
+
+#[test]
+fn an_allow_rule_does_not_reach_through_a_linked_folder() {
+    let f = fixture("[permissions]\nallow = [\"write(docs/**)\", \"write(src/**)\"]\n");
+    let root = &f.paths.project_root;
+    let outside = root.with_file_name("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    link_dir(&outside, &root.join("docs"));
+    assert!(allowed(&verdict(&f, "write", Access::Write, "src/new.txt")));
+    // The rule that is offered covers the same write the next time.
+    let Verdict::Prompt { rule: Some(rule) } = verdict(&f, "write", Access::Write, "docs/x.txt") else {
+        panic!("a write through the linked folder is asked about, with a rule to offer");
+    };
+    f.state.allow_for_session(&rule.parse().unwrap());
+    assert!(
+        allowed(&verdict(&f, "write", Access::Write, "docs/x.txt")),
+        "{rule}"
+    );
+}
+
+#[test]
+fn an_absolute_allow_rule_may_name_the_project_through_a_link() {
+    let f = fixture("");
+    let root = &f.paths.project_root;
+    let alias = root.with_file_name("alias");
+    link_dir(root, &alias);
+    let outside = root.with_file_name("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    link_dir(&outside, &root.join("docs"));
+    for pattern in ["write({}/**)", "write({}/docs/**)"] {
+        let pattern = pattern.replace("{}", &alias.to_string_lossy().replace('\\', "/"));
+        f.state.allow_for_session(&pattern.parse().unwrap());
+    }
+    assert!(allowed(&verdict(&f, "write", Access::Write, "src/new.txt")));
+    // Also through the rule that names the linked folder: that link is the project's.
+    assert!(prompts(&verdict(&f, "write", Access::Write, "docs/x.txt")));
+}
+
+/// The file tools fold `..` by name before they open a path, so that is the file to judge.
+#[test]
+fn dot_dot_after_a_linked_folder_is_judged_as_the_file_tools_open_it() {
+    let f = fixture("");
+    f.state.set_mode(PermissionMode::AcceptEdits);
+    let root = &f.paths.project_root;
+    let deep = root.join("a").join("b");
+    std::fs::create_dir_all(&deep).unwrap();
+    link_dir(&deep, &root.join("sub"));
+    // Followed as a program would, this is `<root>/x`; the file tools write beside the root.
+    assert!(prompts(&verdict(&f, "write", Access::Write, "sub/../../x")));
+}

@@ -102,7 +102,7 @@ A rule is `tool` or `tool(pattern)`. The tool part is a glob over tool names, so
 
 The `allow`, `ask` and `deny` arrays concatenate across config layers (home, project, `config.local.toml`, environment). A project's `permissions.allow` is ignored until the project is trusted, and so are `additional_dirs` and a `mode` looser than the layers under it give (`plan` is the strictest, then `manual`, `accept-edits`, `auto`, `bypass`); its `ask` and `deny` always apply. See [configuration](configuration.md).
 
-A file tool writes through a symbolic link to the file it leads to. A `deny` or `ask` rule applies when it matches the link or that file; an `allow` rule or session grant for a write has to cover that file.
+A file tool writes through a symbolic link or junction, of the file or of a folder on its way, to where it leads. A `deny` or `ask` rule, a protected path and a secret file apply when they match the path as written or that file; an `allow` rule, a session grant and `accept-edits` have to cover that file. An `allow` rule written as an absolute path may name the project through a link.
 
 ### Shell commands
 
@@ -193,7 +193,7 @@ Why the skill and extension folders are protected:
 - A skill's `allowed-tools` is honoured once the project is trusted, so a tool that could write one could write
   itself permissions.
 - Only the `skill_write` tool may write in `.azazel/skills/`, without asking, because an agent's skill gains no
-  permissions. It never writes the state file or the other folders, and does not patch a file that is a link.
+  permissions. It never writes the state file or the other folders, and does not patch a file reached through a link.
 - In `plan` mode these writes are refused, not asked about.
 
 ## Secret files

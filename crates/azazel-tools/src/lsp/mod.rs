@@ -1278,9 +1278,8 @@ impl LspTool {
         let mut files: Vec<(PathBuf, Vec<TextEdit>)> = Vec::new();
         let mut add = |uri: &Uri, edits: Vec<TextEdit>| -> Result<(), String> {
             let path = uri_to_path(uri).ok_or_else(|| format!("{} is not a file", uri.as_str()))?;
-            // A write goes through a link, so a link is judged by where it leads.
-            let leads_out = path.is_symlink() && below(&canonical(root), &canonical(&path)).is_none();
-            if below(root, &path).is_none() || leads_out {
+            // A write goes through links, the file's or a folder's: judged by where they lead.
+            if below(root, &path).is_none() || below(&canonical(root), &canonical(&path)).is_none() {
                 return Err(format!(
                     "the {what} would change {}, which is outside the project; nothing was changed",
                     path.display()
