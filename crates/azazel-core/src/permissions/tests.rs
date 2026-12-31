@@ -2905,3 +2905,84 @@ async fn typed_text_is_judged_in_the_terminals_directory() {
     let refused = before(&rig, &PTY, input).await.unwrap_err();
     assert!(refused.contains("outside the project"), "{refused}");
 }
+
+/// A command's `cwd` on a share outside the project is refused before anything looks into it:
+/// reading a script there would talk to the server the model chose.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_command_in_a_share_outside_the_project_is_refused() {
+    let rig = rig("");
+    rig.f.state.set_mode(PermissionMode::Auto);
+    for share in [r"\\host.invalid\share", "//host.invalid/share"] {
+        let input = json!({"command": "bash build.sh", "cwd": share});
+        let refused = before(&rig, &SHELL, input).await.unwrap_err();
+        assert!(refused.contains("network share"), "{share}: {refused}");
+    }
+
+    // A project that lives on a share keeps working, above its launch folder too.
+    let mut f = fixture("");
+    let state = Arc::get_mut(&mut f.state).unwrap();
+    state.project_root = PathBuf::from(r"\\host.invalid\share\proj");
+    let analysis = analyze("ls", true);
+    let subjects = analysis.subjects();
+    let agent = agent();
+    for dir in [r"\\host.invalid\share\proj", r"\\host.invalid\share\proj\web"] {
+        let call = Call {
+            agent: &agent,
+            tool: "shell",
+            access: Access::Exec,
+            subjects: &subjects,
+            shell: Some(&analysis),
+            command: Some("ls"),
+            cwd: Some(Path::new(dir)),
+        };
+        assert_eq!(state.precheck(&call), Ok(false), "{dir}");
+    }
+}
+
+/// On Unix `..` in a linked directory is the parent of where the link leads.
+#[cfg(unix)]
+#[tokio::test]
+async fn dot_dot_in_a_linked_cwd_is_judged_from_where_the_link_leads() {
+    let mut f = fixture("");
+    let tmp = f._tmp.path().to_path_buf();
+    let home = tmp.join("user");
+    for dir in [tmp.join("outside/sub"), tmp.join("outside/x"), home.join("sub")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    Arc::get_mut(&mut f.state).unwrap().user_home = Some(canonical(&home));
+    let project = f.paths.project_root.clone();
+    link_dir(&tmp.join("outside/sub"), &project.join("link"));
+    link_dir(&home.join("sub"), &project.join("homely"));
+    f.state.set_mode(PermissionMode::Auto);
+    let check = |command: &str, dir: &str| {
+        let analysis = analyze(command, true);
+        let subjects = analysis.subjects();
+        let agent = agent();
+        let cwd = project.join(dir);
+        let call = Call {
+            agent: &agent,
+            tool: "shell",
+            access: Access::Exec,
+            subjects: &subjects,
+            shell: Some(&analysis),
+            command: Some(command),
+            cwd: Some(&cwd),
+        };
+        (f.state.precheck(&call).err(), f.state.destructive(&call))
+    };
+    // A pattern that names nothing on disk is judged from the same place.
+    for command in ["rm -rf ../x", "rm -rf ../x*"] {
+        let (_, risk) = check(command, "link");
+        assert!(
+            risk.is_some_and(|risk| risk.contains("outside the project")),
+            "{command}: {risk:?}"
+        );
+    }
+    // The floor, which no mode lifts, sees the home folder the command would delete.
+    let (refused, _) = check("rm -rf ..", "homely");
+    assert!(
+        refused.as_deref().is_some_and(|r| r.contains("your home folder")),
+        "{refused:?}"
+    );
+}
