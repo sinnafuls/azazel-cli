@@ -730,6 +730,20 @@ fn unfollowed(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether `file` is executable as the branch has it. Windows keeps no such bit.
+fn same_mode(file: &Path, runs: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(file).is_ok_and(|meta| (meta.permissions().mode() & 0o100 != 0) == runs)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, runs);
+        true
+    }
+}
+
 /// Whether `path` is a directory, not a link, that lies directly in `worktrees`.
 fn in_place(worktrees: &Path, path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
@@ -1857,7 +1871,9 @@ impl Integration {
         let saved = store
             .save(&self.patch_name(), &patch)
             .map_err(|e| fail(format!("the patch could not be saved: {e}")))?;
-        if !patch.is_empty() {
+        // Already there when a run applied it and ended before that was written down: a second
+        // `git apply` would fail on its own result.
+        if !patch.is_empty() && !matches!(self.in_user_tree().await, Ok(true)) {
             self.would_conflict(&saved).await?;
             let project = self.setup.checker.project_root.clone();
             let top = self.top.clone();
@@ -2054,12 +2070,13 @@ impl Integration {
         .await?;
         let listed = git(&self.top, &["ls-tree", "-r", "-z", "--full-tree", &tip]).await?;
         // `<mode> <type> <object>\t<path>`
-        let held: BTreeMap<&[u8], String> = nul_terminated(&listed)
+        let held: BTreeMap<&[u8], (bool, String)> = nul_terminated(&listed)
             .into_iter()
             .filter_map(|entry| {
                 let tab = entry.iter().position(|&byte| byte == b'\t')?;
-                let object = lossy(&entry[..tab]).split(' ').nth(2)?.to_string();
-                Some((&entry[tab + 1..], object))
+                let meta = lossy(&entry[..tab]);
+                let object = meta.split(' ').nth(2)?.to_string();
+                Some((&entry[tab + 1..], (meta.starts_with("100755 "), object)))
             })
             .collect();
         for path in nul_terminated(&changed) {
@@ -2068,7 +2085,11 @@ impl Integration {
             let exists = std::fs::symlink_metadata(&file).is_ok();
             let same = match held.get(path) {
                 None => !exists,
-                Some(object) => exists && line(&self.top, &["hash-object", "--", &name]).await? == *object,
+                Some((runs, object)) => {
+                    exists
+                        && same_mode(&file, *runs)
+                        && line(&self.top, &["hash-object", "--", &name]).await? == *object
+                }
             };
             if !same {
                 return Ok(false);
@@ -3396,6 +3417,23 @@ mod tests {
         assert!(integration.path().join("a.txt").exists());
         // A run that did start is not taken over.
         assert!(Integration::start(fixture.setup(), &[]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn what_is_in_the_users_tree_already_is_not_applied_again() {
+        let fixture = Fixture::repository();
+        let mut integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "a.txt", "by the swarm\n");
+        write(&worker.path, "new.txt", "new\n");
+        merge(&integration, "w", &worker, &["**"], &[]).await;
+
+        let first = integration.apply().await.unwrap();
+        let again = integration.apply().await.unwrap();
+
+        assert_eq!(first.files, again.files);
+        let read = std::fs::read_to_string(fixture.root.join("new.txt")).unwrap();
+        assert_eq!(read.trim_end(), "new");
     }
 
     #[tokio::test]

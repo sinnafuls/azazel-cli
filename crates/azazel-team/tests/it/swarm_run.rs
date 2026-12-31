@@ -1138,6 +1138,73 @@ async fn a_result_that_conflicts_with_what_the_user_committed_is_not_applied() {
     assert!(!project.join("b/x.txt").exists());
 }
 
+/// Makes every checkout or apply of `file` wait while the first path returned exists; the second
+/// appears once git is waiting there.
+fn held_at(bench: &Bench, file: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (block, at) = (bench.dir.path().join("block"), bench.dir.path().join("at"));
+    let shown = |path: &Path| path.display().to_string().replace('\\', "/");
+    let smudge = format!(
+        "while test -f '{}'; do touch '{}'; sleep 0.05; done; cat",
+        shown(&block),
+        shown(&at)
+    );
+    git(&bench.project(), &["config", "filter.held.smudge", &smudge]);
+    let attributes = bench.project().join(".git/info/attributes");
+    std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+    std::fs::write(attributes, format!("{file} filter=held\n")).unwrap();
+    (block, at)
+}
+
+/// Has the lead call the swarm with `input` and aborts it while git is held.
+async fn abort_while_held(bench: &mut Bench, input: Value, at: &Path) {
+    calm(bench).await;
+    bench.lead_calls("h", "swarm", input);
+    assert!(bench.lead.prompt(UserInput::text("do it")));
+    until("git is held", || at.is_file()).await;
+    bench.lead.abort();
+    bench.until_idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_that_is_aborted_while_it_applies_is_still_written_down() {
+    let mut bench = swarm_bench(4, true).await;
+    swarm(&bench, settings());
+    let (block, at) = held_at(&bench, "a/x.txt");
+    let verdict = "It is there.\n```json\n{\"pass\": true, \"failures\": []}\n```";
+    // The workers' own checkouts are made before git is held.
+    to_verdict(&mut bench, verdict).await;
+    std::fs::write(&block, "").unwrap();
+
+    abort_while_held(&mut bench, json!({ "action": "finish" }), &at).await;
+    std::fs::remove_file(&block).unwrap();
+
+    until("the run is done", || {
+        *bench.team.swarm().run().unwrap().state() == RunState::Done
+    })
+    .await;
+    let applied = std::fs::read_to_string(bench.project().join("a/x.txt")).unwrap();
+    assert_eq!(applied, "made\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_is_aborted_leaves_no_branch_or_worktree() {
+    let mut bench = swarm_bench(4, true).await;
+    swarm(&bench, settings());
+    let (block, at) = held_at(&bench, ".gitignore");
+    std::fs::write(&block, "").unwrap();
+
+    let input = json!({ "action": "start", "plan": two_parts(false) });
+    abort_while_held(&mut bench, input, &at).await;
+    std::fs::remove_file(&block).unwrap();
+
+    let project = bench.project();
+    until("the branch and its worktree are gone", || {
+        git(&project, &["branch", "--list", "azazel/*"]).is_empty()
+            && git(&project, &["worktree", "list"]).lines().count() == 1
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_under_way_when_the_swarm_is_paused_counts_for_nothing() {
     let mut bench = swarm_bench(4, true).await;
