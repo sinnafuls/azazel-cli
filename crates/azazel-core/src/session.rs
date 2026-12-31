@@ -572,6 +572,76 @@ struct Inner {
     /// The watcher was told that saving fails and has not been told that it works again.
     told: bool,
     watcher: Option<Arc<SaveWatcher>>,
+    /// What a copy of a chat that was open elsewhere began with.
+    began: Option<Began>,
+    /// Nothing more is written: the right to write the file has been given up.
+    sealed: bool,
+}
+
+/// What [`SessionStore::fork_elsewhere`] put into a copy, to tell it from what was made of it.
+struct Began {
+    entries: usize,
+    /// Path in the session's folder, size and time of each file that came along.
+    files: Vec<FolderFile>,
+}
+
+#[derive(PartialEq)]
+struct FolderFile {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// Bytes of files a copy of a chat takes along at most: opening it must not wait for a folder of
+/// gigabytes.
+const COPIED_FILES_LIMIT: u64 = 128 * 1024 * 1024;
+
+/// Adds the files under `root.join(dir)` to `files`, with paths relative to `root`. Links are
+/// left out.
+fn folder_files(root: &Path, dir: &Path, files: &mut Vec<FolderFile>) {
+    for entry in std::fs::read_dir(root.join(dir)).into_iter().flatten().flatten() {
+        let path = dir.join(entry.file_name());
+        match entry.metadata() {
+            Ok(meta) if meta.is_dir() => folder_files(root, &path, files),
+            Ok(meta) if meta.is_file() => files.push(FolderFile {
+                path,
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }),
+            _ => {}
+        }
+    }
+}
+
+/// Copies what `local://` and `agent://` address from the session folder `from` to `to`, newest
+/// first, up to `limit` bytes. Returns the files as they are in `to` and how many were left.
+/// Real copies, not links: transcripts are appended to and scratch files overwritten in place.
+fn copy_folder(from: &Path, to: &Path, limit: u64) -> (Vec<FolderFile>, usize) {
+    let mut wanted = Vec::new();
+    for dir in [LOCAL_FILES, crate::paths::AGENT_TRANSCRIPTS] {
+        folder_files(from, Path::new(dir), &mut wanted);
+    }
+    wanted.sort_by_key(|file| std::cmp::Reverse(file.modified));
+    let (mut copied, mut left, mut room) = (Vec::new(), 0, limit);
+    for file in wanted {
+        let target = to.join(&file.path);
+        let done = file.len <= room
+            && target
+                .parent()
+                .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+            && std::fs::copy(from.join(&file.path), &target).is_ok();
+        let Some(meta) = done.then(|| target.metadata().ok()).flatten() else {
+            left += 1;
+            continue;
+        };
+        room = room.saturating_sub(meta.len());
+        copied.push(FolderFile {
+            path: file.path,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        });
+    }
+    (copied, left)
 }
 
 /// What hears that the session can no longer be saved, and that it can again.
@@ -606,7 +676,7 @@ fn write_line(mut file: &File, line: &str, new_line: bool) -> io::Result<()> {
 impl Inner {
     /// Writes what waits to be written, as far as the file takes it.
     fn flush(&mut self) {
-        let Some(file) = &self.file else {
+        let Some(file) = self.file.as_ref().filter(|_| !self.sealed) else {
             self.unsaved.clear();
             return;
         };
@@ -646,6 +716,11 @@ impl Inner {
             format!("the session is saved again, with what could not be written before: {path}")
         };
         Some((watcher, text))
+    }
+
+    /// The session's folder, beside its file.
+    fn folder(&self) -> PathBuf {
+        self.path.parent().unwrap_or(Path::new("")).join(&self.header.id)
     }
 
     /// What the entries so far say of the name and the pin, newest first.
@@ -792,6 +867,8 @@ impl SessionStore {
                 failure: String::new(),
                 told: false,
                 watcher: None,
+                began: None,
+                sealed: false,
             }),
             context: Arc::default(),
         })
@@ -830,6 +907,8 @@ impl SessionStore {
                 failure: String::new(),
                 told: false,
                 watcher: None,
+                began: None,
+                sealed: false,
             }),
             context: Arc::default(),
         })
@@ -861,6 +940,8 @@ impl SessionStore {
                 failure: String::new(),
                 told: false,
                 watcher: None,
+                began: None,
+                sealed: false,
             }),
             context: Arc::default(),
         }
@@ -891,12 +972,16 @@ impl SessionStore {
     }
 
     /// Deletes the session's file when nobody said anything in it and it was not named or
-    /// pinned, so that a start that sent nothing leaves nothing behind. Returns whether it was
-    /// deleted. A copy held for reading is never deleted.
+    /// pinned, so that a start that sent nothing leaves nothing behind; a copy made by
+    /// [`SessionStore::fork_elsewhere`], when nothing was added to what it began with. Returns
+    /// whether it was deleted. A copy held for reading is never deleted, nor a file that holds
+    /// an entry this store does not know. Call it only while no other process may write it.
     pub fn discard_if_empty(&self) -> bool {
         let inner = self.lock();
+        let began = inner.began.as_ref();
+        let from = began.map_or(0, |began| began.entries.min(inner.entries.len()));
         // Only settings chosen at start-up are not data; anything else keeps the session.
-        let said = inner.entries.iter().any(|entry| {
+        let said = inner.entries[from..].iter().any(|entry| {
             !matches!(
                 entry.kind,
                 EntryKind::ModelChange { .. }
@@ -909,20 +994,44 @@ impl SessionStore {
         if said || inner.file.is_none() {
             return false;
         }
-        let folder = inner.path.parent().map(|dir| dir.join(&inner.header.id));
+        // Another process may have written the file since this one read it.
+        let known = read_file(&inner.path)
+            .is_ok_and(|(_, entries)| entries.iter().all(|entry| inner.index.contains_key(&entry.id)));
+        if !known {
+            return false;
+        }
+        let folder = inner.folder();
         // Scratch files or a sub-agent's transcript in its folder are data too.
-        if folder
-            .as_ref()
-            .and_then(|folder| std::fs::read_dir(folder).ok())
-            .is_some_and(|mut files| files.next().is_some())
-        {
+        let own_files = match began {
+            Some(began) => {
+                let mut files = Vec::new();
+                folder_files(&folder, Path::new(""), &mut files);
+                files.iter().any(|file| !began.files.contains(file))
+            }
+            None => std::fs::read_dir(&folder).is_ok_and(|mut files| files.next().is_some()),
+        };
+        if own_files {
             return false;
         }
         let gone = std::fs::remove_file(&inner.path).is_ok();
-        if gone && let Some(folder) = folder.filter(|folder| folder.is_dir()) {
+        if gone && folder.is_dir() {
             let _ = std::fs::remove_dir_all(folder);
         }
         gone
+    }
+
+    /// Whether this is a copy made by [`SessionStore::fork_elsewhere`].
+    pub fn is_copy(&self) -> bool {
+        self.lock().began.is_some()
+    }
+
+    /// Writes what still waits, then nothing ever again: whoever holds the file next is not
+    /// written over by something that ends late.
+    pub fn seal(&self) {
+        let mut inner = self.lock();
+        inner.flush();
+        inner.unsaved.clear();
+        inner.sealed = true;
     }
 
     /// The session's scratch files, the directory `local://` addresses name: in the session's
@@ -1010,7 +1119,7 @@ impl SessionStore {
             timestamp,
             kind,
         };
-        if inner.file.is_some() {
+        if inner.file.is_some() && !inner.sealed {
             match serde_json::to_string(&entry) {
                 Ok(line) => inner.unsaved.push_back(line),
                 Err(e) => tracing::error!("could not write to {}: {e}", inner.path.display()),
@@ -1235,6 +1344,41 @@ impl SessionStore {
         let fork = SessionStore::create(dir, &cwd, Some(&source))?;
         fork.extend(branch)?;
         Ok(fork)
+    }
+
+    /// [`SessionStore::fork`] for a chat another process has open. The files its `local://` and
+    /// `agent://` addresses name come along, so that the copy finds what the conversation speaks
+    /// of; spilled tool output (`artifact://`) is in a folder all sessions of a project share.
+    /// Returns the copy and how many files stayed behind.
+    pub fn fork_elsewhere(&self, dir: &Path) -> io::Result<(SessionStore, usize)> {
+        let mut branch = self.resolve_checkpoints(self.branch(None));
+        let (cwd, source, from) = {
+            let inner = self.lock();
+            (
+                PathBuf::from(&inner.header.cwd),
+                inner.path.clone(),
+                inner.folder(),
+            )
+        };
+        let fork = SessionStore::create(dir, &cwd, Some(&source))?;
+        let to = fork.lock().folder();
+        let (files, left) = copy_folder(&from, &to, COPIED_FILES_LIMIT);
+        // The copy's record of an agent names the copy's transcript.
+        for entry in &mut branch {
+            if let EntryKind::Agent { transcript, .. } = &mut entry.kind
+                && let Ok(path) = Path::new(transcript).strip_prefix(&from)
+                && files.iter().any(|file| file.path == path)
+            {
+                *transcript = to.join(path).display().to_string();
+            }
+        }
+        let began = Began {
+            entries: branch.len(),
+            files,
+        };
+        fork.extend(branch)?;
+        fork.lock().began = Some(began);
+        Ok((fork, left))
     }
 
     /// A new session in `dir` that works in `cwd` and holds `entries` as they are, from a file
@@ -1972,13 +2116,20 @@ fn read_file(path: &Path) -> io::Result<(Header, Vec<Entry>)> {
             Err(e) => tracing::warn!("{}:{n}: skipping unreadable entry: {e}", path.display()),
         }
     }
-    mend(&mut entries);
+    let joined = mend(&mut entries);
+    if joined > 0 {
+        tracing::warn!(
+            "{}: {joined} entries whose parent was lost were joined to the entry before them",
+            path.display()
+        );
+    }
     Ok((header, entries))
 }
 
 /// Hangs an entry whose parent was lost from the entry before it in the file, so that the
-/// branch it is on does not end there. A file that has every parent is left as it is.
-fn mend(entries: &mut [Entry]) {
+/// branch it is on does not end there. A file that has every parent is left as it is. Returns
+/// how many were joined.
+fn mend(entries: &mut [Entry]) -> usize {
     let orphans: Vec<usize> = {
         let ids: HashSet<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
         (0..entries.len())
@@ -1988,10 +2139,12 @@ fn mend(entries: &mut [Entry]) {
             })
             .collect()
     };
+    let joined = orphans.len();
     for at in orphans {
         let before = entries[..at].iter().rev().find(|entry| !entry.kind.is_journal());
         entries[at].parent_id = before.map(|entry| entry.id.clone());
     }
+    joined
 }
 
 /// One message of the model context, borrowed from the store where it goes in unchanged.
@@ -2401,6 +2554,124 @@ mod tests {
         assert_eq!(heard.len(), 2, "{heard:?}");
         assert!(heard[1].contains("saved again"), "{heard:?}");
         assert_eq!(reopened(&path), ["one", "two", "three", "four"]);
+    }
+
+    #[test]
+    fn a_line_that_only_lacked_its_newline_is_there_once_after_the_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        let path = store.path();
+        say(&store, "one");
+        let working = store.lock().file.replace(File::open(&path).unwrap());
+        say(&store, "two");
+        // The whole line reached the file before the write failed.
+        let line = store.lock().unsaved.front().unwrap().clone();
+        add_bytes(&path, line.as_bytes());
+        store.lock().file = working;
+        say(&store, "three");
+        assert_eq!(reopened(&path), ["one", "two", "three"]);
+    }
+
+    #[test]
+    fn an_empty_session_that_another_writer_added_to_is_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        let other = SessionStore::open(&store.path()).unwrap();
+        say(&other, "written elsewhere");
+        assert!(!store.discard_if_empty());
+        assert_eq!(reopened(&store.path()), ["written elsewhere"]);
+    }
+
+    /// A chat with a scratch file and a sub-agent's transcript.
+    fn with_files(dir: &Path) -> SessionStore {
+        let store = SessionStore::create(dir, Path::new("/work"), None).unwrap();
+        say(&store, "one");
+        std::fs::create_dir_all(store.local_dir()).unwrap();
+        std::fs::write(store.local_dir().join("notes.md"), "kept").unwrap();
+        let transcript = store.agent_transcript("scout-1");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "said").unwrap();
+        store.append(EntryKind::Agent {
+            agent_id: "scout-1".into(),
+            def: "scout".into(),
+            status: "done".into(),
+            transcript: transcript.display().to_string(),
+        });
+        store
+    }
+
+    #[test]
+    fn a_copy_of_a_chat_open_elsewhere_has_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = with_files(dir.path());
+        let (copy, left) = original.fork_elsewhere(dir.path()).unwrap();
+        assert_eq!(left, 0);
+        let notes = copy.local_dir().join("notes.md");
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "kept");
+        let transcript = copy.latest(None, |entry| match &entry.kind {
+            EntryKind::Agent { transcript, .. } => Some(PathBuf::from(transcript)),
+            _ => None,
+        });
+        assert_eq!(transcript, Some(copy.agent_transcript("scout-1")));
+        // What the copy does to its files does not reach the original's.
+        std::fs::write(&notes, "changed").unwrap();
+        let kept = std::fs::read_to_string(original.local_dir().join("notes.md")).unwrap();
+        assert_eq!(kept, "kept");
+    }
+
+    #[test]
+    fn files_past_the_limit_stay_behind_and_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        std::fs::create_dir_all(from.join(LOCAL_FILES)).unwrap();
+        std::fs::write(from.join(LOCAL_FILES).join("big"), [0; 10]).unwrap();
+        let (copied, left) = copy_folder(&from, &dir.path().join("to"), 5);
+        assert_eq!((copied.len(), left), (0, 1));
+    }
+
+    #[test]
+    fn a_copy_nothing_was_added_to_goes_with_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = with_files(dir.path());
+        let (unused, _) = original.fork_elsewhere(dir.path()).unwrap();
+        unused.append(EntryKind::ModeChange { mode: "auto".into() });
+        assert!(unused.discard_if_empty());
+        assert!(!unused.path().exists() && !unused.local_dir().exists());
+        assert!(original.path().exists() && original.local_dir().join("notes.md").exists());
+
+        let (used, _) = original.fork_elsewhere(dir.path()).unwrap();
+        say(&used, "two");
+        assert!(!used.discard_if_empty());
+        let (scratched, _) = original.fork_elsewhere(dir.path()).unwrap();
+        std::fs::write(scratched.local_dir().join("new.md"), "own").unwrap();
+        assert!(!scratched.discard_if_empty());
+    }
+
+    #[tokio::test]
+    async fn the_request_record_reaches_the_disk_from_inside_a_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        store.request(Arc::new(RequestRecord {
+            agent: "lead".into(),
+            seq: 1,
+            request: Arc::default(),
+            window: 3000,
+            model: Some("mock/lead".into()),
+            reported: None,
+        }));
+        // Nothing asks for it: the thread the write was handed to does it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let report = loop {
+            if let Some(report) = SessionStore::last_request(&store.path()) {
+                break report;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "context.json was not written"
+            );
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(report.window, 3000);
     }
 
     #[test]

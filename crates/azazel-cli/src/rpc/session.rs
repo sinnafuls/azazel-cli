@@ -620,7 +620,8 @@ impl Session {
                 if let Some(notice) = &active.notice {
                     active.lead.notice(notice.clone());
                 }
-                self.active = active;
+                let left = std::mem::replace(&mut self.active, active);
+                self.app.leave(&left.session, false);
             }
             Err(e) => {
                 return Err(format!(

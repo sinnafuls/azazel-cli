@@ -597,10 +597,8 @@ impl Local {
             Ok(active) => {
                 self.events = active.lead.subscribe();
                 // Leaving a session nobody spoke in leaves no file behind.
-                if active.session.id() != self.active.session.id() {
-                    self.active.session.discard_if_empty();
-                }
-                self.active = active;
+                let left = std::mem::replace(&mut self.active, active);
+                self.app.leave(&left.session, true);
                 self.app.start(source).await;
                 return Ok(Moved {
                     resumed: self.active.resumed,

@@ -120,9 +120,16 @@ instead of failing.
 Only one process writes a session. Opening a session that another azazel has open, in a second terminal or in any
 other way (`-c`, `--session`, `/resume`, `/open`, print mode, RPC, ACP), copies the chat into a new session, as
 `/fork` does, goes on in the copy and says so: `this chat is open in another azazel process, so this is a copy of
-it (session <id>)`. The original stays with the process that has it. Print mode and RPC report the copy's id. An
-ACP client that loads such a session keeps using the id it asked for; the notice names the copy. The hold ends
-when that process moves to another session (`/new`, `/resume`, `/cd`) or ends, however it ends.
+it (session <id>)`. The original stays with the process that has it. Print mode (in JSON too, as a `notice` event)
+and RPC report the copy's id. An ACP client that loads such a session keeps using the id it asked for; the notice
+names the copy. The hold ends when that process moves to another session (`/new`, `/resume`, `/cd`) or ends,
+however it ends.
+
+The copy also gets the chat's scratch files (`local://`) and sub-agent transcripts (`agent://`), newest first up
+to 128 MB; the notice says how many stayed behind. Spilled tool output (`artifact://`) is shared by the project's
+sessions as it is. A copy that nothing was added to (no message, goal, sub-agent or other entry, and no new or
+changed file) is deleted again, with its folder, when it is closed. A [scheduled run](background-and-remote.md)
+for a chat that is open is skipped rather than copied.
 
 ### Sessions belong to a folder
 
