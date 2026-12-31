@@ -18,6 +18,7 @@ GitHub are its section here.
 - When a command runs in another directory than the agent's, the approval says `runs in <dir>`.
 - The screens of the 16 terminal programs that ended last are kept, and `pty` needs no `id` while only one program is running.
 - `tools.call_timeout_secs` no longer applies to MCP tools, which have time limits of their own.
+- `azazel remote` and `azazel serve`: a view device can no longer make links, or restart a session that stopped in the middle of a run.
 
 ### Fixed
 
@@ -46,6 +47,15 @@ GitHub are its section here.
 - Two azazel windows no longer renew the same MCP sign-in at once, which could sign you out.
 - An MCP server that prints text that is not UTF-8 to its error output keeps working.
 - A Cursor key that comes from a command is fetched again when Cursor refuses it.
+- `azazel remote`: a mode written with spaces can no longer start a session in `bypass` while `remote.allow_bypass` is off.
+- Opening an interrupted session from two places at once starts it once.
+- Commit, pull and other git actions of the web page that change a repository get 10 minutes instead of 2, so git is not killed in the middle of a write.
+- Strangers' wrong codes no longer keep you from pairing a PC, and a new link survives a wrong guess.
+- A folder in a cloned repository that is laid out as a bare git repository can no longer run programs when azazel uses git there.
+- `azazel connect` notices a dead link, stops on `Ctrl+C` while it waits to reconnect, and keeps its pairing when a proxy answers 401.
+- `azazel serve` says when removing a PC could not be saved. The PC could come back after a restart before.
+- Uploads no longer follow a linked `.azazel` folder out of the project, and more Windows device names are refused.
+- A swarm that is aborted or fails while starting leaves no branch or worktree behind, and a `finish` that is aborted while it applies the result is still recorded.
 
 ## [0.54.7] - 2026-12-31
 
