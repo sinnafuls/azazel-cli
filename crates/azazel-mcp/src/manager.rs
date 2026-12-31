@@ -1483,6 +1483,24 @@ mod tests {
         fn exit(&self, _: &span::Id) {}
     }
 
+    /// The least an MCP server over HTTP answers for a connection to come up.
+    fn answering(request: &wiremock::Request) -> ResponseTemplate {
+        let Ok(message) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
+            return ResponseTemplate::new(405);
+        };
+        let result = match message["method"].as_str() {
+            Some("initialize") => serde_json::json!({
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "gone", "version": "1" },
+            }),
+            Some("tools/list") => serde_json::json!({ "tools": [] }),
+            _ => return ResponseTemplate::new(202),
+        };
+        ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({ "jsonrpc": "2.0", "id": message["id"], "result": result }))
+    }
+
     #[test]
     fn the_wait_for_a_server_that_stays_away_grows_to_ten_minutes() {
         let waits: Vec<u64> = (1..=11).map(retry_delay).collect();
@@ -1526,9 +1544,19 @@ mod tests {
             let state = manager.status()[0].state.clone();
             assert!(matches!(state, State::Failed(_)), "turn {turn}: {state}");
         }
-        let logged = logged.0.lock().unwrap().clone();
-        assert_eq!(logged.len(), 1, "{logged:?}");
-        assert!(logged[0].starts_with("mcp server gone: "), "{logged:?}");
+        let lines = || logged.0.lock().unwrap().clone();
+        assert_eq!(lines().len(), 1, "{:?}", lines());
+        assert!(lines()[0].starts_with("mcp server gone: "), "{:?}", lines());
+
+        // Started at last: the next turn finds it, and the log says so.
+        server.reset().await;
+        Mock::given(matchers::any())
+            .respond_with(answering)
+            .mount(&server)
+            .await;
+        manager.retry_failed(Duration::from_secs(30)).await;
+        assert_eq!(manager.status()[0].state, State::Ready);
+        assert_eq!(lines()[1..], ["mcp server gone: connected again"]);
         manager.shutdown();
     }
 }
