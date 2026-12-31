@@ -232,9 +232,14 @@ struct Recorder {
     spills: Mutex<Vec<(String, usize)>>,
     /// What was recorded of the runs, in order.
     journal: Mutex<Vec<String>>,
+    /// The requests handed over to be kept.
+    kept: Mutex<Vec<(u32, Option<String>)>>,
 }
 
 impl TranscriptSink for Recorder {
+    fn request(&self, record: Arc<azazel_agent::RequestRecord>) {
+        self.kept.lock().unwrap().push((record.seq, record.model.clone()));
+    }
     fn message(&self, message: &Message) -> String {
         let mut messages = self.messages.lock().unwrap();
         messages.push(message.clone());
@@ -1782,6 +1787,12 @@ async fn the_last_request_is_kept_as_sent_and_sized_by_what_the_provider_counted
     let sent = session.mock.requests_for("a");
     assert_eq!(record.seq, 2);
     assert_eq!(*record.request, sent[1]);
+    // Each request is handed over to be kept once, when it has been answered.
+    let answered = Some("mock/a".to_string());
+    assert_eq!(
+        *session.recorder.kept.lock().unwrap(),
+        [(1, answered.clone()), (2, answered)]
+    );
     assert_eq!(record.model.as_deref(), Some("mock/a"));
     assert_eq!(record.window, 128_000);
     // Cached input counts as input; output does not.

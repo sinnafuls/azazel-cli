@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::event::AgentInfo;
-use crate::inspect::ContextReport;
+use crate::inspect::RequestRecord;
 
 /// Called by the agent loop at fixed points. The application's event bus implements this.
 #[async_trait]
@@ -183,10 +183,11 @@ pub trait TranscriptSink: Send + Sync {
     /// record was cut short by the end of the process.
     fn run_ended(&self, _run_id: &str, _stop: &str) {}
 
-    /// Called with what the lead's newest request is made of: when it is sent, and again when
-    /// the provider has counted its tokens. A sink that keeps it lets the request be inspected
-    /// from outside the process.
-    fn request(&self, _report: &ContextReport) {}
+    /// Called with the lead's newest request once it is answered. A sink that keeps it lets the
+    /// request be inspected from outside the process. Taking it apart
+    /// ([`RequestRecord::report`]) serialises every tool schema, so do that off the caller's
+    /// task.
+    fn request(&self, _record: Arc<RequestRecord>) {}
 }
 
 /// Keeps nothing; hands out sequential ids. For agents whose transcript is not persisted.

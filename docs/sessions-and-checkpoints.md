@@ -673,9 +673,9 @@ zip is never attached: add it to the issue yourself after reading it, if it is a
 
 ## What the last request was made of
 
-Each time the lead sends a request, the session's own folder (`<sessions>/<session id>/`, beside its
-sub-agents' transcripts) gets a `context.json`: the request's tokens by category, written again when the provider
-has counted the request. `/context` and `azazel context` read it; see
+Each time a request of the lead is answered, the session's own folder (`<sessions>/<session id>/`, beside its
+sub-agents' transcripts) gets a `context.json`: the request's tokens by category, with the provider's count when it
+gave one. `/context` and `azazel context` read it; see
 [the context inspector](tui.md#the-context-inspector). It holds numbers only, never the text of the request, and
 is deleted with the session.
 

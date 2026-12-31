@@ -1415,9 +1415,10 @@ impl Core {
     }
 
     fn keep_request(&self, record: Arc<RequestRecord>) {
-        // Only the lead's is written down: it is the one a session is asked about afterwards.
-        if self.info.depth == 0 {
-            self.sink.request(&record.report());
+        // Only the lead's is written down: it is the one a session is asked about afterwards. And
+        // only once per request, when it has been answered.
+        if self.info.depth == 0 && record.model.is_some() {
+            self.sink.request(record.clone());
         }
         *locked(&self.last_request) = Some(record);
     }

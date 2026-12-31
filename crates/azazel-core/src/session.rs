@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::UNIX_EPOCH;
 
 use azazel_agent::compaction::{apply_context_edit, summary_message};
-use azazel_agent::{ContextEntry, ContextReport, TranscriptSink};
+use azazel_agent::{ContextEntry, ContextReport, RequestRecord, TranscriptSink};
 use azazel_ai::{Message, ModelSpec, Role, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -672,15 +672,51 @@ impl Inner {
 
 pub struct SessionStore {
     inner: Mutex<Inner>,
+    context: Arc<ContextWriter>,
 }
 
 impl Drop for SessionStore {
     fn drop(&mut self) {
+        self.context.drain();
         // The last chance for what a full disk or the like kept back.
         self.inner
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .flush();
+    }
+}
+
+/// Writes `context.json` off the caller's task. Only the newest request waits, and one writer
+/// writes at a time, so an older one never lands on a newer one.
+#[derive(Default)]
+struct ContextWriter {
+    next: Mutex<Option<(PathBuf, Arc<RequestRecord>)>>,
+    writing: Mutex<()>,
+}
+
+impl ContextWriter {
+    fn drain(&self) {
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = self.next.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some((path, record)) = next else {
+            return;
+        };
+        let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let written = serde_json::to_vec(&record.report())
+            .map_err(io::Error::other)
+            .and_then(|bytes| match std::fs::write(&temp, &bytes) {
+                // The session's folder is made the first time something goes into it.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(temp.parent().unwrap_or(Path::new("")))?;
+                    std::fs::write(&temp, &bytes)
+                }
+                written => written,
+            })
+            .and_then(|()| std::fs::rename(&temp, &path));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&temp);
+            tracing::debug!("could not write {}: {e}", path.display());
+        }
     }
 }
 
@@ -757,6 +793,7 @@ impl SessionStore {
                 told: false,
                 watcher: None,
             }),
+            context: Arc::default(),
         })
     }
 
@@ -794,6 +831,7 @@ impl SessionStore {
                 told: false,
                 watcher: None,
             }),
+            context: Arc::default(),
         })
     }
 
@@ -824,6 +862,7 @@ impl SessionStore {
                 told: false,
                 watcher: None,
             }),
+            context: Arc::default(),
         }
     }
 
@@ -1007,6 +1046,11 @@ impl SessionStore {
         let mut inner = self.lock();
         inner.flush();
         inner.unsaved.len()
+    }
+
+    /// Waits until the record of the newest finished request is on disk.
+    pub fn flush_request(&self) {
+        self.context.drain();
     }
 
     /// The snapshot of every checkpoint that has one, by the checkpoint's entry id: those named
@@ -2059,9 +2103,9 @@ impl TranscriptSink for SessionStore {
         });
     }
 
-    /// Replaces the session's `context.json` in one step. A copy of a session that lives in
-    /// another process writes nothing.
-    fn request(&self, report: &ContextReport) {
+    /// Replaces the session's `context.json` in one step, on a thread for blocking work where
+    /// there is one. A copy of a session that lives in another process writes nothing.
+    fn request(&self, record: Arc<RequestRecord>) {
         let path = {
             let inner = self.lock();
             if inner.file.is_none() {
@@ -2069,19 +2113,13 @@ impl TranscriptSink for SessionStore {
             }
             Self::context_file(&inner.path, &inner.header.id)
         };
-        let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        let written = serde_json::to_vec(report)
-            .map_err(io::Error::other)
-            .and_then(|bytes| {
-                if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                std::fs::write(&temp, bytes)
-            })
-            .and_then(|()| std::fs::rename(&temp, &path));
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&temp);
-            tracing::debug!("could not write {}: {e}", path.display());
+        *self.context.next.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, record));
+        let writer = self.context.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || writer.drain());
+            }
+            Err(_) => writer.drain(),
         }
     }
 }
@@ -2363,6 +2401,25 @@ mod tests {
         assert_eq!(heard.len(), 2, "{heard:?}");
         assert!(heard[1].contains("saved again"), "{heard:?}");
         assert_eq!(reopened(&path), ["one", "two", "three", "four"]);
+    }
+
+    #[test]
+    fn the_newest_answered_request_is_the_one_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        for window in [1000, 2000] {
+            store.request(Arc::new(RequestRecord {
+                agent: "lead".into(),
+                seq: 1,
+                request: Arc::default(),
+                window,
+                model: Some("mock/lead".into()),
+                reported: None,
+            }));
+        }
+        store.flush_request();
+        let report = SessionStore::last_request(&store.path()).unwrap();
+        assert_eq!(report.window, 2000);
     }
 
     /// `cargo test -p azazel-core --release --lib session::tests::bench_long -- --ignored --nocapture`

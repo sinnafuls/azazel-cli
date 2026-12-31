@@ -2374,6 +2374,7 @@ impl App {
         if let Some(trace) = &active.trace {
             trace.close().await;
         }
+        active.session.flush_request();
         let mut notes = notes;
         let unsaved = active.session.save_pending();
         // The watcher holds the lead that has just ended.
