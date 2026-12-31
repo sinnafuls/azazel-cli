@@ -71,6 +71,21 @@ enum Reply {
     Withdrawn(String),
 }
 
+/// What is kept of a reply the user stopped: up to the last thing it said. Its calls never ran,
+/// and providers refuse a message that ends in reasoning with nothing after it. `None` when the
+/// model had said nothing yet.
+fn cut_short(mut message: Message) -> Option<Message> {
+    message
+        .content
+        .retain(|block| !matches!(block, Block::ToolCall { .. }));
+    let said = message
+        .content
+        .iter()
+        .rposition(|block| matches!(block, Block::Text { text } if !text.trim().is_empty()))?;
+    message.content.truncate(said + 1);
+    Some(message)
+}
+
 /// The `name` attribute of the tag a rule note opens with (`<rule name="no-todo" …>`).
 fn rule_name(note: &str) -> String {
     note.lines()
@@ -1229,7 +1244,7 @@ impl Actor {
             match error {
                 AiError::Aborted => {
                     // Keep what the model had already said, marked as cut short.
-                    if let Some(mut message) = partial.filter(|m| !m.content.is_empty()) {
+                    if let Some(mut message) = partial.and_then(cut_short) {
                         if let Some(meta) = &mut message.meta {
                             meta.stop = StopReason::Aborted;
                         }

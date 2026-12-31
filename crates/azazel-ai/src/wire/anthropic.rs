@@ -1224,6 +1224,15 @@ impl MessagesDecoder {
 
     fn fail(&mut self, error: AiError) -> StreamEvent {
         self.finished = true;
+        // Text still streaming has been shown to the user. A thinking block without its
+        // signature cannot be sent back, and a half-written call must not run.
+        for open in self.open.values() {
+            if let OpenKind::Text(text) = &open.kind
+                && let Some(slot) = self.blocks.get_mut(open.index)
+            {
+                *slot = Some(Block::text(text.clone()));
+            }
+        }
         let content: Vec<Block> = self.blocks.iter().flatten().cloned().collect();
         let meta = self.meta(StopReason::Error);
         let partial = (!content.is_empty()).then(|| Message::assistant(content, meta));

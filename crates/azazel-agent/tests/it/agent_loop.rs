@@ -832,6 +832,53 @@ async fn a_reply_aborted_while_it_streamed_is_kept_and_gone_on_from() {
 }
 
 #[tokio::test]
+async fn a_stopped_reply_keeps_neither_its_calls_nor_what_follows_its_last_words() {
+    let thought = |text: &str| Block::Thinking {
+        text: text.into(),
+        signature: Some("sig".into()),
+        redacted: false,
+    };
+    let stopped = |content: Vec<Block>| {
+        let mut partial = asking(&[]);
+        partial.content = content;
+        MockStep {
+            events: vec![
+                StreamEvent::Start,
+                StreamEvent::Error {
+                    error: AiError::Aborted,
+                    partial: Some(partial),
+                },
+            ],
+            ..MockStep::default()
+        }
+    };
+    let call = Block::ToolCall {
+        id: "c1".into(),
+        name: "write".into(),
+        input: json!({}),
+        signature: None,
+    };
+    let mut session = start(Setup::default());
+    session.mock.push(
+        "a",
+        stopped(vec![thought("one"), Block::text("said"), thought("two"), call]),
+    );
+    session.mock.push("a", stopped(vec![thought("only thought")]));
+    session.mock.push("a", MockStep::text("ok"));
+    session.run("go").await;
+    session.run("again").await;
+    session.run("more").await;
+
+    let kept: Vec<Vec<Block>> = session.mock.requests_for("a")[2]
+        .messages
+        .iter()
+        .filter(|message| message.role != Role::User)
+        .map(|message| message.content.clone())
+        .collect();
+    assert_eq!(kept, [vec![thought("one"), Block::text("said")]]);
+}
+
+#[tokio::test]
 async fn continuing_adds_a_note_only_when_the_conversation_alone_would_not_go_on() {
     let go = || Message::user("go");
     let call = || asking(&[("c1", "write", json!({"path": "a.txt", "content": "x"}))]);

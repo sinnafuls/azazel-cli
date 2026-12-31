@@ -763,10 +763,7 @@ impl Live {
             }
             tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => {
-                    self.finished = true;
-                    self.queue.push_back(StreamEvent::Error { error: AiError::Aborted, partial: None });
-                }
+                _ = self.cancel.cancelled() => self.abort(),
                 chunk = self.body.next() => match chunk {
                     Some(Ok(bytes)) => {
                         // Anything the provider sends is a sign of life, a keep-alive too.
@@ -795,6 +792,20 @@ impl Live {
             let events = self.decoder.feed(record.event.as_deref(), &record.data);
             self.accept(events);
         }
+    }
+
+    /// The request was cancelled. What the decoder has of the reply goes with the error, so that
+    /// what was already shown can be kept; a reply it has in full does not make this a success.
+    fn abort(&mut self) {
+        let partial = match self.decoder.finish().pop() {
+            Some(StreamEvent::Error { partial, .. }) => partial,
+            Some(StreamEvent::Done { message }) => Some(message),
+            _ => None,
+        };
+        self.accept(vec![StreamEvent::Error {
+            error: AiError::Aborted,
+            partial,
+        }]);
     }
 
     /// The body ended, cleanly or because of `failure`: the connection broke, or it went silent.

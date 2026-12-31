@@ -300,6 +300,25 @@ fn thinking_tool_fixture_keeps_signature_and_block_order() {
 }
 
 #[test]
+fn a_reply_cut_off_keeps_its_streaming_text_but_no_half_thinking_or_call() {
+    let records = [
+        message_start(),
+        block_start(0, json!({"type": "thinking", "thinking": ""})),
+        block_delta(0, json!({"type": "thinking_delta", "thinking": "hm"})),
+        block_start(1, json!({"type": "text", "text": ""})),
+        block_delta(1, json!({"type": "text_delta", "text": "half a sent"})),
+        block_start(
+            2,
+            json!({"type": "tool_use", "id": "t1", "name": "write", "input": {}}),
+        ),
+        block_delta(2, json!({"type": "input_json_delta", "partial_json": "{\"pa"})),
+    ];
+    let events = decode(&sse(&records));
+    let (_, partial) = failure(&events);
+    assert_eq!(partial.unwrap().content, [Block::text("half a sent")]);
+}
+
+#[test]
 fn midstream_error_fixture_ends_with_overloaded_and_completed_blocks() {
     let events = decode(include_bytes!(
         "../fixtures/anthropic-messages/midstream_error.sse"
@@ -542,14 +561,16 @@ fn empty_tool_arguments_become_an_object_and_invalid_ones_are_kept_raw() {
 fn stream_that_ends_early_is_a_network_error() {
     let cut = "stream ended before the response was complete";
 
-    // Cut inside the first block: nothing completed, so there is no partial message.
+    // Cut inside the first block: the text that had streamed is the partial message.
     let events = decode(&sse(&[
         message_start(),
         block_start(0, json!({"type": "text", "text": ""})),
         block_delta(0, json!({"type": "text_delta", "text": "par"})),
     ]));
     assert_eq!(events.first(), Some(&StreamEvent::Start));
-    assert_eq!(failure(&events), (&AiError::Network(cut.to_string()), None));
+    let (error, partial) = failure(&events);
+    assert_eq!(*error, AiError::Network(cut.to_string()));
+    assert_eq!(partial.unwrap().content, [Block::text("par")]);
 
     // Cut after a finished block but before the stop reason.
     let mut records = vec![message_start()];

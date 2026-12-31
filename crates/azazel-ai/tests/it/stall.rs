@@ -199,6 +199,43 @@ async fn a_server_that_never_begins_its_answer_is_given_up_after_the_first_event
 }
 
 #[tokio::test]
+async fn a_cancelled_reply_hands_over_what_it_had_said() {
+    // The second script has the whole reply but for its end marker: it is still a cancel.
+    let whole = concat!(
+        "data: {\"id\":\"r1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+        "data: {\"id\":\"r1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    );
+    let (address, _) = scripted(
+        vec![
+            vec![Step::Send(FIRST), Step::Wait(SILENCE)],
+            vec![Step::Send(whole), Step::Wait(SILENCE)],
+        ],
+        Listing::NotFound,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let provider = provider(address, dir.path(), StallLimits::default());
+
+    for _ in 0..2 {
+        let cancel = CancellationToken::new();
+        let mut stream = provider
+            .stream(&model(), &request(), cancel.clone())
+            .await
+            .unwrap();
+        while !matches!(stream.next().await, Some(StreamEvent::TextDelta { .. })) {}
+        cancel.cancel();
+        let events = collect(stream).await;
+        match events.last() {
+            Some(StreamEvent::Error {
+                error: AiError::Aborted,
+                partial: Some(partial),
+            }) => assert_eq!(partial.text(), "Hel"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn headers_alone_are_not_an_answer_and_silence_in_mid_reply_ends_the_attempt() {
     // The first connection sends its headers and nothing else; the second stops after the
     // first fragment of the reply.
