@@ -35,6 +35,7 @@ pub mod hooks;
 pub mod host;
 pub mod init;
 pub mod inventory;
+mod logfile;
 pub mod login;
 pub mod loops;
 #[cfg(feature = "lsp")]
@@ -175,11 +176,7 @@ impl Builder {
 fn init_logging(paths: &Paths, debug: bool) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let log = App::log_file(paths);
     std::fs::create_dir_all(log.parent()?).ok()?;
-    let file = std::fs::File::options()
-        .create(true)
-        .append(true)
-        .open(&log)
-        .ok()?;
+    let file = logfile::LogFile::open(&log).ok()?;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     let (writer, guard) = tracing_appender::non_blocking(file);
