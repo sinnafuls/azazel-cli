@@ -1409,7 +1409,8 @@ export OPENAI_API_KEY="sk-..."
 
 `auth.json` is written with mode `0600` on Unix, by temp file and rename under a lock file (`auth.json.lock`), so
 several azazel processes can share it. Sign-in tokens are refreshed automatically when they have less than five
-minutes left.
+minutes left. A renewal waits up to two minutes for another process that holds the lock; after that the current token
+is used while it still works, and otherwise the request fails and names the lock file.
 
 `auth.json` holds the providers' keys and sign-ins and nothing else. The credentials `azazel secrets` stores for
 agents (the API keys the `http` tool adds to requests by host, and the site logins the `browser` tool types) live

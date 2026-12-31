@@ -389,8 +389,11 @@ impl HttpProvider {
     /// The credential requests are made with, and the stored account it belongs to. Fails before
     /// anything is sent when the provider's address still waits for a variable the login does
     /// not answer, and finds the Cloud project a Cloud Code Assist login works in.
-    async fn authorise(&self) -> Result<(Auth, Option<String>), AiError> {
-        let resolved = self.credentials.resolve_account(&self.config).await;
+    async fn authorise(&self, cancel: &CancellationToken) -> Result<(Auth, Option<String>), AiError> {
+        let resolved = self
+            .credentials
+            .resolve_account_unless(&self.config, cancel)
+            .await;
         if let Some(variable) = self.config.unset_variable()
             && !resolved
                 .as_ref()
@@ -652,7 +655,7 @@ impl Provider for HttpProvider {
         };
         let wire = wire_for(config.api)?;
         let config = self.for_conversation(config, req.cache_key.as_deref());
-        let (auth, account) = self.authorise().await?;
+        let (auth, account) = self.authorise(&cancel).await?;
         let config = for_login(config, &auth);
         if let Some(refusal) = account
             .as_deref()
@@ -698,7 +701,7 @@ impl Provider for HttpProvider {
                 let wire = wire_for(self.config.api)?;
                 let watchdog = Watchdog::start(self.stall);
                 let listing = async {
-                    let (auth, _) = self.authorise().await?;
+                    let (auth, _) = self.authorise(&CancellationToken::new()).await?;
                     discovery::list(self, &wire, &auth, kind).await
                 };
                 tokio::select! {

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::AiError;
 use crate::limits::LimitStore;
@@ -478,6 +479,17 @@ impl Credentials {
         &self,
         provider: &ProviderConfig,
     ) -> Result<(Auth, Option<String>), AiError> {
+        self.resolve_account_unless(provider, &CancellationToken::new())
+            .await
+    }
+
+    /// [`Credentials::resolve_account`] for a request that `cancel` can end while it waits for
+    /// another renewal of the login.
+    pub(crate) async fn resolve_account_unless(
+        &self,
+        provider: &ProviderConfig,
+        cancel: &CancellationToken,
+    ) -> Result<(Auth, Option<String>), AiError> {
         match self.outside_store(provider).await? {
             Some(auth) => {
                 locked(&self.stored).remove(&provider.id);
@@ -491,7 +503,8 @@ impl Credentials {
         match entries.remove(&key) {
             Some(Credential::ApiKey { key }) => Ok((Auth::ApiKey(key), label)),
             Some(Credential::OAuth { .. }) => {
-                let (access, fields) = crate::oauth::refresh::fresh_login(self, provider, &key).await?;
+                let (access, fields) =
+                    crate::oauth::refresh::fresh_login(self, provider, &key, cancel).await?;
                 Ok((Auth::OAuth { access, fields }, label))
             }
             None if !provider.requires_key => Ok((Auth::None, None)),
@@ -621,13 +634,20 @@ impl Credentials {
         result
     }
 
-    /// The advisory lock of `auth.json`, taken; it is released when the file is dropped. Waiting
-    /// for another process happens off the async threads.
+    /// The advisory lock of `auth.json`, taken; it is released when the file is dropped. Another
+    /// holder is waited for by asking again and again, so that dropping this future ends the
+    /// wait and leaves nothing behind that would take the lock later.
     pub(crate) async fn lock_file(&self) -> io::Result<std::fs::File> {
-        let auth_file = self.auth_file.clone();
-        tokio::task::spawn_blocking(move || open_lock(&auth_file))
-            .await
-            .map_err(io::Error::other)?
+        let lock = lock_of(&self.auth_file)?;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(lock),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
     }
 
     /// Replaces the file. The caller holds the lock.
@@ -665,16 +685,25 @@ fn accounts_in(entries: &BTreeMap<String, Credential>, provider: &str) -> Vec<Ac
 
 /// The advisory lock of the credential file `auth_file` (`<name>.json.lock` beside it), taken.
 pub(crate) fn open_lock(auth_file: &Path) -> io::Result<std::fs::File> {
+    let lock = lock_of(auth_file)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// The file [`open_lock`] locks.
+pub(crate) fn lock_path(auth_file: &Path) -> PathBuf {
+    auth_file.with_extension("json.lock")
+}
+
+fn lock_of(auth_file: &Path) -> io::Result<std::fs::File> {
     if let Some(dir) = auth_file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let lock = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(auth_file.with_extension("json.lock"))?;
-    lock.lock()?;
-    Ok(lock)
+        .open(lock_path(auth_file))
 }
 
 fn read_auth_file(path: &Path) -> BTreeMap<String, Credential> {
