@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.54.5] - 2026-12-31
+
 ### Changed
 
 - Cursor models that your plan does not include are no longer offered. The Cursor page of `/models` still shows them, dimmed and with the reason, and `azazel models --all` marks them `not in plan`.
