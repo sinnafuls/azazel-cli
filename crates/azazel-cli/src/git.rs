@@ -736,7 +736,9 @@ pub async fn switch(top: &Path, name: &str) -> Result<(), String> {
     run(top, &["switch", name]).await.map(|_| ())
 }
 
-const NET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Long, because what these commands run writes to the repository: killing git in the middle of
+/// a pull leaves `index.lock` behind.
+const NET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Runs git for a command that talks to a remote. It runs in a process group of its own, so that
 /// the timeout also ends git's helpers, and with `gh` of the sign-in in `config` as the only

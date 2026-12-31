@@ -17,6 +17,9 @@ use crate::git;
 use crate::rpc::gitview;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+/// The longest an operation that changes the repository may take, as for a session's: a hook can
+/// be slow, and killing git mid-write leaves `index.lock` behind.
+const GIT_WRITE_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long the model may take to draft a commit message.
 const DRAFT_LIMIT: Duration = Duration::from_secs(45);
 
@@ -486,12 +489,21 @@ pub(crate) async fn run_git(
         }
     }
     let config = crate::github::config_dir(&rules.home);
-    match tokio::time::timeout(GIT_TIMEOUT, git_op(&found.path, op, &args, &config, models)).await {
+    let limit = time_limit(op);
+    match tokio::time::timeout(limit, git_op(&found.path, op, &args, &config, models)).await {
         Ok(done) => done,
         Err(_) => Err(StartError::Failed(format!(
             "git {op} did not finish in {} s",
-            GIT_TIMEOUT.as_secs()
+            limit.as_secs()
         ))),
+    }
+}
+
+/// How long `op` may take before its git is killed.
+fn time_limit(op: &str) -> Duration {
+    match op {
+        "stage" | "unstage" | "commit" | "branch" | "switch" | "fetch" | "pull" | "push" => GIT_WRITE_TIMEOUT,
+        _ => GIT_TIMEOUT,
     }
 }
 
@@ -611,6 +623,18 @@ async fn git_op(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_changes_the_repository_is_given_longer_than_what_reads_it() {
+        for op in [
+            "stage", "unstage", "commit", "branch", "switch", "fetch", "pull", "push",
+        ] {
+            assert_eq!(time_limit(op), GIT_WRITE_TIMEOUT, "{op}");
+        }
+        for op in ["status", "diff", "branches"] {
+            assert_eq!(time_limit(op), GIT_TIMEOUT, "{op}");
+        }
+    }
 
     fn git_in(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
