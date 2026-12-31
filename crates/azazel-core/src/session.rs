@@ -2570,6 +2570,8 @@ mod tests {
         store.lock().file = working;
         say(&store, "three");
         assert_eq!(reopened(&path), ["one", "two", "three"]);
+        // The line is in the file twice, and in the tree once.
+        assert_eq!(SessionStore::open(&path).unwrap().entries().len(), 3);
     }
 
     #[test]
