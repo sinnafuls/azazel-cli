@@ -318,7 +318,10 @@ pub async fn run(action: &SessionsAction, paths: &Paths) -> u8 {
 async fn read_source(paths: &Paths, source: &str) -> Result<String, String> {
     if !(source.starts_with("https://") || source.starts_with("http://")) {
         let file = paths.cwd.join(source);
-        return std::fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()));
+        // A line cut inside a character is skipped like any damaged line.
+        return std::fs::read(&file)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .map_err(|e| format!("cannot read {}: {e}", file.display()));
     }
     let client = azazel_ai::tls::client_builder()
         .timeout(FETCH_TIMEOUT)

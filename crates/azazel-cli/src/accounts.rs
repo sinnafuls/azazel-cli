@@ -44,13 +44,20 @@ pub fn switch_line(provider: &str, from: &str, to: &str, until: u64, limit: &str
 
 /// Selects the accounts a resumed session worked on.
 pub fn restore(session: &SessionStore, credentials: &Credentials) {
-    for entry in session.branch(None) {
-        if let EntryKind::Custom { custom_type, data } = &entry.kind
-            && custom_type == ACCOUNT_ENTRY
-            && let (Some(provider), Some(account)) = (data["provider"].as_str(), data["account"].as_str())
-        {
-            credentials.select(provider, account);
-        }
+    let chosen: Vec<(String, String)> = session.with_branch(|branch| {
+        branch
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::Custom { custom_type, data } if custom_type == ACCOUNT_ENTRY => Some((
+                    data["provider"].as_str()?.to_string(),
+                    data["account"].as_str()?.to_string(),
+                )),
+                _ => None,
+            })
+            .collect()
+    });
+    for (provider, account) in chosen {
+        credentials.select(&provider, &account);
     }
 }
 

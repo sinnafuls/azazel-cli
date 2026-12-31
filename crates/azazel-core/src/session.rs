@@ -1,14 +1,15 @@
 //! The session transcript: an append-only JSONL tree with an in-memory leaf pointer.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::UNIX_EPOCH;
 
 use azazel_agent::compaction::{apply_context_edit, summary_message};
-use azazel_agent::{ContextEntry, ContextReport, TranscriptSink};
+use azazel_agent::{ContextEntry, ContextReport, RequestRecord, TranscriptSink};
 use azazel_ai::{Message, ModelSpec, Role, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -566,9 +567,167 @@ struct Inner {
     /// raw value). A branch never changes once written, so the answer for an entry holds for
     /// good, and the next look walks only up to it.
     profile_memo: Option<(String, Option<String>)>,
+    /// Lines the file has not taken yet, oldest first: an entry is never written before the
+    /// one it follows.
+    unsaved: VecDeque<String>,
+    /// The file may not end in a newline (it was just opened, or a write failed).
+    torn: bool,
+    /// Why the last write failed.
+    failure: String,
+    /// The watcher was told that saving fails and has not been told that it works again.
+    told: bool,
+    watcher: Option<Arc<SaveWatcher>>,
+    /// What a copy of a chat that was open elsewhere began with.
+    began: Option<Began>,
+    /// Nothing more is written: the right to write the file has been given up.
+    sealed: bool,
+}
+
+/// What [`SessionStore::fork_elsewhere`] put into a copy, to tell it from what was made of it.
+struct Began {
+    entries: usize,
+    /// Path in the session's folder, size and time of each file that came along.
+    files: Vec<FolderFile>,
+}
+
+#[derive(PartialEq)]
+struct FolderFile {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// Bytes of files a copy of a chat takes along at most: opening it must not wait for a folder of
+/// gigabytes.
+const COPIED_FILES_LIMIT: u64 = 128 * 1024 * 1024;
+
+/// Adds the files under `root.join(dir)` to `files`, with paths relative to `root`. Links are
+/// left out.
+fn folder_files(root: &Path, dir: &Path, files: &mut Vec<FolderFile>) {
+    for entry in std::fs::read_dir(root.join(dir)).into_iter().flatten().flatten() {
+        let path = dir.join(entry.file_name());
+        match entry.metadata() {
+            Ok(meta) if meta.is_dir() => folder_files(root, &path, files),
+            Ok(meta) if meta.is_file() => files.push(FolderFile {
+                path,
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }),
+            _ => {}
+        }
+    }
+}
+
+/// Copies what `local://` and `agent://` address from the session folder `from` to `to`, newest
+/// first, up to `limit` bytes. Returns the files as they are in `to` and how many were left.
+/// Real copies, not links: transcripts are appended to and scratch files overwritten in place.
+fn copy_folder(from: &Path, to: &Path, limit: u64) -> (Vec<FolderFile>, usize) {
+    let mut wanted = Vec::new();
+    for dir in [LOCAL_FILES, crate::paths::AGENT_TRANSCRIPTS] {
+        folder_files(from, Path::new(dir), &mut wanted);
+    }
+    wanted.sort_by_key(|file| std::cmp::Reverse(file.modified));
+    let (mut copied, mut left, mut room) = (Vec::new(), 0, limit);
+    for file in wanted {
+        let target = to.join(&file.path);
+        let done = file.len <= room
+            && target
+                .parent()
+                .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+            && std::fs::copy(from.join(&file.path), &target).is_ok();
+        let Some(meta) = done.then(|| target.metadata().ok()).flatten() else {
+            left += 1;
+            continue;
+        };
+        room = room.saturating_sub(meta.len());
+        copied.push(FolderFile {
+            path: file.path,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        });
+    }
+    (copied, left)
+}
+
+/// What hears that the session can no longer be saved, and that it can again.
+pub type SaveWatcher = dyn Fn(&str) + Send + Sync;
+
+/// Whether what `file` holds ends in the middle of a line. A file that cannot be looked at
+/// counts as one: an empty line is skipped when it is read.
+fn ends_open(mut file: &File) -> bool {
+    let mut last = [0];
+    match file.metadata() {
+        Ok(meta) if meta.len() == 0 => false,
+        _ => {
+            let read = file
+                .seek(SeekFrom::End(-1))
+                .and_then(|_| file.read_exact(&mut last));
+            read.is_err() || last != *b"\n"
+        }
+    }
+}
+
+/// Writes `line` and its newline in one call, so that a failure leaves at most one fragment.
+fn write_line(mut file: &File, line: &str, new_line: bool) -> io::Result<()> {
+    let mut bytes = Vec::with_capacity(line.len() + 2);
+    if new_line {
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(line.as_bytes());
+    bytes.push(b'\n');
+    file.write_all(&bytes)
 }
 
 impl Inner {
+    /// Writes what waits to be written, as far as the file takes it.
+    fn flush(&mut self) {
+        let Some(file) = self.file.as_ref().filter(|_| !self.sealed) else {
+            self.unsaved.clear();
+            return;
+        };
+        while let Some(line) = self.unsaved.front() {
+            match write_line(file, line, self.torn && ends_open(file)) {
+                Ok(()) => {
+                    self.torn = false;
+                    self.unsaved.pop_front();
+                }
+                Err(e) => {
+                    self.torn = true;
+                    self.failure = e.to_string();
+                    tracing::error!("could not write to {}: {e}", self.path.display());
+                    return;
+                }
+            }
+        }
+    }
+
+    /// What the watcher is to hear now: once when saving stops working, once when it works
+    /// again.
+    fn report(&mut self) -> Option<(Arc<SaveWatcher>, String)> {
+        let watcher = self.watcher.clone()?;
+        let failing = !self.unsaved.is_empty();
+        if failing == self.told {
+            return None;
+        }
+        self.told = failing;
+        let path = self.path.display();
+        let text = if failing {
+            format!(
+                "the session cannot be saved to {path}: {}. The chat goes on in memory only; saving is tried \
+                 again with every message.",
+                self.failure
+            )
+        } else {
+            format!("the session is saved again, with what could not be written before: {path}")
+        };
+        Some((watcher, text))
+    }
+
+    /// The session's folder, beside its file.
+    fn folder(&self) -> PathBuf {
+        self.path.parent().unwrap_or(Path::new("")).join(&self.header.id)
+    }
+
     /// What the entries so far say of the name and the pin, newest first.
     fn settings(entries: &[Entry]) -> (Option<String>, bool) {
         let name = entries.iter().rev().find_map(|e| match &e.kind {
@@ -593,6 +752,52 @@ impl Inner {
 
 pub struct SessionStore {
     inner: Mutex<Inner>,
+    context: Arc<ContextWriter>,
+}
+
+impl Drop for SessionStore {
+    fn drop(&mut self) {
+        self.context.drain();
+        // The last chance for what a full disk or the like kept back.
+        self.inner
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .flush();
+    }
+}
+
+/// Writes `context.json` off the caller's task. Only the newest request waits, and one writer
+/// writes at a time, so an older one never lands on a newer one.
+#[derive(Default)]
+struct ContextWriter {
+    next: Mutex<Option<(PathBuf, Arc<RequestRecord>)>>,
+    writing: Mutex<()>,
+}
+
+impl ContextWriter {
+    fn drain(&self) {
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = self.next.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some((path, record)) = next else {
+            return;
+        };
+        let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let written = serde_json::to_vec(&record.report())
+            .map_err(io::Error::other)
+            .and_then(|bytes| match std::fs::write(&temp, &bytes) {
+                // The session's folder is made the first time something goes into it.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(temp.parent().unwrap_or(Path::new("")))?;
+                    std::fs::write(&temp, &bytes)
+                }
+                written => written,
+            })
+            .and_then(|()| std::fs::rename(&temp, &path));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&temp);
+            tracing::debug!("could not write {}: {e}", path.display());
+        }
+    }
 }
 
 fn now() -> String {
@@ -644,8 +849,13 @@ impl SessionStore {
             cwd: cwd.to_string_lossy().into_owned(),
             parent_session: parent_session.map(|p| p.to_string_lossy().into_owned()),
         };
-        let mut file = File::options().create_new(true).append(true).open(path)?;
-        writeln!(file, "{}", serde_json::to_string(&header)?)?;
+        // Read as well, to look at how the file ends before writing after a failure.
+        let file = File::options()
+            .create_new(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        write_line(&file, &serde_json::to_string(&header)?, false)?;
         Ok(SessionStore {
             inner: Mutex::new(Inner {
                 path: path.to_path_buf(),
@@ -657,7 +867,15 @@ impl SessionStore {
                 name: None,
                 pinned: false,
                 profile_memo: None,
+                unsaved: VecDeque::new(),
+                torn: false,
+                failure: String::new(),
+                told: false,
+                watcher: None,
+                began: None,
+                sealed: false,
             }),
+            context: Arc::default(),
         })
     }
 
@@ -665,7 +883,7 @@ impl SessionStore {
     /// Lines that do not parse are skipped and left in place.
     pub fn open(path: &Path) -> io::Result<Self> {
         let (header, entries) = read_file(path)?;
-        let file = File::options().append(true).open(path)?;
+        let file = File::options().read(true).append(true).open(path)?;
         let index = entries
             .iter()
             .enumerate()
@@ -689,7 +907,15 @@ impl SessionStore {
                 name,
                 pinned,
                 profile_memo: None,
+                unsaved: VecDeque::new(),
+                torn: true,
+                failure: String::new(),
+                told: false,
+                watcher: None,
+                began: None,
+                sealed: false,
             }),
+            context: Arc::default(),
         })
     }
 
@@ -714,7 +940,15 @@ impl SessionStore {
                 name,
                 pinned,
                 profile_memo: None,
+                unsaved: VecDeque::new(),
+                torn: false,
+                failure: String::new(),
+                told: false,
+                watcher: None,
+                began: None,
+                sealed: false,
             }),
+            context: Arc::default(),
         }
     }
 
@@ -726,17 +960,33 @@ impl SessionStore {
         self.lock().header.id.clone()
     }
 
+    /// The id in the header of the session file at `path`, read without the rest of it.
+    pub fn id_of(path: &Path) -> Option<String> {
+        let mut first = Vec::new();
+        BufReader::new(File::open(path).ok()?)
+            .read_until(b'\n', &mut first)
+            .ok()?;
+        serde_json::from_slice::<Header>(&first)
+            .ok()
+            .map(|header| header.id)
+            .filter(|id| crate::artifacts::is_loadable_id(id))
+    }
+
     pub fn path(&self) -> PathBuf {
         self.lock().path.clone()
     }
 
     /// Deletes the session's file when nobody said anything in it and it was not named or
-    /// pinned, so that a start that sent nothing leaves nothing behind. Returns whether it was
-    /// deleted. A copy held for reading is never deleted.
+    /// pinned, so that a start that sent nothing leaves nothing behind; a copy made by
+    /// [`SessionStore::fork_elsewhere`], when nothing was added to what it began with. Returns
+    /// whether it was deleted. A copy held for reading is never deleted, nor a file that holds
+    /// an entry this store does not know. Call it only while no other process may write it.
     pub fn discard_if_empty(&self) -> bool {
         let inner = self.lock();
+        let began = inner.began.as_ref();
+        let from = began.map_or(0, |began| began.entries.min(inner.entries.len()));
         // Only settings chosen at start-up are not data; anything else keeps the session.
-        let said = inner.entries.iter().any(|entry| {
+        let said = inner.entries[from..].iter().any(|entry| {
             !matches!(
                 entry.kind,
                 EntryKind::ModelChange { .. }
@@ -749,20 +999,44 @@ impl SessionStore {
         if said || inner.file.is_none() {
             return false;
         }
-        let folder = inner.path.parent().map(|dir| dir.join(&inner.header.id));
+        // Another process may have written the file since this one read it.
+        let known = read_file(&inner.path)
+            .is_ok_and(|(_, entries)| entries.iter().all(|entry| inner.index.contains_key(&entry.id)));
+        if !known {
+            return false;
+        }
+        let folder = inner.folder();
         // Scratch files or a sub-agent's transcript in its folder are data too.
-        if folder
-            .as_ref()
-            .and_then(|folder| std::fs::read_dir(folder).ok())
-            .is_some_and(|mut files| files.next().is_some())
-        {
+        let own_files = match began {
+            Some(began) => {
+                let mut files = Vec::new();
+                folder_files(&folder, Path::new(""), &mut files);
+                files.iter().any(|file| !began.files.contains(file))
+            }
+            None => std::fs::read_dir(&folder).is_ok_and(|mut files| files.next().is_some()),
+        };
+        if own_files {
             return false;
         }
         let gone = std::fs::remove_file(&inner.path).is_ok();
-        if gone && let Some(folder) = folder.filter(|folder| folder.is_dir()) {
+        if gone && folder.is_dir() {
             let _ = std::fs::remove_dir_all(folder);
         }
         gone
+    }
+
+    /// Whether this is a copy made by [`SessionStore::fork_elsewhere`].
+    pub fn is_copy(&self) -> bool {
+        self.lock().began.is_some()
+    }
+
+    /// Writes what still waits, then nothing ever again: whoever holds the file next is not
+    /// written over by something that ends late.
+    pub fn seal(&self) {
+        let mut inner = self.lock();
+        inner.flush();
+        inner.unsaved.clear();
+        inner.sealed = true;
     }
 
     /// The session's scratch files, the directory `local://` addresses name: in the session's
@@ -822,8 +1096,9 @@ impl SessionStore {
     }
 
     /// Appends below the current leaf, which then moves to the new entry; an entry of a run's
-    /// journal leaves the leaf where it is. Returns the entry's id. A write failure is logged
-    /// and the entry is kept in memory so the session can go on.
+    /// journal leaves the leaf where it is. Returns the entry's id. An entry the file does not
+    /// take is kept in memory, so the session can go on, and written with a later one; the
+    /// watcher of [`SessionStore::watch_saving`] is told.
     pub fn append(&self, kind: EntryKind) -> String {
         self.append_stamped(kind, now())
     }
@@ -849,15 +1124,12 @@ impl SessionStore {
             timestamp,
             kind,
         };
-        let written =
-            serde_json::to_string(&entry)
-                .map_err(io::Error::from)
-                .and_then(|line| match &mut inner.file {
-                    Some(file) => writeln!(file, "{line}"),
-                    None => Ok(()),
-                });
-        if let Err(e) = written {
-            tracing::error!("could not write to {}: {e}", inner.path.display());
+        if inner.file.is_some() && !inner.sealed {
+            match serde_json::to_string(&entry) {
+                Ok(line) => inner.unsaved.push_back(line),
+                Err(e) => tracing::error!("could not write to {}: {e}", inner.path.display()),
+            }
+            inner.flush();
         }
         let position = inner.entries.len();
         inner.index.insert(id.clone(), position);
@@ -866,7 +1138,33 @@ impl SessionStore {
         if !aside {
             inner.leaf = Some(id.clone());
         }
+        let tell = inner.report();
+        drop(inner);
+        if let Some((watcher, text)) = tell {
+            watcher(&text);
+        }
         id
+    }
+
+    /// Has `watcher` told when the session stops being saved and when it is saved again, once
+    /// each, with the entry that finds it so. `None` ends the watch.
+    pub fn watch_saving(&self, watcher: Option<Arc<SaveWatcher>>) {
+        let mut inner = self.lock();
+        // Whoever watches now has not been told of a failure.
+        inner.told = false;
+        inner.watcher = watcher;
+    }
+
+    /// Tries once more to write what waits; returns how many entries still do.
+    pub fn save_pending(&self) -> usize {
+        let mut inner = self.lock();
+        inner.flush();
+        inner.unsaved.len()
+    }
+
+    /// Waits until the record of the newest finished request is on disk.
+    pub fn flush_request(&self) {
+        self.context.drain();
     }
 
     /// The snapshot of every checkpoint that has one, by the checkpoint's entry id: those named
@@ -900,28 +1198,21 @@ impl SessionStore {
 
     /// Entries from the root down to `leaf` (default: the current leaf).
     pub fn branch(&self, leaf: Option<&str>) -> Vec<Entry> {
-        let inner = self.lock();
-        let mut path = Vec::new();
-        let mut cursor = leaf.map(str::to_string).or_else(|| inner.leaf.clone());
-        while let Some(id) = cursor {
-            let Some(&i) = inner.index.get(&id) else { break };
-            let entry = &inner.entries[i];
-            cursor = entry.parent_id.clone();
-            path.push(entry.clone());
-            if path.len() > inner.entries.len() {
-                break; // a parent cycle in a damaged file
-            }
-        }
-        path.reverse();
-        path
+        self.with_branch_at(leaf, |path| path.iter().map(|entry| (*entry).clone()).collect())
     }
 
     /// Runs `read` on the entries of the branch ending at the current leaf, root first, without
     /// copying them. The store stays locked meanwhile, so `read` must be quick.
     pub fn with_branch<T>(&self, read: impl FnOnce(&[&Entry]) -> T) -> T {
+        self.with_branch_at(None, read)
+    }
+
+    /// [`SessionStore::with_branch`] of the branch ending at `leaf` (default: the current
+    /// leaf).
+    pub fn with_branch_at<T>(&self, leaf: Option<&str>, read: impl FnOnce(&[&Entry]) -> T) -> T {
         let inner = self.lock();
         let mut path = Vec::new();
-        let mut cursor = inner.leaf.as_deref();
+        let mut cursor = leaf.or(inner.leaf.as_deref());
         while let Some(&i) = cursor.and_then(|id| inner.index.get(id)) {
             let entry = &inner.entries[i];
             path.push(entry);
@@ -958,49 +1249,22 @@ impl SessionStore {
     /// The model context at `leaf`: the newest compaction on the branch contributes its summary and
     /// everything from its first kept entry; then the newest context edit per target is applied.
     pub fn build_context(&self, leaf: Option<&str>) -> Vec<ContextEntry> {
-        let branch = self.branch(leaf);
-        let compaction = branch
-            .iter()
-            .rposition(|e| matches!(e.kind, EntryKind::Compaction { .. }));
-        let mut context = Vec::new();
-        let mut start = 0;
-        if let Some(at) = compaction
-            && let EntryKind::Compaction {
-                summary,
-                first_kept_entry_id,
-                ..
-            } = &branch[at].kind
-        {
-            context.push(ContextEntry {
-                id: branch[at].id.clone(),
-                message: summary_message(summary),
-                summary: true,
-            });
-            start = branch
-                .iter()
-                .position(|e| &e.id == first_kept_entry_id)
-                .unwrap_or(at);
-        }
-        for entry in &branch[start..] {
-            if let EntryKind::Message { message } = &entry.kind {
-                context.push(ContextEntry {
-                    id: entry.id.clone(),
-                    message: message.clone(),
-                    summary: false,
-                });
-            }
-        }
-        for entry in &branch {
-            if let EntryKind::ContextEdit {
-                target_id,
-                replacement,
-            } = &entry.kind
-                && let Some(target) = context.iter_mut().find(|c| &c.id == target_id && !c.summary)
-            {
-                apply_context_edit(&mut target.message, replacement);
-            }
-        }
-        context
+        self.with_branch_at(leaf, |branch| {
+            context_of(branch)
+                .into_iter()
+                .map(|entry| ContextEntry {
+                    id: entry.id.to_string(),
+                    message: entry.message.into_owned(),
+                    summary: entry.summary,
+                })
+                .collect()
+        })
+    }
+
+    /// Runs `read` on the model context at `leaf` without copying the messages that go into it
+    /// as they are. The store stays locked meanwhile, so `read` must be quick.
+    pub fn with_context<T>(&self, leaf: Option<&str>, read: impl FnOnce(&[ContextRef<'_>]) -> T) -> T {
+        self.with_branch_at(leaf, |branch| read(&context_of(branch)))
     }
 
     /// The run at `leaf` (default: the current leaf) that the end of the process cut short:
@@ -1087,6 +1351,41 @@ impl SessionStore {
         Ok(fork)
     }
 
+    /// [`SessionStore::fork`] for a chat another process has open. The files its `local://` and
+    /// `agent://` addresses name come along, so that the copy finds what the conversation speaks
+    /// of; spilled tool output (`artifact://`) is in a folder all sessions of a project share.
+    /// Returns the copy and how many files stayed behind.
+    pub fn fork_elsewhere(&self, dir: &Path) -> io::Result<(SessionStore, usize)> {
+        let mut branch = self.resolve_checkpoints(self.branch(None));
+        let (cwd, source, from) = {
+            let inner = self.lock();
+            (
+                PathBuf::from(&inner.header.cwd),
+                inner.path.clone(),
+                inner.folder(),
+            )
+        };
+        let fork = SessionStore::create(dir, &cwd, Some(&source))?;
+        let to = fork.lock().folder();
+        let (files, left) = copy_folder(&from, &to, COPIED_FILES_LIMIT);
+        // The copy's record of an agent names the copy's transcript.
+        for entry in &mut branch {
+            if let EntryKind::Agent { transcript, .. } = &mut entry.kind
+                && let Ok(path) = Path::new(transcript).strip_prefix(&from)
+                && files.iter().any(|file| file.path == path)
+            {
+                *transcript = to.join(path).display().to_string();
+            }
+        }
+        let began = Began {
+            entries: branch.len(),
+            files,
+        };
+        fork.extend(branch)?;
+        fork.lock().began = Some(began);
+        Ok((fork, left))
+    }
+
     /// A new session in `dir` that works in `cwd` and holds `entries` as they are, from a file
     /// written elsewhere (`azazel sessions import`). Its file name, header and id carry
     /// `created`; the id is its own, so a session brought in twice is two sessions.
@@ -1106,8 +1405,8 @@ impl SessionStore {
     fn extend(&self, entries: Vec<Entry>) -> io::Result<()> {
         let mut inner = self.lock();
         for entry in entries {
-            if let Some(file) = &mut inner.file {
-                writeln!(file, "{}", serde_json::to_string(&entry)?)?;
+            if let Some(file) = &inner.file {
+                write_line(file, &serde_json::to_string(&entry)?, false)?;
             }
             if !entry.kind.is_journal() {
                 inner.leaf = Some(entry.id.clone());
@@ -1125,9 +1424,13 @@ impl SessionStore {
     /// sub-agents go with it. Returns where the file is now. The header is rewritten in place
     /// when `dir` is where the file already is.
     pub fn relocate(path: &Path, dir: &Path, cwd: &Path) -> io::Result<PathBuf> {
-        let text = std::fs::read_to_string(path)?;
-        let (first, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
-        let mut header: Header = serde_json::from_str(first).map_err(|_| {
+        let text = std::fs::read(path)?;
+        let end = text.iter().position(|byte| *byte == b'\n');
+        let (first, rest) = match end {
+            Some(end) => (&text[..end], &text[end + 1..]),
+            None => (&text[..], &[][..]),
+        };
+        let mut header: Header = serde_json::from_slice(first).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{}: not a session file", path.display()),
@@ -1153,7 +1456,11 @@ impl SessionStore {
         let temp = target.with_extension(format!("jsonl.{}.tmp", std::process::id()));
         let written = serde_json::to_string(&header)
             .map_err(io::Error::from)
-            .and_then(|line| std::fs::write(&temp, format!("{line}\n{rest}")))
+            .and_then(|line| {
+                let mut whole = format!("{line}\n").into_bytes();
+                whole.extend_from_slice(rest);
+                std::fs::write(&temp, whole)
+            })
             .and_then(|()| std::fs::rename(&temp, &target));
         if let Err(e) = written {
             let _ = std::fs::remove_file(&temp);
@@ -1778,35 +2085,125 @@ pub fn parse_lines(text: &str) -> (Option<Header>, Vec<Entry>, usize) {
     (header, entries, skipped)
 }
 
+/// Reads a session file a line at a time, as bytes: a line that was cut short, in the middle
+/// of a character too, costs that line only.
 fn read_file(path: &Path) -> io::Result<(Header, Vec<Entry>)> {
-    let text = std::fs::read_to_string(path)?;
-    let mut lines = text.lines();
-    let header: Header = lines
-        .next()
-        .and_then(|line| serde_json::from_str(line).ok())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{}: not a session file", path.display()),
-            )
-        })?;
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line)?;
+    let header: Header = serde_json::from_slice(&line).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: not a session file", path.display()),
+        )
+    })?;
     if !crate::artifacts::is_loadable_id(&header.id) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{}: not a valid session id", path.display()),
         ));
     }
-    let mut entries = Vec::new();
-    for (n, line) in lines.enumerate() {
-        if line.trim().is_empty() {
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut n = 1;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        n += 1;
+        if line.trim_ascii().is_empty() {
             continue;
         }
-        match serde_json::from_str::<Entry>(line) {
+        match serde_json::from_slice::<Entry>(&line) {
+            // A line that lacked only its newline is written again in full.
+            Ok(entry) if entries.last().is_some_and(|last| last.id == entry.id) => {}
             Ok(entry) => entries.push(entry),
-            Err(e) => tracing::warn!("{}:{}: skipping unreadable entry: {e}", path.display(), n + 2),
+            Err(e) => tracing::warn!("{}:{n}: skipping unreadable entry: {e}", path.display()),
         }
     }
+    let joined = mend(&mut entries);
+    if joined > 0 {
+        tracing::warn!(
+            "{}: {joined} entries whose parent was lost were joined to the entry before them",
+            path.display()
+        );
+    }
     Ok((header, entries))
+}
+
+/// Hangs an entry whose parent was lost from the entry before it in the file, so that the
+/// branch it is on does not end there. A file that has every parent is left as it is. Returns
+/// how many were joined.
+fn mend(entries: &mut [Entry]) -> usize {
+    let orphans: Vec<usize> = {
+        let ids: HashSet<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        (0..entries.len())
+            .filter(|&at| {
+                let parent = entries[at].parent_id.as_deref();
+                parent.is_some_and(|parent| !ids.contains(parent))
+            })
+            .collect()
+    };
+    let joined = orphans.len();
+    for at in orphans {
+        let before = entries[..at].iter().rev().find(|entry| !entry.kind.is_journal());
+        entries[at].parent_id = before.map(|entry| entry.id.clone());
+    }
+    joined
+}
+
+/// One message of the model context, borrowed from the store where it goes in unchanged.
+pub struct ContextRef<'a> {
+    pub id: &'a str,
+    pub message: Cow<'a, Message>,
+    pub summary: bool,
+}
+
+/// The model context of `branch`: the newest compaction on it contributes its summary and
+/// everything from its first kept entry; then the newest context edit per target is applied.
+fn context_of<'a>(branch: &[&'a Entry]) -> Vec<ContextRef<'a>> {
+    let compaction = branch
+        .iter()
+        .rposition(|e| matches!(e.kind, EntryKind::Compaction { .. }));
+    let mut context = Vec::new();
+    let mut start = 0;
+    if let Some(at) = compaction
+        && let EntryKind::Compaction {
+            summary,
+            first_kept_entry_id,
+            ..
+        } = &branch[at].kind
+    {
+        context.push(ContextRef {
+            id: &branch[at].id,
+            message: Cow::Owned(summary_message(summary)),
+            summary: true,
+        });
+        start = branch
+            .iter()
+            .position(|e| &e.id == first_kept_entry_id)
+            .unwrap_or(at);
+    }
+    for &entry in &branch[start..] {
+        if let EntryKind::Message { message } = &entry.kind {
+            context.push(ContextRef {
+                id: &entry.id,
+                message: Cow::Borrowed(message),
+                summary: false,
+            });
+        }
+    }
+    for &entry in branch {
+        if let EntryKind::ContextEdit {
+            target_id,
+            replacement,
+        } = &entry.kind
+            && let Some(target) = context.iter_mut().find(|c| c.id == target_id && !c.summary)
+        {
+            apply_context_edit(target.message.to_mut(), replacement);
+        }
+    }
+    context
 }
 
 impl TranscriptSink for SessionStore {
@@ -1864,9 +2261,9 @@ impl TranscriptSink for SessionStore {
         });
     }
 
-    /// Replaces the session's `context.json` in one step. A copy of a session that lives in
-    /// another process writes nothing.
-    fn request(&self, report: &ContextReport) {
+    /// Replaces the session's `context.json` in one step, on a thread for blocking work where
+    /// there is one. A copy of a session that lives in another process writes nothing.
+    fn request(&self, record: Arc<RequestRecord>) {
         let path = {
             let inner = self.lock();
             if inner.file.is_none() {
@@ -1874,19 +2271,13 @@ impl TranscriptSink for SessionStore {
             }
             Self::context_file(&inner.path, &inner.header.id)
         };
-        let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        let written = serde_json::to_vec(report)
-            .map_err(io::Error::other)
-            .and_then(|bytes| {
-                if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                std::fs::write(&temp, bytes)
-            })
-            .and_then(|()| std::fs::rename(&temp, &path));
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&temp);
-            tracing::debug!("could not write {}: {e}", path.display());
+        *self.context.next.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, record));
+        let writer = self.context.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || writer.drain());
+            }
+            Err(_) => writer.drain(),
         }
     }
 }
@@ -2077,6 +2468,236 @@ mod tests {
 
     fn texts(context: &[ContextEntry]) -> Vec<String> {
         context.iter().map(|c| c.message.text()).collect()
+    }
+
+    fn say(store: &SessionStore, text: &str) {
+        store.message(&Message::user(text));
+    }
+
+    /// What a session reopened from `path` has to say.
+    fn reopened(path: &Path) -> Vec<String> {
+        texts(&SessionStore::open(path).unwrap().build_context(None))
+    }
+
+    fn add_bytes(path: &Path, bytes: &[u8]) {
+        let mut file = File::options().append(true).open(path).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn the_context_is_read_without_copying_what_goes_in_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        say(&store, "one");
+        let edited = store.message(&Message::user("two"));
+        store.append(EntryKind::ContextEdit {
+            target_id: edited,
+            replacement: "gone".into(),
+        });
+        let copied = store.with_context(None, |context| {
+            context
+                .iter()
+                .map(|entry| matches!(entry.message, Cow::Owned(_)))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(copied, [false, true]);
+    }
+
+    #[test]
+    fn a_save_cut_short_costs_its_own_line_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        say(&store, "one");
+        let path = store.path();
+        drop(store);
+        // Cut in the middle of a character, without its newline.
+        add_bytes(&path, b"{\"type\":\"message\",\"id\":\"caf\xc3");
+        let store = SessionStore::open(&path).unwrap();
+        say(&store, "two");
+        assert_eq!(reopened(&path), ["one", "two"]);
+    }
+
+    #[test]
+    fn a_lost_line_in_the_middle_does_not_cut_off_what_came_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        for text in ["one", "two", "three"] {
+            say(&store, text);
+        }
+        let path = store.path();
+        drop(store);
+        let whole = std::fs::read_to_string(&path).unwrap();
+        let damaged: Vec<&str> = whole
+            .lines()
+            .map(|line| if line.contains("\"two\"") { "{\"type" } else { line })
+            .collect();
+        std::fs::write(&path, damaged.join("\n") + "\n").unwrap();
+        assert_eq!(reopened(&path), ["one", "three"]);
+    }
+
+    #[test]
+    fn what_could_not_be_saved_is_written_later_in_order_and_told_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        let path = store.path();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let hears = heard.clone();
+        store.watch_saving(Some(Arc::new(move |text: &str| {
+            hears.lock().unwrap().push(text.to_string());
+        })));
+        say(&store, "one");
+        // A handle that cannot write stands in for a full disk.
+        let working = store.lock().file.replace(File::open(&path).unwrap());
+        say(&store, "two");
+        say(&store, "three");
+        assert_eq!(heard.lock().unwrap().len(), 1);
+        assert_eq!(store.save_pending(), 2);
+        add_bytes(&path, b"{\"half");
+        store.lock().file = working;
+        say(&store, "four");
+        let heard = heard.lock().unwrap();
+        assert_eq!(heard.len(), 2, "{heard:?}");
+        assert!(heard[1].contains("saved again"), "{heard:?}");
+        assert_eq!(reopened(&path), ["one", "two", "three", "four"]);
+    }
+
+    #[test]
+    fn a_line_that_only_lacked_its_newline_is_there_once_after_the_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        let path = store.path();
+        say(&store, "one");
+        let working = store.lock().file.replace(File::open(&path).unwrap());
+        say(&store, "two");
+        // The whole line reached the file before the write failed.
+        let line = store.lock().unsaved.front().unwrap().clone();
+        add_bytes(&path, line.as_bytes());
+        store.lock().file = working;
+        say(&store, "three");
+        assert_eq!(reopened(&path), ["one", "two", "three"]);
+        // The line is in the file twice, and in the tree once.
+        assert_eq!(SessionStore::open(&path).unwrap().entries().len(), 3);
+    }
+
+    #[test]
+    fn an_empty_session_that_another_writer_added_to_is_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        let other = SessionStore::open(&store.path()).unwrap();
+        say(&other, "written elsewhere");
+        assert!(!store.discard_if_empty());
+        assert_eq!(reopened(&store.path()), ["written elsewhere"]);
+    }
+
+    /// A chat with a scratch file and a sub-agent's transcript.
+    fn with_files(dir: &Path) -> SessionStore {
+        let store = SessionStore::create(dir, Path::new("/work"), None).unwrap();
+        say(&store, "one");
+        std::fs::create_dir_all(store.local_dir()).unwrap();
+        std::fs::write(store.local_dir().join("notes.md"), "kept").unwrap();
+        let transcript = store.agent_transcript("scout-1");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "said").unwrap();
+        store.append(EntryKind::Agent {
+            agent_id: "scout-1".into(),
+            def: "scout".into(),
+            status: "done".into(),
+            transcript: transcript.display().to_string(),
+        });
+        store
+    }
+
+    #[test]
+    fn a_copy_of_a_chat_open_elsewhere_has_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = with_files(dir.path());
+        let (copy, left) = original.fork_elsewhere(dir.path()).unwrap();
+        assert_eq!(left, 0);
+        let notes = copy.local_dir().join("notes.md");
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "kept");
+        let transcript = copy.latest(None, |entry| match &entry.kind {
+            EntryKind::Agent { transcript, .. } => Some(PathBuf::from(transcript)),
+            _ => None,
+        });
+        assert_eq!(transcript, Some(copy.agent_transcript("scout-1")));
+        // What the copy does to its files does not reach the original's.
+        std::fs::write(&notes, "changed").unwrap();
+        let kept = std::fs::read_to_string(original.local_dir().join("notes.md")).unwrap();
+        assert_eq!(kept, "kept");
+    }
+
+    #[test]
+    fn files_past_the_limit_stay_behind_and_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        std::fs::create_dir_all(from.join(LOCAL_FILES)).unwrap();
+        std::fs::write(from.join(LOCAL_FILES).join("big"), [0; 10]).unwrap();
+        let (copied, left) = copy_folder(&from, &dir.path().join("to"), 5);
+        assert_eq!((copied.len(), left), (0, 1));
+    }
+
+    #[test]
+    fn a_copy_nothing_was_added_to_goes_with_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = with_files(dir.path());
+        let (unused, _) = original.fork_elsewhere(dir.path()).unwrap();
+        unused.append(EntryKind::ModeChange { mode: "auto".into() });
+        assert!(unused.discard_if_empty());
+        assert!(!unused.path().exists() && !unused.local_dir().exists());
+        assert!(original.path().exists() && original.local_dir().join("notes.md").exists());
+
+        let (used, _) = original.fork_elsewhere(dir.path()).unwrap();
+        say(&used, "two");
+        assert!(!used.discard_if_empty());
+        let (scratched, _) = original.fork_elsewhere(dir.path()).unwrap();
+        std::fs::write(scratched.local_dir().join("new.md"), "own").unwrap();
+        assert!(!scratched.discard_if_empty());
+    }
+
+    #[tokio::test]
+    async fn the_request_record_reaches_the_disk_from_inside_a_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        store.request(Arc::new(RequestRecord {
+            agent: "lead".into(),
+            seq: 1,
+            request: Arc::default(),
+            window: 3000,
+            model: Some("mock/lead".into()),
+            reported: None,
+        }));
+        // Nothing asks for it: the thread the write was handed to does it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let report = loop {
+            if let Some(report) = SessionStore::last_request(&store.path()) {
+                break report;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "context.json was not written"
+            );
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(report.window, 3000);
+    }
+
+    #[test]
+    fn the_newest_answered_request_is_the_one_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        for window in [1000, 2000] {
+            store.request(Arc::new(RequestRecord {
+                agent: "lead".into(),
+                seq: 1,
+                request: Arc::default(),
+                window,
+                model: Some("mock/lead".into()),
+                reported: None,
+            }));
+        }
+        store.flush_request();
+        let report = SessionStore::last_request(&store.path()).unwrap();
+        assert_eq!(report.window, 2000);
     }
 
     /// `cargo test -p azazel-core --release --lib session::tests::bench_long -- --ignored --nocapture`

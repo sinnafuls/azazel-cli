@@ -243,6 +243,89 @@ body
 }
 
 #[test]
+fn a_chat_open_elsewhere_is_continued_in_a_copy() {
+    let mut first = Client::start(&replies(&["one", "three"]), &["--set", "memory.enabled=false"]);
+    let original = first.state(json!({ "type": "get_state" })).session_id;
+    first.prompt("first");
+
+    // A second process, on the same home and folder, while the first has the chat open.
+    let script = first.dir.path().join("second.json");
+    std::fs::write(&script, replies(&["two"]).to_string()).unwrap();
+    let (home, project) = (first.dir.path().join("home"), first.project());
+    let second = |args: &[&str], prompt: &str| {
+        let output = Command::new(assert_cmd::cargo::cargo_bin("azazel"))
+            .env("AZAZEL_HOME", &home)
+            .env("AZAZEL_MOCK_SCRIPT", &script)
+            .args(["--set", "session.auto_name=false", "--no-memory", "--cwd"])
+            .arg(&project)
+            .args(args)
+            .args(["-p", prompt])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", crate::common::stderr(&output));
+        crate::common::stderr(&output)
+    };
+    let said = second(&["-c"], "second");
+    assert!(said.contains("so this is a copy of it"), "{said}");
+
+    // A copy nothing was said in is gone again when its process ends.
+    let idle = Command::new(assert_cmd::cargo::cargo_bin("azazel"))
+        .env("AZAZEL_HOME", &home)
+        .env("AZAZEL_MOCK_SCRIPT", &script)
+        .args(["--set", "session.auto_name=false", "--no-memory", "--cwd"])
+        .arg(&project)
+        .args(["--resume", &original, "rpc"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(idle.status.success(), "{}", crate::common::stderr(&idle));
+    let frames = String::from_utf8_lossy(&idle.stdout);
+    assert!(frames.contains("so this is a copy of it"), "{frames}");
+    let rows: Vec<SessionRow> = serde_json::from_value(first.ok(json!({ "type": "list_sessions" }))).unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+
+    // Print mode in JSON says it too.
+    let script_said = std::fs::write(&script, replies(&["five"]).to_string());
+    script_said.unwrap();
+    let json_run = Command::new(assert_cmd::cargo::cargo_bin("azazel"))
+        .env("AZAZEL_HOME", &home)
+        .env("AZAZEL_MOCK_SCRIPT", &script)
+        .args(["--set", "session.auto_name=false", "--no-memory", "--cwd"])
+        .arg(&project)
+        .args(["--resume", &original, "--output", "json", "-p", "again"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let lines = String::from_utf8_lossy(&json_run.stdout);
+    assert!(lines.contains("so this is a copy of it"), "{lines}");
+
+    // The first goes on alone in its own file.
+    first.prompt("third");
+    assert_eq!(
+        first.messages(),
+        [
+            pair("user", "first"),
+            pair("assistant", "one"),
+            pair("user", "third"),
+            pair("assistant", "three")
+        ]
+    );
+    let rows: Vec<SessionRow> = serde_json::from_value(first.ok(json!({ "type": "list_sessions" }))).unwrap();
+    // The original, the copy that was spoken in, and the one of the JSON run.
+    assert_eq!(rows.len(), 3, "{rows:?}");
+
+    // Moving on lets the chat go: it opens as itself.
+    first.state(json!({ "type": "new_session" }));
+    let said = second(&["--resume", &original], "fourth");
+    assert!(!said.contains("copy"), "{said}");
+    let rows: Vec<SessionRow> = serde_json::from_value(first.ok(json!({ "type": "list_sessions" }))).unwrap();
+    let kept = rows.iter().find(|row| row.id == original).unwrap();
+    assert_eq!(kept.prompts, 3, "{rows:?}");
+    assert_eq!(first.finish(), Some(0));
+}
+
+#[test]
 fn sessions_are_started_listed_resumed_and_forked() {
     let mut client = Client::start(&replies(&["one", "two", "three"]), &[]);
     let first = client.state(json!({ "type": "get_state" }));

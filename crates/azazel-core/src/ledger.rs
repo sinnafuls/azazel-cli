@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use azazel_ai::{ModelRef, RequestOrigin, Role, Usage, UsageSink};
 use serde::{Deserialize, Serialize};
 
-use crate::session::{Entry, EntryKind, Header};
+use crate::session::{Entry, EntryKind, SessionStore};
 
 /// Present once the history of the session files has been imported.
 const MARKER: &str = "backfilled";
@@ -268,7 +268,7 @@ pub fn import(projects: &Path, dir: &Path, logins: &HashSet<String>) -> io::Resu
         for file in std::fs::read_dir(&sessions).into_iter().flatten().flatten() {
             let path = file.path();
             if path.extension().is_some_and(|ext| ext == "jsonl") {
-                let Some(session) = session_id(&path) else {
+                let Some(session) = SessionStore::id_of(&path) else {
                     continue;
                 };
                 replies(&path, &name, &session, "lead", &mut take);
@@ -296,28 +296,18 @@ pub fn import(projects: &Path, dir: &Path, logins: &HashSet<String>) -> io::Resu
     Ok(count)
 }
 
-/// The id in the header of a session file.
-fn session_id(path: &Path) -> Option<String> {
-    let first = BufReader::new(std::fs::File::open(path).ok()?)
-        .lines()
-        .next()?
-        .ok()?;
-    serde_json::from_str::<Header>(&first)
-        .ok()
-        .map(|header| header.id)
-}
-
 /// Calls `take` with a line for each assistant message with usage in a transcript.
 fn replies(path: &Path, project: &str, session: &str, agent: &str, take: &mut impl FnMut(Line)) {
     let Ok(file) = std::fs::File::open(path) else {
         return;
     };
-    for text in BufReader::new(file).lines().map_while(Result::ok) {
+    // As bytes: a line cut inside a character costs that line, not the ones after it.
+    for text in BufReader::new(file).split(b'\n').map_while(Result::ok) {
         // Most lines are not replies; skipping them unparsed is most of the speed.
-        if !text.contains("\"usage\"") {
+        if !text.windows(7).any(|word| word == b"\"usage\"") {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<Entry>(&text) else {
+        let Ok(entry) = serde_json::from_slice::<Entry>(&text) else {
             continue;
         };
         let EntryKind::Message { message } = entry.kind else {

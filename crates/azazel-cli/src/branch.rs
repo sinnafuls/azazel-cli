@@ -38,16 +38,18 @@ pub(crate) fn left_behind(session: &SessionStore, left: Option<&str>) -> Vec<Mes
     let Some(left) = left else {
         return Vec::new();
     };
-    let here: HashSet<String> = session.branch(None).into_iter().map(|entry| entry.id).collect();
-    session
-        .branch(Some(left))
-        .into_iter()
-        .filter(|entry| !here.contains(&entry.id))
-        .filter_map(|entry| match entry.kind {
-            EntryKind::Message { message } => Some(message),
-            _ => None,
-        })
-        .collect()
+    let here: HashSet<String> =
+        session.with_branch(|branch| branch.iter().map(|entry| entry.id.clone()).collect());
+    session.with_branch_at(Some(left), |branch| {
+        branch
+            .iter()
+            .filter(|entry| !here.contains(&entry.id))
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::Message { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    })
 }
 
 /// `messages` as the text the summariser reads: who said what, which tools were called and the
@@ -155,7 +157,9 @@ pub(crate) fn summarise_left(app: &App, active: &Active, left: Option<&str>) {
         };
         // The conversation went somewhere else again meanwhile: the note would be out of place.
         let still_here = match &came_to {
-            Some(came_to) => session.branch(None).iter().any(|entry| &entry.id == came_to),
+            Some(came_to) => session
+                .latest(None, |entry| (&entry.id == came_to).then_some(()))
+                .is_some(),
             None => true,
         };
         if summary.is_empty() || !still_here {

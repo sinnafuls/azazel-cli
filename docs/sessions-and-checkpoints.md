@@ -72,8 +72,14 @@ continues from one, so the conversation reads the same with or without them (an 
 them).
 
 The entries form a tree. Going back and continuing from an earlier point adds a new branch; nothing is rewritten
-or deleted, so every branch stays in the file. A line that cannot be parsed is skipped with a warning in the log
-and left in place.
+or deleted, so every branch stays in the file. A line that cannot be parsed, such as one a crash or a full disk cut
+short, is skipped with a warning in the log and left in place, and the next entry starts on a line of its own. An
+entry whose `parentId` names a line that was lost continues from the entry before it in the file, so what came
+before stays in the conversation.
+
+When the file cannot be written, azazel says so once, keeps the new entries in memory and writes them, in order,
+with the next entry that goes through; it says when saving works again. Entries that are still not saved when the
+session is closed are reported then and are lost with the process.
 
 ## Resuming
 
@@ -108,6 +114,22 @@ A session that a [background session](background-and-remote.md) has open cannot 
 fails with `this session is running in the background: azazel attach <id>`. `azazel attach` opens it where it
 runs, and `azazel attach --take` brings it back here. Plain `azazel` that would continue such a session attaches to it
 instead of failing.
+
+### A chat that is open elsewhere
+
+Only one process writes a session. Opening a session that another azazel has open, in a second terminal or in any
+other way (`-c`, `--session`, `/resume`, `/open`, print mode, RPC, ACP), copies the chat into a new session, as
+`/fork` does, goes on in the copy and says so: `this chat is open in another azazel process, so this is a copy of
+it (session <id>)`. The original stays with the process that has it. Print mode (in JSON too, as a `notice` event)
+and RPC report the copy's id. An ACP client that loads such a session keeps using the id it asked for; the notice
+names the copy. The hold ends when that process moves to another session (`/new`, `/resume`, `/cd`) or ends,
+however it ends.
+
+The copy also gets the chat's scratch files (`local://`) and sub-agent transcripts (`agent://`), newest first up
+to 128 MB; the notice says how many stayed behind. Spilled tool output (`artifact://`) is shared by the project's
+sessions as it is. A copy that nothing was added to (no message, goal, sub-agent or other entry, and no new or
+changed file) is deleted again, with its folder, when it is closed. A [scheduled run](background-and-remote.md)
+for a chat that is open is skipped rather than copied.
 
 ### Sessions belong to a folder
 
@@ -658,9 +680,9 @@ zip is never attached: add it to the issue yourself after reading it, if it is a
 
 ## What the last request was made of
 
-Each time the lead sends a request, the session's own folder (`<sessions>/<session id>/`, beside its
-sub-agents' transcripts) gets a `context.json`: the request's tokens by category, written again when the provider
-has counted the request. `/context` and `azazel context` read it; see
+Each time a request of the lead is answered, the session's own folder (`<sessions>/<session id>/`, beside its
+sub-agents' transcripts) gets a `context.json`: the request's tokens by category, with the provider's count when it
+gave one. `/context` and `azazel context` read it; see
 [the context inspector](tui.md#the-context-inspector). It holds numbers only, never the text of the request, and
 is deleted with the session.
 

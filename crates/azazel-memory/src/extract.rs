@@ -170,18 +170,19 @@ pub(crate) async fn extract(
     router: &Router,
     session: &SessionStore,
 ) -> Result<usize, String> {
-    let context = session.build_context(None);
-    if !context
-        .iter()
-        .any(|entry| !entry.summary && entry.message.role == Role::User)
-    {
+    let said = session.with_context(None, |context| {
+        context
+            .iter()
+            .any(|entry| !entry.summary && entry.message.role == Role::User)
+    });
+    if !said {
         return Ok(0);
     }
     if router.resolve(&[ModelSpec::Role(ROLE.to_string())]).is_empty() {
         tracing::debug!("no model is configured for @{ROLE}; nothing is extracted");
         return Ok(0);
     }
-    let span = render_span(&context, SPAN_CHARS);
+    let span = render_span(&session.build_context(None), SPAN_CHARS);
     let existing = related(store, &span).await?;
     let mut prompt = String::from("# Existing memories\n");
     if existing.is_empty() {

@@ -956,30 +956,37 @@ impl Tui {
 
     /// Shows where a reopened session left off.
     fn recap(&mut self) {
-        let context = self.session.build_context(None);
+        let (count, last) = self.session.with_context(None, |context| {
+            let mut last: Vec<(String, azazel_ai::Message, bool)> = context
+                .iter()
+                .rev()
+                .filter(|entry| !entry.message.text().trim().is_empty())
+                .take(2)
+                .map(|entry| {
+                    (
+                        entry.id.to_string(),
+                        entry.message.as_ref().clone(),
+                        entry.summary,
+                    )
+                })
+                .collect();
+            last.reverse();
+            (context.len(), last)
+        });
         let name = self.session.name().unwrap_or_else(|| self.session.id());
-        self.info(&format!(
-            "resumed session {name} ({} messages in context)",
-            context.len()
-        ));
+        self.info(&format!("resumed session {name} ({count} messages in context)"));
         let width = self.width();
-        let tail: Vec<Line> = context
+        let tail: Vec<Line> = last
             .iter()
-            .rev()
-            .filter(|entry| !entry.message.text().trim().is_empty())
-            .take(2)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .flat_map(|entry| {
+            .flat_map(|(id, message, summary)| {
                 // When it was sent; a summary was never sent by anyone.
-                let sent = (!entry.summary)
-                    .then(|| self.session.entry(&entry.id))
+                let sent = (!summary)
+                    .then(|| self.session.entry(id))
                     .flatten()
                     .and_then(|stored| stored.timestamp.parse().ok())
                     .map(view::clock);
                 let style = self.env.config.tui.message_style;
-                view::recap(&entry.message, style, sent.as_deref(), width, &self.theme)
+                view::recap(message, style, sent.as_deref(), width, &self.theme)
             })
             .collect();
         self.say(tail);

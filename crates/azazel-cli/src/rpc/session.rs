@@ -1,13 +1,13 @@
 //! The session commands of RPC mode: reporting the session, moving between sessions and within
 //! one, and writing it out.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::sync::Arc;
 
 use azazel_agent::{AgentCmd, AgentHandle, UserInput};
-use azazel_ai::Role;
 use azazel_ai::providers::presets;
+use azazel_ai::{Message, Role};
 use azazel_core::session::{Entry, SessionSummary};
 use azazel_core::{EntryKind, SessionStore, StartSource};
 use azazel_protocol::{
@@ -76,25 +76,21 @@ fn session_row(summary: SessionSummary, matches: Vec<String>) -> SessionRow {
 /// The messages among `entries` (a branch, oldest first) as rows: all of them, or the last
 /// `limit`, or the last `limit` before the entry `before`.
 fn message_page(
-    entries: Vec<Entry>,
+    entries: &[&Entry],
     before: Option<&str>,
     limit: Option<u32>,
 ) -> Result<Vec<MessageRow>, String> {
-    let mut rows: Vec<MessageRow> = entries
-        .into_iter()
-        .filter_map(|entry| match entry.kind {
-            EntryKind::Message { message } => Some(MessageRow {
-                entry_id: entry.id,
-                timestamp: entry.timestamp,
-                message: serde_json::to_value(message).ok()?,
-            }),
+    let mut rows: Vec<(&Entry, &Message)> = entries
+        .iter()
+        .filter_map(|&entry| match &entry.kind {
+            EntryKind::Message { message } => Some((entry, message)),
             _ => None,
         })
         .collect();
     if let Some(before) = before {
         let at = rows
             .iter()
-            .position(|row| row.entry_id == before)
+            .position(|(entry, _)| entry.id == before)
             .ok_or_else(|| format!("no message `{before}` on this branch"))?;
         rows.truncate(at);
     }
@@ -102,7 +98,17 @@ fn message_page(
         let skip = rows.len().saturating_sub(limit as usize);
         rows.drain(..skip);
     }
-    Ok(rows)
+    // Only the page is turned into JSON.
+    Ok(rows
+        .into_iter()
+        .filter_map(|(entry, message)| {
+            Some(MessageRow {
+                entry_id: entry.id.clone(),
+                timestamp: entry.timestamp.clone(),
+                message: serde_json::to_value(message).ok()?,
+            })
+        })
+        .collect())
 }
 
 fn kind_name(kind: &EntryKind) -> &'static str {
@@ -148,7 +154,7 @@ fn row_text(text: &str) -> String {
     line.trim().chars().take(ROW_TEXT_CHARS).collect()
 }
 
-fn tree_row(entry: Entry, current: &HashSet<String>) -> TreeRow {
+fn tree_row(entry: &Entry, current: &HashSet<String>, commits: &HashMap<String, String>) -> TreeRow {
     let (role, text, target_id) = match &entry.kind {
         EntryKind::Message { message } => (
             Some(role_name(message.role).to_string()),
@@ -160,14 +166,15 @@ fn tree_row(entry: Entry, current: &HashSet<String>) -> TreeRow {
         EntryKind::Checkpoint { turn_entry_id, .. } => (None, None, Some(turn_entry_id.clone())),
         _ => (None, None, None),
     };
-    let resolved = matches!(&entry.kind, EntryKind::Checkpoint { commit, .. } if !commit.is_empty());
+    let resolved = matches!(&entry.kind, EntryKind::Checkpoint { commit, .. }
+        if !commit.is_empty() || commits.get(&entry.id).is_some_and(|found| !found.is_empty()));
     TreeRow {
         current: current.contains(&entry.id),
         resolved,
         kind: kind_name(&entry.kind).to_string(),
-        id: entry.id,
-        parent_id: entry.parent_id,
-        timestamp: entry.timestamp,
+        id: entry.id.clone(),
+        parent_id: entry.parent_id.clone(),
+        timestamp: entry.timestamp.clone(),
         role,
         text,
         target_id,
@@ -346,7 +353,7 @@ pub(crate) fn messages_of(
     {
         return Err(format!("no entry `{leaf}` in this session"));
     }
-    data(message_page(session.branch(leaf), before, limit)?)
+    data(session.with_branch_at(leaf, |branch| message_page(branch, before, limit))?)
 }
 
 /// `get_agent_messages`: a page of the transcript of sub-agent `agent`.
@@ -367,7 +374,7 @@ pub(crate) fn agent_messages_of(
     } else {
         Vec::new()
     };
-    data(message_page(entries, before, limit)?)
+    data(message_page(&entries.iter().collect::<Vec<_>>(), before, limit)?)
 }
 
 /// Most bytes of a tool's output one `get_tool_output` answers with.
@@ -470,23 +477,26 @@ pub(crate) fn tool_output_of(
 
 /// The rows of the tree of `session`.
 pub(crate) fn tree_of(session: &SessionStore) -> Vec<TreeRow> {
-    let mut current: HashSet<String> = session.branch(None).into_iter().map(|entry| entry.id).collect();
-    let entries = session.resolve_checkpoints(session.entries());
-    // What a run noted hangs from the branch rather than being on it.
-    for entry in &entries {
-        if entry.kind.is_journal()
-            && entry
-                .parent_id
-                .as_ref()
-                .is_some_and(|parent| current.contains(parent))
-        {
-            current.insert(entry.id.clone());
+    let mut current: HashSet<String> =
+        session.with_branch(|branch| branch.iter().map(|entry| entry.id.clone()).collect());
+    let commits = session.checkpoint_commits();
+    session.with_entries(|entries| {
+        // What a run noted hangs from the branch rather than being on it.
+        for entry in entries {
+            if entry.kind.is_journal()
+                && entry
+                    .parent_id
+                    .as_ref()
+                    .is_some_and(|parent| current.contains(parent))
+            {
+                current.insert(entry.id.clone());
+            }
         }
-    }
-    entries
-        .into_iter()
-        .map(|entry| tree_row(entry, &current))
-        .collect()
+        entries
+            .iter()
+            .map(|entry| tree_row(entry, &current, &commits))
+            .collect()
+    })
 }
 
 /// Where the command `name` that `run_command` runs comes from. The same resolution as the
@@ -566,10 +576,7 @@ impl Session {
             path: session.path().display().to_string(),
             header: serde_json::to_value(session.header()).map_err(|e| e.to_string())?,
             entries: session
-                .entries()
-                .iter()
-                .map(serde_json::to_value)
-                .collect::<Result<_, _>>()
+                .with_entries(|entries| entries.iter().map(serde_json::to_value).collect::<Result<_, _>>())
                 .map_err(|e| e.to_string())?,
             leaf: session.leaf(),
         })
@@ -610,7 +617,11 @@ impl Session {
         match opened {
             Ok(active) => {
                 self.events = active.lead.subscribe();
-                self.active = active;
+                if let Some(notice) = &active.notice {
+                    active.lead.notice(notice.clone());
+                }
+                let left = std::mem::replace(&mut self.active, active);
+                self.app.leave(&left.session, false);
             }
             Err(e) => {
                 return Err(format!(

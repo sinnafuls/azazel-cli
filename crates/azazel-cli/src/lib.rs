@@ -778,11 +778,6 @@ async fn run(cli: Cli, extensions: Vec<Box<dyn Extension>>) -> u8 {
         app.registry.bus.emit(&mut setup).await;
     }
     app.record_flags(&active.session);
-    if cli.print
-        && let Some(notice) = &active.notice
-    {
-        eprintln!("azazel: {notice}");
-    }
     if let Some(name) = cli.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
         active.session.append(azazel_core::EntryKind::SessionInfo {
             name: name.to_string(),

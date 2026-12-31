@@ -170,6 +170,10 @@ A background session locks the session it has open. Opening that session anywher
 sessions in its list. `azazel attach --take` is how you get it back. The clients attached to a background session
 are not writers: they all speak to the one process that is.
 
+A session that is open in a terminal or another foreground process is not a background session: opening it a second
+time gives [a copy of the chat](sessions-and-checkpoints.md#a-chat-that-is-open-elsewhere), and `azazel ps`,
+`attach` and `kill` do not list it.
+
 Plain `azazel` never ends there. When the session it would continue (the newest one started in this folder, with
 `[session] resume = "last"`, or the one `-c` names) runs in the background, as one started from the browser by
 `azazel remote` does, the UI attaches to it as `azazel attach <id>` would, and says so first. A prompt on the
@@ -273,8 +277,8 @@ Where the prompt goes:
 - With `--session <id>` every run goes to that session. When a background session has it open, the prompt is sent
   to it: it starts on it at once when it has nothing to do, and after its current work otherwise. When none has, a
   background session is started on it. A session you have open in the interactive UI at that moment is not held by
-  a background session, and a run would write to it beside you: give `--session` a session that only background
-  runs use.
+  a background session, so a run that comes due then is skipped, and the schedule shows why. A one-off schedule ends
+  there, as it does when its check says no. Give `--session` a session that only background runs use.
 
 Schedules are kept per project, in `~/.azazel/projects/<project>/schedules.json`, not in the repository: a checkout
 never brings schedules with it.

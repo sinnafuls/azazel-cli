@@ -1,5 +1,6 @@
 //! `todo` and `ask_user`.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -58,7 +59,7 @@ impl TodoStore {
     /// Makes the lists what a session's transcript says they are: `agent` gets the list `branch`
     /// last recorded (see [`recorded`]) and every other agent's list goes, because their agents
     /// ended with the session that was open before.
-    pub fn rehydrate(&self, agent: &str, branch: &[Entry]) {
+    pub fn rehydrate<E: Borrow<Entry>>(&self, agent: &str, branch: &[E]) {
         let items = recorded(branch);
         let mut lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
         lists.clear();
@@ -104,12 +105,12 @@ fn items_of(value: &Value) -> Option<Vec<TodoItem>> {
 
 /// The task list a branch of a session ends with: the items of the last `todo` call that
 /// succeeded, or of the user's later change to them.
-pub fn recorded(branch: &[Entry]) -> Vec<TodoItem> {
+pub fn recorded<E: Borrow<Entry>>(branch: &[E]) -> Vec<TodoItem> {
     // Calls whose result has not been seen yet, by call id.
     let mut asked: HashMap<&str, &Value> = HashMap::new();
     let mut current = Vec::new();
     for entry in branch {
-        match &entry.kind {
+        match &entry.borrow().kind {
             EntryKind::Custom { custom_type, data } if custom_type == TODO_ENTRY => {
                 if let Some(items) = items_of(data) {
                     current = items;

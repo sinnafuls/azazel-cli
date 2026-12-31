@@ -170,6 +170,16 @@ pub async fn run(app: &App, active: &Active, what: What<'_>, format: OutputForma
         StartSource::Startup
     })
     .await;
+    // What opening the session had to say, such as that this is a copy of it.
+    if let Some(text) = &active.notice {
+        match format {
+            OutputFormat::Text => eprintln!("azazel: {text}"),
+            OutputFormat::Json => {
+                let notice = AgentEvent::Notice { text: text.clone() };
+                println!("{}", event_json(&active.lead.id, &notice));
+            }
+        }
+    }
     let mut events = active.lead.subscribe();
     let started = match prompt {
         Some((prompt, images)) => app

@@ -181,7 +181,7 @@ pub fn report(app: &App, active: &Active, args: &str) -> Result<String, String> 
 /// What can be said before the lead has sent a request.
 fn before_any_request(app: &App, active: &Active) -> String {
     use azazel_agent::ToolSource;
-    let messages = active.session.build_context(None).len();
+    let messages = active.session.with_context(None, |context| context.len());
     let tools = app.registry.tools.tools(active.lead.info()).len();
     format!(
         "no request has been sent in this session yet\nmessages waiting to be sent: {messages}\ntools offered: {tools}"

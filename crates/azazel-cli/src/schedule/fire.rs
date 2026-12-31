@@ -303,6 +303,22 @@ async fn fire_at(scheduler: &Scheduler, wanted: &str, scheduled: bool, now: &Zon
         record(scheduler, &schedule, now.timestamp(), &skipped);
         return skipped;
     }
+    // A chat that is open in a terminal would be copied, and again by every run after this one.
+    // Looked at before the checks, so that what a `changes` check saw is not used up.
+    if let Target::Session(session) = &schedule.target
+        && running::claimed(home, session)
+        && running::host_of(home, session).is_none()
+    {
+        let why = "the session it goes to is open in another azazel process";
+        if matches!(schedule.when, When::At(_)) {
+            let why = format!("ended: {why} at its time");
+            scheduler.end(&schedule, &why, now.timestamp());
+            return Ok(Fired::Ended(why));
+        }
+        let skipped = Ok(Fired::Skipped(format!("skipped: {why}")));
+        record(scheduler, &schedule, now.timestamp(), &skipped);
+        return skipped;
+    }
     match admit(scheduler, &schedule, now).await {
         Admit::Go => {}
         Admit::End(why) => return Ok(Fired::Ended(why)),
@@ -557,6 +573,29 @@ mod tests {
             ))
         );
         assert!(scheduler.resume(&schedule.id).unwrap_err().contains("has ended"));
+    }
+
+    #[tokio::test]
+    async fn a_run_for_a_chat_that_is_open_is_skipped_instead_of_copying_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let scheduler = scheduler(dir.path());
+        let now = Zoned::now();
+        let schedule = scheduler
+            .add(
+                When::parse("every 10m", &now).unwrap(),
+                "go",
+                Target::Session("s-1".into()),
+                Vec::new(),
+                Options::default(),
+            )
+            .unwrap();
+        let _open = running::claim_session(&scheduler.paths.home, "s-1")
+            .unwrap()
+            .unwrap();
+        let fired = fire_at(&scheduler, &schedule.id, false, &now).await;
+        let why = "skipped: the session it goes to is open in another azazel process";
+        assert_eq!(fired, Ok(Fired::Skipped(why.into())));
+        assert_eq!(kept(&scheduler, &schedule.id).last_result.as_deref(), Some(why));
     }
 
     #[tokio::test]

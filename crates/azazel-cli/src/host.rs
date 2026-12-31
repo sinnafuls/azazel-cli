@@ -635,24 +635,25 @@ impl Host {
     /// Where the session stands, for a client that attaches now.
     fn snapshot(&self) -> Snapshot {
         let tail = self.app.session().map_or_else(Vec::new, |session| {
-            let mut rows: Vec<MessageRow> = session
-                .branch(None)
-                .into_iter()
-                .rev()
-                .filter_map(|entry| match entry.kind {
-                    azazel_core::EntryKind::Message { message } => Some(MessageRow {
-                        entry_id: entry.id,
-                        timestamp: entry.timestamp,
-                        message: serde_json::to_value(message).ok()?,
-                    }),
-                    _ => None,
-                })
-                .take(TAIL)
-                .scan(0usize, |bytes, row| {
-                    *bytes += row.message.to_string().len();
-                    (*bytes <= TAIL_BYTES).then_some(row)
-                })
-                .collect();
+            let mut rows: Vec<MessageRow> = session.with_branch(|branch| {
+                branch
+                    .iter()
+                    .rev()
+                    .filter_map(|entry| match &entry.kind {
+                        azazel_core::EntryKind::Message { message } => Some(MessageRow {
+                            entry_id: entry.id.clone(),
+                            timestamp: entry.timestamp.clone(),
+                            message: serde_json::to_value(message).ok()?,
+                        }),
+                        _ => None,
+                    })
+                    .take(TAIL)
+                    .scan(0usize, |bytes, row| {
+                        *bytes += row.message.to_string().len();
+                        (*bytes <= TAIL_BYTES).then_some(row)
+                    })
+                    .collect()
+            });
             rows.reverse();
             rows
         });

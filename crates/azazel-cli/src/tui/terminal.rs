@@ -219,17 +219,18 @@ impl Tui {
 
     /// The replies of the agent on the current branch, newest first.
     fn reply_texts(&self) -> Vec<String> {
-        self.session
-            .branch(None)
-            .into_iter()
-            .rev()
-            .filter_map(|entry| match entry.kind {
-                EntryKind::Message { message } if message.role == MessageRole::Assistant => {
-                    Some(message.text()).filter(|text| !text.trim().is_empty())
-                }
-                _ => None,
-            })
-            .collect()
+        self.session.with_branch(|branch| {
+            branch
+                .iter()
+                .rev()
+                .filter_map(|entry| match &entry.kind {
+                    EntryKind::Message { message } if message.role == MessageRole::Assistant => {
+                        Some(message.text()).filter(|text| !text.trim().is_empty())
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
     }
 
     /// `/open`: the last link of the last reply; `/open <n>`: its n-th link; `/open diagram`:

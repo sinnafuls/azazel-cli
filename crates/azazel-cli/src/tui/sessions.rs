@@ -1107,19 +1107,20 @@ impl Tui {
         // What the file does not hold: prompts of a run that keeps nothing, and those of a
         // session from before the history was kept.
         let mut seen: HashSet<String> = rows.iter().map(|(sent, _)| sent.clone()).collect();
-        let earlier = self.prompts.iter().rev().cloned().chain(
-            self.session
-                .branch(None)
-                .into_iter()
+        let said: Vec<String> = self.session.with_branch(|branch| {
+            branch
+                .iter()
                 .rev()
-                .filter_map(|entry| match entry.kind {
+                .filter_map(|entry| match &entry.kind {
                     EntryKind::Message { message } if message.role == MessageRole::User => {
                         Some(retry::typed(&message.text()).to_string())
                     }
                     _ => None,
                 })
-                .filter(|sent| retry::is_prompt(sent)),
-        );
+                .filter(|sent| retry::is_prompt(sent))
+                .collect()
+        });
+        let earlier = self.prompts.iter().rev().cloned().chain(said);
         for sent in earlier {
             if !sent.trim().is_empty() && seen.insert(sent.clone()) {
                 rows.push((sent, "this session".to_string()));

@@ -2,6 +2,7 @@
 //! compaction summarised away and what eliding took out of old tool results. It reads the branch
 //! the conversation is on and changes nothing.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 
 use async_trait::async_trait;
@@ -96,11 +97,12 @@ struct Call<'a> {
 }
 
 /// The branch as items, and the files its `read`, `write` and `edit` calls touched.
-fn index(branch: &[Entry], cwd: &std::path::Path) -> (Vec<Item>, Vec<Touch>) {
+fn index<E: Borrow<Entry>>(branch: &[E], cwd: &std::path::Path) -> (Vec<Item>, Vec<Touch>) {
     let mut items = Vec::new();
     let mut touches = Vec::new();
     let mut calls: HashMap<&str, Call> = HashMap::new();
     for entry in branch {
+        let entry = entry.borrow();
         let (label, text, searched) = match &entry.kind {
             EntryKind::Compaction { summary, .. } => (
                 "summary".to_string(),
@@ -314,16 +316,18 @@ fn hits_text(hits: &[(&Item, String)], limit: usize, order: &str) -> String {
 impl SessionRecallTool {
     /// The branch the calling agent's conversation is on: the open session for the lead, its
     /// own transcript for a sub-agent.
-    fn branch(ctx: &ToolCtx) -> Result<Vec<Entry>, String> {
+    fn indexed(ctx: &ToolCtx) -> Result<(Vec<Item>, Vec<Touch>), String> {
         let session = ctx
             .services
             .get::<SessionStore>()
             .ok_or_else(|| "no session is open".to_string())?;
         if ctx.agent.depth == 0 {
-            return Ok(session.branch(None));
+            return Ok(session.with_branch(|branch| index(branch, &ctx.cwd)));
         }
         let path = session.agent_transcript(&ctx.agent_id);
-        SessionStore::branch_of(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+        let branch =
+            SessionStore::branch_of(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        Ok(index(&branch, &ctx.cwd))
     }
 
     fn run(input: Input, items: &[Item], touches: &[Touch]) -> Result<String, String> {
@@ -518,11 +522,10 @@ impl Tool for SessionRecallTool {
             Ok(input) => input,
             Err(error) => return error,
         };
-        let branch = match Self::branch(ctx) {
-            Ok(branch) => branch,
+        let (items, touches) = match Self::indexed(ctx) {
+            Ok(indexed) => indexed,
             Err(why) => return ToolOutput::error(why),
         };
-        let (items, touches) = index(&branch, &ctx.cwd);
         match Self::run(input, &items, &touches) {
             Ok(text) => ToolOutput::text(text),
             Err(why) => ToolOutput::error(why),

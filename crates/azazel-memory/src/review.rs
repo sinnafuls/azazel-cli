@@ -239,15 +239,18 @@ impl Review {
         let Some(session) = services.get::<SessionStore>() else {
             return;
         };
-        let entries = session.build_context(None);
-        let from = entries
-            .iter()
-            .rposition(|e| !e.summary && e.message.role == Role::User)
-            .unwrap_or(0);
-        let calls: usize = entries[from..]
-            .iter()
-            .map(|e| e.message.tool_calls().count())
-            .sum();
+        // Where the last turn starts, and how many tools it called.
+        let (from, calls) = session.with_context(None, |context| {
+            let from = context
+                .iter()
+                .rposition(|e| !e.summary && e.message.role == Role::User)
+                .unwrap_or(0);
+            let calls: usize = context[from..]
+                .iter()
+                .map(|e| e.message.tool_calls().count())
+                .sum();
+            (from, calls)
+        });
         if calls < self.cfg.min_tool_calls as usize || azazel_core::limits::reached(&services) {
             return;
         }
@@ -258,6 +261,7 @@ impl Review {
         {
             return;
         }
+        let entries = session.build_context(None);
         let review = self.clone();
         tokio::spawn(async move {
             let _running = Running(&review.running);

@@ -95,26 +95,33 @@ impl Tui {
     /// The checkpoint to compare with: the session's first, or the one taken before the last
     /// prompt. A checkpoint a rewind left behind precedes no prompt and is not one of these.
     fn checkpoint(&self, first: bool) -> Option<String> {
-        let mut newest = None;
-        let mut before_prompt = None;
-        for entry in self.session.resolve_checkpoints(self.session.branch(None)) {
-            match entry.kind {
-                // A checkpoint whose snapshot failed is no base: the prompt after it has none.
-                EntryKind::Checkpoint { commit, .. } => newest = (!commit.is_empty()).then_some(commit),
-                EntryKind::Message { message }
-                    if message.role == MessageRole::User && !super::slash::is_note(&message.text()) =>
-                {
-                    if first && before_prompt.is_some() {
-                        continue;
+        let commits = self.session.checkpoint_commits();
+        self.session.with_branch(|branch| {
+            let mut newest = None;
+            let mut before_prompt = None;
+            for entry in branch {
+                match &entry.kind {
+                    // A checkpoint whose snapshot failed is no base: the prompt after it has none.
+                    EntryKind::Checkpoint { commit, .. } => {
+                        newest = Some(commit)
+                            .filter(|commit| !commit.is_empty())
+                            .or_else(|| commits.get(&entry.id).filter(|commit| !commit.is_empty()));
                     }
-                    if let Some(commit) = &newest {
-                        before_prompt = Some(commit.clone());
+                    EntryKind::Message { message }
+                        if message.role == MessageRole::User && !super::slash::is_note(&message.text()) =>
+                    {
+                        if first && before_prompt.is_some() {
+                            continue;
+                        }
+                        if let Some(commit) = newest {
+                            before_prompt = Some(commit.clone());
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        before_prompt
+            before_prompt
+        })
     }
 
     async fn checkpoint_diff(&mut self, whole_session: bool) {

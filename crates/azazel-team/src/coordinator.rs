@@ -1,6 +1,7 @@
 //! Coordinator mode: the lead plans and delegates. While the mode is on the lead is offered the
 //! team tools and tools that look things up, and nothing that edits files or runs commands.
 
+use std::borrow::Borrow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -65,8 +66,8 @@ pub fn entry(on: bool) -> String {
 }
 
 /// The mode a session branch was last left in; `None` when it never recorded one.
-pub fn recorded(branch: &[Entry]) -> Option<bool> {
-    branch.iter().rev().find_map(|entry| match &entry.kind {
+pub fn recorded<E: Borrow<Entry>>(branch: &[E]) -> Option<bool> {
+    branch.iter().rev().find_map(|entry| match &entry.borrow().kind {
         EntryKind::ModeChange { mode } => match mode.strip_prefix(ENTRY_PREFIX)? {
             "on" => Some(true),
             "off" => Some(false),
@@ -411,7 +412,7 @@ mod tests {
                 mode: mode.to_string(),
             },
         };
-        assert_eq!(recorded(&[]), None);
+        assert_eq!(recorded::<Entry>(&[]), None);
         assert_eq!(recorded(&[entry_of(1, "plan")]), None);
         let branch = [
             entry_of(1, &entry(true)),

@@ -2,6 +2,7 @@
 //! run it with `tools.run(name, input)`. One file per script, `<name>.luau`, with a frontmatter
 //! header, in `~/.azazel/scripts/` and (in a trusted project) `.azazel/scripts/`.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -251,7 +252,7 @@ pub fn show_text(script: &SavedScript) -> String {
 
 /// The source of the newest `eval` call in `branch` that ran Luau in the foreground and
 /// succeeded.
-pub fn last_luau_eval(branch: &[Entry]) -> Option<String> {
+pub fn last_luau_eval<E: Borrow<Entry>>(branch: &[E]) -> Option<String> {
     let mut failed: HashMap<&str, bool> = HashMap::new();
     for entry in branch {
         if let EntryKind::Message {
@@ -261,7 +262,7 @@ pub fn last_luau_eval(branch: &[Entry]) -> Option<String> {
                     content,
                     ..
                 },
-        } = &entry.kind
+        } = &entry.borrow().kind
         {
             for block in content {
                 if let Block::ToolResult {
@@ -274,7 +275,7 @@ pub fn last_luau_eval(branch: &[Entry]) -> Option<String> {
         }
     }
     branch.iter().rev().find_map(|entry| {
-        let EntryKind::Message { message } = &entry.kind else {
+        let EntryKind::Message { message } = &entry.borrow().kind else {
             return None;
         };
         message.content.iter().rev().find_map(|block| {
@@ -317,7 +318,7 @@ impl CommandHandler for ScriptCommand {
                 let Some(session) = ctx.services.get::<SessionStore>() else {
                     return CommandOutcome::Error("no session is open".into());
                 };
-                let Some(source) = last_luau_eval(&session.branch(None)) else {
+                let Some(source) = session.with_branch(|branch| last_luau_eval(branch)) else {
                     return CommandOutcome::Error(
                         "this session has no successful Luau `eval` to save; run one first".into(),
                     );

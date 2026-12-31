@@ -154,19 +154,15 @@ impl Goals {
     /// Binds the goals to an opened session. A goal the session's transcript shows as unfinished
     /// comes back paused.
     pub fn attach(&self, lead: AgentHandle, session: Arc<SessionStore>, checkpoints: Arc<Checkpoints>) {
-        let unfinished = session
-            .branch(None)
-            .into_iter()
-            .rev()
-            .find_map(|entry| match entry.kind {
-                EntryKind::Goal {
-                    goal_id,
-                    objective,
-                    status,
-                    iteration,
-                } => Some((goal_id, objective, status, iteration)),
-                _ => None,
-            });
+        let unfinished = session.latest(None, |entry| match &entry.kind {
+            EntryKind::Goal {
+                goal_id,
+                objective,
+                status,
+                iteration,
+            } => Some((goal_id.clone(), objective.clone(), status.clone(), *iteration)),
+            _ => None,
+        });
         let goal = unfinished.and_then(|(id, objective, status, iteration)| {
             let status = GoalStatus::parse(&status)?;
             (status.is_open() || status == GoalStatus::Paused).then(|| Goal {
@@ -250,11 +246,12 @@ impl Goals {
         };
         let mut state = self.state();
         let number = state.session.as_ref().map_or(0, |session| {
-            session
-                .entries()
-                .iter()
-                .filter(|entry| matches!(entry.kind, EntryKind::Goal { .. }))
-                .count()
+            session.with_entries(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| matches!(entry.kind, EntryKind::Goal { .. }))
+                    .count()
+            })
         });
         state.goal = Some(Goal {
             id: format!("goal-{}", number + 1),

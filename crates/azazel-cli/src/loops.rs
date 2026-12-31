@@ -285,14 +285,16 @@ fn rendered(message: &Message) -> String {
 fn evidence(session: &SessionStore) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut size = 0;
-    for entry in session.build_context(None).iter().rev() {
-        let part = rendered(&entry.message);
-        size += part.chars().count();
-        if size > EVIDENCE_CHARS && !parts.is_empty() {
-            break;
+    session.with_context(None, |context| {
+        for entry in context.iter().rev() {
+            let part = rendered(&entry.message);
+            size += part.chars().count();
+            if size > EVIDENCE_CHARS && !parts.is_empty() {
+                break;
+            }
+            parts.push(part);
         }
-        parts.push(part);
-    }
+    });
     parts.reverse();
     parts.concat()
 }

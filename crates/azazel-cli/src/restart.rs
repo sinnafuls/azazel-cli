@@ -93,6 +93,11 @@ pub(crate) fn request(args: Vec<OsString>, moving: Option<Move>) {
     *REQUESTED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Request { args, moving });
 }
 
+/// Whether azazel is to start again, and so open the session that is open now.
+pub(crate) fn requested() -> bool {
+    REQUESTED.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+}
+
 /// What [`request`] asked for, if anything.
 pub(crate) fn take() -> Option<Request> {
     REQUESTED.lock().unwrap_or_else(PoisonError::into_inner).take()

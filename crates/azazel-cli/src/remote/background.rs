@@ -52,6 +52,9 @@ pub struct BackgroundSessions {
     update_asked: std::sync::atomic::AtomicU64,
     /// Held while a session is gone on with, so that two requests for one session start one host.
     resuming: tokio::sync::Mutex<()>,
+    /// Sessions that were open in a terminal and are gone on with in a copy: the original's id,
+    /// with the host that has the copy and the copy's id.
+    copies: std::sync::Mutex<BTreeMap<String, (String, String)>>,
     /// Held from counting the running sessions until the new one is started, so that parallel starts
     /// cannot pass `max_sessions` together.
     starting: tokio::sync::Mutex<()>,
@@ -262,6 +265,7 @@ impl BackgroundSessions {
             #[cfg(feature = "serve")]
             machines: std::sync::OnceLock::new(),
             resuming: tokio::sync::Mutex::new(()),
+            copies: std::sync::Mutex::default(),
             starting: tokio::sync::Mutex::new(()),
             keys_file: tokio::sync::Mutex::new(()),
             logins: crate::login::PendingLogins::default(),
@@ -308,12 +312,26 @@ impl BackgroundSessions {
             .ok_or_else(|| StartError::Refused("connected machines are not available here".to_string()))
     }
 
-    /// The background session that has the saved session `session_id` open, if one does.
+    /// The background session that has the saved session `session_id` open, if one does: or
+    /// the copy of it, for as long as the original stays open in a terminal.
     async fn host_of(&self, session_id: &str) -> Result<Option<String>, StartError> {
         let (home, session) = (self.paths.home.clone(), session_id.to_string());
-        tokio::task::spawn_blocking(move || running::host_of(&home, &session))
-            .await
-            .map_err(|e| StartError::Failed(e.to_string()))
+        let copy = self
+            .copies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned();
+        tokio::task::spawn_blocking(move || {
+            running::host_of(&home, &session).or_else(|| {
+                let (host, copy) = copy?;
+                // It may have ended, or moved on to another session since.
+                let there = running::host_of(&home, &copy)? == host;
+                (there && running::claimed(&home, &session)).then_some(host)
+            })
+        })
+        .await
+        .map_err(|e| StartError::Failed(e.to_string()))
     }
 
     /// Notes a background session a browser has through this server, for the note on quitting.
@@ -1033,9 +1051,17 @@ impl Sessions for BackgroundSessions {
         match crate::detach::start(home, args, &id).await {
             Ok(()) => {
                 self.note_started(&id);
-                let session =
-                    resumed.or_else(|| running::read_entry(home, &id).map(|entry| entry.session_id));
-                if let Some(session) = session {
+                // What the host has open: a copy when the session was open in a terminal.
+                let session = running::read_entry(home, &id).map(|entry| entry.session_id);
+                if let (Some(original), Some(copy)) = (&resumed, &session)
+                    && original != copy
+                {
+                    self.copies
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(original.clone(), (id.clone(), copy.clone()));
+                }
+                if let Some(session) = session.or(resumed) {
                     self.own(session);
                 }
                 drop(gate);
