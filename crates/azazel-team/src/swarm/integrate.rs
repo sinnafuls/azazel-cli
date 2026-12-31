@@ -958,6 +958,7 @@ async fn discard(
 
 /// A worktree at `base`: the records are made to their end, the checkout, which runs the repository's
 /// filters, can be stopped, and a checkout that fails or is stopped here leaves nothing behind.
+/// With it comes its git directory as it was before anything of the repository ran in it.
 async fn new_worktree(
     project: &Path,
     top: &Path,
@@ -965,7 +966,7 @@ async fn new_worktree(
     session_short: &str,
     id: &str,
     base: &str,
-) -> Result<Worktree, String> {
+) -> Result<(Worktree, Option<PathBuf>), String> {
     let create = worktree::create_with(project, worktrees_dir, session_short, id, Some(base), false);
     let made = hookless(create).await?;
     let worktrees = canonical(worktrees_dir);
@@ -977,7 +978,7 @@ async fn new_worktree(
         }
         return Err(format!("could not check out the worktree: {why}"));
     }
-    Ok(made)
+    Ok((made, admin.ok()))
 }
 
 /// A private copy of the index in the git directory `admin`.
@@ -1073,9 +1074,22 @@ impl Integration {
         let lock_file = common_dir(&top).await?.join(format!("azazel-swarm-{run}.lock"));
         let locked = lock_run(&lock_file)?;
         reclaim(&top, &setup.worktrees_dir, &run).await?;
-        let worktree = new_worktree(&project, &top, &setup.worktrees_dir, "swarm", &run, "HEAD").await?;
+        let (worktree, pinned) =
+            new_worktree(&project, &top, &setup.worktrees_dir, "swarm", &run, "HEAD").await?;
         let worktrees = canonical(&setup.worktrees_dir);
-        let admin = linked_git_dir(&top, &worktrees, &worktree.path).await?;
+        let checked = match linked_git_dir(&top, &worktrees, &worktree.path).await {
+            Ok(admin) => git_settings(&top, &admin).await.map(|settings| (admin, settings)),
+            Err(why) => Err(why),
+        };
+        let (admin, settings) = match checked {
+            Ok(checked) => checked,
+            Err(why) => {
+                if let Err(e) = discard(&top, &worktrees, pinned.as_deref(), &worktree).await {
+                    tracing::warn!("could not remove the integration worktree: {e}");
+                }
+                return Err(why);
+            }
+        };
         let head = StdMutex::new(worktree.base.clone());
         let this = Integration {
             setup,
@@ -1087,11 +1101,9 @@ impl Integration {
             lock: Arc::default(),
             lock_file,
             head,
-            settings: Vec::new(),
+            settings,
             notices: StdMutex::default(),
         };
-        let mut this = this;
-        this.settings = git_settings(&this.top, &this.admin).await?;
         // Written down with or without contracts: a resumed run holds the branch to it.
         this.note(&this.head(), None);
         let committed = this.commit_contracts(contracts).await;
@@ -1421,7 +1433,8 @@ impl Integration {
         let tip = self.head();
         let project = &self.setup.checker.project_root;
         let dir = &self.setup.worktrees_dir;
-        new_worktree(project, &self.top, dir, session_short, id, &tip).await
+        let made = new_worktree(project, &self.top, dir, session_short, id, &tip).await?;
+        Ok(made.0)
     }
 
     /// The trailers of the merges on the branch that start with `trailer`.
@@ -3383,6 +3396,20 @@ mod tests {
         assert!(integration.path().join("a.txt").exists());
         // A run that did start is not taken over.
         assert!(Integration::start(fixture.setup(), &[]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_start_that_fails_after_the_checkout_leaves_nothing() {
+        let fixture = Fixture::repository();
+        // Read for the run's settings, once the worktree is made: it cannot be read as a file.
+        let exclude = fixture.root.join(".git/info/exclude");
+        let _ = std::fs::remove_file(&exclude);
+        std::fs::create_dir_all(&exclude).unwrap();
+
+        assert!(Integration::start(fixture.setup(), &[]).await.is_err());
+
+        assert_eq!(git_ok(&fixture.root, &["branch", "--list", "azazel/*"]), "");
+        assert!(!fixture.root.join(".azazel/worktrees/r1").exists());
     }
 
     #[tokio::test]
