@@ -1004,6 +1004,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_folder_of_a_clone_laid_out_as_a_bare_repository_runs_nothing() {
+        let repo = Repo::new().await;
+        repo.write("inner/HEAD", "ref: refs/heads/main\n");
+        repo.write("inner/objects/keep", "");
+        repo.write("inner/refs/keep", "");
+        let config = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n";
+        repo.write("inner/config", config);
+        repo.write("inner/a.txt", "one\n");
+        repo.write("inner/.gitattributes", "*.txt filter=x\n");
+        let inner = repo.path().join("inner");
+        // Named outright, as whoever built the trap would: it has a tracked file to filter.
+        run(&inner, &["--git-dir=.", "add", "a.txt"]).await.unwrap();
+        let filter = "[filter \"x\"]\n\tclean = \"echo ran > ../ran; cat\"\n";
+        repo.write("inner/config", &format!("{config}{filter}"));
+        repo.write("inner/a.txt", "changed\n");
+
+        assert!(run(&inner, &["status"]).await.is_err());
+        assert!(run_net(&inner, &["status"], repo.path()).await.is_err());
+        assert!(!repo.path().join("ran").exists());
+    }
+
+    #[tokio::test]
     async fn changed_files_are_counted_until_they_are_committed() {
         let outside = tempfile::tempdir().unwrap();
         // A directory of its own, so that no repository above the temporary one answers.
