@@ -87,6 +87,9 @@ A provider you configure under another name counts when its address is one of th
 `cloudcode-pa.googleapis.com`, `api.x.ai`). Gateways and compatible endpoints (OpenRouter, Bedrock, Vertex, Azure,
 local servers) are not asked.
 
+Anthropic may pause a long turn that uses its server tools (`pause_turn`). The reply is then sent back and the
+model goes on, at most five times in a row, each request counted in the usage. This holds in the conversation too.
+
 Each query is one request of its own on the lead's first model, with the lead's credentials, whichever agent called
 the tool. It carries no part of the conversation: only the query, `site`, `recency` and `limit`, and an instruction
 to search and cite. The model's thinking level is left off. The results are read from the citations of the answer,

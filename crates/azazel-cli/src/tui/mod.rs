@@ -1568,6 +1568,9 @@ impl Tui {
                 match stop {
                     StopReason::Aborted => self.info("interrupted"),
                     StopReason::Length => self.warn("the reply was cut off at the model's output limit"),
+                    StopReason::Pause => {
+                        self.warn("the provider paused the reply too often; send a message to go on")
+                    }
                     _ => {}
                 }
             }

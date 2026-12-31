@@ -300,6 +300,43 @@ fn thinking_tool_fixture_keeps_signature_and_block_order() {
 }
 
 #[test]
+fn a_paused_reply_goes_back_as_it_is_with_nothing_after_it() {
+    let search = json!({"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {}});
+    let mut records = vec![message_start()];
+    records.extend(text_block(0, "Looking."));
+    records.extend([
+        block_start(1, search),
+        block_stop(1),
+        message_delta("pause_turn"),
+        message_stop(),
+    ]);
+    let events = decode(&sse(&records));
+    let paused = done(&events).clone();
+    assert_eq!(paused.meta.as_ref().unwrap().stop, StopReason::Pause);
+
+    let mut req = request(vec![Message::user("news?"), paused.clone()]);
+    req.tail = vec![SystemPart {
+        text: "note".into(),
+        name: String::new(),
+        cache_boundary: false,
+    }];
+    let body = build(&req);
+    let messages = body["messages"].as_array().unwrap();
+    // The server call that has not run yet stays, and the note does not follow the reply.
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["content"][1]["type"], "server_tool_use");
+    assert!(messages[0]["content"].to_string().contains("note"));
+
+    // Anywhere else a server call without its result is still left out.
+    let later = build(&request(vec![
+        Message::user("news?"),
+        paused,
+        Message::user("and?"),
+    ]));
+    assert!(!later["messages"].to_string().contains("server_tool_use"));
+}
+
+#[test]
 fn a_reply_cut_off_keeps_its_streaming_text_but_no_half_thinking_or_call() {
     let records = [
         message_start(),

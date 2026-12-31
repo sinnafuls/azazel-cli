@@ -185,7 +185,13 @@ pub enum StopReason {
     ToolUse,
     Error,
     Aborted,
+    /// The provider stopped a long turn with its own tools part-way; sending the reply back as it
+    /// is, with nothing after it, lets the model go on.
+    Pause,
 }
+
+/// How many paused replies in a row are sent back before the turn is left as it is.
+pub const MAX_PAUSES: u32 = 5;
 
 /// Token counts for one response. `input` excludes cached tokens, which are counted in `cache_read`
 /// and `cache_write`; `reasoning` is the part of `output` spent on reasoning.

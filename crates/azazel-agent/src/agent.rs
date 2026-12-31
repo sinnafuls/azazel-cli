@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use azazel_ai::router::{RouteEvent, RouteState};
 use azazel_ai::{
-    AiError, Block, INVALID_JSON_KEY, Message, ModelRef, ModelSpec, Request, RequestOrigin, Role, Router,
-    StopReason, StreamEvent, SystemPart, ThinkingLevel, ToolSpec, Usage,
+    AiError, Block, INVALID_JSON_KEY, MAX_PAUSES, Message, ModelRef, ModelSpec, Request, RequestOrigin, Role,
+    Router, StopReason, StreamEvent, SystemPart, ThinkingLevel, ToolSpec, Usage,
 };
 use futures::StreamExt;
 use serde_json::Value;
@@ -51,6 +51,7 @@ fn stop_name(stop: StopReason) -> &'static str {
         StopReason::ToolUse => "tool_use",
         StopReason::Error => "error",
         StopReason::Aborted => "aborted",
+        StopReason::Pause => "pause",
     }
 }
 
@@ -959,12 +960,14 @@ impl Actor {
         let mut shrunk = false;
         let mut final_report = false;
         let mut rule_stops = 0u32;
+        let mut pauses = 0u32;
         loop {
             if cancel.is_cancelled() {
                 return Ok(StopReason::Aborted);
             }
             turn += 1;
-            if !final_report && self.core.limits.max_turns.is_some_and(|max| turn > max) {
+            // The note would follow a paused reply, so it waits for the continuation.
+            if !final_report && pauses == 0 && self.core.limits.max_turns.is_some_and(|max| turn > max) {
                 self.core.push_note(TURN_LIMIT_TEXT);
                 final_report = true;
             }
@@ -981,7 +984,10 @@ impl Actor {
 
             let mut chain = self.inbox.chain.clone();
             let thinking = self.inbox.thinking;
-            if let Err(error) = self.inbox.drive(self.core.maintain_context(&chain, cancel)).await {
+            // Not between a paused reply and its continuation, which must follow it unchanged.
+            if pauses == 0
+                && let Err(error) = self.inbox.drive(self.core.maintain_context(&chain, cancel)).await
+            {
                 tracing::warn!("compaction skipped: {error}");
             }
             let (request, mut tools) = self
@@ -1121,6 +1127,15 @@ impl Actor {
                 context_tokens,
                 context_window,
             });
+
+            if stop == StopReason::Pause && !final_report && pauses < MAX_PAUSES {
+                // What the user typed meanwhile waits: nothing may follow a paused reply.
+                pauses += 1;
+                self.inbox.drive(self.core.hooks.turn_end(&self.core.info)).await;
+                self.core.emit(AgentEvent::TurnEnd);
+                continue;
+            }
+            pauses = 0;
 
             if calls.is_empty() || final_report {
                 self.inbox.drive(self.core.hooks.turn_end(&self.core.info)).await;

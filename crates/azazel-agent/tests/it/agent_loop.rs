@@ -1949,6 +1949,46 @@ async fn an_overflow_whose_summary_fails_drops_turns_and_retries_once() {
     assert_eq!(last_user_text(retried), "third task");
 }
 
+fn paused(text: &str) -> MockStep {
+    let mut step = cut_off(text);
+    if let Some(StreamEvent::Done { message }) = step.events.first_mut()
+        && let Some(meta) = &mut message.meta
+    {
+        meta.stop = StopReason::Pause;
+        meta.usage.output = 10;
+    }
+    step
+}
+
+#[tokio::test]
+async fn a_paused_reply_is_sent_back_until_the_model_is_done_or_it_pauses_too_often() {
+    let mut session = start(Setup::default());
+    session.mock.push("a", paused("part one"));
+    session.mock.push("a", MockStep::text("part two"));
+    let events = session.run("go").await;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::Idle {
+            stop: StopReason::Stop
+        })
+    ));
+    let requests = session.mock.requests_for("a");
+    let last = requests[1].messages.last().unwrap();
+    assert_eq!((last.role, last.text().as_str()), (Role::Assistant, "part one"));
+    assert_eq!(last.meta.as_ref().unwrap().usage.output, 10);
+
+    for _ in 0..=azazel_ai::MAX_PAUSES {
+        session.mock.push("a", paused("still"));
+    }
+    let events = session.run("again").await;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::Idle {
+            stop: StopReason::Pause
+        })
+    ));
+}
+
 fn cut_off(text: &str) -> MockStep {
     let meta = azazel_ai::AssistantMeta {
         provider: "mock".into(),
