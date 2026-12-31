@@ -132,6 +132,16 @@ impl Message {
         out
     }
 
+    /// The text this reply answers with. A paused reply and what goes on from it are one, so
+    /// `carried` holds the parts so far; give every reply of a run the same one.
+    pub fn answer_text(&self, carried: &mut String) -> String {
+        let text = std::mem::take(carried) + &self.text();
+        if self.meta.as_ref().is_some_and(|m| m.stop == StopReason::Pause) {
+            carried.clone_from(&text);
+        }
+        text
+    }
+
     /// `(id, name, input)` of each tool call, in order.
     pub fn tool_calls(&self) -> impl Iterator<Item = (&str, &str, &Value)> {
         self.content.iter().filter_map(|b| match b {

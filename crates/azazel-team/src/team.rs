@@ -1245,6 +1245,7 @@ The agent left these terminals running (use or stop them with the pty tool):
         }
 
         let mut said = String::new();
+        let mut carried = String::new();
         while let Some(event) = events.recv().await {
             if let Some(member) = self.members().iter_mut().find(|member| member.info.id == id) {
                 member.track.see(&event);
@@ -1277,7 +1278,7 @@ The agent left these terminals running (use or stop them with the pty tool):
                 AgentEvent::MessageStart | AgentEvent::ToolEnd { .. } => self.set_activity(&id, "thinking"),
                 AgentEvent::MessageEnd { message, .. } => {
                     self.mark_read(&id, &handle);
-                    let text = message.text();
+                    let text = message.answer_text(&mut carried);
                     if !text.trim().is_empty() {
                         said = text;
                     }

@@ -1976,6 +1976,16 @@ async fn a_paused_reply_is_sent_back_until_the_model_is_done_or_it_pauses_too_of
     let last = requests[1].messages.last().unwrap();
     assert_eq!((last.role, last.text().as_str()), (Role::Assistant, "part one"));
     assert_eq!(last.meta.as_ref().unwrap().usage.output, 10);
+    // What `-p` prints and an agent reports is both parts, not only the last.
+    let mut carried = String::new();
+    let answers: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::MessageEnd { message, .. } => Some(message.answer_text(&mut carried)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, ["part one", "part onepart two"]);
 
     for _ in 0..=azazel_ai::MAX_PAUSES {
         session.mock.push("a", paused("still"));
