@@ -35,6 +35,7 @@ pub mod hooks;
 pub mod host;
 pub mod init;
 pub mod inventory;
+mod logfile;
 pub mod login;
 pub mod loops;
 #[cfg(feature = "lsp")]
@@ -175,11 +176,7 @@ impl Builder {
 fn init_logging(paths: &Paths, debug: bool) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let log = App::log_file(paths);
     std::fs::create_dir_all(log.parent()?).ok()?;
-    let file = std::fs::File::options()
-        .create(true)
-        .append(true)
-        .open(&log)
-        .ok()?;
+    let file = logfile::LogFile::open(&log).ok()?;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     let (writer, guard) = tracing_appender::non_blocking(file);
@@ -200,11 +197,21 @@ fn init_logging(paths: &Paths, debug: bool) -> Option<tracing_appender::non_bloc
 }
 
 /// What is logged: everything at `level`, but no more than INFO of `rmcp`, which at DEBUG logs
-/// whole lines it cannot read from other programs, unredacted.
+/// whole lines it cannot read from other programs, unredacted. Its transport logs an error for
+/// every attempt to reach a server that is away, which `azazel-mcp` already reports once, so
+/// that is left out unless debugging.
 fn log_targets(level: tracing::Level) -> tracing_subscriber::filter::Targets {
+    use tracing_subscriber::filter::LevelFilter;
+    let rmcp = level.min(tracing::Level::INFO);
+    let worker = if level >= tracing::Level::DEBUG {
+        LevelFilter::from_level(rmcp)
+    } else {
+        LevelFilter::OFF
+    };
     tracing_subscriber::filter::Targets::new()
         .with_default(level)
-        .with_target("rmcp", level.min(tracing::Level::INFO))
+        .with_target("rmcp", rmcp)
+        .with_target("rmcp::transport::worker", worker)
 }
 
 /// Whether this run may execute what the project's configuration asks for. A project with no
@@ -995,5 +1002,9 @@ mod log_tests {
         assert!(!targets.would_enable("rmcp::transport::async_rw", &Level::DEBUG));
         assert!(targets.would_enable("rmcp::service", &Level::INFO));
         assert!(!super::log_targets(Level::WARN).would_enable("rmcp", &Level::INFO));
+        let quiet = super::log_targets(Level::INFO);
+        assert!(!quiet.would_enable("rmcp::transport::worker", &Level::ERROR));
+        assert!(quiet.would_enable("rmcp::service", &Level::ERROR));
+        assert!(targets.would_enable("rmcp::transport::worker", &Level::ERROR));
     }
 }

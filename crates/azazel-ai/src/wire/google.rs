@@ -832,6 +832,16 @@ impl Decoder for GoogleDecoder {
                 self.stop = Some(StopReason::Length);
                 None
             }
+            // The model wrote a call the API could not read: the next try may well come out
+            // right, so this is a failure the router retries.
+            (None, Some(reason @ ("MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL"))) => {
+                let error = AiError::Server {
+                    status: 500,
+                    body: format!("the model's tool call could not be read ({reason})"),
+                };
+                self.fail(error, &mut out);
+                None
+            }
             (None, other) => other,
         };
         if let Some(reason) = blocked {

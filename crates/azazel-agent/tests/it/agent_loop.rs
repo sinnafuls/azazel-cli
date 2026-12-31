@@ -832,6 +832,53 @@ async fn a_reply_aborted_while_it_streamed_is_kept_and_gone_on_from() {
 }
 
 #[tokio::test]
+async fn a_stopped_reply_keeps_neither_its_calls_nor_what_follows_its_last_words() {
+    let thought = |text: &str| Block::Thinking {
+        text: text.into(),
+        signature: Some("sig".into()),
+        redacted: false,
+    };
+    let stopped = |content: Vec<Block>| {
+        let mut partial = asking(&[]);
+        partial.content = content;
+        MockStep {
+            events: vec![
+                StreamEvent::Start,
+                StreamEvent::Error {
+                    error: AiError::Aborted,
+                    partial: Some(partial),
+                },
+            ],
+            ..MockStep::default()
+        }
+    };
+    let call = Block::ToolCall {
+        id: "c1".into(),
+        name: "write".into(),
+        input: json!({}),
+        signature: None,
+    };
+    let mut session = start(Setup::default());
+    session.mock.push(
+        "a",
+        stopped(vec![thought("one"), Block::text("said"), thought("two"), call]),
+    );
+    session.mock.push("a", stopped(vec![thought("only thought")]));
+    session.mock.push("a", MockStep::text("ok"));
+    session.run("go").await;
+    session.run("again").await;
+    session.run("more").await;
+
+    let kept: Vec<Vec<Block>> = session.mock.requests_for("a")[2]
+        .messages
+        .iter()
+        .filter(|message| message.role != Role::User)
+        .map(|message| message.content.clone())
+        .collect();
+    assert_eq!(kept, [vec![thought("one"), Block::text("said")]]);
+}
+
+#[tokio::test]
 async fn continuing_adds_a_note_only_when_the_conversation_alone_would_not_go_on() {
     let go = || Message::user("go");
     let call = || asking(&[("c1", "write", json!({"path": "a.txt", "content": "x"}))]);
@@ -1900,6 +1947,56 @@ async fn an_overflow_whose_summary_fails_drops_turns_and_retries_once() {
     );
     assert!(!first.contains("  "), "{first}");
     assert_eq!(last_user_text(retried), "third task");
+}
+
+fn paused(text: &str) -> MockStep {
+    let mut step = cut_off(text);
+    if let Some(StreamEvent::Done { message }) = step.events.first_mut()
+        && let Some(meta) = &mut message.meta
+    {
+        meta.stop = StopReason::Pause;
+        meta.usage.output = 10;
+    }
+    step
+}
+
+#[tokio::test]
+async fn a_paused_reply_is_sent_back_until_the_model_is_done_or_it_pauses_too_often() {
+    let mut session = start(Setup::default());
+    session.mock.push("a", paused("part one"));
+    session.mock.push("a", MockStep::text("part two"));
+    let events = session.run("go").await;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::Idle {
+            stop: StopReason::Stop
+        })
+    ));
+    let requests = session.mock.requests_for("a");
+    let last = requests[1].messages.last().unwrap();
+    assert_eq!((last.role, last.text().as_str()), (Role::Assistant, "part one"));
+    assert_eq!(last.meta.as_ref().unwrap().usage.output, 10);
+    // What `-p` prints and an agent reports is both parts, not only the last.
+    let mut carried = String::new();
+    let answers: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::MessageEnd { message, .. } => Some(message.answer_text(&mut carried)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, ["part one", "part onepart two"]);
+
+    for _ in 0..=azazel_ai::MAX_PAUSES {
+        session.mock.push("a", paused("still"));
+    }
+    let events = session.run("again").await;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::Idle {
+            stop: StopReason::Pause
+        })
+    ));
 }
 
 fn cut_off(text: &str) -> MockStep {
@@ -3233,6 +3330,27 @@ async fn a_run_that_was_cut_short_goes_on_with_the_calls_that_had_no_result() {
         "{journal:?}"
     );
     assert_eq!(journal.last().map(String::as_str), Some("end run-9 stop"));
+}
+
+#[tokio::test]
+async fn a_run_cut_short_after_a_paused_reply_goes_on_from_it() {
+    let Some(StreamEvent::Done { message: reply }) = paused("half").events.into_iter().next() else {
+        panic!("a paused step is one finished reply");
+    };
+    let mut session = start(Setup {
+        initial: entries(vec![Message::user("go"), reply]),
+        ..Setup::default()
+    });
+    session.mock.push("a", MockStep::text("whole"));
+    assert!(session.agent.send(AgentCmd::Resume(Resume {
+        run_id: "run-4".into(),
+        started: Vec::new(),
+    })));
+    session.until_terminal().await;
+    let requests = session.mock.requests_for("a");
+    assert_eq!(requests.len(), 1);
+    let last = requests[0].messages.last().unwrap();
+    assert_eq!((last.role, last.text().as_str()), (Role::Assistant, "half"));
 }
 
 #[tokio::test]

@@ -470,8 +470,13 @@ fn unfinished(
             .collect(),
         _ => Vec::new(),
     };
-    // A reply without calls is whole: there is nothing to go on with.
-    if message.role == Role::Assistant && open_calls.is_empty() {
+    // A reply without calls is whole and leaves nothing to go on with, unless the provider paused
+    // it.
+    let paused = message
+        .meta
+        .as_ref()
+        .is_some_and(|meta| meta.stop == azazel_ai::StopReason::Pause);
+    if message.role == Role::Assistant && open_calls.is_empty() && !paused {
         return None;
     }
     // What the run noted after its last message, up to whatever was said elsewhere since.

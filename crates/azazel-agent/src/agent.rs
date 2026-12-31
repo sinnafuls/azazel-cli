@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use azazel_ai::router::{RouteEvent, RouteState};
 use azazel_ai::{
-    AiError, Block, INVALID_JSON_KEY, Message, ModelRef, ModelSpec, Request, RequestOrigin, Role, Router,
-    StopReason, StreamEvent, SystemPart, ThinkingLevel, ToolSpec, Usage,
+    AiError, Block, INVALID_JSON_KEY, MAX_PAUSES, Message, ModelRef, ModelSpec, Request, RequestOrigin, Role,
+    Router, StopReason, StreamEvent, SystemPart, ThinkingLevel, ToolSpec, Usage,
 };
 use futures::StreamExt;
 use serde_json::Value;
@@ -51,6 +51,7 @@ fn stop_name(stop: StopReason) -> &'static str {
         StopReason::ToolUse => "tool_use",
         StopReason::Error => "error",
         StopReason::Aborted => "aborted",
+        StopReason::Pause => "pause",
     }
 }
 
@@ -69,6 +70,21 @@ enum Reply {
     Message(Box<Message>),
     /// A stream rule matched; the note to add before asking again.
     Withdrawn(String),
+}
+
+/// What is kept of a reply the user stopped: up to the last thing it said. Its calls never ran,
+/// and providers refuse a message that ends in reasoning with nothing after it. `None` when the
+/// model had said nothing yet.
+fn cut_short(mut message: Message) -> Option<Message> {
+    message
+        .content
+        .retain(|block| !matches!(block, Block::ToolCall { .. }));
+    let said = message
+        .content
+        .iter()
+        .rposition(|block| matches!(block, Block::Text { text } if !text.trim().is_empty()))?;
+    message.content.truncate(said + 1);
+    Some(message)
 }
 
 /// The `name` attribute of the tag a rule note opens with (`<rule name="no-todo" …>`).
@@ -816,7 +832,7 @@ impl Actor {
         self.core.close_open_calls();
         self.core.push(input.into_message());
         let run_id = self.core.sink.run_started(request_id.as_deref());
-        let outcome = self.turns(&cancel).await;
+        let outcome = self.turns(&cancel, 0).await;
         self.end(&run_id, outcome);
     }
 
@@ -833,10 +849,16 @@ impl Actor {
             if cancel.is_cancelled() {
                 Ok(StopReason::Aborted)
             } else {
-                self.turns(&cancel).await
+                self.turns(&cancel, 0).await
             }
         } else if last.is_some_and(|message| message.role != Role::Assistant) {
-            self.turns(&cancel).await
+            self.turns(&cancel, 0).await
+        } else if last
+            .and_then(|message| message.meta.as_ref())
+            .is_some_and(|meta| meta.stop == StopReason::Pause)
+        {
+            // Only half of a reply: nothing may come between it and what goes on from it.
+            self.turns(&cancel, 1).await
         } else {
             // The reply was whole; only the end of the run was not recorded.
             Ok(last
@@ -859,7 +881,7 @@ impl Actor {
             self.core.push_note(CONTINUE_TEXT);
         }
         let run_id = self.core.sink.run_started(request_id.as_deref());
-        let outcome = self.turns(&cancel).await;
+        let outcome = self.turns(&cancel, 0).await;
         self.end(&run_id, outcome);
     }
 
@@ -936,7 +958,8 @@ impl Actor {
         }
     }
 
-    async fn turns(&mut self, cancel: &CancellationToken) -> Result<StopReason, String> {
+    /// `pauses` is how many replies in a row the provider had paused when this begins.
+    async fn turns(&mut self, cancel: &CancellationToken, mut pauses: u32) -> Result<StopReason, String> {
         let mut turn = 0u32;
         let mut stop_hook_active = false;
         let mut stop_blocks = 0u32;
@@ -949,7 +972,8 @@ impl Actor {
                 return Ok(StopReason::Aborted);
             }
             turn += 1;
-            if !final_report && self.core.limits.max_turns.is_some_and(|max| turn > max) {
+            // The note would follow a paused reply, so it waits for the continuation.
+            if !final_report && pauses == 0 && self.core.limits.max_turns.is_some_and(|max| turn > max) {
                 self.core.push_note(TURN_LIMIT_TEXT);
                 final_report = true;
             }
@@ -966,7 +990,10 @@ impl Actor {
 
             let mut chain = self.inbox.chain.clone();
             let thinking = self.inbox.thinking;
-            if let Err(error) = self.inbox.drive(self.core.maintain_context(&chain, cancel)).await {
+            // Not between a paused reply and its continuation, which must follow it unchanged.
+            if pauses == 0
+                && let Err(error) = self.inbox.drive(self.core.maintain_context(&chain, cancel)).await
+            {
                 tracing::warn!("compaction skipped: {error}");
             }
             let (request, mut tools) = self
@@ -1107,6 +1134,16 @@ impl Actor {
                 context_window,
             });
 
+            // A reply that also calls tools is answered with their results instead.
+            if stop == StopReason::Pause && calls.is_empty() && !final_report && pauses < MAX_PAUSES {
+                // What the user typed meanwhile waits: nothing may follow a paused reply.
+                pauses += 1;
+                self.inbox.drive(self.core.hooks.turn_end(&self.core.info)).await;
+                self.core.emit(AgentEvent::TurnEnd);
+                continue;
+            }
+            pauses = 0;
+
             if calls.is_empty() || final_report {
                 self.inbox.drive(self.core.hooks.turn_end(&self.core.info)).await;
                 self.core.emit(AgentEvent::TurnEnd);
@@ -1229,7 +1266,7 @@ impl Actor {
             match error {
                 AiError::Aborted => {
                     // Keep what the model had already said, marked as cut short.
-                    if let Some(mut message) = partial.filter(|m| !m.content.is_empty()) {
+                    if let Some(mut message) = partial.and_then(cut_short) {
                         if let Some(meta) = &mut message.meta {
                             meta.stop = StopReason::Aborted;
                         }

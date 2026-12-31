@@ -6,7 +6,7 @@
 //! end of the log) and, when asked for, `transcript.html` (a session, secrets hidden). It stays
 //! on the machine: only the summary goes into an issue, and only after a yes.
 
-use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use azazel_core::{Config, LoadOptions, Paths, SessionStore};
@@ -15,6 +15,7 @@ use azazel_tui::text::redact;
 use crate::app::App;
 use crate::doctor::{self, Severity};
 use crate::export::{Format, has_messages, render};
+use crate::logfile;
 use crate::print::{EXIT_FAILED, EXIT_OK};
 use crate::share;
 
@@ -81,22 +82,15 @@ pub fn config_without_secrets(config: &Config) -> String {
 
 /// The last lines of the log, secrets hidden; empty when there is no log.
 pub(crate) fn log_tail(file: &Path) -> String {
-    let Ok(mut log) = std::fs::File::open(file) else {
-        return String::new();
+    let length = std::fs::metadata(file).map_or(0, |meta| meta.len());
+    // A log that has just started over is topped up from the part before it.
+    let older = LOG_TAIL_BYTES.saturating_sub(length);
+    let mut bytes = match older {
+        0 => Vec::new(),
+        _ => logfile::tail(&logfile::previous(file), older).unwrap_or_default(),
     };
-    let length = log.metadata().map_or(0, |meta| meta.len());
-    let from = length.saturating_sub(LOG_TAIL_BYTES);
-    let mut bytes = Vec::new();
-    if log.seek(SeekFrom::Start(from)).is_err() || log.read_to_end(&mut bytes).is_err() {
-        return String::new();
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    // From the first whole line on.
-    let text = match (from, text.split_once('\n')) {
-        (0, _) | (_, None) => &*text,
-        (_, Some((_, rest))) => rest,
-    };
-    redact(text).into_owned()
+    bytes.extend(logfile::tail(file, LOG_TAIL_BYTES).unwrap_or_default());
+    redact(&String::from_utf8_lossy(&bytes)).into_owned()
 }
 
 /// The system's own name for its version (`Microsoft Windows [Version 10.0.26100.1]`,
@@ -421,6 +415,7 @@ pub async fn run(paths: &Paths, trusted: bool, args: Args<'_>) -> u8 {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::io::Read;
 
     use super::*;
 
@@ -502,6 +497,11 @@ mod tests {
         assert!(tail.len() <= usize::try_from(LOG_TAIL_BYTES).unwrap());
         assert!(!tail.contains("first line"));
         assert!(tail.lines().all(|line| line.len() == 99), "a line was cut");
+
+        // Just after the log started over, the end of the older part is still reported.
+        std::fs::write(logfile::previous(&log), "before\n").unwrap();
+        std::fs::write(&log, "after\n").unwrap();
+        assert_eq!(log_tail(&log), "before\nafter\n");
     }
 
     #[tokio::test]

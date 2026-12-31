@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::AiError;
 use crate::limits::LimitStore;
@@ -205,7 +206,7 @@ pub struct Credentials {
     flag_keys: Mutex<HashMap<String, String>>,
     command_keys: Mutex<HashMap<String, String>>,
     /// Held by the one task that is refreshing a login.
-    refreshing: tokio::sync::Mutex<()>,
+    refreshing: Arc<tokio::sync::Mutex<()>>,
     http: OnceLock<reqwest::Client>,
     /// The account chosen for this process, per provider: by the user for the session, or by the
     /// router when the one in use ran out of allowance.
@@ -252,7 +253,7 @@ impl Credentials {
             env_file_vars: OnceLock::new(),
             flag_keys: Mutex::default(),
             command_keys: Mutex::default(),
-            refreshing: tokio::sync::Mutex::default(),
+            refreshing: Arc::default(),
             http: OnceLock::new(),
             pinned: Mutex::default(),
             preferred: Mutex::default(),
@@ -478,6 +479,17 @@ impl Credentials {
         &self,
         provider: &ProviderConfig,
     ) -> Result<(Auth, Option<String>), AiError> {
+        self.resolve_account_unless(provider, &CancellationToken::new())
+            .await
+    }
+
+    /// [`Credentials::resolve_account`] for a request that `cancel` can end while it waits for
+    /// another renewal of the login.
+    pub(crate) async fn resolve_account_unless(
+        &self,
+        provider: &ProviderConfig,
+        cancel: &CancellationToken,
+    ) -> Result<(Auth, Option<String>), AiError> {
         match self.outside_store(provider).await? {
             Some(auth) => {
                 locked(&self.stored).remove(&provider.id);
@@ -491,7 +503,8 @@ impl Credentials {
         match entries.remove(&key) {
             Some(Credential::ApiKey { key }) => Ok((Auth::ApiKey(key), label)),
             Some(Credential::OAuth { .. }) => {
-                let (access, fields) = crate::oauth::refresh::fresh_login(self, provider, &key).await?;
+                let (access, fields) =
+                    crate::oauth::refresh::fresh_login(self, provider, &key, cancel).await?;
                 Ok((Auth::OAuth { access, fields }, label))
             }
             None if !provider.requires_key => Ok((Auth::None, None)),
@@ -590,8 +603,13 @@ impl Credentials {
 
     /// Keeps `field` beside the stored login under `key` (see [`account_key`]), where the next
     /// request finds it among the login's account fields. Nothing happens when there is no login.
+    ///
+    /// It only saves a lookup and is called on the way to a request, so a lock somebody else holds
+    /// is not waited for.
     pub fn set_login_field(&self, key: &str, field: &str, value: &str) -> io::Result<()> {
-        self.modify(|entries| {
+        let lock = lock_of(&self.auth_file)?;
+        lock.try_lock()?;
+        self.modify_locked(lock, |entries| {
             if let Some(Credential::OAuth { extra, .. }) = entries.get_mut(key) {
                 extra.insert(field.to_string(), serde_json::Value::String(value.to_string()));
             }
@@ -613,7 +631,14 @@ impl Credentials {
 
     /// Read-modify-write under the advisory lock, so concurrent processes never lose an update.
     pub fn modify(&self, f: impl FnOnce(&mut BTreeMap<String, Credential>)) -> io::Result<()> {
-        let lock = open_lock(&self.auth_file)?;
+        self.modify_locked(open_lock(&self.auth_file)?, f)
+    }
+
+    fn modify_locked(
+        &self,
+        lock: std::fs::File,
+        f: impl FnOnce(&mut BTreeMap<String, Credential>),
+    ) -> io::Result<()> {
         let mut entries = read_auth_file(&self.auth_file);
         f(&mut entries);
         let result = self.write_entries(&entries);
@@ -621,13 +646,20 @@ impl Credentials {
         result
     }
 
-    /// The advisory lock of `auth.json`, taken; it is released when the file is dropped. Waiting
-    /// for another process happens off the async threads.
+    /// The advisory lock of `auth.json`, taken; it is released when the file is dropped. Another
+    /// holder is waited for by asking again and again, so that dropping this future ends the
+    /// wait and leaves nothing behind that would take the lock later.
     pub(crate) async fn lock_file(&self) -> io::Result<std::fs::File> {
-        let auth_file = self.auth_file.clone();
-        tokio::task::spawn_blocking(move || open_lock(&auth_file))
-            .await
-            .map_err(io::Error::other)?
+        let lock = lock_of(&self.auth_file)?;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(lock),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
     }
 
     /// Replaces the file. The caller holds the lock.
@@ -635,8 +667,15 @@ impl Credentials {
         write_private(&self.auth_file, &serde_json::to_vec_pretty(entries)?)
     }
 
-    pub(crate) fn refreshing(&self) -> &tokio::sync::Mutex<()> {
-        &self.refreshing
+    pub(crate) fn refreshing(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.refreshing.clone()
+    }
+
+    /// What a token exchange that outlives its caller needs of this: the file and the client.
+    pub(crate) fn for_exchange(&self) -> Credentials {
+        let other = Credentials::with_env(self.auth_file.clone(), self.env.clone());
+        let _ = other.http.set(self.http().clone());
+        other
     }
 
     /// The client token endpoints are reached with, built when a login first needs refreshing.
@@ -665,16 +704,25 @@ fn accounts_in(entries: &BTreeMap<String, Credential>, provider: &str) -> Vec<Ac
 
 /// The advisory lock of the credential file `auth_file` (`<name>.json.lock` beside it), taken.
 pub(crate) fn open_lock(auth_file: &Path) -> io::Result<std::fs::File> {
+    let lock = lock_of(auth_file)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// The file [`open_lock`] locks.
+pub(crate) fn lock_path(auth_file: &Path) -> PathBuf {
+    auth_file.with_extension("json.lock")
+}
+
+fn lock_of(auth_file: &Path) -> io::Result<std::fs::File> {
     if let Some(dir) = auth_file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let lock = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(auth_file.with_extension("json.lock"))?;
-    lock.lock()?;
-    Ok(lock)
+        .open(lock_path(auth_file))
 }
 
 fn read_auth_file(path: &Path) -> BTreeMap<String, Credential> {

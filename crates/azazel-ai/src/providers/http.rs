@@ -389,8 +389,11 @@ impl HttpProvider {
     /// The credential requests are made with, and the stored account it belongs to. Fails before
     /// anything is sent when the provider's address still waits for a variable the login does
     /// not answer, and finds the Cloud project a Cloud Code Assist login works in.
-    async fn authorise(&self) -> Result<(Auth, Option<String>), AiError> {
-        let resolved = self.credentials.resolve_account(&self.config).await;
+    async fn authorise(&self, cancel: &CancellationToken) -> Result<(Auth, Option<String>), AiError> {
+        let resolved = self
+            .credentials
+            .resolve_account_unless(&self.config, cancel)
+            .await;
         if let Some(variable) = self.config.unset_variable()
             && !resolved
                 .as_ref()
@@ -652,7 +655,7 @@ impl Provider for HttpProvider {
         };
         let wire = wire_for(config.api)?;
         let config = self.for_conversation(config, req.cache_key.as_deref());
-        let (auth, account) = self.authorise().await?;
+        let (auth, account) = self.authorise(&cancel).await?;
         let config = for_login(config, &auth);
         if let Some(refusal) = account
             .as_deref()
@@ -696,11 +699,10 @@ impl Provider for HttpProvider {
             Discovery::Off => Vec::new(),
             kind => {
                 let wire = wire_for(self.config.api)?;
+                // Before the time limit starts: renewing a login is not the listing.
+                let (auth, _) = self.authorise(&CancellationToken::new()).await?;
                 let watchdog = Watchdog::start(self.stall);
-                let listing = async {
-                    let (auth, _) = self.authorise().await?;
-                    discovery::list(self, &wire, &auth, kind).await
-                };
+                let listing = discovery::list(self, &wire, &auth, kind);
                 tokio::select! {
                     biased;
                     listed = listing => listed?,
@@ -763,10 +765,7 @@ impl Live {
             }
             tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => {
-                    self.finished = true;
-                    self.queue.push_back(StreamEvent::Error { error: AiError::Aborted, partial: None });
-                }
+                _ = self.cancel.cancelled() => self.abort(),
                 chunk = self.body.next() => match chunk {
                     Some(Ok(bytes)) => {
                         // Anything the provider sends is a sign of life, a keep-alive too.
@@ -795,6 +794,20 @@ impl Live {
             let events = self.decoder.feed(record.event.as_deref(), &record.data);
             self.accept(events);
         }
+    }
+
+    /// The request was cancelled. What the decoder has of the reply goes with the error, so that
+    /// what was already shown can be kept; a reply it has in full does not make this a success.
+    fn abort(&mut self) {
+        let partial = match self.decoder.finish().pop() {
+            Some(StreamEvent::Error { partial, .. }) => partial,
+            Some(StreamEvent::Done { message }) => Some(message),
+            _ => None,
+        };
+        self.accept(vec![StreamEvent::Error {
+            error: AiError::Aborted,
+            partial,
+        }]);
     }
 
     /// The body ended, cleanly or because of `failure`: the connection broke, or it went silent.

@@ -4,3 +4,4 @@
 
 mod git_guard;
 mod hooks;
+mod paused;

@@ -56,8 +56,14 @@ impl CursorProvider {
         }
     }
 
-    async fn connect(&self) -> Result<(run::Connection, Option<String>), AiError> {
-        let (auth, account) = self.credentials.resolve_account(&self.config).await?;
+    async fn connect(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(run::Connection, Option<String>), AiError> {
+        let (auth, account) = self
+            .credentials
+            .resolve_account_unless(&self.config, cancel)
+            .await?;
         let token = match auth {
             Auth::ApiKey(token) => token,
             Auth::OAuth { access, .. } => access,
@@ -94,7 +100,7 @@ impl Provider for CursorProvider {
                 "provider {ID} runs no tools of its own"
             )));
         }
-        let (connection, account) = self.connect().await?;
+        let (connection, account) = self.connect(&cancel).await?;
         let target = Target {
             provider: &self.config.id,
             model,
@@ -120,11 +126,10 @@ impl Provider for CursorProvider {
         let mut listed = match self.config.discovery {
             Discovery::Off => Vec::new(),
             _ => {
+                // Before the time limit starts: renewing a login is not the listing.
+                let (connection, _) = self.connect(&CancellationToken::new()).await?;
                 let watchdog = Watchdog::start(self.stall);
-                let listing = async {
-                    let (connection, _) = self.connect().await?;
-                    models::list(&connection).await
-                };
+                let listing = models::list(&connection);
                 tokio::select! {
                     biased;
                     listed = listing => listed?,

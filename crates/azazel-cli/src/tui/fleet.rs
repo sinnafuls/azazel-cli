@@ -413,9 +413,7 @@ impl Log {
             rows.push(String::new());
             rows.extend(markdown::render(&self.stream, width, theme));
         } else if look.thinking && !self.thinking.trim().is_empty() {
-            let wrapped = view::thinking(&self.thinking, width, theme);
-            let from = wrapped.len().saturating_sub(THINKING_ROWS);
-            rows.extend(wrapped.into_iter().skip(from));
+            rows.extend(view::thinking_tail(&self.thinking, THINKING_ROWS, width, theme));
         }
         for tool in &self.tools {
             rows.push(String::new());
@@ -773,11 +771,7 @@ impl Tui {
         };
         if let Kind::Pane(pane) = &mut overlay.kind {
             let separator = self.theme.glyph(Glyph::Separator);
-            let member = self
-                .backend
-                .roster()
-                .into_iter()
-                .find(|member| member.id == pane.agent);
+            let member = self.roster.iter().find(|member| member.id == pane.agent);
             overlay.title = match member {
                 Some(member) => [
                     member.id.clone(),

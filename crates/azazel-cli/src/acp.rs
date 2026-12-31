@@ -411,7 +411,7 @@ fn stop_reason(stop: StopReason) -> acp::StopReason {
     match stop {
         StopReason::Stop => acp::StopReason::EndTurn,
         StopReason::Length => acp::StopReason::MaxTokens,
-        StopReason::ToolUse => acp::StopReason::MaxTurnRequests,
+        StopReason::ToolUse | StopReason::Pause => acp::StopReason::MaxTurnRequests,
         StopReason::Aborted => acp::StopReason::Cancelled,
         StopReason::Error => acp::StopReason::Refusal,
     }

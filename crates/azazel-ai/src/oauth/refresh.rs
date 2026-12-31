@@ -5,15 +5,21 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use super::map::NEVER;
 use super::{Call, LAST_REFRESH, OAuthError, Refusal, ask_userinfo, discover, fill, token_request};
-use crate::credentials::{Credential, Credentials, now_ms};
+use crate::credentials::{Credential, Credentials, lock_path, now_ms};
 use crate::error::AiError;
 use crate::providers::presets::ProviderConfig;
 
 /// A token with less than this left is refreshed before it is used.
 pub const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
+
+/// How long a renewal waits for the lock on `auth.json`: longer than an honest renewal by another
+/// process takes, which is up to three requests to the login server of 30 s each. A process that
+/// holds it longer is stuck.
+const LOCK_WAIT: Duration = Duration::from_secs(120);
 
 /// What a login keeps of its last renewal (`last_refresh`): when it was tried, whether it worked
 /// and, when the provider turned the refresh token down, what it said.
@@ -141,8 +147,9 @@ pub(crate) async fn fresh_login(
     credentials: &Credentials,
     provider: &ProviderConfig,
     key: &str,
+    cancel: &CancellationToken,
 ) -> Result<(String, BTreeMap<String, String>), AiError> {
-    renew(credentials, provider, key, REFRESH_MARGIN, false)
+    renew(credentials, provider, key, REFRESH_MARGIN, false, cancel)
         .await
         .map(|(access, fields, _)| (access, fields))
 }
@@ -160,9 +167,16 @@ pub async fn refresh_login(
     key: &str,
     within: Duration,
 ) -> Result<Renewal, AiError> {
-    renew(credentials, provider, key, within, true)
-        .await
-        .map(|(_, _, renewal)| renewal)
+    renew(
+        credentials,
+        provider,
+        key,
+        within,
+        true,
+        &CancellationToken::new(),
+    )
+    .await
+    .map(|(_, _, renewal)| renewal)
 }
 
 /// `fresh_login` and `refresh_login`: `strict` is the second's refusal to fall back on a token that
@@ -173,8 +187,90 @@ async fn renew(
     key: &str,
     within: Duration,
     strict: bool,
+    cancel: &CancellationToken,
+) -> Result<(String, BTreeMap<String, String>, Renewal), AiError> {
+    let margin = u64::try_from(within.as_millis()).unwrap_or(u64::MAX);
+    if let Some(login) = usable(credentials.load().get(key), margin) {
+        return Ok(login);
+    }
+
+    // One refresh at a time in this process, and the file lock keeps other processes out. Whoever
+    // waited reads the file again: the one that held the lock has usually refreshed already.
+    let turn = async {
+        let turn = credentials.refreshing().lock_owned().await;
+        credentials.lock_file().await.map(|lock| (turn, lock))
+    };
+    let turn = tokio::select! {
+        biased;
+        turn = tokio::time::timeout(LOCK_WAIT, turn) => turn,
+        () = cancel.cancelled() => return Err(AiError::Aborted),
+    };
+    let Ok(turn) = turn else {
+        // Never renewed without the lock: a refresh token used twice can sign the user out.
+        return usable(credentials.load().get(key), 0)
+            .filter(|_| !strict)
+            .ok_or_else(|| {
+                AiError::Auth(format!(
+                    "gave up after {} s waiting for {}: another azazel process holds it; end that process and try again",
+                    LOCK_WAIT.as_secs(),
+                    lock_path(credentials.auth_file()).display()
+                ))
+            });
+    };
+    let locks = turn.map_err(|e| {
+        AiError::Auth(format!(
+            "could not lock {}: {e}",
+            credentials.auth_file().display()
+        ))
+    })?;
+    // A token exchange that is cut off loses a rotated refresh token, which signs the user out.
+    // It runs as a task of its own, so that a caller that is dropped (a time limit, Esc) does
+    // not end it, and it holds the locks until the new login is saved.
+    let exchange = exchange(
+        credentials.for_exchange(),
+        provider.clone(),
+        key.to_string(),
+        margin,
+        strict,
+        locks,
+    );
+    tokio::spawn(exchange).await.map_err(|e| {
+        AiError::Auth(format!(
+            "the renewal of the login for {} failed: {e}",
+            provider.id
+        ))
+    })?
+}
+
+/// The stored login when its access token is good for at least `margin` more milliseconds,
+/// answered as it is: not renewed, and when it runs out.
+fn usable(entry: Option<&Credential>, margin: u64) -> Option<(String, BTreeMap<String, String>, Renewal)> {
+    match entry {
+        Some(Credential::OAuth {
+            access,
+            expires,
+            extra,
+            ..
+        }) if *expires >= NEVER || *expires > now_ms().saturating_add(margin) => Some((
+            access.clone(),
+            fields(extra),
+            Renewal::NotDue { expires: *expires },
+        )),
+        _ => None,
+    }
+}
+
+/// The part of [`renew`] that talks to the login server, with `auth.json` locked.
+async fn exchange(
+    credentials: Credentials,
+    provider: ProviderConfig,
+    key: String,
+    margin: u64,
+    strict: bool,
+    (_turn, lock): (tokio::sync::OwnedMutexGuard<()>, std::fs::File),
 ) -> Result<(String, BTreeMap<String, String>, Renewal), AiError> {
     let id = &provider.id;
+    let key = key.as_str();
     // `cause` is what the provider said when it refused the refresh token, which the person is
     // told so that a dead sign-in names its reason.
     let expired = |cause: Option<&Refusal>| {
@@ -195,35 +291,6 @@ async fn renew(
             None => format!("login for {who} has expired: run `{command}`"),
         })
     };
-    // The stored login when its access token is good for at least `margin` more milliseconds,
-    // answered as it is: not renewed, and when it runs out.
-    let usable = |entry: Option<&Credential>, margin: u64| match entry {
-        Some(Credential::OAuth {
-            access,
-            expires,
-            extra,
-            ..
-        }) if *expires >= NEVER || *expires > now_ms().saturating_add(margin) => Some((
-            access.clone(),
-            fields(extra),
-            Renewal::NotDue { expires: *expires },
-        )),
-        _ => None,
-    };
-    let margin = u64::try_from(within.as_millis()).unwrap_or(u64::MAX);
-    if let Some(login) = usable(credentials.load().get(key), margin) {
-        return Ok(login);
-    }
-
-    // One refresh at a time in this process, and the file lock keeps other processes out. Whoever
-    // waited reads the file again: the one that held the lock has usually refreshed already.
-    let _turn = credentials.refreshing().lock().await;
-    let lock = credentials.lock_file().await.map_err(|e| {
-        AiError::Auth(format!(
-            "could not lock {}: {e}",
-            credentials.auth_file().display()
-        ))
-    })?;
     let mut entries = credentials.load();
     let stored = entries.get(key);
     if let Some(login) = usable(stored, margin) {
@@ -267,7 +334,7 @@ async fn renew(
         true => match discover(credentials.http(), settings).await {
             Ok((token, _)) => token,
             Err(e) => {
-                note_failed(credentials, &mut entries, key, None);
+                note_failed(&credentials, &mut entries, key, None);
                 // Nothing was sent to the token endpoint: the token in hand is as good as before.
                 return still_good.ok_or_else(|| {
                     AiError::Network(format!(
@@ -389,7 +456,7 @@ async fn renew(
                 tracing::warn!("the refresh token of {key} was refused: {refusal}");
             }
             note_failed(
-                credentials,
+                &credentials,
                 &mut entries,
                 key,
                 refusal.as_ref().map(|refusal| (refusal, print.as_str())),
@@ -420,6 +487,61 @@ async fn renew(
 #[cfg(test)]
 mod tests {
     use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::types::WireApi;
+
+    fn login(expires: u64) -> Credential {
+        Credential::OAuth {
+            access: "current".into(),
+            refresh: "r".into(),
+            expires,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lock_that_is_never_let_go_is_waited_for_only_so_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        let credentials = Credentials::new(file.clone());
+        let store = |expires| {
+            credentials
+                .modify(|entries| drop(entries.insert("p".into(), login(expires))))
+                .unwrap();
+        };
+        store(now_ms() + 60_000);
+        let provider = ProviderConfig::new("p", WireApi::OpenAiChat, "http://localhost:9/v1");
+        let held = crate::credentials::open_lock(&file).unwrap();
+        let renewal =
+            async |cancel: &CancellationToken| fresh_login(&credentials, &provider, "p", cancel).await;
+        let never = CancellationToken::new();
+
+        // What is only worth keeping is skipped rather than waited for.
+        assert!(credentials.set_login_field("p", "project", "x").is_err());
+
+        // A token that still works is used.
+        assert_eq!(renewal(&never).await.unwrap().0, "current");
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert_eq!(renewal(&cancel).await.unwrap_err(), AiError::Aborted);
+
+        drop(held);
+        store(1);
+        let held = crate::credentials::open_lock(&file).unwrap();
+        // Without a limit this would wait for ever; the clock is the test's own.
+        let gave_up = tokio::time::timeout(LOCK_WAIT + LOCK_WAIT, renewal(&never)).await;
+        let error = gave_up.expect("the wait has an end").unwrap_err();
+        assert!(
+            matches!(&error, AiError::Auth(why) if why.contains("auth.json.lock")),
+            "{error}"
+        );
+
+        // Nothing that gave up takes the lock afterwards.
+        drop(held);
+        assert!(crate::credentials::open_lock(&file).unwrap().unlock().is_ok());
+    }
 
     /// The fingerprint is kept in `auth.json`: a change of it forgets every standing refusal.
     #[test]

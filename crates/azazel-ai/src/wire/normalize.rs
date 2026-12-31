@@ -3,9 +3,11 @@
 use std::collections::HashSet;
 
 use crate::catalog::ModelInfo;
-use crate::types::{Block, Message, Role, WireApi};
+use crate::types::{Block, Message, Role, StopReason, WireApi};
 
 pub const INTERRUPTED_TEXT: &str = "tool call interrupted";
+/// Follows a paused reply that another model is to go on from. It is only ever sent.
+pub const GO_ON_TEXT: &str = "Go on from where your last reply stopped.";
 pub const IMAGE_OMITTED_TEXT: &str = "[image omitted: model has no vision]";
 
 pub struct Target<'a> {
@@ -34,7 +36,15 @@ pub fn normalize(messages: &[Message], target: &Target<'_>) -> Vec<Message> {
             });
         }
     }
-    let out = close_tool_calls(out);
+    let mut out = close_tool_calls(out);
+    // A paused reply goes back last, but only to the model that was paused: another one reads it
+    // as words put in its mouth, which some refuse.
+    let paused_elsewhere = messages.last().and_then(|m| m.meta.as_ref()).is_some_and(|m| {
+        m.stop == StopReason::Pause && (m.provider != target.provider || m.model != target.model.id)
+    });
+    if paused_elsewhere && out.last().is_some_and(|m| m.role == Role::Assistant) {
+        out.push(Message::user(GO_ON_TEXT));
+    }
     if target.api.requires_alternation() {
         merge_same_role(out)
     } else {
@@ -150,7 +160,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::types::{AssistantMeta, StopReason, Usage};
+    use crate::types::{AssistantMeta, Usage};
 
     fn model(vision: bool) -> ModelInfo {
         ModelInfo {
@@ -216,6 +226,28 @@ mod tests {
             .map(|m| m.content.iter().any(|b| matches!(b, Block::Thinking { .. })))
             .collect();
         assert_eq!(kept, [true, false, false]);
+    }
+
+    #[test]
+    fn a_paused_reply_ends_the_request_only_for_the_model_that_was_paused() {
+        let paused = |provider, model| {
+            let meta = AssistantMeta {
+                stop: StopReason::Pause,
+                ..meta(provider, model)
+            };
+            [
+                Message::user("q"),
+                Message::assistant(vec![Block::text("half")], meta),
+            ]
+        };
+        for api in [WireApi::AnthropicMessages, WireApi::OpenAiChat] {
+            assert_eq!(run(&paused("mock", "a"), api, true).len(), 2);
+            for (provider, model) in [("other", "a"), ("mock", "b")] {
+                let out = run(&paused(provider, model), api, true);
+                assert_eq!(out.len(), 3);
+                assert_eq!(out[2], Message::user(GO_ON_TEXT));
+            }
+        }
     }
 
     #[test]

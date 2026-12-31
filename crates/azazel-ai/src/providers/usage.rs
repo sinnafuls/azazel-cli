@@ -161,7 +161,7 @@ impl Login {
         }
         let key = account_key(id, account);
         let (access, fields) = match renew {
-            true => fresh_login(credentials, provider, &key)
+            true => fresh_login(credentials, provider, &key, &Default::default())
                 .await
                 .map_err(|e| e.to_string())?,
             false => stored_login(credentials, &key).ok_or_else(|| {

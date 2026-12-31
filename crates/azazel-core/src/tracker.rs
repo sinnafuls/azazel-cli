@@ -645,16 +645,27 @@ impl FileTracker {
         mine
     }
 
-    /// Drops everything remembered for `agent`.
+    /// Drops everything remembered for `agent`, which is gone for good.
     pub fn forget(&self, agent: &str) {
         locked(&self.seen).retain(|(a, _), _| a != agent);
         locked(&self.stale).retain(|(a, _, _)| a != agent);
+        // A lock nobody holds or waits for is only its path.
+        locked(&self.locks).retain(|_, lock| Arc::strong_count(lock) > 1);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn forgetting_an_agent_drops_the_locks_nobody_holds() {
+        let tracker = FileTracker::new();
+        drop(tracker.lock(Path::new("free")).await);
+        let _held = tracker.lock(Path::new("held")).await;
+        tracker.forget("scout-1");
+        assert_eq!(locked(&tracker.locks).len(), 1);
+    }
 
     #[test]
     fn large_content_hashes_by_content_alone() {

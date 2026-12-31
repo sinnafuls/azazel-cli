@@ -75,7 +75,13 @@ pub fn build_body(provider: &ProviderConfig, model: &ModelInfo, req: &Request) -
         tools.push(json!({"type": TOOL_SEARCH_TOOL, "name": "tool_search_tool_bm25"}));
     }
     tools.extend(req.hosted.iter().map(hosted_definition));
-    let mut messages = wire_messages(&provider.id, &req.messages);
+    // A paused reply goes back as the end of the conversation, for the model to go on from.
+    let paused = req
+        .messages
+        .last()
+        .and_then(|m| m.meta.as_ref())
+        .is_some_and(|meta| meta.stop == StopReason::Pause);
+    let mut messages = wire_messages(&provider.id, &req.messages, paused);
     // A one-off (a summary, a memory extraction, a judge's verdict): one message and a system
     // prompt with no cache boundary. Nothing reads its cache again, so writing it is pure cost,
     // twice the input price on a login's hour-long cache.
@@ -156,9 +162,16 @@ pub fn build_body(provider: &ProviderConfig, model: &ModelInfo, req: &Request) -
     // After the cache marks, so that what is cached ends where the conversation does and the
     // next request, whose notes may differ, still finds it.
     if let Some(note) = req.tail_text().as_deref().and_then(text_block) {
-        match messages.last_mut() {
-            Some(last) if last.role == USER => last.content.push(note),
-            _ => messages.push(WireMessage {
+        // Nothing may follow a paused reply, so then the note goes where it was in the request
+        // that was paused.
+        let turn = if paused {
+            messages.iter_mut().rfind(|m| m.role == USER)
+        } else {
+            messages.last_mut().filter(|m| m.role == USER)
+        };
+        match turn {
+            Some(turn) => turn.content.push(note),
+            None => messages.push(WireMessage {
                 role: USER,
                 content: vec![note],
             }),
@@ -650,7 +663,7 @@ struct WireMessage {
 }
 
 /// Converts messages, drops those left without content and joins neighbours that share a wire role.
-fn wire_messages(provider_id: &str, messages: &[Message]) -> Vec<WireMessage> {
+fn wire_messages(provider_id: &str, messages: &[Message], paused: bool) -> Vec<WireMessage> {
     let mut out: Vec<WireMessage> = Vec::new();
     for message in messages {
         let role = match message.role {
@@ -670,7 +683,9 @@ fn wire_messages(provider_id: &str, messages: &[Message]) -> Vec<WireMessage> {
             _ => out.push(WireMessage { role, content }),
         }
     }
-    for message in out.iter_mut().filter(|m| m.role == ASSISTANT) {
+    // The last server call of a paused reply has no result yet: the API runs it from there.
+    let answered = out.len() - usize::from(paused);
+    for message in out.iter_mut().take(answered).filter(|m| m.role == ASSISTANT) {
         pair_server_blocks(&mut message.content);
     }
     out.retain(|m| !m.content.is_empty());
@@ -1214,6 +1229,7 @@ impl MessagesDecoder {
         } else {
             match self.stop_reason.as_deref() {
                 Some("max_tokens" | "model_context_window_exceeded") => StopReason::Length,
+                Some("pause_turn") => StopReason::Pause,
                 _ => StopReason::Stop,
             }
         };
@@ -1224,6 +1240,15 @@ impl MessagesDecoder {
 
     fn fail(&mut self, error: AiError) -> StreamEvent {
         self.finished = true;
+        // Text still streaming has been shown to the user. A thinking block without its
+        // signature cannot be sent back, and a half-written call must not run.
+        for open in self.open.values() {
+            if let OpenKind::Text(text) = &open.kind
+                && let Some(slot) = self.blocks.get_mut(open.index)
+            {
+                *slot = Some(Block::text(text.clone()));
+            }
+        }
         let content: Vec<Block> = self.blocks.iter().flatten().cloned().collect();
         let meta = self.meta(StopReason::Error);
         let partial = (!content.is_empty()).then(|| Message::assistant(content, meta));

@@ -349,11 +349,8 @@ impl OllamaDecoder {
     fn fail(&mut self, error: AiError, out: &mut Vec<StreamEvent>) {
         self.close(out);
         self.finished = true;
-        let partial = (!self.blocks.is_empty()).then(|| Message {
-            role: Role::Assistant,
-            content: std::mem::take(&mut self.blocks),
-            meta: None,
-        });
+        let partial = (!self.blocks.is_empty())
+            .then(|| Message::assistant(std::mem::take(&mut self.blocks), self.meta(StopReason::Error)));
         out.push(StreamEvent::Error { error, partial });
     }
 
@@ -382,7 +379,13 @@ impl OllamaDecoder {
             _ => StopReason::Stop,
         };
         self.finished = true;
-        let meta = AssistantMeta {
+        out.push(StreamEvent::Done {
+            message: Message::assistant(std::mem::take(&mut self.blocks), self.meta(stop)),
+        });
+    }
+
+    fn meta(&self, stop: StopReason) -> AssistantMeta {
+        AssistantMeta {
             provider: self.provider.clone(),
             model: self.model.clone(),
             api: WireApi::OllamaChat,
@@ -392,10 +395,7 @@ impl OllamaDecoder {
             duration_ms: 0,
             sources: Vec::new(),
             phases: Vec::new(),
-        };
-        out.push(StreamEvent::Done {
-            message: Message::assistant(std::mem::take(&mut self.blocks), meta),
-        });
+        }
     }
 }
 

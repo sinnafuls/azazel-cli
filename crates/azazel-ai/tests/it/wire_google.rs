@@ -236,14 +236,17 @@ fn blocking_finish_reason_is_an_error_with_the_partial_message() {
     let (error, partial) = failure(&events);
     assert_eq!(error, &AiError::InvalidRequest("response blocked: SAFETY".into()));
     assert_eq!(partial.unwrap().text(), "so far");
+}
 
-    let events = decode_chunks(&[chunk(json!([]), Some("MALFORMED_FUNCTION_CALL"))]);
-    let (error, partial) = failure(&events);
-    assert_eq!(
-        error,
-        &AiError::InvalidRequest("response blocked: MALFORMED_FUNCTION_CALL".into())
-    );
-    assert!(partial.is_none());
+#[test]
+fn a_tool_call_the_api_could_not_read_is_a_failure_worth_retrying() {
+    for reason in ["MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"] {
+        let events = decode_chunks(&[chunk(json!([]), Some(reason))]);
+        let (error, partial) = failure(&events);
+        assert!(error.is_retryable(), "{error}");
+        assert!(error.to_string().contains(reason));
+        assert!(partial.is_none());
+    }
 }
 
 #[test]

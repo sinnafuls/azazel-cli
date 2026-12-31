@@ -229,7 +229,7 @@ see [goals](goals.md).
 | Where | What |
 |---|---|
 | `~/.azazel` | Settings (`config.toml`), logins and keys (`auth.json`), sessions and logs; set `AZAZEL_HOME` to move it |
-| `~/.azazel/logs/azazel.log` | The log; add `--debug` for debug-level lines |
+| `~/.azazel/logs/azazel.log` | The log; add `--debug` for debug-level lines. Past 10 MB its end moves to `azazel.log.1`, replacing the one before, and the log starts over |
 | `<project>/.azazel` | Per-project settings, plans and other files; see [configuration](configuration.md#files-and-load-order) |
 
 `azazel doctor` reports which of these it found.

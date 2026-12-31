@@ -1,7 +1,7 @@
 //! The team in the terminal UI: the roster of working agents, the agent hub, and following one
 //! agent's work in the transcript.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use azazel_agent::AgentEvent;
 use azazel_team::{LEAD, MemberInfo, MemberState, TeamEvent};
@@ -15,6 +15,18 @@ use super::{Tui, running, view};
 
 /// Rows of agents shown above the input before the rest are counted as `… N more`.
 const ROSTER_ROWS: usize = 3;
+/// How old the roster of a frame may be. Its clocks and token counts run on without an event.
+const ROSTER_AGE: Duration = Duration::from_millis(250);
+
+/// Whether a frame drawn `now` reads the roster again: it changed (`read` is `None`) or the one
+/// held is old. Notes the read.
+pub(super) fn roster_due(read: &mut Option<Instant>, now: Instant) -> bool {
+    let due = read.is_none_or(|at| now.saturating_duration_since(at) >= ROSTER_AGE);
+    if due {
+        *read = Some(now);
+    }
+    due
+}
 
 /// The next team event; never resolves when there is no team. A reader that fell behind is told
 /// to look at the roster again.
@@ -121,8 +133,11 @@ impl Tui {
         let (id, event) = match event {
             TeamEvent::Agent { id, event } => (id, event),
             TeamEvent::Input { id, text } => return self.fleet.log(&id).input(text),
-            // The roster is read afresh for every frame.
-            TeamEvent::Roster => return,
+            // The next frame reads it.
+            TeamEvent::Roster => {
+                self.roster_read = None;
+                return;
+            }
         };
         // Kept for the fleet view, whether the agent is followed or not.
         self.fleet.log(&id).event(&event);
@@ -426,7 +441,7 @@ fn hub_order(members: &[MemberInfo]) -> Vec<&MemberInfo> {
 
 #[cfg(test)]
 mod hub_tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use azazel_team::{MemberInfo, MemberState};
 
@@ -441,6 +456,17 @@ mod hub_tests {
             tokens: 0,
             cost_usd: None,
         }
+    }
+
+    #[test]
+    fn the_roster_is_read_when_it_changed_and_else_a_few_times_a_second() {
+        let start = Instant::now();
+        let mut read = None;
+        assert!(super::roster_due(&mut read, start));
+        assert!(!super::roster_due(&mut read, start + Duration::from_millis(50)));
+        assert!(super::roster_due(&mut read, start + super::ROSTER_AGE));
+        read = None;
+        assert!(super::roster_due(&mut read, start + super::ROSTER_AGE));
     }
 
     #[test]

@@ -37,6 +37,7 @@ pub use services::{Service, ServiceStore};
 pub use stall::{StallLimits, Timeouts};
 pub use stream::{EventStream, StreamEvent};
 pub use types::{
-    AssistantMeta, Block, HostedTool, INVALID_JSON_KEY, Message, ModelRef, ModelSpec, ParseError, Request,
-    RequestOrigin, Role, StopReason, SystemPart, ThinkingLevel, Tier, ToolSpec, Usage, WebSource, WireApi,
+    AssistantMeta, Block, HostedTool, INVALID_JSON_KEY, MAX_PAUSES, Message, ModelRef, ModelSpec, ParseError,
+    Request, RequestOrigin, Role, StopReason, SystemPart, ThinkingLevel, Tier, ToolSpec, Usage, WebSource,
+    WireApi,
 };

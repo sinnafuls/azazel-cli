@@ -195,6 +195,7 @@ pub async fn run(app: &App, active: &Active, what: What<'_>, format: OutputForma
     let mut team_events = team.as_ref().map(|team| team.subscribe());
     let mut stdout = std::io::stdout();
     let mut answer = String::new();
+    let mut carried = String::new();
     // Tests send follow-up messages through the queue the terminal UI holds them in.
     #[cfg(feature = "test-support")]
     let mut queued = crate::tui::queue_from_env();
@@ -245,7 +246,7 @@ pub async fn run(app: &App, active: &Active, what: What<'_>, format: OutputForma
             let _ = writeln!(stdout, "{}", event_json(&lead, &event));
         }
         match event {
-            AgentEvent::MessageEnd { message, .. } => answer = message.text(),
+            AgentEvent::MessageEnd { message, .. } => answer = message.answer_text(&mut carried),
             AgentEvent::Idle {
                 stop: StopReason::Aborted,
             } => break EXIT_ABORTED,

@@ -2006,6 +2006,27 @@ async fn ending_the_session_keeps_a_worktree_whose_branch_holds_commits() {
     assert!(String::from_utf8_lossy(&branches.stdout).contains("editor-1"));
 }
 
+#[tokio::test]
+async fn what_an_agent_had_read_is_forgotten_when_the_agent_is_gone() {
+    let mut bench = Bench::new(4, false).await;
+    let file = bench.project().join("seen.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    let spawn = json!({ "agents": [{ "agent": "scout", "prompt": "look", "model": "mock/e" }] });
+    bench.lead_calls("t1", "task", spawn);
+    bench.mock.push("lead", MockStep::text("done"));
+    bench.mock.push(
+        "e",
+        MockStep::tools("", &[("r", "read", json!({ "path": "seen.txt" }))]),
+    );
+    bench.mock.push("e", MockStep::text("read it"));
+    bench.run("go").await;
+    let tracker = bench.registry.services.get::<azazel_core::FileTracker>().unwrap();
+    // It may still be woken with a message, so it keeps what it knows.
+    assert!(tracker.read_whole("scout-1", &file));
+    bench.team.detach().await;
+    assert!(!tracker.read_whole("scout-1", &file));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worktree_kept_by_an_earlier_session_does_not_block_the_next_spawn() {
     let mut bench = Bench::new(4, true).await;

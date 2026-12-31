@@ -99,6 +99,7 @@ pub async fn run_work(
     }
     let lead = active.lead.id.clone();
     let mut answer = String::new();
+    let mut carried = String::new();
     let mut aborted = false;
     loop {
         let event = tokio::select! {
@@ -127,7 +128,7 @@ pub async fn run_work(
         }
         on_event(&lead, &event);
         match event {
-            AgentEvent::MessageEnd { message, .. } => answer = message.text(),
+            AgentEvent::MessageEnd { message, .. } => answer = message.answer_text(&mut carried),
             AgentEvent::Idle { stop } => {
                 // Agents still at work will report to the lead, which then goes on.
                 // So will a swarm, which is also busy between its workers.

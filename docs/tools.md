@@ -674,7 +674,7 @@ replacements and carries the same `diagnostics:` and `checks:` blocks an edit wo
 | Tool | Input | Behaviour |
 |---|---|---|
 | `shell` | `command`, `cwd?`, `timeout_secs?`, `background?`, `interactive?`, `wake_on_exit?`, `description?` | Runs a command in the resolved shell |
-| `job` | `action` (`output`, `kill`, `list`), `id?`, `tail?` | Manages background jobs started by `shell` and background Luau scripts started by `eval` (`lua-1`, ...) |
+| `job` | `action` (`output`, `kill`, `list`), `id?`, `tail?` | Manages background jobs started by `shell` and background Luau scripts started by `eval` (`lua-1`, ...). The 50 jobs that ended last are kept, and beside them up to 200 whose end nobody has seen |
 | `pty` | `action` (`send`, `read`, `stop`, `list`), `id?`, `text?`, `keys?`, `submit?`, `wait?`, `wait_for?`, `timeout_secs?` | Works with a program `shell` started in a terminal; see [programs in a terminal](#programs-in-a-terminal) |
 
 `shell` returns stdout and stderr together, then `exit code: N`. Long output is cut once, to `max_result_bytes`

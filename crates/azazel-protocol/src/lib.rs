@@ -1122,8 +1122,8 @@ pub enum Frame {
         agent: String,
         text: String,
     },
-    /// The work a prompt started is over. `stop` is `stop`, `length`, `tool_use`, `error` or
-    /// `aborted`.
+    /// The work a prompt started is over. `stop` is `stop`, `length`, `tool_use`, `error`,
+    /// `aborted` or `pause` (the provider paused the reply more often than it is sent back).
     Idle {
         agent: String,
         stop: String,

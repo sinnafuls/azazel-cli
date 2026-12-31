@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use azazel_agent::tool::tool_spec;
 use azazel_agent::{AgentHandle, AgentInfo, Services, ToolSource};
 use azazel_ai::{
-    AiError, Block, HostedTool, Message, ModelRef, ModelSpec, Request, RequestOrigin, Role, Router,
-    StreamEvent, SystemPart, ThinkingLevel, Usage, WebSource,
+    AiError, Block, HostedTool, MAX_PAUSES, Message, ModelRef, ModelSpec, Request, RequestOrigin, Role,
+    Router, StopReason, StreamEvent, SystemPart, ThinkingLevel, Usage, WebSource,
 };
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -183,8 +183,45 @@ impl Side {
     }
 
     /// Sends `request` down `chain` and returns the finished reply, its usage counted under
-    /// `purpose`.
+    /// `purpose`. A reply the provider pauses is sent back until the model is done, and the parts
+    /// are returned as one.
     async fn send(
+        &self,
+        chain: &[ModelSpec],
+        request: &Request,
+        purpose: &str,
+        on_text: &mut (dyn FnMut(&str) + Send),
+        cancel: CancellationToken,
+    ) -> Result<(ModelRef, Message), String> {
+        let (mut model, mut reply) = self
+            .send_once(chain, request, purpose, on_text, cancel.clone())
+            .await?;
+        let mut request = request.clone();
+        let mut part = reply.clone();
+        for _ in 0..MAX_PAUSES {
+            if !part.meta.as_ref().is_some_and(|m| m.stop == StopReason::Pause) {
+                break;
+            }
+            request.messages.push(part);
+            let chain = [ModelSpec::Model(model.clone())];
+            (model, part) = self
+                .send_once(&chain, &request, purpose, on_text, cancel.clone())
+                .await?;
+            reply.content.extend(part.content.iter().cloned());
+            if let (Some(whole), Some(last)) = (&mut reply.meta, &part.meta) {
+                let mut usage = whole.usage;
+                usage.add(&last.usage);
+                let mut sources = std::mem::take(&mut whole.sources);
+                sources.extend(last.sources.iter().cloned());
+                *whole = last.clone();
+                whole.usage = usage;
+                whole.sources = sources;
+            }
+        }
+        Ok((model, reply))
+    }
+
+    async fn send_once(
         &self,
         chain: &[ModelSpec],
         request: &Request,
@@ -600,6 +637,53 @@ mod tests {
             .ask(ask("again"), &mut |_| {}, CancellationToken::new())
             .await;
         assert!(failed.unwrap_err().contains("overloaded"));
+    }
+
+    #[tokio::test]
+    async fn a_paused_reply_to_a_side_question_is_gone_on_with_and_returned_whole() {
+        let mock = Arc::new(MockProvider::new());
+        let part = |text: &str, stop| {
+            let meta = azazel_ai::AssistantMeta {
+                provider: "mock".into(),
+                model: "m".into(),
+                api: azazel_ai::WireApi::AnthropicMessages,
+                usage: Usage {
+                    output: 3,
+                    ..Usage::default()
+                },
+                stop,
+                response_id: None,
+                duration_ms: 0,
+                sources: Vec::new(),
+                phases: Vec::new(),
+            };
+            MockStep {
+                events: vec![StreamEvent::Done {
+                    message: Message::assistant(vec![Block::text(text)], meta),
+                }],
+                ..MockStep::default()
+            }
+        };
+        mock.push("m", part("half, ", StopReason::Pause));
+        mock.push("m", part("whole", StopReason::Stop));
+        let side = side(mock.clone());
+        let agent = lead();
+        let question = SideQuestion {
+            agent: &agent,
+            context: Vec::new(),
+            question: "go".into(),
+            chain: chain(),
+            purpose: "commit",
+            framed: false,
+        };
+        let answer = side
+            .ask(question, &mut |_| {}, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(answer.text, "half, whole");
+        assert_eq!(answer.usage.output, 6);
+        assert_eq!(side.costs.by_purpose()["commit"].output, 6);
+        assert_eq!(mock.requests_for("m")[1].messages[1].text(), "half, ");
     }
 
     #[tokio::test]

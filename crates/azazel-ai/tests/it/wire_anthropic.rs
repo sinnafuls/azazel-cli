@@ -300,6 +300,62 @@ fn thinking_tool_fixture_keeps_signature_and_block_order() {
 }
 
 #[test]
+fn a_paused_reply_goes_back_as_it_is_with_nothing_after_it() {
+    let search = json!({"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {}});
+    let mut records = vec![message_start()];
+    records.extend(text_block(0, "Looking."));
+    records.extend([
+        block_start(1, search),
+        block_stop(1),
+        message_delta("pause_turn"),
+        message_stop(),
+    ]);
+    let events = decode(&sse(&records));
+    let paused = done(&events).clone();
+    assert_eq!(paused.meta.as_ref().unwrap().stop, StopReason::Pause);
+
+    let mut req = request(vec![Message::user("news?"), paused.clone()]);
+    req.tail = vec![SystemPart {
+        text: "note".into(),
+        name: String::new(),
+        cache_boundary: false,
+    }];
+    let body = build(&req);
+    let messages = body["messages"].as_array().unwrap();
+    // The server call that has not run yet stays, and the note does not follow the reply.
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["content"][1]["type"], "server_tool_use");
+    assert!(messages[0]["content"].to_string().contains("note"));
+
+    // Anywhere else a server call without its result is still left out.
+    let later = build(&request(vec![
+        Message::user("news?"),
+        paused,
+        Message::user("and?"),
+    ]));
+    assert!(!later["messages"].to_string().contains("server_tool_use"));
+}
+
+#[test]
+fn a_reply_cut_off_keeps_its_streaming_text_but_no_half_thinking_or_call() {
+    let records = [
+        message_start(),
+        block_start(0, json!({"type": "thinking", "thinking": ""})),
+        block_delta(0, json!({"type": "thinking_delta", "thinking": "hm"})),
+        block_start(1, json!({"type": "text", "text": ""})),
+        block_delta(1, json!({"type": "text_delta", "text": "half a sent"})),
+        block_start(
+            2,
+            json!({"type": "tool_use", "id": "t1", "name": "write", "input": {}}),
+        ),
+        block_delta(2, json!({"type": "input_json_delta", "partial_json": "{\"pa"})),
+    ];
+    let events = decode(&sse(&records));
+    let (_, partial) = failure(&events);
+    assert_eq!(partial.unwrap().content, [Block::text("half a sent")]);
+}
+
+#[test]
 fn midstream_error_fixture_ends_with_overloaded_and_completed_blocks() {
     let events = decode(include_bytes!(
         "../fixtures/anthropic-messages/midstream_error.sse"
@@ -542,14 +598,16 @@ fn empty_tool_arguments_become_an_object_and_invalid_ones_are_kept_raw() {
 fn stream_that_ends_early_is_a_network_error() {
     let cut = "stream ended before the response was complete";
 
-    // Cut inside the first block: nothing completed, so there is no partial message.
+    // Cut inside the first block: the text that had streamed is the partial message.
     let events = decode(&sse(&[
         message_start(),
         block_start(0, json!({"type": "text", "text": ""})),
         block_delta(0, json!({"type": "text_delta", "text": "par"})),
     ]));
     assert_eq!(events.first(), Some(&StreamEvent::Start));
-    assert_eq!(failure(&events), (&AiError::Network(cut.to_string()), None));
+    let (error, partial) = failure(&events);
+    assert_eq!(*error, AiError::Network(cut.to_string()));
+    assert_eq!(partial.unwrap().content, [Block::text("par")]);
 
     // Cut after a finished block but before the stop reason.
     let mut records = vec![message_start()];

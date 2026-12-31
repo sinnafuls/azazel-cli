@@ -132,6 +132,16 @@ impl Message {
         out
     }
 
+    /// The text this reply answers with. A paused reply and what goes on from it are one, so
+    /// `carried` holds the parts so far; give every reply of a run the same one.
+    pub fn answer_text(&self, carried: &mut String) -> String {
+        let text = std::mem::take(carried) + &self.text();
+        if self.meta.as_ref().is_some_and(|m| m.stop == StopReason::Pause) {
+            carried.clone_from(&text);
+        }
+        text
+    }
+
     /// `(id, name, input)` of each tool call, in order.
     pub fn tool_calls(&self) -> impl Iterator<Item = (&str, &str, &Value)> {
         self.content.iter().filter_map(|b| match b {
@@ -185,7 +195,13 @@ pub enum StopReason {
     ToolUse,
     Error,
     Aborted,
+    /// The provider stopped a long turn with its own tools part-way; sending the reply back as it
+    /// is, with nothing after it, lets the model go on.
+    Pause,
 }
+
+/// How many paused replies in a row are sent back before the turn is left as it is.
+pub const MAX_PAUSES: u32 = 5;
 
 /// Token counts for one response. `input` excludes cached tokens, which are counted in `cache_read`
 /// and `cache_write`; `reasoning` is the part of `output` spent on reasoning.

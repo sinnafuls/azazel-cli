@@ -339,13 +339,20 @@ impl Client {
         })
         .await?;
         let mut answer = String::new();
+        // What a paused reply had said: it and what goes on from it are one answer.
+        let mut carried = String::new();
         let mut agents_at_work = false;
         while let Some(frame) = frames.next().await {
             if let Some(command) = on_frame(&frame) {
                 self.send(command).await?;
             }
             match frame {
-                Frame::MessageEnd { agent, message, .. } if agent == LEAD => answer = message_text(&message),
+                Frame::MessageEnd { agent, message, .. } if agent == LEAD => {
+                    answer = std::mem::take(&mut carried) + &message_text(&message);
+                    if message["meta"]["stop"] == "pause" {
+                        carried.clone_from(&answer);
+                    }
+                }
                 Frame::Roster { members } => {
                     agents_at_work = members.iter().any(|member| {
                         member.id != LEAD
@@ -461,12 +468,19 @@ mod tests {
                 .say(json!({ "id": answer["id"], "type": "response", "success": true, "data": null }))
                 .await;
             server.say(json!({ "type": "from_a_later_version" })).await;
-            server
-                .say(json!({
-                    "type": "message_end", "agent": "lead",
-                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "Done." }] }
-                }))
-                .await;
+            // A paused reply and what goes on from it are one answer.
+            for (text, stop) in [("Do", "pause"), ("ne.", "stop")] {
+                server
+                    .say(json!({
+                        "type": "message_end", "agent": "lead",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{ "type": "text", "text": text }],
+                            "meta": { "stop": stop }
+                        }
+                    }))
+                    .await;
+            }
             server
                 .say(json!({ "type": "idle", "agent": "lead", "stop": "stop" }))
                 .await;
