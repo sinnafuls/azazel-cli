@@ -189,7 +189,88 @@ async fn renew(
     strict: bool,
     cancel: &CancellationToken,
 ) -> Result<(String, BTreeMap<String, String>, Renewal), AiError> {
+    let margin = u64::try_from(within.as_millis()).unwrap_or(u64::MAX);
+    if let Some(login) = usable(credentials.load().get(key), margin) {
+        return Ok(login);
+    }
+
+    // One refresh at a time in this process, and the file lock keeps other processes out. Whoever
+    // waited reads the file again: the one that held the lock has usually refreshed already.
+    let turn = async {
+        let turn = credentials.refreshing().lock_owned().await;
+        credentials.lock_file().await.map(|lock| (turn, lock))
+    };
+    let turn = tokio::select! {
+        biased;
+        turn = tokio::time::timeout(LOCK_WAIT, turn) => turn,
+        () = cancel.cancelled() => return Err(AiError::Aborted),
+    };
+    let Ok(turn) = turn else {
+        // Never renewed without the lock: a refresh token used twice can sign the user out.
+        return usable(credentials.load().get(key), 0)
+            .filter(|_| !strict)
+            .ok_or_else(|| {
+                AiError::Auth(format!(
+                    "gave up after {} s waiting for {}: another azazel process holds it; end that process and try again",
+                    LOCK_WAIT.as_secs(),
+                    lock_path(credentials.auth_file()).display()
+                ))
+            });
+    };
+    let locks = turn.map_err(|e| {
+        AiError::Auth(format!(
+            "could not lock {}: {e}",
+            credentials.auth_file().display()
+        ))
+    })?;
+    // A token exchange that is cut off loses a rotated refresh token, which signs the user out.
+    // It runs as a task of its own, so that a caller that is dropped (a time limit, Esc) does
+    // not end it, and it holds the locks until the new login is saved.
+    let exchange = exchange(
+        credentials.for_exchange(),
+        provider.clone(),
+        key.to_string(),
+        margin,
+        strict,
+        locks,
+    );
+    tokio::spawn(exchange).await.map_err(|e| {
+        AiError::Auth(format!(
+            "the renewal of the login for {} failed: {e}",
+            provider.id
+        ))
+    })?
+}
+
+/// The stored login when its access token is good for at least `margin` more milliseconds,
+/// answered as it is: not renewed, and when it runs out.
+fn usable(entry: Option<&Credential>, margin: u64) -> Option<(String, BTreeMap<String, String>, Renewal)> {
+    match entry {
+        Some(Credential::OAuth {
+            access,
+            expires,
+            extra,
+            ..
+        }) if *expires >= NEVER || *expires > now_ms().saturating_add(margin) => Some((
+            access.clone(),
+            fields(extra),
+            Renewal::NotDue { expires: *expires },
+        )),
+        _ => None,
+    }
+}
+
+/// The part of [`renew`] that talks to the login server, with `auth.json` locked.
+async fn exchange(
+    credentials: Credentials,
+    provider: ProviderConfig,
+    key: String,
+    margin: u64,
+    strict: bool,
+    (_turn, lock): (tokio::sync::OwnedMutexGuard<()>, std::fs::File),
+) -> Result<(String, BTreeMap<String, String>, Renewal), AiError> {
     let id = &provider.id;
+    let key = key.as_str();
     // `cause` is what the provider said when it refused the refresh token, which the person is
     // told so that a dead sign-in names its reason.
     let expired = |cause: Option<&Refusal>| {
@@ -210,56 +291,6 @@ async fn renew(
             None => format!("login for {who} has expired: run `{command}`"),
         })
     };
-    // The stored login when its access token is good for at least `margin` more milliseconds,
-    // answered as it is: not renewed, and when it runs out.
-    let usable = |entry: Option<&Credential>, margin: u64| match entry {
-        Some(Credential::OAuth {
-            access,
-            expires,
-            extra,
-            ..
-        }) if *expires >= NEVER || *expires > now_ms().saturating_add(margin) => Some((
-            access.clone(),
-            fields(extra),
-            Renewal::NotDue { expires: *expires },
-        )),
-        _ => None,
-    };
-    let margin = u64::try_from(within.as_millis()).unwrap_or(u64::MAX);
-    if let Some(login) = usable(credentials.load().get(key), margin) {
-        return Ok(login);
-    }
-
-    // One refresh at a time in this process, and the file lock keeps other processes out. Whoever
-    // waited reads the file again: the one that held the lock has usually refreshed already.
-    // Only this wait can be cancelled: a token exchange that is cut off may lose the new token.
-    let turn = async {
-        let turn = credentials.refreshing().lock().await;
-        credentials.lock_file().await.map(|lock| (turn, lock))
-    };
-    let turn = tokio::select! {
-        biased;
-        turn = tokio::time::timeout(LOCK_WAIT, turn) => turn,
-        () = cancel.cancelled() => return Err(AiError::Aborted),
-    };
-    let Ok(turn) = turn else {
-        // Never renewed without the lock: a refresh token used twice can sign the user out.
-        return usable(credentials.load().get(key), 0)
-            .filter(|_| !strict)
-            .ok_or_else(|| {
-                AiError::Auth(format!(
-                    "gave up after {} s waiting for {}: another azazel process holds it; end that process and try again",
-                    LOCK_WAIT.as_secs(),
-                    lock_path(credentials.auth_file()).display()
-                ))
-            });
-    };
-    let (_turn, lock) = turn.map_err(|e| {
-        AiError::Auth(format!(
-            "could not lock {}: {e}",
-            credentials.auth_file().display()
-        ))
-    })?;
     let mut entries = credentials.load();
     let stored = entries.get(key);
     if let Some(login) = usable(stored, margin) {
@@ -303,7 +334,7 @@ async fn renew(
         true => match discover(credentials.http(), settings).await {
             Ok((token, _)) => token,
             Err(e) => {
-                note_failed(credentials, &mut entries, key, None);
+                note_failed(&credentials, &mut entries, key, None);
                 // Nothing was sent to the token endpoint: the token in hand is as good as before.
                 return still_good.ok_or_else(|| {
                     AiError::Network(format!(
@@ -425,7 +456,7 @@ async fn renew(
                 tracing::warn!("the refresh token of {key} was refused: {refusal}");
             }
             note_failed(
-                credentials,
+                &credentials,
                 &mut entries,
                 key,
                 refusal.as_ref().map(|refusal| (refusal, print.as_str())),

@@ -699,11 +699,10 @@ impl Provider for HttpProvider {
             Discovery::Off => Vec::new(),
             kind => {
                 let wire = wire_for(self.config.api)?;
+                // Before the time limit starts: renewing a login is not the listing.
+                let (auth, _) = self.authorise(&CancellationToken::new()).await?;
                 let watchdog = Watchdog::start(self.stall);
-                let listing = async {
-                    let (auth, _) = self.authorise(&CancellationToken::new()).await?;
-                    discovery::list(self, &wire, &auth, kind).await
-                };
+                let listing = discovery::list(self, &wire, &auth, kind);
                 tokio::select! {
                     biased;
                     listed = listing => listed?,

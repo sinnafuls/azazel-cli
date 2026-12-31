@@ -8,9 +8,10 @@ use azazel_ai::credentials::now_ms;
 use azazel_ai::oauth::map::NEVER;
 use azazel_ai::oauth::refresh::{Renewal, refresh_login};
 use azazel_ai::oauth::{Refusal, begin, device, finish, login, pkce};
+use azazel_ai::providers::http::{HttpProvider, http_client};
 use azazel_ai::{
-    AiError, Auth, Credential, Credentials, LoginUi, OAuthError, OAuthFlow, OAuthSettings, ProviderConfig,
-    WireApi,
+    AiError, Auth, Credential, Credentials, LoginUi, OAuthError, OAuthFlow, OAuthSettings, Provider,
+    ProviderConfig, StallLimits, WireApi,
 };
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -400,6 +401,74 @@ fn access(auth: Result<Auth, AiError>) -> String {
         Ok(Auth::OAuth { access, .. }) => access,
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_renewal_whose_caller_gives_up_still_saves_the_new_login() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(granted("at-2", "rt-2").set_delay(Duration::from_millis(300)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = store(dir.path(), Duration::from_secs(1));
+    let provider = provider(Some(settings(&server, OAuthFlow::Pkce)));
+
+    // The caller is dropped once the refresh token is on its way.
+    let sent = async {
+        while token_forms(&server).await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = sent => {}
+        answer = credentials.resolve(&provider) => panic!("{answer:?}"),
+    }
+    let saved = async {
+        loop {
+            if let Some(Credential::OAuth { refresh, .. }) = credentials.load().remove("gateway")
+                && refresh == "rt-2"
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), saved)
+        .await
+        .expect("the new refresh token is saved");
+}
+
+#[tokio::test]
+async fn a_slow_login_server_does_not_count_against_the_time_limit_of_a_model_listing() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(granted("at-2", "rt-2").set_delay(Duration::from_millis(600)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": [{ "id": "m1" }] })))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = store(dir.path(), Duration::from_secs(1));
+    let config = ProviderConfig {
+        base_url: server.uri(),
+        ..provider(Some(settings(&server, OAuthFlow::Pkce)))
+    };
+    let limits = StallLimits {
+        first_event: Some(Duration::from_millis(400)),
+        stall: None,
+        total: None,
+    };
+    let listing = HttpProvider::new(config, http_client(), credentials).with_stall(limits);
+    let models = listing.list_models().await.unwrap();
+    assert_eq!(models[0].id, "m1");
 }
 
 #[tokio::test]

@@ -126,11 +126,10 @@ impl Provider for CursorProvider {
         let mut listed = match self.config.discovery {
             Discovery::Off => Vec::new(),
             _ => {
+                // Before the time limit starts: renewing a login is not the listing.
+                let (connection, _) = self.connect(&CancellationToken::new()).await?;
                 let watchdog = Watchdog::start(self.stall);
-                let listing = async {
-                    let (connection, _) = self.connect(&CancellationToken::new()).await?;
-                    models::list(&connection).await
-                };
+                let listing = models::list(&connection);
                 tokio::select! {
                     biased;
                     listed = listing => listed?,

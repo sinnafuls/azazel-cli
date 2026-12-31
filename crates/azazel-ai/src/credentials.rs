@@ -206,7 +206,7 @@ pub struct Credentials {
     flag_keys: Mutex<HashMap<String, String>>,
     command_keys: Mutex<HashMap<String, String>>,
     /// Held by the one task that is refreshing a login.
-    refreshing: tokio::sync::Mutex<()>,
+    refreshing: Arc<tokio::sync::Mutex<()>>,
     http: OnceLock<reqwest::Client>,
     /// The account chosen for this process, per provider: by the user for the session, or by the
     /// router when the one in use ran out of allowance.
@@ -253,7 +253,7 @@ impl Credentials {
             env_file_vars: OnceLock::new(),
             flag_keys: Mutex::default(),
             command_keys: Mutex::default(),
-            refreshing: tokio::sync::Mutex::default(),
+            refreshing: Arc::default(),
             http: OnceLock::new(),
             pinned: Mutex::default(),
             preferred: Mutex::default(),
@@ -667,8 +667,15 @@ impl Credentials {
         write_private(&self.auth_file, &serde_json::to_vec_pretty(entries)?)
     }
 
-    pub(crate) fn refreshing(&self) -> &tokio::sync::Mutex<()> {
-        &self.refreshing
+    pub(crate) fn refreshing(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.refreshing.clone()
+    }
+
+    /// What a token exchange that outlives its caller needs of this: the file and the client.
+    pub(crate) fn for_exchange(&self) -> Credentials {
+        let other = Credentials::with_env(self.auth_file.clone(), self.env.clone());
+        let _ = other.http.set(self.http().clone());
+        other
     }
 
     /// The client token endpoints are reached with, built when a login first needs refreshing.
