@@ -760,13 +760,15 @@ pub fn die_with(pid: u32) {
 
 /// Runs `program` behind a watcher that kills its process group once the process of [`die_with`]
 /// is gone. There is no safe way to ask the kernel (`PR_SET_PDEATHSIG` needs `unsafe`), so a
-/// shell polls once a second; the watcher ends with the program.
+/// shell polls once a second; the watcher ends with the program. It is started from a subshell
+/// that ends at once, so it is not the program's child: a program that waits for all of its
+/// children would otherwise wait for the watcher, which waits for the program.
 // shortcut: a polling shell, up to a second late; upgrade when a process must not outlive the host at all
 fn following(program: PathBuf, args: Vec<String>) -> (PathBuf, Vec<String>) {
     #[cfg(unix)]
     if let Some(host) = DIE_WITH.get() {
         let script = format!(
-            "( while kill -0 {host} 2>/dev/null && kill -0 $$ 2>/dev/null; do sleep 1; done;              kill -0 {host} 2>/dev/null || kill -9 -$$ ) </dev/null >/dev/null 2>&1 &              exec \"$@\""
+            "( ( while kill -0 {host} 2>/dev/null && kill -0 $$ 2>/dev/null; do sleep 1; done;              kill -0 {host} 2>/dev/null || kill -9 -$$ ) </dev/null >/dev/null 2>&1 & );              exec \"$@\""
         );
         let mut wrapped = vec![
             "-c".to_string(),
@@ -794,9 +796,10 @@ pub fn spawn(
 }
 
 /// The variable that proves a machine session to the hub. Every program azazel starts on a
-/// session's behalf (`spawn_program`, the pty, formatters, checks, `gh`, `ast-grep`, language
-/// servers' installers, scans, scheme handlers, git for checkpoints and packages) has it removed.
-/// A program the user's own hook or extension spawns is not covered.
+/// session's behalf has it removed: those of `spawn_program` and `helper_command` (commands, MCP
+/// and language servers, debug adapters, installers, git), the pty, formatters, checks, `gh`,
+/// `ast-grep`, scans and scheme handlers. A program the user's own hook or extension spawns is
+/// not covered.
 pub const MACHINE_SECRET_ENV: &str = "AZAZEL_MACHINE_SECRET";
 
 /// [`spawn`] for a program started with `args` instead of a shell running a script.
@@ -850,6 +853,8 @@ pub fn helper_command(
     init: impl FnOnce(&mut tokio::process::Command),
 ) -> CommandWrap {
     let mut command = CommandWrap::with_new(program, init);
+    // After `init`, so that nothing it sets brings the secret back.
+    command.command_mut().env_remove(MACHINE_SECRET_ENV);
     detach_from_terminal(&mut command);
     command.wrap(KillOnDrop);
     command
@@ -966,7 +971,7 @@ fn take_utf8(pending: &mut Vec<u8>) -> String {
 
 /// How long output is drained after the shell itself has exited; a grandchild that inherited the
 /// pipes could otherwise keep them open forever.
-const DRAIN_AFTER_EXIT: Duration = Duration::from_millis(300);
+pub const DRAIN_AFTER_EXIT: Duration = Duration::from_millis(300);
 
 /// Runs `script` to completion, or until the timeout or cancellation, killing the process tree in
 /// the latter cases.
