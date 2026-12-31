@@ -925,11 +925,11 @@ impl Backend for Remote {
     }
 
     fn opened(&mut self) -> Moved {
-        let has_messages = self
-            .session
-            .entries()
-            .iter()
-            .any(|entry| matches!(entry.kind, EntryKind::Message { .. }));
+        let has_messages = self.session.with_entries(|entries| {
+            entries
+                .iter()
+                .any(|entry| matches!(entry.kind, EntryKind::Message { .. }))
+        });
         Moved {
             resumed: has_messages,
             notice: None,

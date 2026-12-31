@@ -132,20 +132,18 @@ fn excerpt(text: &str) -> String {
 
 /// The request to the namer, from the session's first prompt and first reply.
 fn naming_question(session: &SessionStore) -> Option<String> {
-    let messages: Vec<_> = session
-        .branch(None)
-        .into_iter()
-        .filter_map(|entry| match entry.kind {
+    let (prompt, reply) = session.with_branch(|branch| {
+        let mut messages = branch.iter().filter_map(|entry| match &entry.kind {
             EntryKind::Message { message } => Some(message),
             _ => None,
-        })
-        .collect();
-    let prompt = messages.iter().find(|m| m.role == Role::User)?.text();
-    let reply = messages
-        .iter()
-        .find(|m| m.role == Role::Assistant && !m.text().trim().is_empty())
-        .map(|m| m.text())
-        .unwrap_or_default();
+        });
+        let prompt = messages.clone().find(|m| m.role == Role::User).map(|m| m.text());
+        let reply = messages
+            .find(|m| m.role == Role::Assistant && !m.text().trim().is_empty())
+            .map(|m| m.text());
+        (prompt, reply.unwrap_or_default())
+    });
+    let prompt = prompt?;
     Some(format!(
         "Give this coding session a title of at most {MAX_WORDS} words that says what the work is about. \
          Reply with the title only, no quotes.\n\nFirst request:\n{}\n\nFirst reply:\n{}",

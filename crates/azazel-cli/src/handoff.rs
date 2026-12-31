@@ -64,14 +64,15 @@ pub fn prompt(focus: &str, files: &[RankedFile]) -> String {
 /// The messages of the branch the session is on, compactions and all: a file read before the
 /// conversation was compacted still counts.
 fn messages_of(session: &SessionStore) -> Vec<Message> {
-    session
-        .branch(None)
-        .into_iter()
-        .filter_map(|entry| match entry.kind {
-            EntryKind::Message { message } => Some(message),
-            _ => None,
-        })
-        .collect()
+    session.with_branch(|branch| {
+        branch
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::Message { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    })
 }
 
 /// The conversation as context for a request on the side. A reply that was cut off while it was

@@ -54,15 +54,17 @@ impl SessionScheme {
     fn describe(session: &SessionStore) -> String {
         let header = session.header();
         let (mut prompts, mut replies, mut tool_results) = (0, 0, 0);
-        for entry in session.entries() {
-            if let EntryKind::Message { message } = entry.kind {
-                match message.role {
-                    Role::User => prompts += 1,
-                    Role::Assistant => replies += 1,
-                    Role::Tool => tool_results += 1,
+        session.with_entries(|entries| {
+            for entry in entries {
+                if let EntryKind::Message { message } = &entry.kind {
+                    match message.role {
+                        Role::User => prompts += 1,
+                        Role::Assistant => replies += 1,
+                        Role::Tool => tool_results += 1,
+                    }
                 }
             }
-        }
+        });
         let mut out = format!("id: {}\nfile: {}\n", header.id, session.path().display());
         if let Some(name) = session.name() {
             out.push_str(&format!("name: {name}\n"));

@@ -668,21 +668,21 @@ impl Source for LocalSource {
     }
 
     fn tail(&self) -> Vec<MessageRow> {
-        let mut rows: Vec<MessageRow> = self
-            .session
-            .branch(None)
-            .into_iter()
-            .rev()
-            .filter_map(|entry| match entry.kind {
-                azazel_core::EntryKind::Message { message } => Some(MessageRow {
-                    entry_id: entry.id,
-                    timestamp: entry.timestamp,
-                    message: serde_json::to_value(message).ok()?,
-                }),
-                _ => None,
-            })
-            .take(TAIL)
-            .collect();
+        let mut rows: Vec<MessageRow> = self.session.with_branch(|branch| {
+            branch
+                .iter()
+                .rev()
+                .filter_map(|entry| match &entry.kind {
+                    azazel_core::EntryKind::Message { message } => Some(MessageRow {
+                        entry_id: entry.id.clone(),
+                        timestamp: entry.timestamp.clone(),
+                        message: serde_json::to_value(message).ok()?,
+                    }),
+                    _ => None,
+                })
+                .take(TAIL)
+                .collect()
+        });
         rows.reverse();
         rows
     }

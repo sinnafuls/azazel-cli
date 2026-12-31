@@ -72,17 +72,19 @@ fn review_key(path: &str, diff: &str) -> String {
 /// The keys of the files marked reviewed in the session's branch.
 pub(super) fn reviewed_marks(session: &SessionStore) -> HashSet<String> {
     let mut marks = HashSet::new();
-    for entry in session.branch(None) {
-        if let EntryKind::Custom { custom_type, data } = entry.kind
-            && custom_type == REVIEW_ENTRY
-            && let Some(key) = data["key"].as_str()
-        {
-            match data["reviewed"].as_bool() {
-                Some(true) => marks.insert(key.to_string()),
-                _ => marks.remove(key),
-            };
+    session.with_branch(|branch| {
+        for entry in branch {
+            if let EntryKind::Custom { custom_type, data } = &entry.kind
+                && custom_type == REVIEW_ENTRY
+                && let Some(key) = data["key"].as_str()
+            {
+                match data["reviewed"].as_bool() {
+                    Some(true) => marks.insert(key.to_string()),
+                    _ => marks.remove(key),
+                };
+            }
         }
-    }
+    });
     marks
 }
 

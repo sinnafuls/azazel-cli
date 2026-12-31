@@ -48,7 +48,7 @@ pub fn result_schema(value: &str, cwd: &Path) -> Result<Arc<Typed>, UsageError> 
 /// session that is opened in another mode than it records gets the new one written down, so that
 /// resuming it finds the mode again.
 pub fn open_session(coordinator: &Coordinator, session: &SessionStore, forced: bool) {
-    let before = recorded(&session.branch(None));
+    let before = session.with_branch(|branch| recorded(branch));
     let on = forced || before.unwrap_or_else(|| coordinator.is_on());
     coordinator.restore(on);
     if before.unwrap_or(false) != on {

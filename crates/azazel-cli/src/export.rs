@@ -434,10 +434,11 @@ fn hidden_json(value: Value) -> Value {
 
 /// Whether the session has anything worth exporting: a message, not only its header.
 pub fn has_messages(session: &SessionStore) -> bool {
-    session
-        .branch(None)
-        .iter()
-        .any(|entry| matches!(entry.kind, EntryKind::Message { .. }))
+    session.with_branch(|branch| {
+        branch
+            .iter()
+            .any(|entry| matches!(entry.kind, EntryKind::Message { .. }))
+    })
 }
 
 #[cfg(test)]

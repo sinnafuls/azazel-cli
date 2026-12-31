@@ -2007,7 +2007,7 @@ impl App {
         let (chain, thinking, notice) = self.open_agent(&session, chain, thinking, notice);
         // The task list is the one this branch of the session ended with.
         if let Some(todos) = self.registry.services.get::<azazel_tools::TodoStore>() {
-            todos.rehydrate("lead", &session.branch(None));
+            session.with_branch(|branch| todos.rehydrate("lead", branch));
         }
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = Some(session.clone());
         // Extensions that need the transcript (hooks) find the open session here.
@@ -2015,14 +2015,14 @@ impl App {
         self.registry.bus.set_session(&session_id);
         // A fork holds its parent's entries: its own history of snapshots starts at the last
         // one they name.
-        let seed = session
-            .resolve_checkpoints(session.branch(None))
-            .into_iter()
-            .rev()
-            .find_map(|entry| match entry.kind {
-                EntryKind::Checkpoint { commit, .. } if !commit.is_empty() => Some(commit),
-                _ => None,
-            });
+        let commits = session.checkpoint_commits();
+        let seed = session.latest(None, |entry| match &entry.kind {
+            EntryKind::Checkpoint { commit, .. } => Some(commit)
+                .filter(|commit| !commit.is_empty())
+                .or_else(|| commits.get(&entry.id).filter(|commit| !commit.is_empty()))
+                .cloned(),
+            _ => None,
+        });
         let checkpoints =
             Arc::new(Checkpoints::new(&self.paths, &session_id, &self.config.checkpoints).seeded(seed));
         // The gate waits on it before any tool runs.

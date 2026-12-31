@@ -221,17 +221,18 @@ impl Tui {
 
     /// The agent's replies on the current branch, newest first, as Markdown.
     fn replies(&self) -> Vec<String> {
-        self.session
-            .branch(None)
-            .into_iter()
-            .rev()
-            .filter_map(|entry| match entry.kind {
-                EntryKind::Message { message } if message.role == MessageRole::Assistant => {
-                    Some(message.text().trim().to_string()).filter(|text| !text.is_empty())
-                }
-                _ => None,
-            })
-            .collect()
+        self.session.with_branch(|branch| {
+            branch
+                .iter()
+                .rev()
+                .filter_map(|entry| match &entry.kind {
+                    EntryKind::Message { message } if message.role == MessageRole::Assistant => {
+                        Some(message.text().trim().to_string()).filter(|text| !text.is_empty())
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
     }
 
     /// `/copy last <n>`: the last `n` messages of the conversation, yours and the agent's, as

@@ -1,6 +1,8 @@
 //! The advisor: a second model that looks over the lead's work when the lead is about to stop,
 //! and on demand (`/advise`). What it says is advice for one more round, never a verdict.
 
+use std::borrow::Borrow;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -79,8 +81,12 @@ fn approves(answer: &str) -> bool {
 
 /// The run that starts at entry `start` of `branch` (default: at the last message from the
 /// user's side), as the advisor sees it. `None` when the lead has said nothing in it yet.
-fn work(branch: &[Entry], start: Option<usize>) -> Option<Work> {
-    let said = |entry: &Entry, role: Role| match &entry.kind {
+fn work<E: Borrow<Entry>>(
+    branch: &[E],
+    commits: &HashMap<String, String>,
+    start: Option<usize>,
+) -> Option<Work> {
+    let said = |entry: &E, role: Role| match &entry.borrow().kind {
         EntryKind::Message { message } if message.role == role => {
             Some(message.text()).filter(|text| !text.trim().is_empty())
         }
@@ -100,8 +106,16 @@ fn work(branch: &[Entry], start: Option<usize>) -> Option<Work> {
         // The request itself, then what was said most recently.
         prompts.drain(1..prompts.len() - (MAX_PROMPTS - 1));
     }
-    let checkpoint = |entry: &Entry| match &entry.kind {
-        EntryKind::Checkpoint { commit, .. } if !commit.is_empty() => Some(commit.clone()),
+    // A pending snapshot's commit is in an entry of its own.
+    let checkpoint = |entry: &E| match &entry.borrow().kind {
+        EntryKind::Checkpoint { commit, .. } => Some(commit)
+            .filter(|commit| !commit.is_empty())
+            .or_else(|| {
+                commits
+                    .get(&entry.borrow().id)
+                    .filter(|commit| !commit.is_empty())
+            })
+            .cloned(),
         _ => None,
     };
     // A prompt's checkpoint is recorded just before its message; a run that was not started by
@@ -171,10 +185,14 @@ impl Advisor {
     }
 
     fn prompt_sent(&self) {
+        // Only `ask` reads it, which answers nothing without a model.
+        if !self.configured() {
+            return;
+        }
         let attached = self.attached.read().unwrap_or_else(PoisonError::into_inner);
         if let Some(attached) = attached.as_ref() {
             *self.run_start.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some(attached.session.branch(None).len());
+                Some(attached.session.with_branch(|branch| branch.len()));
         }
     }
 
@@ -202,12 +220,11 @@ impl Advisor {
             let attached = self.attached.read().unwrap_or_else(PoisonError::into_inner);
             let attached = attached.as_ref().ok_or("no session is open")?;
             let start = *self.run_start.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(work) = work(
-                &attached
-                    .session
-                    .resolve_checkpoints(attached.session.branch(None)),
-                start,
-            ) else {
+            let commits = attached.session.checkpoint_commits();
+            let Some(work) = attached
+                .session
+                .with_branch(|branch| work(branch, &commits, start))
+            else {
                 return Ok(None);
             };
             (attached.lead.clone(), work, attached.checkpoints.clone())
@@ -391,7 +408,7 @@ mod tests {
         let branch = branch();
         // The prompt was sent when the branch had three entries.
         assert_eq!(
-            work(&branch, Some(3)),
+            work(&branch, &HashMap::new(), Some(3)),
             Some(Work {
                 prompts: vec!["now add a test".to_string(), "and run it".to_string()],
                 last_message: "added and ran it".to_string(),
@@ -401,7 +418,7 @@ mod tests {
         // With no record of where the run began, it is taken from the last message of the user,
         // measured from the checkpoint before it.
         assert_eq!(
-            work(&branch, None),
+            work(&branch, &HashMap::new(), None),
             Some(Work {
                 prompts: vec!["and run it".to_string()],
                 last_message: "added and ran it".to_string(),
@@ -409,10 +426,13 @@ mod tests {
             })
         );
         // Nothing to review before the lead has spoken, or in a session without prompts.
-        assert_eq!(work(&branch[..5], Some(3)), None);
-        assert_eq!(work(&[], None), None);
+        assert_eq!(work(&branch[..5], &HashMap::new(), Some(3)), None);
+        assert_eq!(work::<Entry>(&[], &HashMap::new(), None), None);
         // A start beyond the branch (the leaf was moved) falls back the same way.
-        assert!(work(&branch[..3], Some(7)).is_some_and(|work| work.base.as_deref() == Some("c-old")));
+        assert!(
+            work(&branch[..3], &HashMap::new(), Some(7))
+                .is_some_and(|work| work.base.as_deref() == Some("c-old"))
+        );
     }
 
     #[test]
@@ -422,7 +442,7 @@ mod tests {
             branch.push(message(n, Message::user(format!("note {n}"))));
         }
         branch.push(message(13, said("x".repeat(TEXT_LIMIT + 5))));
-        let work = work(&branch, Some(0)).unwrap();
+        let work = work(&branch, &HashMap::new(), Some(0)).unwrap();
         assert_eq!(work.prompts.len(), MAX_PROMPTS);
         assert_eq!(work.prompts[0], "the request");
         assert_eq!(work.prompts[1], "note 6");

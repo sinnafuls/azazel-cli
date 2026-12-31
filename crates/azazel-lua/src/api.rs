@@ -1000,23 +1000,24 @@ fn session(lua: &Lua, shared: &Arc<Shared>) -> mlua::Result<Table> {
     let script = shared.clone();
     let messages = lua.create_function(move |lua, ()| {
         const NAME: &str = "azazel.session.messages";
-        let rows: Vec<Value> = open(&script, NAME)?
-            .branch(None)
-            .into_iter()
-            .filter_map(|entry| match entry.kind {
-                EntryKind::Message { message } => {
-                    let mut content = serde_json::to_value(&message.content).ok()?;
-                    without_image_bytes(&mut content);
-                    let role = match message.role {
-                        Role::User => "user",
-                        Role::Assistant => "assistant",
-                        Role::Tool => "tool",
-                    };
-                    Some(json!({ "id": entry.id, "role": role, "text": message.text(), "content": content }))
-                }
-                _ => None,
-            })
-            .collect();
+        let rows: Vec<Value> = open(&script, NAME)?.with_branch(|branch| {
+            branch
+                .iter()
+                .filter_map(|entry| match &entry.kind {
+                    EntryKind::Message { message } => {
+                        let mut content = serde_json::to_value(&message.content).ok()?;
+                        without_image_bytes(&mut content);
+                        let role = match message.role {
+                            Role::User => "user",
+                            Role::Assistant => "assistant",
+                            Role::Tool => "tool",
+                        };
+                        Some(json!({ "id": entry.id, "role": role, "text": message.text(), "content": content }))
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
         to_lua(lua, &Value::Array(rows))
     })?;
     session.set("messages", messages)?;

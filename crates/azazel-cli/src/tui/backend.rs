@@ -634,10 +634,11 @@ impl Backend for Local {
     /// How to come back to this session, once it holds a conversation that is kept on disk.
     fn farewell(&self) -> Option<String> {
         let session = &self.active.session;
-        let said = session
-            .entries()
-            .iter()
-            .any(|entry| matches!(entry.kind, EntryKind::Message { .. }));
+        let said = session.with_entries(|entries| {
+            entries
+                .iter()
+                .any(|entry| matches!(entry.kind, EntryKind::Message { .. }))
+        });
         (self.app.keeps_sessions() && said).then(|| resume_line(&session.id()))
     }
 

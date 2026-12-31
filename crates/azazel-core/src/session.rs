@@ -1,5 +1,6 @@
 //! The session transcript: an append-only JSONL tree with an in-memory leaf pointer.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -1039,28 +1040,21 @@ impl SessionStore {
 
     /// Entries from the root down to `leaf` (default: the current leaf).
     pub fn branch(&self, leaf: Option<&str>) -> Vec<Entry> {
-        let inner = self.lock();
-        let mut path = Vec::new();
-        let mut cursor = leaf.map(str::to_string).or_else(|| inner.leaf.clone());
-        while let Some(id) = cursor {
-            let Some(&i) = inner.index.get(&id) else { break };
-            let entry = &inner.entries[i];
-            cursor = entry.parent_id.clone();
-            path.push(entry.clone());
-            if path.len() > inner.entries.len() {
-                break; // a parent cycle in a damaged file
-            }
-        }
-        path.reverse();
-        path
+        self.with_branch_at(leaf, |path| path.iter().map(|entry| (*entry).clone()).collect())
     }
 
     /// Runs `read` on the entries of the branch ending at the current leaf, root first, without
     /// copying them. The store stays locked meanwhile, so `read` must be quick.
     pub fn with_branch<T>(&self, read: impl FnOnce(&[&Entry]) -> T) -> T {
+        self.with_branch_at(None, read)
+    }
+
+    /// [`SessionStore::with_branch`] of the branch ending at `leaf` (default: the current
+    /// leaf).
+    pub fn with_branch_at<T>(&self, leaf: Option<&str>, read: impl FnOnce(&[&Entry]) -> T) -> T {
         let inner = self.lock();
         let mut path = Vec::new();
-        let mut cursor = inner.leaf.as_deref();
+        let mut cursor = leaf.or(inner.leaf.as_deref());
         while let Some(&i) = cursor.and_then(|id| inner.index.get(id)) {
             let entry = &inner.entries[i];
             path.push(entry);
@@ -1097,49 +1091,22 @@ impl SessionStore {
     /// The model context at `leaf`: the newest compaction on the branch contributes its summary and
     /// everything from its first kept entry; then the newest context edit per target is applied.
     pub fn build_context(&self, leaf: Option<&str>) -> Vec<ContextEntry> {
-        let branch = self.branch(leaf);
-        let compaction = branch
-            .iter()
-            .rposition(|e| matches!(e.kind, EntryKind::Compaction { .. }));
-        let mut context = Vec::new();
-        let mut start = 0;
-        if let Some(at) = compaction
-            && let EntryKind::Compaction {
-                summary,
-                first_kept_entry_id,
-                ..
-            } = &branch[at].kind
-        {
-            context.push(ContextEntry {
-                id: branch[at].id.clone(),
-                message: summary_message(summary),
-                summary: true,
-            });
-            start = branch
-                .iter()
-                .position(|e| &e.id == first_kept_entry_id)
-                .unwrap_or(at);
-        }
-        for entry in &branch[start..] {
-            if let EntryKind::Message { message } = &entry.kind {
-                context.push(ContextEntry {
-                    id: entry.id.clone(),
-                    message: message.clone(),
-                    summary: false,
-                });
-            }
-        }
-        for entry in &branch {
-            if let EntryKind::ContextEdit {
-                target_id,
-                replacement,
-            } = &entry.kind
-                && let Some(target) = context.iter_mut().find(|c| &c.id == target_id && !c.summary)
-            {
-                apply_context_edit(&mut target.message, replacement);
-            }
-        }
-        context
+        self.with_branch_at(leaf, |branch| {
+            context_of(branch)
+                .into_iter()
+                .map(|entry| ContextEntry {
+                    id: entry.id.to_string(),
+                    message: entry.message.into_owned(),
+                    summary: entry.summary,
+                })
+                .collect()
+        })
+    }
+
+    /// Runs `read` on the model context at `leaf` without copying the messages that go into it
+    /// as they are. The store stays locked meanwhile, so `read` must be quick.
+    pub fn with_context<T>(&self, leaf: Option<&str>, read: impl FnOnce(&[ContextRef<'_>]) -> T) -> T {
+        self.with_branch_at(leaf, |branch| read(&context_of(branch)))
     }
 
     /// The run at `leaf` (default: the current leaf) that the end of the process cut short:
@@ -1983,6 +1950,60 @@ fn mend(entries: &mut [Entry]) {
     }
 }
 
+/// One message of the model context, borrowed from the store where it goes in unchanged.
+pub struct ContextRef<'a> {
+    pub id: &'a str,
+    pub message: Cow<'a, Message>,
+    pub summary: bool,
+}
+
+/// The model context of `branch`: the newest compaction on it contributes its summary and
+/// everything from its first kept entry; then the newest context edit per target is applied.
+fn context_of<'a>(branch: &[&'a Entry]) -> Vec<ContextRef<'a>> {
+    let compaction = branch
+        .iter()
+        .rposition(|e| matches!(e.kind, EntryKind::Compaction { .. }));
+    let mut context = Vec::new();
+    let mut start = 0;
+    if let Some(at) = compaction
+        && let EntryKind::Compaction {
+            summary,
+            first_kept_entry_id,
+            ..
+        } = &branch[at].kind
+    {
+        context.push(ContextRef {
+            id: &branch[at].id,
+            message: Cow::Owned(summary_message(summary)),
+            summary: true,
+        });
+        start = branch
+            .iter()
+            .position(|e| &e.id == first_kept_entry_id)
+            .unwrap_or(at);
+    }
+    for &entry in &branch[start..] {
+        if let EntryKind::Message { message } = &entry.kind {
+            context.push(ContextRef {
+                id: &entry.id,
+                message: Cow::Borrowed(message),
+                summary: false,
+            });
+        }
+    }
+    for &entry in branch {
+        if let EntryKind::ContextEdit {
+            target_id,
+            replacement,
+        } = &entry.kind
+            && let Some(target) = context.iter_mut().find(|c| c.id == target_id && !c.summary)
+        {
+            apply_context_edit(target.message.to_mut(), replacement);
+        }
+    }
+    context
+}
+
 impl TranscriptSink for SessionStore {
     fn message(&self, message: &Message) -> String {
         self.append(EntryKind::Message {
@@ -2265,6 +2286,25 @@ mod tests {
     fn add_bytes(path: &Path, bytes: &[u8]) {
         let mut file = File::options().append(true).open(path).unwrap();
         file.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn the_context_is_read_without_copying_what_goes_in_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(dir.path(), Path::new("/work"), None).unwrap();
+        say(&store, "one");
+        let edited = store.message(&Message::user("two"));
+        store.append(EntryKind::ContextEdit {
+            target_id: edited,
+            replacement: "gone".into(),
+        });
+        let copied = store.with_context(None, |context| {
+            context
+                .iter()
+                .map(|entry| matches!(entry.message, Cow::Owned(_)))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(copied, [false, true]);
     }
 
     #[test]

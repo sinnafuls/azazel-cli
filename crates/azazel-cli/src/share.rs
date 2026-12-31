@@ -77,11 +77,12 @@ impl Shared {
         if !has_messages(session) {
             return Err("there is nothing to share yet: this session has no messages".to_string());
         }
-        let messages = session
-            .branch(None)
-            .iter()
-            .filter(|entry| matches!(entry.kind, EntryKind::Message { .. }))
-            .count();
+        let messages = session.with_branch(|branch| {
+            branch
+                .iter()
+                .filter(|entry| matches!(entry.kind, EntryKind::Message { .. }))
+                .count()
+        });
         let page = format!("azazel-session-{}.view.html", session.id());
         let markdown = render(session, Format::Markdown, true);
         // After the title: where the rest is.

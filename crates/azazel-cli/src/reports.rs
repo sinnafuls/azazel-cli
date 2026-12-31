@@ -321,7 +321,7 @@ async fn session(app: &App, active: &Active) -> String {
         id: session.id(),
         name: session.name(),
         pinned: session.pinned(),
-        in_context: session.build_context(None).len(),
+        in_context: session.with_context(None, |context| context.len()),
         chain: status
             .chain
             .iter()
