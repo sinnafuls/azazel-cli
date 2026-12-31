@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.54.8] - 2026-12-31
+
 ### Changed
 
 - The first time you open azazel in a project, it asks whether you trust it and remembers either answer. `/trust` changes it later.
