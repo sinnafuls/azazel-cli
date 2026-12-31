@@ -530,7 +530,9 @@ mod tests {
         drop(held);
         store(1);
         let held = crate::credentials::open_lock(&file).unwrap();
-        let error = renewal(&never).await.unwrap_err();
+        // Without a limit this would wait for ever; the clock is the test's own.
+        let gave_up = tokio::time::timeout(LOCK_WAIT + LOCK_WAIT, renewal(&never)).await;
+        let error = gave_up.expect("the wait has an end").unwrap_err();
         assert!(
             matches!(&error, AiError::Auth(why) if why.contains("auth.json.lock")),
             "{error}"
