@@ -32,6 +32,7 @@ fn model(spec: &str, levels: &[&str], usable: bool) -> ModelRow {
         }),
         usable,
         login: false,
+        unavailable: None,
     }
 }
 
@@ -181,6 +182,25 @@ fn every_width_and_glyph_level_fills_the_box_exactly() {
             }
         }
     }
+}
+
+#[test]
+fn a_model_outside_the_plan_is_shown_on_its_provider_only_and_cannot_be_picked() {
+    let mut data = data();
+    let outside = data.rows.iter_mut().find(|row| row.model == HAIKU).unwrap();
+    outside.usable = false;
+    outside.unavailable = Some("not included in your Premium plan".to_string());
+    let mut screen = Models::new(data, &Opening::default(), &BTreeSet::new(), Glyphs::default());
+    screen.go_to_scope(Scope::All);
+    assert!(!shown(&screen, 140, 20).join("\n").contains(HAIKU));
+
+    screen.go_to_scope(Scope::Provider("anthropic".into()));
+    typed(&mut screen, "haiku");
+    let lines = shown(&screen, 140, 20).join("\n");
+    assert!(lines.contains("not included in your Premium plan"), "{lines}");
+    let before = shown(&screen, 140, 20);
+    assert!(press(&mut screen, KeyCode::Enter).is_none());
+    assert_eq!(shown(&screen, 140, 20), before);
 }
 
 #[test]

@@ -792,6 +792,7 @@ impl FailureKind {
             "server error",
             "invalid request",
             "the model declined to answer",
+            "not included in your plan",
         ]) {
             FailureKind::Provider
         } else if starts(&["compaction failed"]) {
@@ -1579,11 +1580,14 @@ pub struct ModelRow {
     pub thinking_levels: Vec<String>,
     /// USD per million tokens.
     pub cost: Option<ModelCost>,
-    /// Its provider has a credential, or needs none.
+    /// Its provider has a credential, or needs none, and the account's plan includes the model.
     pub usable: bool,
     /// Its provider is used through a subscription sign-in: it is not paid by the token.
     #[serde(default)]
     pub login: bool,
+    /// Why the model cannot be used although its provider can: the plan does not include it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
 }
 
 /// One provider of `list_providers`.

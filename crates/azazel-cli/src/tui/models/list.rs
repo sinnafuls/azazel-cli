@@ -290,6 +290,9 @@ pub(super) fn detail(
 ) -> [Line; 2] {
     let separator = theme.glyph(Glyph::Separator);
     let mut facts: Vec<String> = Vec::new();
+    if let Some(reason) = &model.unavailable {
+        facts.push(text::sanitize(reason));
+    }
     if let Some(name) = model.name.as_deref().filter(|name| *name != model.id) {
         facts.push(text::sanitize(name));
     }
@@ -359,6 +362,7 @@ mod tests {
             }),
             usable: true,
             login: false,
+            unavailable: None,
         }
     }
 

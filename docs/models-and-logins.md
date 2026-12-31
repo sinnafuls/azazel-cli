@@ -339,7 +339,7 @@ Each row has:
 `--all` lists every provider in the catalogue, those without a credential headed `no credential`. With `--json`
 each model is one object: `model`, `name`, `context_window`, `max_output`, `vision`, `reasoning`,
 `thinking_levels`, `cost`, `roles` (the roles that answer with it), `login` (used through a sign-in) and `usable`
-(its provider is set up).
+(its provider is set up and the plan includes it), with `unavailable` saying why when the plan does not.
 
 ### Which providers are listed
 
@@ -354,6 +354,13 @@ that are set up, and leave the others out:
 
 A provider that is left out still answers a model named in full (`ollama/qwen3:8b`), and `--all` lists it. See
 [configuration](configuration.md) for `[providers.<id>]`.
+
+Cursor lists every model it has, also those a plan does not include. On the plans with one allowance for Cursor's own
+models and Grok, the others are left out of these lists while the account has no credit for them. The page of the
+provider in `/models` shows them last and dimmed with the reason, and `--all` marks them `not in plan`. What the plan
+includes is asked at every start and used from the next one; refresh the provider in `/models` to have it at once, for
+example after a change of plan. Such a model named in full is still asked for; when Cursor refuses it, only that model
+is passed over, not the account.
 
 ```sh
 azazel --model anthropic/claude-sonnet-4-5 --model ollama/<local-model> -p "summarise src/"

@@ -5,6 +5,14 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Changed
+
+- Cursor models that your plan does not include are no longer offered. The Cursor page of `/models` still shows them, dimmed and with the reason, and `azazel models --all` marks them `not in plan`.
+
+### Fixed
+
+- A Cursor model refused with "Buy credits" no longer marks the whole Cursor account as out of allowance.
+
 ## [0.54.4] - 2026-12-31
 
 ### Added

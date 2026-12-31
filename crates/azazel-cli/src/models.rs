@@ -108,7 +108,8 @@ pub fn usable(credentials: &Credentials, provider: &ProviderConfig) -> bool {
     credentials.source(provider).is_some() || (!provider.requires_key && provider.named)
 }
 
-/// The models `azazel models` lists: of providers with a credential, or of all with `all`.
+/// The models `azazel models` lists: those that can be used, of providers with a credential, or
+/// every one with `all`.
 pub fn listed<'a>(
     catalog: &'a Catalog,
     providers: &[ProviderConfig],
@@ -124,6 +125,7 @@ pub fn listed<'a>(
         .map(|p| p.id.clone())
         .collect();
     let mut models: Vec<&ModelInfo> = wanted.iter().flat_map(|id| catalog.for_provider(id)).collect();
+    models.retain(|m| all || m.unavailable.is_none());
     if let Some(query) = query.map(str::trim).filter(|q| !q.is_empty()) {
         let query = query.to_ascii_lowercase();
         models.retain(|m| {
@@ -157,6 +159,7 @@ pub fn login(credentials: &Credentials, provider: &ProviderConfig) -> bool {
 /// the roles that answer with it.
 fn model_cells(m: &ModelInfo, login: bool, roles: &[String]) -> [String; 7] {
     let price = match (login, m.cost.as_ref()) {
+        _ if m.unavailable.is_some() => "not in plan".to_string(),
         (true, _) => "subscription".to_string(),
         (false, Some(cost)) if cost.input == 0.0 && cost.output == 0.0 => "free".to_string(),
         (false, Some(cost)) => price(cost),
@@ -306,7 +309,10 @@ pub fn run_models(
                 let mut row = model_json(m);
                 row["roles"] = json!(used.get(&m.key()).unwrap_or(&none));
                 row["login"] = json!(subscription);
-                row["usable"] = json!(usable);
+                row["usable"] = json!(usable && m.unavailable.is_none());
+                if let Some(reason) = &m.unavailable {
+                    row["unavailable"] = json!(reason);
+                }
                 println!("{row}");
             }
             continue;
@@ -455,7 +461,7 @@ impl Listed {
     }
 
     /// The models of `provider`: as it listed them, else as the catalogue knows them.
-    fn of(&self, catalog: &Catalog, provider: &str) -> Vec<ModelInfo> {
+    pub fn of(&self, catalog: &Catalog, provider: &str) -> Vec<ModelInfo> {
         self.get(provider)
             .unwrap_or_else(|| catalog.for_provider(provider).into_iter().cloned().collect())
     }
@@ -492,7 +498,11 @@ pub async fn refresh(
     let mut models: Vec<ModelInfo> = models
         .into_iter()
         .map(|model| match catalog.contains(&model.provider, &model.id) {
-            true => catalog.get(&model.provider, &model.id),
+            // What the plan includes is only known from the list itself.
+            true => ModelInfo {
+                unavailable: model.unavailable,
+                ..catalog.get(&model.provider, &model.id)
+            },
             false => model,
         })
         .collect();
@@ -525,8 +535,9 @@ pub fn model_row(model: &ModelInfo, usable: bool, login: bool) -> ModelRow {
             input: cost.input,
             output: cost.output,
         }),
-        usable,
+        usable: usable && model.unavailable.is_none(),
         login,
+        unavailable: model.unavailable.clone(),
     }
 }
 

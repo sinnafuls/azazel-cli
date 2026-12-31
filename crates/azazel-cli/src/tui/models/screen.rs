@@ -581,7 +581,7 @@ impl Models {
     /// lately first, then a rule, then the others; with one, the matches best first.
     fn model_items(&self) -> Vec<Item> {
         let usable = |row: &ModelRow| row.usable;
-        let base: Vec<usize> = match &self.scope {
+        let mut base: Vec<usize> = match &self.scope {
             Scope::Roles | Scope::Profiles => return Vec::new(),
             Scope::All => (0..self.data.rows.len())
                 .filter(|&at| usable(&self.data.rows[at]))
@@ -602,6 +602,8 @@ impl Models {
                 })
                 .collect(),
         };
+        // On a provider's own page, what the plan leaves out comes last.
+        base.sort_by_key(|&at| self.data.rows[at].unavailable.is_some());
         if !self.query.trim().is_empty() {
             return list::ranked(&self.hits, &base)
                 .into_iter()
@@ -978,6 +980,10 @@ impl Models {
         let Some(model) = self.selected_model() else {
             return Step::Pending;
         };
+        // The rows under the list say why it cannot be picked.
+        if model.unavailable.is_some() {
+            return Step::Pending;
+        }
         let (key, vision) = (model.model.clone(), model.vision);
         if let Some(assign) = self.assign.take() {
             return self.commit(assign, &key);

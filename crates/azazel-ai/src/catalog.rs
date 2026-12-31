@@ -46,6 +46,10 @@ pub struct ModelInfo {
     /// written to the model cache so that the next session still knows the numbers are not real.
     #[serde(default, skip_serializing_if = "is_false")]
     pub limits_unknown: bool,
+    /// Why the account cannot use this model although its provider lists it: it is not part of
+    /// the plan. Lists to choose from leave it out; a request that names it in full is still sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -66,6 +70,7 @@ impl ModelInfo {
             thinking_levels: Vec::new(),
             cost: None,
             limits_unknown: true,
+            unavailable: None,
         }
     }
 
@@ -362,11 +367,15 @@ impl Catalog {
             .filter(|m| providers.contains(&m.provider))
             .collect();
         candidates.sort_by_key(|m| m.key());
-        let exact: Vec<&ModelInfo> = candidates
+        let available = |m: &&ModelInfo| m.unavailable.is_none();
+        let mut exact: Vec<&ModelInfo> = candidates
             .iter()
             .copied()
             .filter(|m| m.id.eq_ignore_ascii_case(name))
             .collect();
+        if exact.iter().any(available) {
+            exact.retain(available);
+        }
         match exact.as_slice() {
             [one] => return Ok(reference(one)),
             [] => {}
@@ -377,6 +386,7 @@ impl Catalog {
         let mut buf = Vec::new();
         let mut scored: Vec<(u32, &ModelInfo)> = candidates
             .into_iter()
+            .filter(available)
             .filter_map(|m| {
                 let key = m.key();
                 pattern
@@ -531,6 +541,18 @@ mod tests {
         assert_eq!(
             catalog.find("claude-fable-5", &["other".to_string()]).map(key),
             Ok("other/claude-fable-5".into())
+        );
+        // A model outside the plan is no match for a part of its name, only for all of it.
+        let mut outside = ModelInfo::unknown("openai", "gpt-6-luna");
+        outside.unavailable = Some("not included in your plan".to_string());
+        catalog.merge([outside]);
+        assert_eq!(
+            catalog.find("gpt-6", &usable).map(key),
+            Ok("openai/gpt-6-sol".into())
+        );
+        assert_eq!(
+            catalog.find("gpt-6-luna", &usable).map(key),
+            Ok("openai/gpt-6-luna".into())
         );
     }
 

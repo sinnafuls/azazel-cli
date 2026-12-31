@@ -1491,13 +1491,17 @@ export interface ModelRow {
 	 */
 	cost?: ModelCost | null;
 	/**
-	 * Its provider has a credential, or needs none.
+	 * Its provider has a credential, or needs none, and the account's plan includes the model.
 	 */
 	usable: boolean;
 	/**
 	 * Its provider is used through a subscription sign-in: it is not paid by the token.
 	 */
 	login?: boolean;
+	/**
+	 * Why the model cannot be used although its provider can: the plan does not include it.
+	 */
+	unavailable?: string | null;
 }
 export interface ModelCost {
 	input: number;

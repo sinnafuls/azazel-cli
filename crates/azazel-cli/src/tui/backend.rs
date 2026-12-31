@@ -829,7 +829,10 @@ impl Backend for Local {
             if !usable || self.app.provider.as_deref().is_some_and(|only| only != provider) {
                 continue;
             }
-            for model in router.catalog().for_provider(provider) {
+            for model in self.listed.of(router.catalog(), provider) {
+                if model.unavailable.is_some() {
+                    continue;
+                }
                 let detail = crate::settings::model_detail(model.context_window, model.cost.as_ref(), login);
                 rows.push((model.key(), detail));
             }

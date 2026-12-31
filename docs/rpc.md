@@ -221,8 +221,9 @@ A model of `list_models` and `refresh_models`:
 | `vision`, `reasoning` | Whether it takes images, and whether it thinks |
 | `thinking_levels?` | The thinking levels it takes; absent for every level when `reasoning` is set |
 | `cost` | `{"input", "output"}` in USD per million tokens, or `null` when not known |
-| `usable` | Its provider has a credential, or needs none |
+| `usable` | Its provider has a credential, or needs none, and the account's plan includes the model |
 | `login` | Its provider is used through a subscription sign-in, so it is not paid by the token |
+| `unavailable?` | Why the model cannot be used although its provider can, such as `not included in your Premium plan` |
 
 A provider of `list_providers` is `{"id", "name", "usable", "login", "source?", "env?", "oauth", "models"}`:
 `source` says where its credential comes from (`OPENAI_API_KEY`, `auth.json (login)`), `env` the variables a key is

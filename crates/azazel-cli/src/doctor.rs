@@ -804,6 +804,7 @@ fn failure(id: &str, error: &AiError, status: Option<u16>, took: &str) -> (Sever
         }
         (AiError::RateLimit { .. }, _) => answered("rate limited".to_string()),
         (AiError::Quota { .. }, _) => answered("usage limit reached".to_string()),
+        (AiError::NotInPlan(_), _) => answered("the plan does not include the model".to_string()),
         (AiError::Overloaded, _) => answered("overloaded".to_string()),
         (AiError::Server { status, .. }, _) => answered(format!("server error {status}")),
         (AiError::InvalidRequest(_), Some(status @ 400..)) => answered(format!("HTTP {status}")),

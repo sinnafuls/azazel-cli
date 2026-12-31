@@ -10,8 +10,8 @@ use azazel_ai::oauth::{LoginUi, OAuthFlow, OAuthSettings, login_with};
 use azazel_ai::providers::cursor::CursorProvider;
 use azazel_ai::providers::http::http_client;
 use azazel_ai::{
-    Block, Credential, Credentials, Message, ModelInfo, Provider, ProviderConfig, Request, Role, StallLimits,
-    StopReason, StreamEvent, SystemPart, ToolSpec, WireApi,
+    AiError, Block, Credential, Credentials, Message, ModelInfo, Provider, ProviderConfig, Request, Role,
+    StallLimits, StopReason, StreamEvent, SystemPart, ToolSpec, WireApi,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -198,6 +198,9 @@ async fn server(script: Vec<Step>, models: Vec<u8>) -> Server {
                 } else if head.starts_with("POST /agent.v1.AgentService/GetUsableModels ") {
                     seen.lock().unwrap().head = head;
                     answer(&mut socket, "application/proto", &models).await;
+                } else if head.starts_with("POST /aiserver.v1.DashboardService/") {
+                    // Nothing is known about the plan.
+                    answer(&mut socket, "application/json", b"{}").await;
                 } else {
                     assert!(head.starts_with("POST /agent.v1.AgentService/RunSSE "), "{head}");
                     seen.lock().unwrap().head = head;
@@ -555,6 +558,90 @@ async fn the_models_of_the_account_are_listed() {
             ("cursor", "auto", None, 200_000),
         ]
     );
+    assert!(models.iter().all(|m| m.unavailable.is_none()));
+}
+
+/// Which of `grok-test` and `claude-test` are marked as not in the plan, and why.
+async fn left_out(info: serde_json::Value, period: serde_json::Value) -> Vec<(String, String)> {
+    let model = |id: &str| len(1, &len(1, id.as_bytes()));
+    let api = MockServer::start().await;
+    let listed = join(&[model("grok-test"), model("claude-test")]);
+    for (at, body) in [
+        (
+            "/agent.v1.AgentService/GetUsableModels",
+            ResponseTemplate::new(200).set_body_bytes(listed),
+        ),
+        (
+            "/aiserver.v1.DashboardService/GetPlanInfo",
+            ResponseTemplate::new(200).set_body_json(info),
+        ),
+        (
+            "/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
+            ResponseTemplate::new(200).set_body_json(period),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(at))
+            .respond_with(body)
+            .mount(&api)
+            .await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let models = provider(&api.uri(), dir.path()).list_models().await.unwrap();
+    assert_eq!(models.len(), 2);
+    models
+        .into_iter()
+        .filter_map(|m| Some((m.id, m.unavailable?)))
+        .collect()
+}
+
+#[tokio::test]
+async fn models_the_plan_does_not_include_are_marked() {
+    let merged = json!({"isMerged": true, "planInfo": {"planName": "Premium"}});
+    let period =
+        json!({"autoBucketModels": ["default", "grok-test"], "spendLimitUsage": {"limitType": "user"}});
+    assert_eq!(
+        left_out(merged.clone(), period.clone()).await,
+        [(
+            "claude-test".to_string(),
+            "not included in your Premium plan".to_string()
+        )]
+    );
+    // Older plans include the others too.
+    let older = json!({"planInfo": {"planName": "Pro"}});
+    assert!(left_out(older, period).await.is_empty());
+    // Credit pays for them.
+    let credit = json!({"autoBucketModels": ["grok-test"], "spendLimitUsage": {"individualLimit": 2000}});
+    assert!(left_out(merged.clone(), credit).await.is_empty());
+    // Without the names of the models it includes, nothing is left out.
+    assert!(left_out(merged, json!({})).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_model_outside_the_plan_is_not_a_used_up_allowance() {
+    let refused = |detail: &str| {
+        let error = json!({"error": {"code": "resource_exhausted", "message": "Error",
+            "details": [{"debug": {"details": {"detail": detail}}}]}});
+        envelope(2, error.to_string().as_bytes())
+    };
+    let request = Request {
+        messages: vec![Message::user("hi")],
+        ..Request::default()
+    };
+    for (detail, in_plan) in [
+        ("Buy credits or switch to a Grok model to continue.", false),
+        ("You have reached your usage limit.", true),
+    ] {
+        let server = server(vec![Step::Await(1), Step::Send(refused(detail))], Vec::new()).await;
+        let events = run(&server, &request).await;
+        let Some(StreamEvent::Error { error, .. }) = events.last() else {
+            panic!("no error: {events:?}");
+        };
+        match in_plan {
+            true => assert!(matches!(error, AiError::Quota { .. }), "{error:?}"),
+            false => assert!(matches!(error, AiError::NotInPlan(_)), "{error:?}"),
+        }
+    }
 }
 
 struct Quiet;

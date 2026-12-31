@@ -97,6 +97,11 @@ pub(super) fn network(error: reqwest::Error) -> AiError {
 fn connect_error(code: &str, message: String, status: u16) -> AiError {
     match code {
         "unauthenticated" | "permission_denied" => AiError::Auth(message),
+        // Said of a model that is paid for with credit only: the allowance itself is not used up,
+        // and the models it covers go on answering.
+        "resource_exhausted" if message.to_ascii_lowercase().contains("switch to a grok model") => {
+            AiError::NotInPlan(message)
+        }
         "resource_exhausted" => AiError::Quota {
             resets_at: None,
             message,

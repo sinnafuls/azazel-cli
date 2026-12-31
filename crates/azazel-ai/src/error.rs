@@ -25,6 +25,9 @@ pub enum AiError {
     },
     #[error("provider overloaded")]
     Overloaded,
+    /// The account's plan does not include this model. Other models of the same account answer.
+    #[error("not included in your plan: {0}")]
+    NotInPlan(String),
     #[error("the request exceeds the model's context window")]
     ContextOverflow,
     /// The provider would not accept a request of this size in bytes (HTTP 413). Smaller images
@@ -66,6 +69,7 @@ impl AiError {
             AiError::Server { status, .. } => *status >= 500,
             AiError::Auth(_)
             | AiError::Quota { .. }
+            | AiError::NotInPlan(_)
             | AiError::ContextOverflow
             | AiError::PayloadTooLarge
             | AiError::InvalidRequest(_)

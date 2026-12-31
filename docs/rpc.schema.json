@@ -4288,12 +4288,19 @@
         },
         "usable": {
           "type": "boolean",
-          "description": "Its provider has a credential, or needs none."
+          "description": "Its provider has a credential, or needs none, and the account's plan includes the model."
         },
         "login": {
           "type": "boolean",
           "description": "Its provider is used through a subscription sign-in: it is not paid by the token.",
           "default": false
+        },
+        "unavailable": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why the model cannot be used although its provider can: the plan does not include it."
         }
       },
       "required": [
