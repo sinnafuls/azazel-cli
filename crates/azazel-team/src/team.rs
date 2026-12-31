@@ -1257,6 +1257,7 @@ The agent left these terminals running (use or stop them with the pty tool):
             match event {
                 AgentEvent::AgentStart => {
                     said.clear();
+                    carried.clear();
                     // Picked up again with a message: the earlier result no longer stands.
                     if let Some(typed) = &typed
                         && self.members().iter().any(|m| m.info.id == id && m.runs > 0)
