@@ -286,3 +286,34 @@ fn a_watched_command_ends_as_it_would_alone() {
         ["one\nwaited\nexit code: 3", "(no output)\nkilled by a signal"]
     );
 }
+
+/// The watcher of a command does not carry its text: `pgrep -f` and `pkill -f` for what the
+/// command says find the command alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_watcher_of_a_command_does_not_carry_its_text() {
+    let sandbox = Sandbox::new();
+    // Every command line in the shell's process group but the shell's own.
+    let others = "sleep 0.3; for p in /proc/[0-9]*; do \
+                  [ \"$(ps -o pgid= -p ${p#/proc/} | tr -d ' ')\" = $$ ] && [ ${p#/proc/} != $$ ] && \
+                  tr '\\0' ' ' < $p/cmdline 2>/dev/null && echo; done; : NEEDLE";
+    let script = serde_json::json!({"lead": [
+        crate::common::call("c1", "shell", serde_json::json!({"command": others})),
+        crate::common::text("done"),
+    ]});
+    let output = sandbox
+        .azazel()
+        .env("AZAZEL_MOCK_SCRIPT", sandbox.script(&script.to_string()))
+        .args(["-p", "go", "--output", "json", "--mode", "auto", "--no-memory"])
+        .output()
+        .unwrap();
+    let events = json_lines(&output.stdout);
+    let result = events
+        .iter()
+        .find(|event| event["type"] == "tool_end")
+        .and_then(|event| event["output"]["content"][0]["text"].as_str())
+        .unwrap();
+    let watcher: Vec<&str> = result.lines().filter(|l| l.contains("azazel-watch")).collect();
+    assert_eq!(watcher.len(), 1, "{result}");
+    assert!(!watcher[0].contains("NEEDLE"), "{result}");
+}

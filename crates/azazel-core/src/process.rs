@@ -762,13 +762,17 @@ pub fn die_with(pid: u32) {
 /// is gone. There is no safe way to ask the kernel (`PR_SET_PDEATHSIG` needs `unsafe`), so a
 /// shell polls once a second; the watcher ends with the program. It is started from a subshell
 /// that ends at once, so it is not the program's child: a program that waits for all of its
-/// children would otherwise wait for the watcher, which waits for the program.
+/// children would otherwise wait for the watcher, which waits for the program. The watcher is
+/// a shell of its own that is given two numbers, so that `pgrep -f` for the command does not
+/// find it, and it ignores the hangup a closing terminal sends to the program's group.
+/// Elsewhere than Unix, and without [`die_with`], both are returned as they are.
 // shortcut: a polling shell, up to a second late; upgrade when a process must not outlive the host at all
-fn following(program: PathBuf, args: Vec<String>) -> (PathBuf, Vec<String>) {
+pub fn following(program: PathBuf, args: Vec<String>) -> (PathBuf, Vec<String>) {
     #[cfg(unix)]
     if let Some(host) = DIE_WITH.get() {
+        let watch = r#"while kill -0 "$1" 2>/dev/null && kill -0 "$2" 2>/dev/null; do sleep 1; done; kill -0 "$1" 2>/dev/null || kill -9 -"$2""#;
         let script = format!(
-            "( ( while kill -0 {host} 2>/dev/null && kill -0 $$ 2>/dev/null; do sleep 1; done;              kill -0 {host} 2>/dev/null || kill -9 -$$ ) </dev/null >/dev/null 2>&1 & );              exec \"$@\""
+            "( trap '' HUP; exec /bin/sh -c '{watch}' azazel-watch {host} $$ </dev/null >/dev/null 2>&1 & ); exec \"$@\""
         );
         let mut wrapped = vec![
             "-c".to_string(),
