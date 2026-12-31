@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.54.7] - 2026-12-31
+
 ### Changed
 
 - While no tool runs, the working indicator shows a changing phrase (`Pondering`, `Discombobulating`, `Herding cats`, …) instead of `working` or `thinking`. Set your own with `tui.indicator_text`; `["Working"]` keeps it plain.
