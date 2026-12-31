@@ -344,6 +344,9 @@ fn cannot_attach(cli: &Cli, open_picker: bool, host: &str) -> Option<String> {
 }
 
 async fn run(cli: Cli, extensions: Vec<Box<dyn Extension>>) -> u8 {
+    // Every mode that runs commands: they end with this process even when it is killed or its
+    // terminal is closed (Unix).
+    azazel_core::process::die_with(std::process::id());
     #[cfg(feature = "detach")]
     let cli = match taken(cli).await {
         Ok(cli) => cli,

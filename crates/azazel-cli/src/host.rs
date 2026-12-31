@@ -246,7 +246,6 @@ fn now() -> String {
 pub async fn run(app: Arc<App>, active: Active, options: Options) -> u8 {
     let home = app.paths.home.clone();
     let id = options.id;
-    azazel_core::process::die_with(std::process::id());
     // Everything that can fail does so before the session starts work.
     let prepared = (|| -> Result<(Lock, Listener, String, File), String> {
         running::create_run_dir(&home).map_err(|e| format!("cannot create the run directory: {e}"))?;
