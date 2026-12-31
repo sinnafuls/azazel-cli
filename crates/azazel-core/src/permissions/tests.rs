@@ -77,6 +77,7 @@ fn verdict_as(f: &Fixture, agent: &AgentInfo, tool: &str, access: Access, subjec
         subjects: &subjects,
         shell: analysis.as_ref(),
         command: analysis.as_ref().map(|_| subject),
+        cwd: None,
     };
     match f.state.precheck(&call) {
         Err(reason) => Verdict::Deny(reason),
@@ -396,6 +397,7 @@ fn patch_verdict(f: &Fixture, mode: PermissionMode, files: &[&str]) -> Verdict {
         subjects: &subjects,
         shell: None,
         command: None,
+        cwd: None,
     };
     match f.state.precheck(&call) {
         Err(reason) => Verdict::Deny(reason),
@@ -509,6 +511,7 @@ fn allowing_a_screen_action_for_the_session_allows_only_that_action() {
             subjects: &subjects,
             shell: None,
             command: None,
+            cwd: None,
         };
         f.state.decide(&call, false, false)
     };
@@ -1550,6 +1553,7 @@ fn floor_of(f: &Fixture, command: &str, posix: bool) -> Option<String> {
         subjects: &subjects,
         shell: Some(&analysis),
         command: Some(command),
+        cwd: None,
     };
     let run = f.state.precheck(&call).err();
     assert_eq!(run, f.state.precheck_typed(&call).err(), "{command}");
@@ -2016,6 +2020,7 @@ fn moving_a_file_into_a_protected_folder_asks() {
             subjects: &subjects,
             shell: None,
             command: None,
+            cwd: None,
         };
         assert_eq!(f.state.precheck(&call), Ok(true), "{mode}");
     }
@@ -2190,6 +2195,7 @@ fn the_secret_files_are_the_built_in_list_and_what_the_config_adds() {
             subjects: &subjects,
             shell: Some(&analysis),
             command: Some(command),
+            cwd: None,
         })
     };
     assert_eq!(
@@ -2361,6 +2367,7 @@ async fn a_secret_file_is_allowed_once_or_for_the_session_and_never_for_good() {
         subjects: &subjects,
         shell: Some(&both),
         command: Some("git reset --hard && cat .env"),
+        cwd: None,
     };
     assert!(rig.f.state.destructive(&call).is_some() && rig.f.state.secret(&call).is_some());
 }
@@ -2483,6 +2490,7 @@ fn a_request_with_a_stored_credential_needs_its_host_and_the_credential_allowed(
             subjects: call_subjects,
             shell: None,
             command: None,
+            cwd: None,
         };
         match f.state.precheck(&call) {
             Err(reason) => Verdict::Deny(reason),
@@ -2808,4 +2816,92 @@ fn dot_dot_after_a_linked_folder_is_judged_as_the_file_tools_open_it() {
     link_dir(&deep, &root.join("sub"));
     // Followed as a program would, this is `<root>/x`; the file tools write beside the root.
     assert!(prompts(&verdict(&f, "write", Access::Write, "sub/../../x")));
+}
+/// The `cwd` of a `shell` call is where its relative paths are.
+#[tokio::test]
+async fn a_command_is_judged_in_the_directory_it_runs_in() {
+    let rig = rig("");
+    let tmp = rig.f._tmp.path().to_path_buf();
+    let (home, other) = (tmp.join("user"), tmp.join("other"));
+    for dir in [&home.join(".aws"), &home.join(".ssh"), &other] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    rig.f.state.set_mode(PermissionMode::Auto);
+    let at = |command: &str, dir: &Path| json!({"command": command, "cwd": dir.to_string_lossy()});
+
+    // In the project, deleting a build folder asks nothing; elsewhere it does.
+    assert_eq!(
+        before(&rig, &SHELL, json!({"command": "rm -rf dist"})).await,
+        Ok(None)
+    );
+    let outside = before(&rig, &SHELL, at("rm -rf dist", &other)).await.unwrap_err();
+    assert!(outside.contains("outside the project"), "{outside}");
+    let relative = before(&rig, &SHELL, json!({"command": "rm -rf dist", "cwd": "../other"})).await;
+    assert!(relative.is_err(), "{relative:?}");
+
+    // Every front end is told where the command runs.
+    let answers = Arc::new(Answers(
+        std::sync::Mutex::new(vec![ApprovalDecision::Deny { feedback: None }]),
+        std::sync::Mutex::default(),
+    ));
+    rig.services.insert(Arc::new(Ui(answers.clone())));
+    assert!(before(&rig, &SHELL, at("rm -rf dist", &other)).await.is_err());
+    let note = answers.1.lock().unwrap()[0].note.clone().unwrap();
+    assert!(
+        note.contains("destructive") && note.contains(&format!("runs in {}", other.display())),
+        "{note}"
+    );
+}
+
+#[tokio::test]
+async fn the_floor_and_secret_files_are_seen_from_the_commands_directory() {
+    let mut f = fixture("");
+    let home = f._tmp.path().join("user");
+    for dir in [".aws", ".ssh"] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    Arc::get_mut(&mut f.state).unwrap().user_home = Some(canonical(&home));
+    f.state.set_mode(PermissionMode::Auto);
+    let call_in = |command: &str, dir: &Path| {
+        let analysis = analyze(command, true);
+        let subjects = analysis.subjects();
+        let agent = agent();
+        let call = Call {
+            agent: &agent,
+            tool: "shell",
+            access: Access::Exec,
+            subjects: &subjects,
+            shell: Some(&analysis),
+            command: Some(command),
+            cwd: Some(dir),
+        };
+        (f.state.precheck(&call).err(), f.state.secret(&call))
+    };
+    let home = canonical(&home);
+    let (refused, _) = call_in("rm -rf .ssh", &home);
+    assert!(refused.is_some());
+    let (refused, secret) = call_in("cat credentials", &home.join(".aws"));
+    // In that folder every word names a file of it, so which one is shown is not told apart.
+    assert!(refused.is_none() && secret.is_some(), "{refused:?} {secret:?}");
+}
+
+/// What is typed into a terminal runs where its program was started.
+#[tokio::test]
+async fn typed_text_is_judged_in_the_terminals_directory() {
+    let rig = rig("");
+    rig.f.state.set_mode(PermissionMode::Auto);
+    let other = rig.f._tmp.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    const PTY: FakeTool = FakeTool {
+        name: "pty",
+        access: Access::Exec,
+    };
+    let input = json!({"action": "send", "id": "pty-1", "text": "rm -rf dist"});
+    assert_eq!(before(&rig, &PTY, input.clone()).await, Ok(None));
+    rig.services
+        .insert(Arc::new(super::gate::TerminalDirs(Box::new(move |_| {
+            Some(other.clone())
+        }))));
+    let refused = before(&rig, &PTY, input).await.unwrap_err();
+    assert!(refused.contains("outside the project"), "{refused}");
 }

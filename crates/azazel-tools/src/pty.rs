@@ -10,14 +10,14 @@ use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc as thread_channel};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc as thread_channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use azazel_agent::{Access, Tool, ToolCtx, ToolOutput};
 use azazel_core::config::ProcessPriority;
 use azazel_core::process::{Shell, lower_running, lowered};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
@@ -35,6 +35,12 @@ pub const DEFAULT_SIZE: (u16, u16) = (30, 100);
 const MIN_SIZE: (u16, u16) = (4, 20);
 /// Programs that may run in terminals at once.
 const MAX_RUNNING: usize = 8;
+/// How many ended programs are kept, each with its screen.
+const KEPT_ENDED: usize = 16;
+/// How long a program that was asked to stop has before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(1);
+/// How often a program is looked at to see whether it has ended.
+const EXIT_POLL: Duration = Duration::from_millis(25);
 /// How long a program that was just started is given to draw something.
 const START_OUTPUT: Duration = Duration::from_secs(3);
 /// How long a program is given to react to what was typed. One that echoes nothing (a
@@ -408,13 +414,18 @@ pub struct Terminal {
     pub command: String,
     /// The agent that started it.
     pub agent: String,
+    /// The directory its program was started in.
+    pub cwd: PathBuf,
     started: Instant,
+    /// Set when the program ends, before `state` says so.
+    ended_at: OnceLock<Instant>,
     emulator: Mutex<Emulator>,
     /// What to write to the program; a thread of its own does the writing.
     input: Mutex<thread_channel::Sender<Vec<u8>>>,
     /// The terminal's end of the pty, for resizing; gone once the program has ended.
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    /// Gone once the program has been reaped: its process id may then name another one.
+    killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     state: Mutex<TerminalState>,
     stopping: AtomicBool,
     /// Counts what happened to the screen and the state; waiting for a change is waiting for
@@ -599,7 +610,10 @@ impl Terminal {
             return false;
         }
         self.stopping.store(true, Ordering::Relaxed);
-        let _ = locked(&self.killer).kill();
+        // A hangup; the thread that waits for the program kills one that goes on after it.
+        if let Some(killer) = locked(&self.killer).as_mut() {
+            let _ = killer.kill();
+        }
         true
     }
 
@@ -670,6 +684,7 @@ impl Terminal {
         };
         self.log(&format!("{after_rows}{}\n", self.snapshot().rows.join("\n")));
         *locked(&self.log) = None;
+        let _ = self.ended_at.set(Instant::now());
         *locked(&self.state) = if self.stopping.load(Ordering::Relaxed) {
             TerminalState::Stopped
         } else {
@@ -848,6 +863,27 @@ impl Terminals {
         all
     }
 
+    /// The terminal a call is about: the one it names, else the only one running, else the
+    /// only one there is.
+    pub(crate) fn target(&self, id: Option<&str>) -> Result<Arc<Terminal>, String> {
+        if let Some(id) = id {
+            return self
+                .get(id.trim())
+                .ok_or_else(|| format!("no terminal named `{id}`; `list` shows them"));
+        }
+        let mut all = self.all();
+        if all.iter().filter(|terminal| terminal.running()).count() == 1 {
+            all.retain(|terminal| terminal.running());
+        }
+        match all.as_slice() {
+            [only] => Ok(only.clone()),
+            [] => Err(
+                "no program runs in a terminal; start one with `shell` and `interactive: true`".to_string(),
+            ),
+            _ => Err("`id` is required: more than one terminal is open (`list` shows them)".to_string()),
+        }
+    }
+
     pub fn entries(&self) -> Vec<TerminalEntry> {
         self.all()
             .iter()
@@ -863,6 +899,21 @@ impl Terminals {
     pub fn stop_all(&self) {
         for terminal in locked(&self.terminals).values() {
             terminal.stop();
+        }
+    }
+
+    /// Drops the ended terminals over [`KEPT_ENDED`], those that ended longest ago first.
+    fn forget_oldest_ended(&self) {
+        let mut terminals = locked(&self.terminals);
+        let mut ended: Vec<(Option<Instant>, String)> = terminals
+            .values()
+            .filter(|terminal| !terminal.running())
+            .map(|terminal| (terminal.ended_at.get().copied(), terminal.id.clone()))
+            .collect();
+        ended.sort();
+        let over = ended.len().saturating_sub(KEPT_ENDED);
+        for (_, id) in ended.into_iter().take(over) {
+            terminals.remove(&id);
         }
     }
 
@@ -887,6 +938,7 @@ impl Terminals {
                 "{MAX_RUNNING} programs are running in terminals already; stop one with the pty tool first"
             ));
         }
+        self.forget_oldest_ended();
         let (rows, columns) = DEFAULT_SIZE;
         let failed =
             |e: &dyn std::fmt::Display| format!("could not start {} in a terminal: {e}", shell.name());
@@ -952,6 +1004,7 @@ impl Terminals {
             command: command.to_string(),
             agent: agent.to_string(),
             started: Instant::now(),
+            ended_at: OnceLock::new(),
             emulator: Mutex::new(vt100::Parser::new_with_callbacks(
                 cell_count(rows),
                 cell_count(columns),
@@ -960,8 +1013,9 @@ impl Terminals {
             )),
             input: Mutex::new(input),
             master: Mutex::new(Some(pair.master)),
-            killer: Mutex::new(child.clone_killer()),
+            killer: Mutex::new(Some(child.clone_killer())),
             state: Mutex::new(TerminalState::Running),
+            cwd: cwd.to_path_buf(),
             stopping: AtomicBool::new(false),
             revision: watch::Sender::new(0),
             any: self.any.clone(),
@@ -1002,7 +1056,7 @@ impl Terminals {
         let (forget, forgotten) = (self.browser, self.terminals.clone());
         let ended_id = id.clone();
         std::thread::spawn(move || {
-            let code = child.wait().map_or(1, |status| status.exit_code());
+            let code = wait_or_kill(&ending, child.as_mut());
             // Closing our end makes the system deliver what is left of the output and then
             // end the stream the reader is on.
             drop(locked(&ending.master).take());
@@ -1015,6 +1069,40 @@ impl Terminals {
 
         terminal.changed();
         Ok(terminal)
+    }
+}
+
+/// Waits for the program of `terminal` to end and returns its exit code, killing it when it goes
+/// on for [`STOP_GRACE`] after it was asked to stop.
+fn wait_or_kill(terminal: &Terminal, child: &mut (dyn Child + Send + Sync)) -> u32 {
+    let mut kill_at = None;
+    loop {
+        {
+            // Signalled and reaped under the lock `stop` signals under, so that nobody signals a
+            // process id that has been given back.
+            let mut killer = locked(&terminal.killer);
+            if terminal.stopping.load(Ordering::Relaxed)
+                && Instant::now() >= *kill_at.get_or_insert_with(|| Instant::now() + STOP_GRACE)
+            {
+                // The whole group, which the program leads: what it started goes with it.
+                #[cfg(unix)]
+                if let Some(pid) = child.process_id() {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-s", "KILL", "--", &format!("-{pid}")])
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+                let _ = child.kill();
+            }
+            match child.try_wait() {
+                Ok(None) => {}
+                ended => {
+                    *killer = None;
+                    return ended.ok().flatten().map_or(1, |status| status.exit_code());
+                }
+            }
+        }
+        std::thread::sleep(EXIT_POLL);
     }
 }
 
@@ -1067,22 +1155,8 @@ impl PtyTool {
         PtyTool { terminals }
     }
 
-    /// The terminal a call is about: the one it names, or the only one there is.
     fn target(&self, input: &Value) -> Result<Arc<Terminal>, String> {
-        match input.get("id").and_then(Value::as_str) {
-            Some(id) => self
-                .terminals
-                .get(id.trim())
-                .ok_or_else(|| format!("no terminal named `{id}`; `list` shows them")),
-            None => match self.terminals.all().as_slice() {
-                [only] => Ok(only.clone()),
-                [] => Err(
-                    "no program runs in a terminal; start one with `shell` and `interactive: true`"
-                        .to_string(),
-                ),
-                _ => Err("`id` is required: more than one terminal is open (`list` shows them)".to_string()),
-            },
-        }
+        self.terminals.target(input.get("id").and_then(Value::as_str))
     }
 
     fn action(input: &Value) -> Option<&str> {
@@ -1143,7 +1217,7 @@ impl Tool for PtyTool {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["send", "read", "stop", "list"]},
-                "id": {"type": "string", "description": "The terminal, such as pty-1; may be left out while only one is open"},
+                "id": {"type": "string", "description": "The terminal, such as pty-1; may be left out while only one is running"},
                 "text": {"type": "string", "description": "send: text to type; a line break presses Enter"},
                 "keys": {
                     "type": "array",
@@ -1890,6 +1964,73 @@ mod tests {
             assert_eq!(rx.try_recv().is_ok(), answered);
             terminal.stop();
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_ends_a_program_that_ignores_the_hangup() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = Shell::resolve("");
+        let terminals = Terminals::new(dir.path().to_path_buf());
+        let command = "trap '' HUP; sleep 600 & echo $! > pid; echo ready; wait";
+        let terminal = terminals
+            .start(
+                &shell,
+                command,
+                dir.path(),
+                &[],
+                &[],
+                "lead",
+                ProcessPriority::Normal,
+            )
+            .unwrap();
+        wait_for(&terminal, "ready").await;
+        assert!(terminal.stop());
+        tokio::time::timeout(Duration::from_secs(20), terminal.wait_exit())
+            .await
+            .expect("the program went on");
+        assert_eq!(terminal.state(), TerminalState::Stopped);
+        assert!(!terminal.stop(), "nothing is left to signal");
+        // What it had started is gone too, or a zombie that waits to be reaped.
+        let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
+        assert!(stat.map_or(true, |stat| stat.contains(") Z ")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_so_many_ended_terminals_are_kept_and_the_running_one_needs_no_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = Shell::resolve("");
+        let terminals = Terminals::new(dir.path().to_path_buf());
+        let start = |command: &str| {
+            terminals
+                .start(
+                    &shell,
+                    command,
+                    dir.path(),
+                    &[],
+                    &[],
+                    "lead",
+                    ProcessPriority::Normal,
+                )
+                .unwrap()
+        };
+        let first = start("read line");
+        for _ in 0..KEPT_ENDED {
+            start("exit 0").wait_exit().await;
+        }
+        // Started first, ended last: it is when a program ended that counts.
+        assert!(first.type_text("\n"));
+        first.wait_exit().await;
+        let running = start("sleep 600");
+        let ids: Vec<String> = terminals.all().iter().map(|t| t.id.clone()).collect();
+        assert_eq!(ids.len(), KEPT_ENDED + 1);
+        assert!(
+            ids.contains(&first.id) && !ids.contains(&"pty-2".to_string()),
+            "{ids:?}"
+        );
+        assert_eq!(terminals.target(None).unwrap().id, running.id);
     }
 
     #[tokio::test]

@@ -28,6 +28,10 @@ There are five modes. One mode governs the whole session: the lead, every sub-ag
 `/add-dir <path>`. A project's `additional_dirs` count only once it is [trusted](configuration.md#trust). `/dirs` lists them all; Luau extensions see only the configured ones. A read outside those roots
 asks in `manual` and `accept-edits`.
 
+The relative paths of a command are judged in the directory it runs in: the `cwd` of the `shell` call, or the
+directory the program of a terminal was started in when text is typed into it. The approval says `runs in <dir>`
+when that is not the agent's own directory.
+
 When azazel is started in a folder of the project (`foo/web` of a project in `foo`), that folder is the root: a write to `foo` or to a sibling folder is outside it and is asked about, as in Claude Code, until `--add-dir ..` or `/add-dir ..` adds it. Relative `additional_dirs` are still taken from the project root, where the configuration lives, and the project's `.azazel/config.toml` and the other [protected paths](#protected-paths) stay protected wherever you started. Started at the project root, nothing changes.
 
 Commands are `shell`, `eval`, `browser`, `screen`, `schedule` when it adds or removes a [schedule](background-and-remote.md#schedules), and MCP tools that are not marked read-only; network calls are `web_search`, `web_fetch`, `web_grep`, `read` of a URL or of a `pr://` or `issue://` address, and the `generate_*` tools. A Luau `eval` script itself counts as a read (Python and JavaScript `eval` count as `exec`); each tool call its script makes is judged like a call the agent makes directly.
@@ -460,9 +464,8 @@ Like the push guard, it does not read what it cannot see:
 - the Python or JavaScript run by the `eval` tool (the shell's own `eval` is read);
 - script files outside the working directory or built at run time, and the directory a command changes to first
   (`cd x && bash k.sh`);
-- the `cwd` input of the `shell` tool: script files are looked for in the agent's working directory, not there;
-- the directory a terminal or a schedule runs in: text typed into a terminal and what a schedule runs later are
-  scanned as command lines, but their script files are looked for under the agent's working directory;
+- the directory a schedule runs in: what a schedule runs later is scanned as a command line, but its script
+  files are looked for under the agent's working directory;
 - PIDs passed through files or arrays, and names assembled in a way a variable does not show.
 
 It catches mistakes and is no sandbox.

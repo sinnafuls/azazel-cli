@@ -548,6 +548,9 @@ pub struct Call<'a> {
     pub shell: Option<&'a ShellAnalysis>,
     /// For `shell` calls: the raw command line.
     pub command: Option<&'a str>,
+    /// The directory the command runs in, when that is not the agent's: what the command's
+    /// relative paths are judged against.
+    pub cwd: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -625,6 +628,7 @@ impl azazel_agent::FileGuard for PermissionState {
             subjects: std::slice::from_ref(&subject),
             shell: None,
             command: None,
+            cwd: None,
         };
         self.inside_roots(&path)
             && !self.is_secret(&path)
@@ -750,7 +754,7 @@ impl PermissionState {
         // Only a call that carries a shell analysis is a command line; `command` alone may be the
         // program name of another tool's call.
         call.shell?;
-        shell::kill_refusal_in(call.command?, Some(&self.cwd_of(call.agent)))
+        shell::kill_refusal_in(call.command?, Some(&self.dir_of(call)))
     }
 
     pub fn mode(&self) -> PermissionMode {
@@ -912,6 +916,12 @@ impl PermissionState {
             .get(&agent.id)
             .cloned()
             .unwrap_or_else(|| self.cwd.clone())
+    }
+
+    /// The directory the call is made in: the one its command runs in, else the agent's.
+    fn dir_of(&self, call: &Call<'_>) -> PathBuf {
+        call.cwd
+            .map_or_else(|| self.cwd_of(call.agent), Path::to_path_buf)
     }
 
     pub fn rules(&self) -> Vec<SourcedRule> {
@@ -1253,6 +1263,7 @@ impl PermissionState {
             subjects: &subjects,
             shell: None,
             command: None,
+            cwd: None,
         };
         let cwd = self.cwd_of(agent);
         let ctx = self.ctx(&cwd);
@@ -1339,7 +1350,7 @@ impl PermissionState {
     /// grants, the push guard (sub-agents, and the lead of a run a trigger started), the guard against killing azazel by name (every agent), the floor under recursive deletes, and `destructive = "deny"`. Also reports whether the call writes
     /// to a protected path, which forces a prompt in every mode but `bypass`.
     pub fn precheck(&self, call: &Call<'_>) -> Result<bool, String> {
-        let cwd = self.cwd_of(call.agent);
+        let cwd = self.dir_of(call);
         let ctx = self.ctx(&cwd);
         // Refused before anything resolves it: merely looking at a share talks to its server.
         if call.tool == SECRET_FORM_TOOL
@@ -1393,7 +1404,7 @@ impl PermissionState {
     /// terminal, taken as a command line: deny rules, the push guard, the kill guard, the floor under
     /// recursive deletes, and `destructive = "deny"`. What the agent's definition grants was settled by the program it types into.
     pub fn precheck_typed(&self, call: &Call<'_>) -> Result<(), String> {
-        let cwd = self.cwd_of(call.agent);
+        let cwd = self.dir_of(call);
         let ctx = self.ctx(&cwd);
         if let Some(hit) = self.first_match(RuleKind::Deny, call, &ctx) {
             return Err(format!(
@@ -1436,7 +1447,7 @@ impl PermissionState {
         if self.destructive != DestructivePolicy::Ask || self.bypass() {
             return None;
         }
-        let cwd = self.cwd_of(call.agent);
+        let cwd = self.dir_of(call);
         self.risk(call, &self.ctx(&cwd))
     }
 
@@ -1519,7 +1530,7 @@ impl PermissionState {
         if self.bypass() || call.tool == SECRET_FORM_TOOL {
             return None;
         }
-        let cwd = self.cwd_of(call.agent);
+        let cwd = self.dir_of(call);
         let named = self.secrets_named(call, &self.ctx(&cwd));
         let granted = read(&self.secret_grants);
         named
@@ -1530,7 +1541,7 @@ impl PermissionState {
 
     /// Allows the secret files `call` names until the session ends or `/forget-approvals`.
     pub fn allow_secrets_for_session(&self, call: &Call<'_>) {
-        let cwd = self.cwd_of(call.agent);
+        let cwd = self.dir_of(call);
         let named = self.secrets_named(call, &self.ctx(&cwd));
         write(&self.secret_grants).extend(named.iter().map(|(_, path)| Self::secret_key(path)));
     }
@@ -1552,7 +1563,7 @@ impl PermissionState {
     }
 
     fn decide_by_rules(&self, call: &Call<'_>, protected: bool, skip_prompt: bool) -> Verdict {
-        let cwd = self.cwd_of(call.agent);
+        let cwd = self.dir_of(call);
         let ctx = self.ctx(&cwd);
         let kind = subject_kind(call.tool);
         let prompt = || Verdict::Prompt {

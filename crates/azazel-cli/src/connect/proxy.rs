@@ -339,6 +339,7 @@ mod tests {
                 subjects: &subjects,
                 shell: None,
                 command: None,
+                cwd: None,
             })
         };
         assert!(check("secrets/key.txt").is_err());

@@ -1,7 +1,7 @@
 //! Helpers shared by the file tools.
 
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use azazel_agent::{ToolCtx, ToolOutput};
@@ -53,31 +53,7 @@ pub fn install_program(program: &[u8], dir: &Path, name: &str) -> Result<PathBuf
     Ok(target)
 }
 
-/// `path` as the model wrote it, made absolute against `cwd`: `~/` expands to the home directory
-/// and `.`/`..` components are folded without touching the filesystem.
-pub fn resolve_path(cwd: &Path, path: &str) -> PathBuf {
-    let path = path.trim();
-    let expanded = azazel_core::paths::expand_home(path, std::env::home_dir().as_deref())
-        .unwrap_or_else(|| PathBuf::from(path));
-    let joined = if expanded.is_absolute() {
-        expanded
-    } else {
-        cwd.join(expanded)
-    };
-    let mut out = PathBuf::new();
-    for component in joined.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(component);
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
+pub use azazel_core::paths::resolve_path;
 
 /// The file a file tool's `path` names: a path made absolute against the agent's directory (see
 /// [`resolve_path`]), or for `local://<name>` that file in the session's scratch directory. An

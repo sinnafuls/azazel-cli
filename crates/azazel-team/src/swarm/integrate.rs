@@ -870,6 +870,7 @@ fn allowed_contract(setup: &Setup, dir: &Path, path: &str) -> Result<PathBuf, St
             subjects: std::slice::from_ref(&subject),
             shell: None,
             command: None,
+            cwd: None,
         })?;
         // Asked directly: `precheck` lets protected paths through in `bypass` mode.
         if setup.permissions.is_protected("write", &file) || setup.permissions.is_secret(&file) {
@@ -1572,6 +1573,7 @@ impl Integration {
                 subjects: &subjects,
                 shell: Some(&analysis),
                 command: Some(command),
+                cwd: None,
             };
             let why = self.setup.permissions.precheck(&call).err()?;
             Some((command.clone(), why))

@@ -207,3 +207,82 @@ fn failures_exit_non_zero_with_a_message() {
     assert_eq!(bad_mode.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad_mode.stderr).contains("unknown mode `yolo`"));
 }
+
+/// A command does not outlive an azazel that was killed and could not clean up.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_killed_azazel_takes_its_commands_with_it() {
+    use std::time::{Duration, Instant};
+    let sandbox = Sandbox::new();
+    let script = sandbox.script(
+        r#"{"lead": [{"reply": {"tool_calls": [{"id": "c1", "name": "shell",
+            "input": {"command": "echo $$ > pid.tmp && mv pid.tmp pid && exec sleep 60"}}]}}]}"#,
+    );
+    let mut azazel = std::process::Command::new(env!("CARGO_BIN_EXE_azazel"))
+        .env("AZAZEL_HOME", sandbox.dir.path().join("home"))
+        .env("AZAZEL_MOCK_SCRIPT", script)
+        .arg("--cwd")
+        .arg(sandbox.project())
+        .args(["-p", "go", "--mode", "auto", "--no-memory"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let file = sandbox.project().join("pid");
+    until("the command did not start", &mut || file.exists());
+    let pid = std::fs::read_to_string(&file).unwrap().trim().to_string();
+    azazel.kill().unwrap();
+    azazel.wait().unwrap();
+    // A zombie nobody has reaped yet has ended too.
+    until("the command outlived azazel", &mut || {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| stat.contains(") Z "))
+    });
+}
+
+/// The watcher of a command is not seen by it: exit codes and signals come through, and a
+/// command that waits for all of its children does not wait for the watcher.
+#[cfg(unix)]
+#[test]
+fn a_watched_command_ends_as_it_would_alone() {
+    let sandbox = Sandbox::new();
+    let call = |id: &str, command: &str| {
+        crate::common::call(
+            id,
+            "shell",
+            serde_json::json!({"command": command, "timeout_secs": 20}),
+        )
+    };
+    let script = serde_json::json!({"lead": [
+        call("c1", "echo one; sleep 0.1 & wait; echo waited; exit 3"),
+        call("c2", "kill -9 $$"),
+        crate::common::text("done"),
+    ]});
+    let output = sandbox
+        .azazel()
+        .env("AZAZEL_MOCK_SCRIPT", sandbox.script(&script.to_string()))
+        .args(["-p", "go", "--output", "json", "--mode", "auto", "--no-memory"])
+        .output()
+        .unwrap();
+    let results: Vec<String> = json_lines(&output.stdout)
+        .iter()
+        .filter(|event| event["type"] == "tool_end")
+        .map(|event| {
+            event["output"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        results,
+        ["one\nwaited\nexit code: 3", "(no output)\nkilled by a signal"]
+    );
+}

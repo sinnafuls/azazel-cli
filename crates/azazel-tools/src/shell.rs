@@ -11,7 +11,9 @@ use async_trait::async_trait;
 use azazel_agent::{Access, Tool, ToolCtx, ToolOutput};
 use azazel_core::config::ProcessPriority;
 use azazel_core::hooks::Wake;
-use azazel_core::process::{AgentEnv, Detached, OutputBuffer, RunOptions, Shell, pump_lines, run, spawn};
+use azazel_core::process::{
+    AgentEnv, DRAIN_AFTER_EXIT, Detached, OutputBuffer, RunOptions, Shell, pump_lines, run, spawn,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -138,7 +140,7 @@ impl Jobs {
         let kill = CancellationToken::new();
         let ended_at = Arc::new(OnceLock::new());
         let sink = output.clone();
-        tokio::spawn(async move {
+        let mut collector = tokio::spawn(async move {
             while let Some(line) = rx.recv().await {
                 locked(&sink).push(&line);
             }
@@ -153,6 +155,13 @@ impl Jobs {
                     JobState::Killed
                 }
             };
+            // Whatever the command left running in its group ends with it, as in the foreground.
+            // Right after the wait: a group with members keeps its id from being given out again,
+            // and an empty one has had no time to see it reused.
+            let _ = child.start_kill();
+            // The job counts as ended once its output is in. Bounded: a process that left the group
+            // can keep the pipes open, and what it prints is still collected afterwards.
+            let _ = tokio::time::timeout(DRAIN_AFTER_EXIT, &mut collector).await;
             let _ = task_ended.set(Instant::now());
             *locked(&task_state) = ended;
         });
@@ -246,7 +255,7 @@ impl Jobs {
                 }
             }
             JobState::Exited(Some(code)) => format!("exited with code {code}"),
-            JobState::Exited(None) => "exited".to_string(),
+            JobState::Exited(None) => "killed by a signal".to_string(),
             JobState::Killed => "killed".to_string(),
         }
     }
@@ -256,8 +265,9 @@ impl Jobs {
         let mut jobs = locked(&self.jobs);
         let job = jobs.get_mut(id)?;
         job.reported |= !job.running();
-        let text = locked(&job.output).last(tail);
+        // The state first: an ended job has its output in, so none can be missing from the text.
         let status = Self::describe(job);
+        let text = locked(&job.output).last(tail);
         Some(if text.is_empty() {
             format!("(no output)\n[{id}: {status}]")
         } else {
@@ -968,6 +978,45 @@ exit code: 0"
         assert_eq!(entries.len(), 1);
         assert!(entries[0].running && entries[0].command == command, "{entries:?}");
         assert!(shell.jobs.kill("job-1"));
+    }
+
+    /// Starts `command` as a job and waits for it to end.
+    #[cfg(unix)]
+    async fn ended_job(jobs: &Jobs, dir: &Path, command: &str) -> String {
+        let shell = Shell::resolve("");
+        let id = jobs.start(&shell, command, dir, &[], Default::default()).unwrap();
+        while jobs.entries().iter().any(|job| job.id == id && job.running) {
+            tokio::task::yield_now().await;
+        }
+        id
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ended_job_has_all_its_output_and_leaves_nothing_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = Jobs::new();
+        let id = ended_job(&jobs, dir.path(), "sleep 30 & echo $! > pid; seq 200000").await;
+        let text = jobs.output(&id, 2).unwrap();
+        assert!(text.starts_with("199999\n200000\n"), "{text}");
+        let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        let stat = format!("/proc/{}/stat", pid.trim());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // Gone, or a zombie that waits for whoever took it over to reap it.
+        while std::fs::read_to_string(&stat).is_ok_and(|stat| !stat.contains(") Z ")) {
+            assert!(Instant::now() < deadline, "the job's child is still running");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_ended_by_a_signal_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = Jobs::new();
+        let id = ended_job(&jobs, dir.path(), "kill -9 $$").await;
+        let text = jobs.output(&id, 1).unwrap();
+        assert!(text.ends_with("[job-1: killed by a signal]"), "{text}");
     }
 
     #[tokio::test]
