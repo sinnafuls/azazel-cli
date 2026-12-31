@@ -5,6 +5,32 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Changed
+
+- The first time you open azazel in a project, it asks whether you trust it and remembers either answer. `/trust` changes it later.
+- A project you have not trusted can only choose a stricter permission mode than yours. It could switch itself to `auto` before, which runs commands without asking.
+- Writing `.azazel/models.yml`, `.azazel/mcp.json` or `.mcp.json` always asks, as these files can name programs to run.
+- Of the ended background jobs, the 50 that ended last are kept, and up to 200 whose end has not been read.
+- Opening a chat that is already open in another window gives you a copy of it, with a notice, instead of two windows writing into one file. The copy has the chat's scratch files and sub-agent transcripts (newest first, up to 128 MB) and is removed on close if nothing was added to it.
+- A scheduled run for a chat that is open in a terminal is skipped. A one-time schedule ends with that reason.
+
+### Fixed
+
+- A link in a project, to a file or a folder, can no longer lead a write outside the project without a question: an `allow` rule has to cover the place the write lands.
+- Editing a file through a symbolic link changes the file it leads to and keeps the link.
+- On Windows, protected files can no longer be written without a question by adding dots, spaces or a stream name to their name.
+- Trust decisions survive a crash or two saves at once, and a `trust.json` that cannot be read is kept aside.
+- A full disk or a crash during a save no longer loses the earlier part of a chat or stops it from opening. azazel tells you when a chat cannot be saved, keeps trying, and tells you when it is saved again.
+- Reopening and browsing long chats uses less memory.
+- Pressing `Esc` keeps the text the model had already written, in the conversation and in the session.
+- A long turn that Anthropic pauses goes on instead of ending as if it were complete.
+- A Gemini tool call that could not be read is tried again.
+- An MCP server that is not running no longer fills the log: its failure is logged once, and azazel waits up to 10 minutes between tries.
+- The log no longer grows without limit: past 10 MB its end moves to `azazel.log.1` and it starts over.
+- A request no longer hangs while another azazel process holds the login lock: `Esc` ends the wait, and after two minutes a login that still works is used or the error names the lock file.
+- Listing models no longer cuts off the renewal of a sign-in, which could sign you out.
+- Sessions with many sub-agents or background jobs use less memory, and long reasoning is drawn faster.
+
 ## [0.54.7] - 2026-12-31
 
 ### Changed
