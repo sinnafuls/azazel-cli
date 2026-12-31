@@ -269,12 +269,33 @@ pub fn message(
 
 /// The model's reasoning, set apart from what it says.
 pub fn thinking(text_in: &str, width: usize, theme: &Theme) -> Vec<Line> {
-    let style = format!("\x1b[3m{}", theme.fg(Role::Thinking));
+    let style = thinking_style(theme);
     let mut lines = Vec::new();
     for raw in text::sanitize(text_in).lines() {
         lines.extend(text::wrap(&format!("{style}{raw}"), width));
     }
     lines
+}
+
+/// The last `rows` rows of [`thinking`], wrapping no more lines than it takes to fill them: this
+/// runs on every frame while the reasoning grows.
+// shortcut: one line is wrapped whole; upgrade when a single paragraph is long enough to slow a frame
+pub fn thinking_tail(text_in: &str, rows: usize, width: usize, theme: &Theme) -> Vec<Line> {
+    let style = thinking_style(theme);
+    let mut lines = Vec::new();
+    for raw in text_in.lines().rev() {
+        let mut above = text::wrap(&format!("{style}{}", text::sanitize(raw)), width);
+        above.append(&mut lines);
+        lines = above;
+        if lines.len() >= rows {
+            break;
+        }
+    }
+    lines.split_off(lines.len().saturating_sub(rows))
+}
+
+fn thinking_style(theme: &Theme) -> String {
+    format!("\x1b[3m{}", theme.fg(Role::Thinking))
 }
 
 /// What an `lsp` call asks: the action, then the symbol, the place or the file it is about.
@@ -1388,6 +1409,21 @@ mod tests {
 
     fn plain(lines: &[Line]) -> Vec<String> {
         lines.iter().map(|l| text::strip_ansi(l)).collect()
+    }
+
+    #[test]
+    fn the_tail_of_the_reasoning_is_what_wrapping_all_of_it_ends_in() {
+        let theme = Theme::dark();
+        let text = "first\r\n\nsome words that have to wrap onto several rows\n\ta tab\n\nlast\n";
+        let whole = thinking(text, 12, &theme);
+        for rows in 1..=whole.len() + 1 {
+            let from = whole.len().saturating_sub(rows);
+            assert_eq!(
+                thinking_tail(text, rows, 12, &theme),
+                whole[from..],
+                "{rows} rows"
+            );
+        }
     }
 
     #[test]

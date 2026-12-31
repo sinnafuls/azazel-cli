@@ -17,7 +17,7 @@ use azazel_core::config::ModelRouting;
 use azazel_core::side::{Btw, Side, SideQuestion};
 use azazel_core::transcript::activity;
 use azazel_core::{
-    ArtifactStore, EntryKind, Event, EventBus, Outcome, Paths, PermissionGate, PermissionState,
+    ArtifactStore, EntryKind, Event, EventBus, FileTracker, Outcome, Paths, PermissionGate, PermissionState,
     PromptBuilder, Rule, SessionStore, ToolCaller, ToolRegistry,
 };
 use serde_json::Value;
@@ -1012,6 +1012,11 @@ The agent left these terminals running (use or stop them with the pty tool):
         if let Some(jobs) = self.deps.services.get::<azazel_tools::Jobs>() {
             jobs.kill_agent(&info.id);
         }
+        // A retired agent is never woken again; what it read while ending goes too.
+        let retired = self.members().iter().any(|m| m.info.id == info.id && m.retired);
+        if retired && let Some(tracker) = self.deps.services.get::<FileTracker>() {
+            tracker.forget(&info.id);
+        }
         self.announce();
         if deliver && let Some(parent) = info.parent.as_deref().and_then(|parent| self.handle_of(parent)) {
             let message = UserInput {
@@ -1635,6 +1640,9 @@ impl Team {
                 handle.shutdown().await;
             }
             self.inner.deps.permissions.forget_agent(&member.info.id);
+            if let Some(tracker) = self.inner.deps.services.get::<FileTracker>() {
+                tracker.forget(&member.info.id);
+            }
             if let Some(jobs) = self.inner.deps.services.get::<azazel_tools::Jobs>() {
                 jobs.kill_agent(&member.info.id);
             }
@@ -2492,6 +2500,9 @@ impl Team {
             }
         }
         let _ = self.stop(id);
+        if let Some(tracker) = self.inner.deps.services.get::<FileTracker>() {
+            family.iter().for_each(|agent| tracker.forget(agent));
+        }
     }
 
     /// Aborts every sub-agent.

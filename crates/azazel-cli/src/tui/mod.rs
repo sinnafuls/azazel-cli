@@ -467,6 +467,8 @@ pub struct Tui {
     /// frame, so that the status line, the roster, the todo list and the rule agree and the
     /// backend is asked once.
     roster: Vec<azazel_team::MemberInfo>,
+    /// When the roster was last read; `None` once it has changed.
+    roster_read: Option<Instant>,
     facts: backend::Facts,
     /// The number of the listing in flight, so that one started before a settings change
     /// does not overwrite the one started after it.
@@ -772,6 +774,7 @@ async fn run_on(mut backend: Box<dyn Backend>, env: Env, first_prompt: Option<St
         predictor: Default::default(),
         files: None,
         roster: Vec::new(),
+        roster_read: None,
         facts: Default::default(),
         files_walk: Arc::default(),
         busy: false,
@@ -1148,7 +1151,10 @@ impl Tui {
     /// tall enough for the input to stay on the last rows of the screen; the transcript grows
     /// into them.
     fn draw(&mut self) -> io::Result<()> {
-        self.roster = self.backend.roster();
+        // Listing every agent is not free, and frames come much faster than the roster changes.
+        if team::roster_due(&mut self.roster_read, Instant::now()) {
+            self.roster = self.backend.roster();
+        }
         self.facts = self.backend.facts();
         self.tell_terminal();
         // A window that is still changing size is not drawn in: one frame follows at the size
@@ -1413,9 +1419,7 @@ impl Tui {
         if self.busy {
             top.extend(self.stream.markdown.tail(width, &self.theme));
             if self.show_thinking && !self.stream.thinking.is_empty() {
-                let wrapped = view::thinking(&self.stream.thinking, width, &self.theme);
-                let from = wrapped.len().saturating_sub(4);
-                top.extend(wrapped.into_iter().skip(from));
+                top.extend(view::thinking_tail(&self.stream.thinking, 4, width, &self.theme));
             }
         }
         // Calls in flight, and in the compact style the ones before them whose group is still
@@ -2809,6 +2813,7 @@ impl Tui {
         self.follow = None;
         self.followed_tools.clear();
         self.fleet.clear();
+        self.roster_read = None;
         self.forget_calls();
         self.busy = false;
         self.tools.clear();

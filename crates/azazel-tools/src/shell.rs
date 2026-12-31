@@ -1,7 +1,7 @@
 //! `shell` runs commands; `job` manages the ones started in the background. A command that
 //! needs a terminal is started in one (see [`crate::pty`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -27,6 +27,8 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Lines kept per background job.
 const JOB_TAIL_LINES: usize = 2000;
 const DEFAULT_JOB_TAIL: usize = 100;
+/// How many ended jobs are kept, each with its output.
+const KEPT_JOBS: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JobState {
@@ -56,6 +58,15 @@ struct Job {
     kill: CancellationToken,
     /// What a running job that is not a process waits for the user to answer, when it does.
     waiting: Arc<Mutex<Option<String>>>,
+    /// Whether an agent or the user has been told how the job ended. A script tells its agent
+    /// itself, before it counts as ended.
+    reported: bool,
+}
+
+impl Job {
+    fn running(&self) -> bool {
+        *locked(&self.state) == JobState::Running
+    }
 }
 
 /// Background processes of one session. Dropping it kills them all.
@@ -64,6 +75,8 @@ pub struct Jobs {
     next: AtomicU64,
     next_task: AtomicU64,
     jobs: Mutex<BTreeMap<String, Job>>,
+    /// The ids of the ended jobs that are no longer kept.
+    dropped: Mutex<BTreeSet<String>>,
 }
 
 impl Jobs {
@@ -138,7 +151,7 @@ impl Jobs {
             *locked(&task_state) = ended;
         });
 
-        locked(&self.jobs).insert(
+        self.insert(
             id.clone(),
             Job {
                 agent: None,
@@ -148,6 +161,7 @@ impl Jobs {
                 state,
                 kill,
                 waiting: Arc::default(),
+                reported: false,
             },
         );
         id
@@ -164,7 +178,7 @@ impl Jobs {
             kill: CancellationToken::new(),
             waiting: Arc::default(),
         };
-        locked(&self.jobs).insert(
+        self.insert(
             id,
             Job {
                 agent: Some(agent.to_string()),
@@ -174,9 +188,37 @@ impl Jobs {
                 state: handle.state.clone(),
                 kill: handle.kill.clone(),
                 waiting: handle.waiting.clone(),
+                reported: true,
             },
         );
         handle
+    }
+
+    /// Records a job and drops the oldest ended ones over [`KEPT_JOBS`]; never one that runs, or
+    /// whose end nobody has been told.
+    fn insert(&self, id: String, job: Job) {
+        let mut jobs = locked(&self.jobs);
+        jobs.insert(id, job);
+        let mut ended: Vec<(Instant, String)> = jobs
+            .iter()
+            .filter(|(_, job)| job.reported && !job.running())
+            .map(|(id, job)| (job.started, id.clone()))
+            .collect();
+        ended.sort();
+        let over = ended.len().saturating_sub(KEPT_JOBS);
+        for (_, id) in ended.into_iter().take(over) {
+            jobs.remove(&id);
+            locked(&self.dropped).insert(id);
+        }
+    }
+
+    /// Why there is no job named `id`.
+    fn missing(&self, id: &str) -> String {
+        if locked(&self.dropped).contains(id) {
+            format!("`{id}` is gone: only the last {KEPT_JOBS} ended jobs are kept, with their output")
+        } else {
+            format!("no job named `{id}`")
+        }
     }
 
     fn describe(job: &Job) -> String {
@@ -200,8 +242,9 @@ impl Jobs {
 
     /// The last `tail` output lines and the job's state.
     pub fn output(&self, id: &str, tail: usize) -> Option<String> {
-        let jobs = locked(&self.jobs);
-        let job = jobs.get(id)?;
+        let mut jobs = locked(&self.jobs);
+        let job = jobs.get_mut(id)?;
+        job.reported |= !job.running();
         let text = locked(&job.output).last(tail);
         let status = Self::describe(job);
         Some(if text.is_empty() {
@@ -213,9 +256,11 @@ impl Jobs {
 
     /// False when there is no such job.
     pub fn kill(&self, id: &str) -> bool {
-        match locked(&self.jobs).get(id) {
+        match locked(&self.jobs).get_mut(id) {
             Some(job) => {
                 job.kill.cancel();
+                // Whoever asked knows how it ends.
+                job.reported = true;
                 true
             }
             None => false,
@@ -225,8 +270,11 @@ impl Jobs {
     /// One line per job: `id  state  command`.
     pub fn list(&self) -> Vec<String> {
         locked(&self.jobs)
-            .iter()
-            .map(|(id, job)| format!("{id}  {}  {}", Self::describe(job), job.command))
+            .iter_mut()
+            .map(|(id, job)| {
+                job.reported |= !job.running();
+                format!("{id}  {}  {}", Self::describe(job), job.command)
+            })
             .collect()
     }
 
@@ -697,7 +745,7 @@ impl Tool for JobTool {
         let Some(id) = input.id else {
             return ToolOutput::error("`id` is required for this action");
         };
-        let unknown = || ToolOutput::error(format!("no job named `{id}`"));
+        let unknown = || ToolOutput::error(self.jobs.missing(&id));
         match input.action {
             JobAction::Output => match self.jobs.output(&id, input.tail.unwrap_or(DEFAULT_JOB_TAIL)) {
                 Some(text) => ToolOutput::text(text),
@@ -907,6 +955,31 @@ exit code: 0"
         assert_eq!(entries.len(), 1);
         assert!(entries[0].running && entries[0].command == command, "{entries:?}");
         assert!(shell.jobs.kill("job-1"));
+    }
+
+    #[tokio::test]
+    async fn only_so_many_ended_jobs_are_kept_and_never_one_nobody_has_heard_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = Jobs::new();
+        let shell = Shell::resolve("");
+        let unheard = jobs
+            .start(&shell, "exit 0", dir.path(), &[], Default::default())
+            .unwrap();
+        while jobs.entries()[0].running {
+            tokio::task::yield_now().await;
+        }
+        let running = jobs.start_task("lua", "lead", "waits");
+        let script = || jobs.start_task("lua", "lead", "done").finish(TaskEnd::Finished);
+        (0..KEPT_JOBS + 2).for_each(|_| script());
+        let has = |id: &str| jobs.entries().iter().any(|job| job.id == id);
+        assert!(has(&unheard) && has(running.id()) && !has("lua-2"));
+        assert!(jobs.missing("lua-2").contains("is gone"));
+        assert!(jobs.missing("lua-999").contains("no job named"));
+
+        // Once its end has been read, it is the oldest of those that may go.
+        assert!(jobs.output(&unheard, 1).is_some());
+        script();
+        assert!(!has(&unheard) && has(running.id()));
     }
 
     #[tokio::test]
