@@ -547,6 +547,7 @@ impl SwarmRunner {
                 subjects: &subjects,
                 shell: Some(&analysis),
                 command: Some(command),
+                cwd: None,
             };
             let why = self.permissions.precheck(&call).err()?;
             Some((command.clone(), why))

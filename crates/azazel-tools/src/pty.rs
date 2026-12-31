@@ -408,6 +408,8 @@ pub struct Terminal {
     pub command: String,
     /// The agent that started it.
     pub agent: String,
+    /// The directory its program was started in.
+    pub cwd: PathBuf,
     started: Instant,
     emulator: Mutex<Emulator>,
     /// What to write to the program; a thread of its own does the writing.
@@ -848,6 +850,27 @@ impl Terminals {
         all
     }
 
+    /// The terminal a call is about: the one it names, else the only one running, else the
+    /// only one there is.
+    pub(crate) fn target(&self, id: Option<&str>) -> Result<Arc<Terminal>, String> {
+        if let Some(id) = id {
+            return self
+                .get(id.trim())
+                .ok_or_else(|| format!("no terminal named `{id}`; `list` shows them"));
+        }
+        let mut all = self.all();
+        if all.iter().filter(|terminal| terminal.running()).count() == 1 {
+            all.retain(|terminal| terminal.running());
+        }
+        match all.as_slice() {
+            [only] => Ok(only.clone()),
+            [] => Err(
+                "no program runs in a terminal; start one with `shell` and `interactive: true`".to_string(),
+            ),
+            _ => Err("`id` is required: more than one terminal is open (`list` shows them)".to_string()),
+        }
+    }
+
     pub fn entries(&self) -> Vec<TerminalEntry> {
         self.all()
             .iter()
@@ -962,6 +985,7 @@ impl Terminals {
             master: Mutex::new(Some(pair.master)),
             killer: Mutex::new(child.clone_killer()),
             state: Mutex::new(TerminalState::Running),
+            cwd: cwd.to_path_buf(),
             stopping: AtomicBool::new(false),
             revision: watch::Sender::new(0),
             any: self.any.clone(),
@@ -1067,22 +1091,8 @@ impl PtyTool {
         PtyTool { terminals }
     }
 
-    /// The terminal a call is about: the one it names, or the only one there is.
     fn target(&self, input: &Value) -> Result<Arc<Terminal>, String> {
-        match input.get("id").and_then(Value::as_str) {
-            Some(id) => self
-                .terminals
-                .get(id.trim())
-                .ok_or_else(|| format!("no terminal named `{id}`; `list` shows them")),
-            None => match self.terminals.all().as_slice() {
-                [only] => Ok(only.clone()),
-                [] => Err(
-                    "no program runs in a terminal; start one with `shell` and `interactive: true`"
-                        .to_string(),
-                ),
-                _ => Err("`id` is required: more than one terminal is open (`list` shows them)".to_string()),
-            },
-        }
+        self.terminals.target(input.get("id").and_then(Value::as_str))
     }
 
     fn action(input: &Value) -> Option<&str> {

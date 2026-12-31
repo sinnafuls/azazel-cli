@@ -42,6 +42,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use azazel_agent::Tool;
 use azazel_core::config::{PatchMode, ReadGuard};
+use azazel_core::permissions::gate::TerminalDirs;
 use azazel_core::process::{AgentEnv, Shell};
 use azazel_core::{
     ArtifactScheme, ArtifactStore, Command, CommandHandler, CommandOutcome, EventKind, ExtCtx, ExtError,
@@ -131,6 +132,11 @@ impl Extension for CoreToolsExt {
         let terminals = Arc::new(Terminals::new(self.artifacts_dir.clone()));
         r.service(foreground.clone());
         r.service(terminals.clone());
+        // What is typed into a terminal is judged against the directory its program started in.
+        let typed_in = terminals.clone();
+        r.service(Arc::new(TerminalDirs(Box::new(move |id| {
+            typed_in.target(id).ok().map(|terminal| terminal.cwd.clone())
+        }))));
         r.service(tracker.clone());
         r.service(artifacts.clone());
         r.service(jobs.clone());

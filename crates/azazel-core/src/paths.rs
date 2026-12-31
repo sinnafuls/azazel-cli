@@ -195,6 +195,32 @@ pub fn expand_home(path: &str, home: Option<&Path>) -> Option<PathBuf> {
     home.map(|home| home.join(rest))
 }
 
+/// `path` as the model wrote it, made absolute against `cwd`: `~/` expands to the home directory
+/// and `.`/`..` components are folded without touching the filesystem. The tools and the
+/// permission checks use this one, so that both mean the same place.
+pub fn resolve_path(cwd: &Path, path: &str) -> PathBuf {
+    let path = path.trim();
+    let expanded = expand_home(path, std::env::home_dir().as_deref()).unwrap_or_else(|| PathBuf::from(path));
+    let joined = if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// `dunce::canonicalize`, which keeps `\\?\` on a path over 260 characters; that form never
 /// compares equal to the plain one a share is kept in. Rust's file functions add the prefix again
 /// when a path needs it. The prefix goes only when every component means the same in plain form:

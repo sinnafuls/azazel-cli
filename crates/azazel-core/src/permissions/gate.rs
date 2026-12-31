@@ -1,6 +1,7 @@
 //! The gate every tool call passes: rules, the push guard, extension handlers, the mode, the user.
 //! On the way back a tool's result passes it too, where secrets are taken out when that is on.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -28,7 +29,13 @@ struct Subject {
     subjects: Vec<String>,
     shell: Option<ShellAnalysis>,
     command: Option<String>,
+    /// Where the command runs, when that is not the agent's directory.
+    cwd: Option<PathBuf>,
 }
+
+/// Where the program a `pty` call acts on was started, by the `id` the call gives. The tools
+/// register it: what is typed into a terminal is judged against that directory.
+pub struct TerminalDirs(pub Box<dyn Fn(Option<&str>) -> Option<PathBuf> + Send + Sync>);
 
 impl PermissionGate {
     pub fn new(
@@ -46,16 +53,28 @@ impl PermissionGate {
     }
 
     /// A command line as what the rules for `shell` are matched against.
-    fn command(&self, command: String) -> Subject {
+    fn command(&self, command: String, cwd: Option<PathBuf>) -> Subject {
         let analysis = analyze(&command, self.posix_shell);
         Subject {
             subjects: analysis.subjects(),
             shell: Some(analysis),
             command: Some(command),
+            cwd,
         }
     }
 
-    fn subject(&self, tool: &dyn Tool, input: &Value) -> Subject {
+    /// The directory a `shell` or `pty` call's command runs in, when it is not the agent's.
+    fn run_dir(&self, agent: &AgentInfo, tool: &dyn Tool, input: &Value) -> Option<PathBuf> {
+        let own = self.state.cwd_of(agent);
+        let dir = match tool.name() {
+            "shell" => crate::paths::resolve_path(&own, input.get("cwd")?.as_str()?),
+            "pty" => (self.services.get::<TerminalDirs>()?.0)(input.get("id").and_then(Value::as_str))?,
+            _ => return None,
+        };
+        (dir != own).then_some(dir)
+    }
+
+    fn subject(&self, agent: &AgentInfo, tool: &dyn Tool, input: &Value) -> Subject {
         let command = match tool.name() {
             "shell" => Some(
                 input
@@ -70,23 +89,24 @@ impl PermissionGate {
             _ => None,
         };
         match command {
-            Some(command) => self.command(command),
+            Some(command) => self.command(command, self.run_dir(agent, tool, input)),
             None => Subject {
                 subjects: tool.subjects(input),
                 shell: None,
                 command: None,
+                cwd: None,
             },
         }
     }
 
     /// What a `pty` call types into a terminal, as the command line it may well be: a shell
     /// is a program too. It is held to the limits no mode lifts, like a command of `shell`.
-    fn typed(&self, tool: &dyn Tool, input: &Value) -> Option<Subject> {
+    fn typed(&self, agent: &AgentInfo, tool: &dyn Tool, input: &Value) -> Option<Subject> {
         if tool.name() != "pty" {
             return None;
         }
         let text = input.get("text").and_then(Value::as_str)?.trim();
-        (!text.is_empty()).then(|| self.command(text.to_string()))
+        (!text.is_empty()).then(|| self.command(text.to_string(), self.run_dir(agent, tool, input)))
     }
 
     /// The command lines the call has run later, unattended, each as the command line of a
@@ -95,16 +115,16 @@ impl PermissionGate {
         tool.commands(input)
             .into_iter()
             .filter(|command| !command.trim().is_empty())
-            .map(|command| self.command(command))
+            .map(|command| self.command(command, None))
             .collect()
     }
 
     /// The call's subject, what it types and what it has run later, after the checks nothing
     /// overrides. The flag says whether the call writes to a protected path.
     fn checked(&self, agent: &AgentInfo, tool: &dyn Tool, input: &Value) -> Result<Checked, String> {
-        let subject = self.subject(tool, input);
+        let subject = self.subject(agent, tool, input);
         let protected = self.state.precheck(&call(agent, tool, input, &subject))?;
-        let typed = self.typed(tool, input);
+        let typed = self.typed(agent, tool, input);
         if let Some(typed) = &typed {
             self.state.precheck_typed(&call(agent, tool, input, typed))?;
         }
@@ -136,6 +156,7 @@ fn call<'a>(agent: &'a AgentInfo, tool: &'a dyn Tool, input: &Value, subject: &'
         subjects: &subject.subjects,
         shell: subject.shell.as_ref(),
         command: subject.command.as_deref(),
+        cwd: subject.cwd.as_deref(),
     }
 }
 
@@ -270,7 +291,13 @@ impl Gate for PermissionGate {
                 ),
             })
         };
-        let request = ApprovalRequest {
+        // Every front end shows the note, so this is where the directory is said.
+        let runs_in = subject
+            .cwd
+            .as_ref()
+            .or_else(|| typed.as_ref().and_then(|typed| typed.cwd.as_ref()))
+            .map(|dir| format!("runs in {}", dir.display()));
+        let mut request = ApprovalRequest {
             agent: agent.clone(),
             tool: tool.name().to_string(),
             access: the_call.access,
@@ -295,6 +322,12 @@ impl Gate for PermissionGate {
                 .or_else(|| tool.approval_note(input)),
             job: None,
         };
+        if let Some(runs_in) = runs_in {
+            request.note = Some(match request.note.take() {
+                Some(note) => format!("{note}; {runs_in}"),
+                None => runs_in,
+            });
+        }
         // A background script is not there to answer: it pauses until the user has (and the call
         // is made again with the answer), or the call is refused, in every UI.
         let answer = if let Some(deferral) = crate::toolcall::deferral() {
