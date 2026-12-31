@@ -3333,6 +3333,27 @@ async fn a_run_that_was_cut_short_goes_on_with_the_calls_that_had_no_result() {
 }
 
 #[tokio::test]
+async fn a_run_cut_short_after_a_paused_reply_goes_on_from_it() {
+    let Some(StreamEvent::Done { message: reply }) = paused("half").events.into_iter().next() else {
+        panic!("a paused step is one finished reply");
+    };
+    let mut session = start(Setup {
+        initial: entries(vec![Message::user("go"), reply]),
+        ..Setup::default()
+    });
+    session.mock.push("a", MockStep::text("whole"));
+    assert!(session.agent.send(AgentCmd::Resume(Resume {
+        run_id: "run-4".into(),
+        started: Vec::new(),
+    })));
+    session.until_terminal().await;
+    let requests = session.mock.requests_for("a");
+    assert_eq!(requests.len(), 1);
+    let last = requests[0].messages.last().unwrap();
+    assert_eq!((last.role, last.text().as_str()), (Role::Assistant, "half"));
+}
+
+#[tokio::test]
 async fn a_run_cut_short_before_the_model_answered_sends_the_request_again() {
     let mut session = start(Setup {
         initial: entries(vec![Message::user("what is two and two?")]),

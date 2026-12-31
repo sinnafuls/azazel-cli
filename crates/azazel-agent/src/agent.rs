@@ -832,7 +832,7 @@ impl Actor {
         self.core.close_open_calls();
         self.core.push(input.into_message());
         let run_id = self.core.sink.run_started(request_id.as_deref());
-        let outcome = self.turns(&cancel).await;
+        let outcome = self.turns(&cancel, 0).await;
         self.end(&run_id, outcome);
     }
 
@@ -849,10 +849,16 @@ impl Actor {
             if cancel.is_cancelled() {
                 Ok(StopReason::Aborted)
             } else {
-                self.turns(&cancel).await
+                self.turns(&cancel, 0).await
             }
         } else if last.is_some_and(|message| message.role != Role::Assistant) {
-            self.turns(&cancel).await
+            self.turns(&cancel, 0).await
+        } else if last
+            .and_then(|message| message.meta.as_ref())
+            .is_some_and(|meta| meta.stop == StopReason::Pause)
+        {
+            // Only half of a reply: nothing may come between it and what goes on from it.
+            self.turns(&cancel, 1).await
         } else {
             // The reply was whole; only the end of the run was not recorded.
             Ok(last
@@ -875,7 +881,7 @@ impl Actor {
             self.core.push_note(CONTINUE_TEXT);
         }
         let run_id = self.core.sink.run_started(request_id.as_deref());
-        let outcome = self.turns(&cancel).await;
+        let outcome = self.turns(&cancel, 0).await;
         self.end(&run_id, outcome);
     }
 
@@ -952,7 +958,8 @@ impl Actor {
         }
     }
 
-    async fn turns(&mut self, cancel: &CancellationToken) -> Result<StopReason, String> {
+    /// `pauses` is how many replies in a row the provider had paused when this begins.
+    async fn turns(&mut self, cancel: &CancellationToken, mut pauses: u32) -> Result<StopReason, String> {
         let mut turn = 0u32;
         let mut stop_hook_active = false;
         let mut stop_blocks = 0u32;
@@ -960,7 +967,6 @@ impl Actor {
         let mut shrunk = false;
         let mut final_report = false;
         let mut rule_stops = 0u32;
-        let mut pauses = 0u32;
         loop {
             if cancel.is_cancelled() {
                 return Ok(StopReason::Aborted);
@@ -1128,7 +1134,8 @@ impl Actor {
                 context_window,
             });
 
-            if stop == StopReason::Pause && !final_report && pauses < MAX_PAUSES {
+            // A reply that also calls tools is answered with their results instead.
+            if stop == StopReason::Pause && calls.is_empty() && !final_report && pauses < MAX_PAUSES {
                 // What the user typed meanwhile waits: nothing may follow a paused reply.
                 pauses += 1;
                 self.inbox.drive(self.core.hooks.turn_end(&self.core.info)).await;
