@@ -166,12 +166,13 @@ pub struct Question {
     /// The option the agent would take: one of `options`, or `yes` or `no` for a `Confirm`. An
     /// interface marks it and starts on it.
     pub recommended: Option<String>,
-    /// A `Select` whose user may type an answer instead of choosing one.
+    /// The user may type an answer of their own instead of choosing one (`Select`, `Confirm`) or
+    /// beside those chosen (`Multiselect`).
     pub allow_freeform: bool,
 }
 
 impl Question {
-    /// The row a `Select` with `allow_freeform` offers after its options.
+    /// The row a question with `allow_freeform` offers after its options.
     pub const OTHER: &str = "Other…";
 
     pub fn text(text: impl Into<String>) -> Self {
@@ -190,9 +191,9 @@ impl Question {
 
 #[async_trait]
 pub trait UiBridge: Send + Sync {
-    /// A question from an agent. The answer of a `Select` is the chosen option, or what the user
-    /// typed when the question allows that; of a `Multiselect`, the chosen options; of a `Text`,
-    /// what was typed; of a `Confirm`, `yes` or `no`.
+    /// A question from an agent. The answer of a `Select` is the chosen option; of a
+    /// `Multiselect`, the chosen options; of a `Text`, what was typed; of a `Confirm`, `yes` or
+    /// `no`. Where the question allows it, what the user typed can stand in place of any of these.
     async fn ask(&self, question: &Question) -> Result<Vec<String>, UiError>;
 
     /// Several questions put to the user together. The answers come in the order of the

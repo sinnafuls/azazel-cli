@@ -467,7 +467,16 @@ pub(crate) fn answered(question: &Question, value: Option<Value>) -> Option<Vec<
             },
             _ => None,
         };
-        return said.map(|yes| vec![if yes { "yes" } else { "no" }.to_string()]);
+        if let Some(yes) = said {
+            return Some(vec![if yes { "yes" } else { "no" }.to_string()]);
+        }
+        // Anything else is the user's own answer, where the question takes one.
+        let own = match value {
+            Some(Value::String(own)) => own,
+            Some(Value::Array(one)) => one.first()?.as_str()?.to_string(),
+            _ => return None,
+        };
+        return (question.allow_freeform && !own.trim().is_empty()).then(|| vec![own]);
     }
     match value {
         Some(Value::String(one)) => Some(vec![one]),

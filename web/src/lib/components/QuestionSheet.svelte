@@ -190,7 +190,10 @@
 			aria-label="Answer"
 			disabled={!canControl}
 			value={d.confirm === null ? '' : d.confirm ? 'yes' : 'no'}
-			onValueChange={(v) => (d.confirm = v === 'yes')}
+			onValueChange={(v) => {
+				d.confirm = v === 'yes';
+				d.text = '';
+			}}
 			data-options
 		>
 			{#each [['yes', 'Yes'], ['no', 'No']] as [v, label] (v)}

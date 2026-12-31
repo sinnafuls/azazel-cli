@@ -226,7 +226,9 @@ manual · ⑂ main · ~/src/app                        ⬢ claude-opus-5-5
   boxes with a `Done` row where several may be chosen (`Enter` or `Space` ticks), `Yes` and `No`, or a line to
   type on.
   - The option the agent would take is marked `recommended` and is where the selection starts.
-  - A list that ends with `Other…` lets you type your own answer under it; `Esc` there returns to the options.
+  - The list ends with `Other…`: pick it to type your own answer under the list. `e` on an option opens it for
+    editing the same way, so you can send it with your changes. `Enter` sends what you typed (among check boxes it
+    adds and ticks it) and `Esc` returns to the options.
   - `Esc` declines; the agent is told and goes on without an answer.
 - A request for credentials ([`request_secret`](tools.md#request_secret)) shows the full path of the file they
   are written to, what they are for, any warning, and one field per name. What you type or paste shows as dots.

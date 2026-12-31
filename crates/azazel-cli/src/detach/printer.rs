@@ -256,7 +256,13 @@ impl<W: Write> Printer<W> {
                 self.question("?", question);
                 match question.kind() {
                     AskKind::Text => "/answer <text>",
+                    AskKind::Confirm if question.allow_freeform => {
+                        "/answer yes, /answer no, or /answer <your own answer>"
+                    }
                     AskKind::Confirm => "/answer yes, or /answer no",
+                    AskKind::Multiselect if question.allow_freeform => {
+                        "/answer <numbers, separated by commas>, or /answer <your own answer>"
+                    }
                     AskKind::Multiselect => "/answer <numbers, separated by commas>",
                     AskKind::Select if question.allow_freeform => {
                         "/answer <number>, or /answer <your own answer>"

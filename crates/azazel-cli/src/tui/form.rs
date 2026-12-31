@@ -27,12 +27,15 @@ struct Field {
     question: Question,
     /// The rows of a choice; empty for a typed answer.
     list: SelectList,
-    /// Which options of a `Multiselect` are ticked.
+    /// Which options of a `Multiselect` are ticked, the user's own answer after them.
     picked: Vec<bool>,
-    /// The answer being typed: to a `Text` question, or instead of the options of a `Select`.
+    /// What the user wrote in place of each option, and last their own answer beside them. Empty
+    /// where the question takes no typed answer.
+    wording: Vec<Option<String>>,
+    /// The answer being typed: to a `Text` question, or for the row `typing` names.
     editor: Editor,
-    /// The user chose to type an answer instead of taking an option.
-    typing: bool,
+    /// The row whose answer the user is typing: an option they edit, or `Other…`.
+    typing: Option<usize>,
     /// `None` until the question is answered.
     answer: Option<Vec<String>>,
 }
@@ -57,18 +60,22 @@ pub struct Form {
 
 impl Field {
     fn new(question: Question, other: &str) -> Field {
-        let picked = vec![false; question.options.len()];
         let mut field = Field {
             list: SelectList::new(Vec::new()),
-            picked,
+            picked: Vec::new(),
+            wording: Vec::new(),
             editor: Editor::new(),
-            typing: false,
+            typing: None,
             answer: None,
             question,
         };
+        let offered = field.offered();
+        if field.question.allow_freeform && field.question.kind != AskKind::Text {
+            field.wording = vec![None; offered.len() + 1];
+        }
+        field.picked = vec![false; offered.len().max(field.wording.len())];
         field.list.set_items(field.items(other));
         // A stray Enter gives the answer the agent would give.
-        let offered = field.offered();
         let start = field
             .question
             .recommended
@@ -93,29 +100,35 @@ impl Field {
             Some(recommended) if recommended == answer => "recommended",
             _ => "",
         };
+        let own = (!self.wording.is_empty()).then(|| SelectItem::new(other, "type your own answer"));
         match question.kind {
             AskKind::Text => Vec::new(),
-            AskKind::Confirm => vec![
+            AskKind::Confirm => [
                 SelectItem::new("Yes", recommended("yes")),
                 SelectItem::new("No", recommended("no")),
-            ],
-            AskKind::Select => {
-                let mut items: Vec<SelectItem> = question
-                    .options
-                    .iter()
-                    .map(|option| SelectItem::new(option.as_str(), recommended(option)))
-                    .collect();
-                if question.allow_freeform {
-                    items.push(SelectItem::new(other, "type your own answer"));
-                }
-                items
-            }
+            ]
+            .into_iter()
+            .chain(own)
+            .collect(),
+            AskKind::Select => question
+                .options
+                .iter()
+                .map(|option| SelectItem::new(option.as_str(), recommended(option)))
+                .chain(own)
+                .collect(),
             AskKind::Multiselect => {
-                let mut items: Vec<SelectItem> = question
+                let options = question
                     .options
                     .iter()
+                    .map(|option| SelectItem::new(option.as_str(), recommended(option)));
+                let mut items: Vec<SelectItem> = options
+                    .chain(own)
+                    .enumerate()
                     .zip(&self.picked)
-                    .map(|(option, on)| SelectItem::new(option.as_str(), recommended(option)).checked(*on))
+                    .map(|((row, item), on)| match self.worded(row) {
+                        Some(text) => SelectItem::new(text.replace('\n', " "), "").checked(*on),
+                        None => item.checked(*on),
+                    })
                     .collect();
                 items.push(SelectItem::new("Done", "confirm the selection"));
                 items
@@ -123,15 +136,45 @@ impl Field {
         }
     }
 
+    /// What the user wrote for row `row`, if anything.
+    fn worded(&self, row: usize) -> Option<&str> {
+        self.wording.get(row)?.as_deref()
+    }
+
     /// Whether keys are typed into the editor rather than moving in the list.
     fn types(&self) -> bool {
-        self.question.kind == AskKind::Text || self.typing
+        self.question.kind == AskKind::Text || self.typing.is_some()
+    }
+
+    /// Lets the user write the answer of row `row`, starting from what the row says. Nothing for
+    /// a row that is no answer (`Done`) or a question that takes no typed one.
+    fn edit(&mut self, row: usize) {
+        if row >= self.wording.len() {
+            return;
+        }
+        let text = match self.worded(row) {
+            Some(text) => text.to_string(),
+            None => self.offered().get(row).cloned().unwrap_or_default(),
+        };
+        self.editor.set_text(&text);
+        self.typing = Some(row);
+    }
+
+    /// Back from the editor to the options. Where one answer is given, what was typed is there
+    /// again when the row is opened again; a tick box keeps the text it had.
+    fn leave_editor(&mut self) {
+        let Some(row) = self.typing.take() else {
+            return;
+        };
+        if self.question.kind != AskKind::Multiselect {
+            let text = self.editor.text().trim().to_string();
+            self.wording[row] = (!text.is_empty()).then_some(text);
+        }
     }
 
     /// Acts on row `index` of the list. True when the question is answered by it.
     fn choose(&mut self, index: usize, other: &str) -> bool {
-        let question = &self.question;
-        match question.kind {
+        match self.question.kind {
             AskKind::Text => false,
             AskKind::Confirm | AskKind::Select => match self.offered().get(index) {
                 Some(answer) => {
@@ -140,10 +183,20 @@ impl Field {
                 }
                 None => {
                     // "Other…": the answer is typed instead.
-                    self.typing = question.allow_freeform && index == question.options.len();
+                    self.edit(index);
                     false
                 }
             },
+            // "Other…" with nothing written yet has nothing to tick.
+            AskKind::Multiselect
+                if index == self.question.options.len()
+                    && index < self.wording.len()
+                    && self.worded(index).is_none() =>
+            {
+                self.list.set_cursor(index);
+                self.edit(index);
+                false
+            }
             AskKind::Multiselect => match self.picked.get_mut(index) {
                 Some(flag) => {
                     *flag = !*flag;
@@ -152,12 +205,12 @@ impl Field {
                     false
                 }
                 None => {
-                    let chosen = question
-                        .options
-                        .iter()
-                        .zip(&self.picked)
-                        .filter(|(_, on)| **on)
-                        .map(|(option, _)| option.clone())
+                    let chosen = (0..self.picked.len())
+                        .filter(|row| self.picked[*row])
+                        .filter_map(|row| match self.worded(row) {
+                            Some(text) => Some(text.to_string()),
+                            None => self.question.options.get(row).cloned(),
+                        })
                         .collect();
                     self.answer = Some(chosen);
                     true
@@ -166,10 +219,44 @@ impl Field {
         }
     }
 
-    /// Takes what is typed as the answer. Nothing typed leaves the question open.
-    fn typed(&mut self) {
+    /// Takes what is typed. True when the form goes on from this question: always for a `Text`
+    /// question, which nothing typed leaves open. Nothing typed for a row of a choice goes back
+    /// to the options, and a tick box takes the text and is ticked.
+    fn typed(&mut self, other: &str) -> bool {
         let typed = self.editor.text().trim().to_string();
-        self.answer = (!typed.is_empty()).then(|| vec![typed]);
+        let Some(row) = self.typing else {
+            self.answer = (!typed.is_empty()).then(|| vec![typed]);
+            return true;
+        };
+        if self.question.kind == AskKind::Multiselect {
+            let option = self.question.options.get(row);
+            if !typed.is_empty() {
+                self.picked[row] = true;
+            } else if option.is_none() {
+                self.picked[row] = false;
+            }
+            let changed = !typed.is_empty() && option != Some(&typed);
+            self.wording[row] = changed.then_some(typed);
+            self.typing = None;
+            self.list.set_items(self.items(other));
+            self.list.set_cursor(row);
+            return false;
+        }
+        if typed.is_empty() {
+            self.wording[row] = None;
+            self.typing = None;
+            return false;
+        }
+        // `yes` left as it was, or written again, is the plain answer.
+        let plain = match self.question.kind {
+            AskKind::Confirm => self
+                .offered()
+                .into_iter()
+                .find(|word| word.eq_ignore_ascii_case(&typed)),
+            _ => None,
+        };
+        self.answer = Some(vec![plain.unwrap_or(typed)]);
+        true
     }
 
     /// The name of the question in the row of tabs.
@@ -373,14 +460,16 @@ impl Form {
         if field.types() {
             match key.code {
                 // Back to the options; a question that only takes text is dismissed.
-                KeyCode::Esc if field.typing => field.typing = false,
+                KeyCode::Esc if field.typing.is_some() => field.leave_editor(),
                 KeyCode::Esc => return Step::Cancelled,
                 KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                     field.editor.insert_newline()
                 }
                 KeyCode::Enter => {
-                    field.typed();
-                    return self.advance();
+                    return match field.typed(&other) {
+                        true => self.advance(),
+                        false => Step::Pending,
+                    };
                 }
                 _ => {
                     field.editor.handle_key(key);
@@ -415,6 +504,12 @@ impl Form {
                 return Step::Pending;
             }
             KeyCode::Enter => field.list.selected(),
+            KeyCode::Char('e') if !ctrl => {
+                if let Some(row) = field.list.selected() {
+                    field.edit(row);
+                }
+                None
+            }
             KeyCode::Char(' ') if field.question.kind == AskKind::Multiselect => {
                 field.list.selected().filter(|index| *index < field.picked.len())
             }
@@ -565,7 +660,8 @@ impl Form {
             None => 1,
             Some(field) if field.question.kind == AskKind::Text => EDITOR_ROWS,
             Some(field) => {
-                field.list.len().clamp(1, KEPT_FOR_LIST) + if field.typing { EDITOR_ROWS } else { 0 }
+                let typing = if field.typing.is_some() { EDITOR_ROWS } else { 0 };
+                field.list.len().clamp(1, KEPT_FOR_LIST) + typing
             }
         }
     }
@@ -601,7 +697,7 @@ impl Form {
                 scroll: None,
             };
         }
-        let typing_rows = if field.typing {
+        let typing_rows = if field.typing.is_some() {
             EDITOR_ROWS.min(room / 2)
         } else {
             0
@@ -614,7 +710,7 @@ impl Form {
             lines: view.lines,
             cursor: None,
         };
-        if field.typing && typing_rows > 0 {
+        if typing_rows > 0 {
             let typed = field.editor.view(width, typing_rows, theme, prompt);
             widget.cursor = Some((
                 widget.lines.len() + usize::from(typed.cursor.0),
@@ -632,11 +728,13 @@ impl Form {
         match self.field() {
             None => hints.push(Hint::new("enter", "send")),
             Some(field) if field.types() => {
-                hints.push(Hint::new(
-                    "enter",
-                    if self.several() { "next" } else { "confirm" },
-                ));
-                if field.typing {
+                let enter = match field.question.kind {
+                    AskKind::Multiselect => "add",
+                    _ if self.several() => "next",
+                    _ => "confirm",
+                };
+                hints.push(Hint::new("enter", enter));
+                if field.typing.is_some() {
                     hints.push(Hint::new("esc", "options"));
                 }
             }
@@ -648,6 +746,12 @@ impl Form {
                 hints.push(Hint::new(arrows, "move"));
                 hints.push(Hint::new("enter", "pick"));
             }
+        }
+        if self
+            .field()
+            .is_some_and(|field| !field.types() && !field.wording.is_empty())
+        {
+            hints.push(Hint::new("e", "edit"));
         }
         if self.several() {
             hints.push(Hint::new("tab", "next question"));
@@ -802,6 +906,77 @@ mod tests {
         assert!(matches!(form.on_key(&key(KeyCode::Enter)), Step::Pending));
         type_text(&mut form, "teal 1");
         assert_eq!(done(form.on_key(&key(KeyCode::Enter))), [["teal 1"]]);
+    }
+
+    fn open(kind: AskKind, options: &[&str]) -> Form {
+        let mut asked = question("Which?", kind, options);
+        asked.allow_freeform = true;
+        Form::new(vec![asked], "Other…")
+    }
+
+    #[test]
+    fn e_edits_the_selected_option_and_sends_what_it_became() {
+        let mut form = open(AskKind::Select, &["red", "blue"]);
+        form.on_key(&key(KeyCode::Down));
+        form.on_key(&key(KeyCode::Char('e')));
+        assert!(form.is_typing());
+        type_text(&mut form, ", but darker");
+        // What was typed is still there after a look at the options, which are as they were.
+        form.on_key(&key(KeyCode::Esc));
+        assert!(!form.is_typing());
+        form.on_key(&key(KeyCode::Char('e')));
+        assert_eq!(done(form.on_key(&key(KeyCode::Enter))), [["blue, but darker"]]);
+
+        let mut form = open(AskKind::Confirm, &[]);
+        form.on_key(&key(KeyCode::Char('e')));
+        type_text(&mut form, ", after the backup");
+        assert_eq!(
+            done(form.on_key(&key(KeyCode::Enter))),
+            [["yes, after the backup"]]
+        );
+
+        // Where the question takes no typed answer, there is nothing to edit.
+        let mut form = Form::new(
+            vec![question("Which?", AskKind::Select, &["red", "blue"])],
+            "Other…",
+        );
+        form.on_key(&key(KeyCode::Char('e')));
+        assert!(!form.is_typing());
+    }
+
+    #[test]
+    fn a_multi_choice_takes_an_own_answer_and_edited_options_beside_the_ticks() {
+        let mut form = open(AskKind::Multiselect, &["tests", "docs"]);
+        let theme = Theme::dark();
+        form.on_key(&key(KeyCode::Enter));
+        form.on_key(&key(KeyCode::Down));
+        form.on_key(&key(KeyCode::Char('e')));
+        type_text(&mut form, " only");
+        assert!(matches!(form.on_key(&key(KeyCode::Enter)), Step::Pending));
+        form.on_key(&key(KeyCode::Down));
+        // Nothing written yet: enter opens the input, and an empty one ticks nothing.
+        form.on_key(&key(KeyCode::Enter));
+        assert!(form.is_typing());
+        form.on_key(&key(KeyCode::Enter));
+        assert!(!form.is_typing());
+        form.on_key(&key(KeyCode::Enter));
+        type_text(&mut form, "a changelog");
+        form.on_key(&key(KeyCode::Enter));
+        let rows = plain(&form.widget(40, 8, "> ", &theme).lines);
+        assert_eq!(
+            rows.iter().map(|row| row.trim_end()).collect::<Vec<_>>(),
+            [
+                "  ▣ tests",
+                "  ▣ docs only",
+                "▌ ▣ a changelog",
+                "  Done  confirm the selection"
+            ]
+        );
+        form.on_key(&key(KeyCode::Down));
+        assert_eq!(
+            done(form.on_key(&key(KeyCode::Enter))),
+            [["tests", "docs only", "a changelog"]]
+        );
     }
 
     fn three() -> Form {

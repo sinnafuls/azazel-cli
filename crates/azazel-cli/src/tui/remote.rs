@@ -486,7 +486,11 @@ fn question(asked: protocol::Question) -> Question {
 fn answer_value(kind: AskKind, chosen: Vec<String>) -> Value {
     match kind {
         AskKind::Text => json!(chosen.first().cloned().unwrap_or_default()),
-        AskKind::Confirm => json!(chosen.first().is_some_and(|said| said == "yes")),
+        AskKind::Confirm => match chosen.first().map(String::as_str) {
+            Some("yes") => json!(true),
+            Some("no") | None => json!(false),
+            Some(own) => json!(own),
+        },
         AskKind::Select | AskKind::Multiselect => json!(chosen),
     }
 }

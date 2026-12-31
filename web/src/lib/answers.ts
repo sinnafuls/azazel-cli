@@ -23,7 +23,7 @@ export function emptyDraft(q: Pick<Question, 'recommended' | 'expects' | 'option
 export function answerOf(q: Pick<Question, 'expects' | 'allow_freeform'>, d: Draft): Answer {
 	switch (q.expects) {
 		case 'confirm':
-			return d.confirm;
+			return (q.allow_freeform && d.text.trim()) || d.confirm;
 		case 'text':
 			return d.text.trim() ? d.text : null;
 		case 'select':

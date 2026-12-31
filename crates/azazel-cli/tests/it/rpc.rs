@@ -207,7 +207,8 @@ fn questions_say_what_they_expect_and_an_approval_can_hold_for_the_session() {
         (&confirm["expects"], &confirm["options"], &confirm["question"]),
         (&json!("confirm"), &json!([]), &json!("Paint it?"))
     );
-    assert!(confirm.get("allow_freeform").is_none() && confirm.get("context").is_none());
+    assert_eq!(confirm["allow_freeform"], true);
+    assert!(confirm.get("context").is_none());
     client.ask(
         3,
         json!({ "type": "ui_response", "request_id": confirm["request_id"], "value": true }),
@@ -272,7 +273,7 @@ fn several_questions_are_one_form_and_an_async_answer_arrives_as_a_message() {
                 "context": "The service keeps sessions between restarts.",
                 "code": "CREATE TABLE sessions (id TEXT PRIMARY KEY, data BLOB);",
                 "expects": "select", "options": ["sqlite", "postgres"], "multi": false,
-                "recommended": "postgres" })
+                "recommended": "postgres", "allow_freeform": true })
     );
     assert_eq!(
         questions[1],
@@ -288,11 +289,11 @@ fn several_questions_are_one_form_and_an_async_answer_arrives_as_a_message() {
         ),
         (&json!("confirm"), Some(true))
     );
-    // One answer per question; the second is left open.
+    // One answer per question; the second is left open, and the third is neither yes nor no.
     client.ask(
         2,
         json!({ "type": "ui_response", "request_id": form["request_id"],
-                "value": [["postgres"], null, true] }),
+                "value": [["postgres"], null, "yes, after a backup"] }),
     );
 
     // The async question returns at once: its call ends before anyone has answered.
@@ -307,7 +308,7 @@ fn several_questions_are_one_form_and_an_async_answer_arrives_as_a_message() {
     assert_eq!(
         result_of(&before, "c1")["content"][0]["text"],
         "1. Which store should the service use?\npostgres\n\n2. Anything else I should know?\n(no \
-         answer)\n\n3. Apply this change?\nyes"
+         answer)\n\n3. Apply this change?\nyes, after a backup"
     );
     assert_eq!(
         (&later["kind"], &later["expects"], &later["recommended"]),

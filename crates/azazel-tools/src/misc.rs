@@ -358,8 +358,6 @@ struct AskOne {
     multi: bool,
     #[serde(default)]
     recommended: Option<String>,
-    #[serde(default)]
-    allow_freeform: bool,
 }
 
 #[derive(Deserialize)]
@@ -406,9 +404,6 @@ impl AskOne {
             AskKind::Text => "text",
             AskKind::Confirm => "confirm",
         };
-        if self.allow_freeform && kind != AskKind::Select {
-            return Err(format!("`allow_freeform` goes with `select` only, not `{name}`"));
-        }
         match kind {
             AskKind::Text | AskKind::Confirm if !self.options.is_empty() => {
                 return Err(format!("a `{name}` question takes no `options`"));
@@ -423,10 +418,7 @@ impl AskOne {
                         self.options.len()
                     ));
                 }
-                let mut seen: Vec<String> = Vec::with_capacity(self.options.len() + 1);
-                if self.allow_freeform {
-                    seen.push(folded(Question::OTHER));
-                }
+                let mut seen: Vec<String> = Vec::with_capacity(self.options.len());
                 for option in &self.options {
                     let folded = folded(option);
                     if folded.is_empty() {
@@ -439,6 +431,10 @@ impl AskOne {
                 }
             }
         }
+        // The interface has a row of its own for another answer: one the agent wrote would be a
+        // second one that only says "Other".
+        let mut options = self.options;
+        options.retain(|option| folded(option).trim_end_matches(['.', '…']) != "other");
         // The recommended answer is one the user can give, written as the option is.
         let recommended = match self.recommended.filter(|option| !option.trim().is_empty()) {
             None => None,
@@ -449,7 +445,7 @@ impl AskOne {
                 let yes_no = ["yes".to_string(), "no".to_string()];
                 let offered = match kind {
                     AskKind::Confirm => &yes_no[..],
-                    _ => &self.options[..],
+                    _ => &options[..],
                 };
                 let found = offered.iter().find(|option| folded(option) == folded(&wanted));
                 Some(found.cloned().ok_or_else(|| match kind {
@@ -481,9 +477,10 @@ impl AskOne {
             context: filled(self.context),
             excerpt,
             kind,
-            options: self.options,
+            options,
             recommended,
-            allow_freeform: self.allow_freeform,
+            // The user can always say something else than what the agent thought of.
+            allow_freeform: kind != AskKind::Text,
         })
     }
 }
@@ -531,6 +528,10 @@ pub const DECLINED: &str = "the user declined to answer";
 const NO_ANSWER: &str = "(no answer)";
 
 fn ask_details(question: &Question, answers: Option<&[String]>, reason: Option<&str>) -> Value {
+    let offered = |answer: &String| match question.kind {
+        AskKind::Confirm => answer == "yes" || answer == "no",
+        _ => question.options.contains(answer),
+    };
     json!({
         "question": question.text,
         "context": question.context,
@@ -540,7 +541,7 @@ fn ask_details(question: &Question, answers: Option<&[String]>, reason: Option<&
         "answers": answers,
         // An answer the user typed where options were offered.
         "freeform": question.allow_freeform
-            && answers.is_some_and(|answers| answers.iter().any(|answer| !question.options.contains(answer))),
+            && answers.is_some_and(|answers| !answers.iter().all(offered)),
         "cancelled": answers.is_none(),
         "reason": reason,
     })
@@ -649,10 +650,11 @@ impl Tool for AskUserTool {
     }
 
     fn description(&self) -> &str {
-        "Ask the user a question and wait for the answer. `type` is `select` (one of 2 to 8 `options`; \
-         `allow_freeform` lets the user type another answer), `multiselect` (several of the options), \
-         `text` (a typed answer) or `confirm` (yes or no); left out, it follows from `options` and \
-         `multi`. Put what the user needs to know to answer in `context`, the code or the diff the \
+        "Ask the user a question and wait for the answer. `type` is `select` (one of 2 to 8 `options`), \
+         `multiselect` (several of the options), `text` (a typed answer) or `confirm` (yes or no); left \
+         out, it follows from `options` and `multi`. The user can always type an answer of their own or \
+         edit an option, so offer no `Other` and expect answers that are none of the options. Put what \
+         the user needs to know to answer in `context`, the code or the diff the \
          question is about in `code` or `diff`, and the option you would take in `recommended`. To ask \
          several things at once give `questions` (up to 6, each with the same fields and a short \
          `header`): the user answers them in one form. With `async` the call returns at once and the \
@@ -670,8 +672,7 @@ impl Tool for AskUserTool {
             "diff": {"type": "string", "description": "A unified diff the question is about, shown with it"},
             "options": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 8},
             "multi": {"type": "boolean", "description": "Without `type`: several options may be chosen"},
-            "recommended": {"type": "string", "description": "The option you would take (`yes` or `no` for `confirm`)"},
-            "allow_freeform": {"type": "boolean", "description": "`select` only: offer \"Other…\" and take a typed answer"}
+            "recommended": {"type": "string", "description": "The option you would take (`yes` or `no` for `confirm`)"}
         });
         let mut one = fields.clone();
         one["header"] =

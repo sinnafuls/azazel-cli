@@ -28,6 +28,11 @@ describe('ui_response values', () => {
 			'b',
 			'c'
 		]);
+		const conf = { expects: 'confirm' as const, options: [], allow_freeform: true };
+		expect(answerOf(conf, { chosen: [], text: ' after lunch ', confirm: true })).toBe(
+			'after lunch'
+		);
+		expect(answerOf(conf, { chosen: [], text: '', confirm: false })).toBe(false);
 	});
 });
 

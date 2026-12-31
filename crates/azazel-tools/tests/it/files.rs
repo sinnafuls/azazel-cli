@@ -769,10 +769,6 @@ async fn ask_user_checks_the_question_before_anyone_is_asked() {
             "the option ` red ` is offered twice",
         ),
         (
-            json!({"question": "?", "options": ["a", "Other…"], "allow_freeform": true}),
-            "the option `Other…` is offered twice",
-        ),
-        (
             json!({"question": "?", "options": ["a", " "]}),
             "an option is empty",
         ),
@@ -783,14 +779,6 @@ async fn ask_user_checks_the_question_before_anyone_is_asked() {
         (
             json!({"question": "?", "type": "confirm", "options": ["yes", "no"]}),
             "a `confirm` question takes no `options`",
-        ),
-        (
-            json!({"question": "?", "options": ["a", "b"], "multi": true, "allow_freeform": true}),
-            "`allow_freeform` goes with `select` only, not `multiselect`",
-        ),
-        (
-            json!({"question": "?", "allow_freeform": true}),
-            "`allow_freeform` goes with `select` only, not `text`",
         ),
         (
             json!({"question": "?", "options": ["red", "blue"], "recommended": "green"}),
@@ -884,7 +872,7 @@ async fn ask_user_passes_each_kind_of_question_on_and_a_user_who_declines_is_not
     let typed = bench
         .call(
             "ask_user",
-            json!({"question": "Which?", "type": "select", "options": colours, "allow_freeform": true}),
+            json!({"question": "Which?", "type": "select", "options": ["red", "blue", "Other..."]}),
         )
         .await;
     assert_eq!(typed.text_content(), "teal");
@@ -902,6 +890,7 @@ async fn ask_user_passes_each_kind_of_question_on_and_a_user_who_declines_is_not
         .call("ask_user", json!({"question": "Paint it?", "type": "confirm"}))
         .await;
     assert_eq!(confirmed.text_content(), "yes");
+    assert_eq!(confirmed.details.unwrap()["freeform"], false);
 
     let said = bench.call("ask_user", json!({"question": "Why?"})).await;
     assert_eq!(said.text_content(), "because");
@@ -929,12 +918,13 @@ async fn ask_user_passes_each_kind_of_question_on_and_a_user_who_declines_is_not
     assert_eq!(
         kinds,
         [
-            (AskKind::Select, false, 2),
             (AskKind::Select, true, 2),
-            (AskKind::Multiselect, false, 2),
-            (AskKind::Confirm, false, 0),
+            // The agent's own `Other...` is left out: there always is one.
+            (AskKind::Select, true, 2),
+            (AskKind::Multiselect, true, 2),
+            (AskKind::Confirm, true, 0),
             (AskKind::Text, false, 0),
-            (AskKind::Select, false, 2),
+            (AskKind::Select, true, 2),
         ]
     );
     assert_eq!(asked[0].context.as_deref(), Some("Two paints are left."));

@@ -933,7 +933,7 @@ A project's config may set all of these only once the project is trusted.
 | Tool | Input | Behaviour |
 |---|---|---|
 | `todo` | `items: [{text, status}]` | Replaces the agent's task list. `status` is `pending`, `in_progress` or `done`; at most one item may be `in_progress` |
-| `ask_user` | `question`, `type?`, `context?`, `code?`, `diff?`, `options?`, `multi?`, `recommended?`, `allow_freeform?`; or `questions`; `async?` | Asks you a question, or several in one form, and waits; see below |
+| `ask_user` | `question`, `type?`, `context?`, `code?`, `diff?`, `options?`, `multi?`, `recommended?`; or `questions`; `async?` | Asks you a question, or several in one form, and waits; see below |
 | `request_secret` | `path`, `purpose`, `secrets: [{name, description?}]` | Asks you for credentials in a form and writes them to a dotenv file; the values never reach the model. See below |
 | `plan_submit` | `path` | In plan mode: submits a plan file under `.azazel/plans/` for your approval. See [permissions](permissions.md) |
 
@@ -965,7 +965,6 @@ request as it is.
 | `options` | The choices of a `select` or `multiselect`: 2 to 8, each different from the others whatever its case and spacing. Not allowed for `text` and `confirm` |
 | `code`, `diff` | The code, or the unified diff, the question is about: shown between the context and the question, the code numbered, the diff coloured. One of the two at most |
 | `recommended` | The answer the agent would give: one of the `options`, or `yes` or `no` for a `confirm`. It is marked `recommended` and is the row the selection starts on. Not allowed for `text` |
-| `allow_freeform` | `select` only: the list ends with `Other…`, which lets you type an answer instead |
 | `questions` | Instead of `question`: up to 6 questions, each with the fields above and an optional `header` (a word or two, at most 24 characters, that names it in the form). They are answered together in [one form](tui.md#popups) |
 | `async` | The call returns at once; the answers reach the agent later as a message |
 
@@ -973,7 +972,11 @@ A call that breaks one of these rules fails before you are asked anything, with 
 needs 2 to 8 options, not 1`, `the option `red` is offered twice`, `question 2: `recommended` names `green`, which
 is not one of the options`).
 
-The result of one question is the chosen option, the chosen options one per line, the typed text, or `yes` or `no`.
+You are never held to the options: every list ends with `Other…`, where you type an answer of your own, and an
+option can be edited before it is sent (see [popups](tui.md#popups)). An `Other` among the agent's own options is
+left out.
+
+The result of one question is the chosen option, the chosen options one per line, `yes` or `no`, or what you typed.
 The result of several is each question, numbered, with its answer under it; a question you left open reads `(no
 answer)`:
 

@@ -5,6 +5,10 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Added
+
+- Every question from an agent now takes an answer of your own: the choices always end with `Other…`, also for yes or no and where several can be ticked, and `e` opens the selected option so you can edit it before sending.
+
 ## [0.54.3] - 2026-12-30
 
 ### Fixed

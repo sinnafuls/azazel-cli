@@ -694,6 +694,8 @@ fn answer_question(question: &azazel_protocol::Question, text: &str) -> Result<V
                 Ok(json!(true))
             } else if NO.contains(&lower.as_str()) {
                 Ok(json!(false))
+            } else if question.allow_freeform {
+                Ok(json!(text))
             } else {
                 Err("answer yes or no".to_string())
             }
@@ -715,7 +717,20 @@ fn answer_question(question: &azazel_protocol::Question, text: &str) -> Result<V
                 .collect::<Result<Vec<Value>, String>>();
             match chosen {
                 // What is none of the options is the answer itself where one may be typed.
-                Err(_) if question.allow_freeform => Ok(json!([text])),
+                Err(_) if question.allow_freeform => {
+                    let mut answers = Vec::new();
+                    let mut own = text;
+                    // Options named first are chosen beside it.
+                    while question.multi
+                        && let Some((word, rest)) = own.split_once(',')
+                        && let Some(index) = option_index(options, word)
+                    {
+                        answers.push(json!(options[index]));
+                        own = rest;
+                    }
+                    answers.push(json!(own.trim()));
+                    Ok(Value::Array(answers))
+                }
                 chosen => chosen.map(Value::Array),
             }
         }
@@ -1313,6 +1328,14 @@ mod tests {
         // Where an answer may be typed, what is no option is the answer.
         assert_eq!(answer(&ask(AskKind::Select, true), "green"), Ok(json!(["green"])));
         assert_eq!(answer(&ask(AskKind::Select, true), "blue"), Ok(json!(["blue"])));
+        assert_eq!(
+            answer(&ask(AskKind::Multiselect, true), "2, green, if any"),
+            Ok(json!(["blue", "green, if any"]))
+        );
+        assert_eq!(
+            answer(&ask(AskKind::Confirm, true), "perhaps"),
+            Ok(json!("perhaps"))
+        );
         assert_eq!(answer(&ask(AskKind::Text, false), "1"), Ok(json!("1")));
         assert_eq!(answer(&ask(AskKind::Confirm, false), "y"), Ok(json!(true)));
         assert_eq!(answer(&ask(AskKind::Confirm, false), "No"), Ok(json!(false)));
