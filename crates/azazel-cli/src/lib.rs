@@ -101,6 +101,11 @@ use crate::cli::{Cli, Sub};
 /// The stack of the thread a run happens on.
 const RUN_STACK: usize = 8 * 1024 * 1024;
 
+/// The runtime's workers, unless `TOKIO_WORKER_THREADS` says otherwise. A run mostly waits for
+/// models and programs, and every worker keeps freed memory of its own: one per core, on a
+/// 16-core machine, held 20 MB more after a long chat than two did.
+const WORKERS: usize = 2;
+
 /// Entry point for the `azazel` binary and for custom distributions that add their own extensions.
 #[derive(Default)]
 pub struct Builder {
@@ -144,7 +149,11 @@ impl Builder {
                 // not go through `azazel_ai::tls`.
                 azazel_ai::tls::install();
                 let cli = Cli::parse_args();
-                let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                let mut builder = tokio::runtime::Builder::new_multi_thread();
+                if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+                    builder.worker_threads(WORKERS);
+                }
+                let runtime = match builder.enable_all().build() {
                     Ok(runtime) => runtime,
                     Err(e) => {
                         eprintln!("azazel: cannot start the async runtime: {e}");
