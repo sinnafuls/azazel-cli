@@ -317,3 +317,50 @@ fn the_watcher_of_a_command_does_not_carry_its_text() {
     assert_eq!(watcher.len(), 1, "{result}");
     assert!(!watcher[0].contains("NEEDLE"), "{result}");
 }
+
+/// A program in a terminal is watched like any other command: one that ignores the hangup does
+/// not outlive azazel, and the watcher changes nothing about the terminal it runs in.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_in_a_terminal_does_not_outlive_azazel() {
+    use std::time::{Duration, Instant};
+    let sandbox = Sandbox::new();
+    let call = |id: &str, tool: &str, input: serde_json::Value| crate::common::call(id, tool, input);
+    let start = |id: &str, command: &str| {
+        call(id, "shell", serde_json::json!({"command": command, "interactive": true}))
+    };
+    let script = serde_json::json!({"lead": [
+        start("c1", "trap '' HUP INT; echo $$ > pid; echo ready; sleep 60; sleep 60"),
+        // Ctrl+C reaches the whole foreground group, the watcher in it too.
+        call("c2", "pty", serde_json::json!({"action": "send", "id": "pty-1", "keys": ["ctrl+c"]})),
+        start("c3", "set -m; sleep 0.1 & fg; echo leads $(ps -o pgid= -p $$) $$; exit 3"),
+        call("c4", "pty", serde_json::json!({"action": "read", "id": "pty-2", "wait": "exit"})),
+        crate::common::text("done"),
+    ]});
+    let output = sandbox
+        .azazel()
+        .env("AZAZEL_MOCK_SCRIPT", sandbox.script(&script.to_string()))
+        .args(["-p", "go", "--output", "json", "--mode", "auto", "--no-memory"])
+        .output()
+        .unwrap();
+    let events = json_lines(&output.stdout);
+    let read = events
+        .iter()
+        .filter(|event| event["type"] == "tool_end")
+        .filter_map(|event| event["output"]["content"][0]["text"].as_str())
+        .last()
+        .unwrap();
+    let leads = read.lines().find_map(|line| line.strip_prefix("leads ")).unwrap();
+    let ids: Vec<&str> = leads.split_whitespace().collect();
+    assert_eq!(ids[0], ids[1], "{read}");
+    assert!(read.contains("exited with code 3"), "{read}");
+
+    let pid = std::fs::read_to_string(sandbox.project().join("pid")).unwrap();
+    let stat = format!("/proc/{}/stat", pid.trim());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // A zombie nobody has reaped yet has ended too.
+    while !std::fs::read_to_string(&stat).map_or(true, |stat| stat.contains(") Z ")) {
+        assert!(Instant::now() < deadline, "the program outlived azazel");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

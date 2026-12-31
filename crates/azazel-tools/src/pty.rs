@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use azazel_agent::{Access, Tool, ToolCtx, ToolOutput};
 use azazel_core::config::ProcessPriority;
-use azazel_core::process::{Shell, lower_running, lowered};
+use azazel_core::process::{Shell, following, lower_running, lowered};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -963,6 +963,8 @@ impl Terminals {
             ]
         };
         let (program, arguments) = lowered(&shell.program, &arguments, priority);
+        // One that ignores the hangup must not outlive azazel; `$$` and the terminal stay its own.
+        let (program, arguments) = following(program, arguments);
         let mut builder = CommandBuilder::new(&program);
         builder.args(&arguments);
         builder.cwd(cwd);
@@ -1089,8 +1091,9 @@ fn wait_or_kill(terminal: &Terminal, child: &mut (dyn Child + Send + Sync)) -> u
                 // The whole group, which the program leads: what it started goes with it.
                 #[cfg(unix)]
                 if let Some(pid) = child.process_id() {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-s", "KILL", "--", &format!("-{pid}")])
+                    // The shell's own `kill`: slim images have no program of that name.
+                    let _ = std::process::Command::new("/bin/sh")
+                        .args(["-c", r#"kill -9 -"$1""#, "sh", &pid.to_string()])
                         .stderr(std::process::Stdio::null())
                         .status();
                 }
