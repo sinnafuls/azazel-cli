@@ -14,12 +14,16 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::Access;
-use crate::limits::{Clock, Window, since_epoch};
+use crate::limits::{Clock, Window, client_key, since_epoch};
 
 const MINUTE: Duration = Duration::from_secs(60);
 /// Failed pairings one address may make a minute, and all addresses together.
 const PER_ADDRESS: usize = 5;
 const IN_ALL: usize = 20;
+/// Wrong machine codes all addresses together may send a minute. Far above [`IN_ALL`], so that a
+/// stranger cannot keep the owner from pairing a machine. A code is one of 32^8 (about 1.1e12) and
+/// lasts ten minutes: 60,000 guesses in that time find a given code with a chance of 5.5e-8.
+const MACHINE_IN_ALL: usize = 6000;
 /// Failures in a row after which every link is void.
 const VOID_AFTER: u32 = 10;
 
@@ -67,6 +71,35 @@ pub(crate) struct Auth {
     device_ttl: Duration,
 }
 
+/// Whether `from` and everyone together are still under their limits of failures.
+fn open(
+    per_address: &mut HashMap<IpAddr, Window>,
+    all: &mut Option<Window>,
+    in_all: usize,
+    from: IpAddr,
+    at: Duration,
+) -> bool {
+    all.get_or_insert_with(|| Window::new(MINUTE, in_all)).open(at)
+        && per_address.get_mut(&from).is_none_or(|window| window.open(at))
+}
+
+/// Counts a failure of `from`. Only failures are kept, so that a refused request leaves nothing
+/// behind, and addresses whose failures are over are dropped.
+fn count(
+    per_address: &mut HashMap<IpAddr, Window>,
+    all: &mut Option<Window>,
+    in_all: usize,
+    from: IpAddr,
+    at: Duration,
+) {
+    all.get_or_insert_with(|| Window::new(MINUTE, in_all)).record(at);
+    per_address.retain(|_, window| !window.is_idle(at));
+    per_address
+        .entry(from)
+        .or_insert_with(|| Window::new(MINUTE, PER_ADDRESS))
+        .record(at);
+}
+
 fn hash(secret: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(secret.as_bytes()))
 }
@@ -107,33 +140,24 @@ impl Auth {
     pub fn pair(&self, secret: &str, from: IpAddr) -> Result<(String, Device), PairError> {
         let now = self.clock.now();
         let at = since_epoch(now);
-        let mut inner = self.lock();
+        let from = client_key(from);
+        let mut guard = self.lock();
+        let inner = &mut *guard;
         inner.links.retain(|_, link| link.expires > now);
-        let all = inner.all.get_or_insert_with(|| Window::new(MINUTE, IN_ALL));
-        let all_open = all.open(at);
-        let address_open = inner
-            .per_address
-            .entry(from)
-            .or_insert_with(|| Window::new(MINUTE, PER_ADDRESS))
-            .open(at);
-        if !all_open || !address_open {
+        if !open(&mut inner.per_address, &mut inner.all, IN_ALL, from, at) {
             return Err(PairError::TooMany);
         }
         let Some(link) = inner.links.remove(&hash(secret)) else {
-            if let Some(all) = inner.all.as_mut() {
-                all.record(at);
-            }
-            if let Some(window) = inner.per_address.get_mut(&from) {
-                window.record(at);
-            }
+            count(&mut inner.per_address, &mut inner.all, IN_ALL, from, at);
             inner.in_a_row += 1;
             if inner.in_a_row >= VOID_AFTER {
                 inner.links.clear();
+                // The count starts again for the links made after these.
+                inner.in_a_row = 0;
             }
             return Err(PairError::Invalid);
         };
         inner.in_a_row = 0;
-        inner.per_address.retain(|_, window| !window.is_idle(at));
         let token = random();
         let digest = hash(&token);
         let device = Device {
@@ -147,33 +171,34 @@ impl Auth {
         Ok((token, device))
     }
 
-    /// Whether `from` may try a machine code now (the limits of [`Auth::pair`]).
+    /// Whether `from` may try a machine code now.
     pub fn machine_open(&self, from: IpAddr) -> bool {
         let at = since_epoch(self.clock.now());
-        let mut inner = self.lock();
-        let all = inner
-            .machine_all
-            .get_or_insert_with(|| Window::new(MINUTE, IN_ALL))
-            .open(at);
-        let one = inner
-            .machine_address
-            .entry(from)
-            .or_insert_with(|| Window::new(MINUTE, PER_ADDRESS))
-            .open(at);
-        all && one
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let from = client_key(from);
+        open(
+            &mut inner.machine_address,
+            &mut inner.machine_all,
+            MACHINE_IN_ALL,
+            from,
+            at,
+        )
     }
 
     /// Counts a machine code that did not work.
     pub fn machine_failed(&self, from: IpAddr) {
         let at = since_epoch(self.clock.now());
-        let mut inner = self.lock();
-        if let Some(all) = inner.machine_all.as_mut() {
-            all.record(at);
-        }
-        if let Some(window) = inner.machine_address.get_mut(&from) {
-            window.record(at);
-        }
-        inner.machine_address.retain(|_, window| !window.is_idle(at));
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let from = client_key(from);
+        count(
+            &mut inner.machine_address,
+            &mut inner.machine_all,
+            MACHINE_IN_ALL,
+            from,
+            at,
+        );
     }
 
     /// The device a token belongs to, while it is signed in.
@@ -318,5 +343,56 @@ mod tests {
         assert_eq!(auth.pair(&secret, ME).unwrap_err(), PairError::Invalid);
         let (fresh, _) = auth.mint_link(Access::Control);
         assert!(auth.pair(&fresh, ME).is_ok());
+    }
+
+    #[test]
+    fn a_link_made_after_the_links_were_voided_survives_a_wrong_guess() {
+        let (auth, clock) = auth();
+        for _ in 0..10 {
+            clock.advance(Duration::from_secs(30));
+            assert_eq!(auth.pair("wrong", ME).unwrap_err(), PairError::Invalid);
+        }
+        clock.advance(MINUTE);
+        let (fresh, _) = auth.mint_link(Access::Control);
+        assert_eq!(auth.pair("wrong", ME).unwrap_err(), PairError::Invalid);
+        assert!(auth.pair(&fresh, ME).is_ok());
+    }
+
+    #[test]
+    fn the_addresses_of_a_v6_64_share_one_limit_and_refusals_keep_nothing() {
+        let (auth, clock) = auth();
+        let at = |n: u16| -> IpAddr { format!("2001:db8:1:2::{n:x}").parse().unwrap() };
+        for n in 1..=5 {
+            assert_eq!(auth.pair("wrong", at(n)).unwrap_err(), PairError::Invalid);
+            auth.machine_failed(at(n));
+        }
+        assert_eq!(auth.pair("wrong", at(9)).unwrap_err(), PairError::TooMany);
+        assert!(!auth.machine_open(at(9)));
+        // Refused and merely asking: neither is remembered.
+        for n in 0..50u8 {
+            let other = IpAddr::V4(Ipv4Addr::new(10, 9, 0, n));
+            assert!(auth.machine_open(other));
+        }
+        for n in 0..15u8 {
+            let _ = auth.pair("wrong", IpAddr::V4(Ipv4Addr::new(10, 8, 0, n)));
+        }
+        for n in 0..50u8 {
+            let late = IpAddr::V4(Ipv4Addr::new(10, 7, 0, n));
+            assert_eq!(auth.pair("wrong", late).unwrap_err(), PairError::TooMany);
+        }
+        assert_eq!(auth.lock().per_address.len(), 16);
+        assert_eq!(auth.lock().machine_address.len(), 1);
+        clock.advance(MINUTE);
+        auth.machine_failed(ME);
+        assert_eq!(auth.lock().machine_address.len(), 1);
+    }
+
+    #[test]
+    fn strangers_guessing_machine_codes_do_not_stop_the_owner() {
+        let (auth, _) = auth();
+        for n in 0..200u8 {
+            auth.machine_failed(IpAddr::V4(Ipv4Addr::new(10, 0, 4, n)));
+        }
+        assert!(auth.machine_open(ME));
     }
 }

@@ -364,6 +364,13 @@ pub fn check(access: Access, command: &Value, grants: Grants) -> Result<(), Stri
         };
     }
     let text = |member: &str| command.get(member).and_then(Value::as_str).unwrap_or_default();
+    // Whether `scope` or `save` leaves the change in the session. Only a string is taken for what
+    // it says: the session also reads `{"home": null}` as `home`.
+    let session_only = |member: &str| {
+        command
+            .get(member)
+            .is_none_or(|value| matches!(value.as_str(), Some("session" | "")))
+    };
     let refused = |why: &str| Err(format!("`{kind}` is not available from a browser: {why}"));
     if grants.full_access {
         // A control device does what the terminal does; only a command with no name is no command.
@@ -377,16 +384,16 @@ pub fn check(access: Access, command: &Value, grants: Grants) -> Result<(), Stri
     match kind {
         _ if FULL_ACCESS_ONLY.contains(&kind) => refused("it needs `remote.full_access`"),
         // The protocol's default scope is the session.
-        "set_setting" => match (text("scope"), (grants.gated)(text("path"))) {
-            ("session" | "", false) => Ok(()),
-            ("session" | "", true) => refused("that setting is not one a browser may change"),
+        "set_setting" => match (session_only("scope"), (grants.gated)(text("path"))) {
+            (true, false) => Ok(()),
+            (true, true) => refused("that setting is not one a browser may change"),
             _ => refused("it would change the configuration; use `scope: session`"),
         },
         "shell" => refused("it would run a command on this machine"),
         "export" if given("path") => refused("it would write a file on this machine"),
         "resume_session" if given("path") => refused("it would read a file on this machine"),
         "save_preset" | "save_profile" => refused("it would change the configuration"),
-        "set_role" if !matches!(text("save"), "" | "session") => {
+        "set_role" if !session_only("save") => {
             refused("it would change the configuration; use `save: session`")
         }
         "set_mode" if text("mode").eq_ignore_ascii_case("bypass") && !grants.allow_bypass => {
@@ -1064,6 +1071,11 @@ mod tests {
         assert!(set("tui.theme", "session").is_ok());
         assert!(set("tui.theme", "home").is_err());
         assert!(set("tui.theme", "project").is_err());
+        // The session reads this form of the enum as `home` too.
+        for (kind, member) in [("set_setting", "scope"), ("set_role", "save")] {
+            let command = json!({ "type": kind, "path": "tui.theme", member: { "home": null } });
+            assert!(check(Access::Control, &command, grants).is_err(), "{command}");
+        }
         assert!(set("permissions.mode", "session").is_err());
         // No scope is the protocol's default, the session.
         let bare = |path: &str| {

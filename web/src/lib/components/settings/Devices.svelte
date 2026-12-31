@@ -114,16 +114,18 @@
 		</Row>
 	</Section>
 
-	<Section title="Link another device">
-		<Row
-			label="Open on another device"
-			hint="A QR code and a link that work once, for a few minutes"
-		>
-			<Button variant="outline" size="sm" class="shrink-0" onclick={() => (ui.pairing = true)}
-				><QrCode /> New link</Button
+	{#if app.canControl}
+		<Section title="Link another device">
+			<Row
+				label="Open on another device"
+				hint="A QR code and a link that work once, for a few minutes"
 			>
-		</Row>
-	</Section>
+				<Button variant="outline" size="sm" class="shrink-0" onclick={() => (ui.pairing = true)}
+					><QrCode /> New link</Button
+				>
+			</Row>
+		</Section>
+	{/if}
 
 	<Section title="Paired devices">
 		{#if devices.state !== 'ready'}
