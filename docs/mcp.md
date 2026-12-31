@@ -162,10 +162,14 @@ Every connection refreshes the file.
 
 Eager servers start connecting in the background when a session starts. The first request of the session waits at
 most `startup_wait_ms` for them; servers that come up later add their tools to a later request. A server that fails
-or disconnects is retried after 1, 2, 4, 8 and 16 seconds, then marked `failed` and tried again every 60 seconds (a
-connection that lasted 30 seconds starts the count over). A failed server is also tried again at once at the start
-of each turn, by a call to one of its tools and by `tool_search`, so a local server started after the session joins
-it without `/mcp reconnect`. A `lazy` server whose connection ends is not retried; the next call starts it.
+or disconnects is retried after 1, 2, 4, 8 and 16 seconds, then marked `failed` and tried again after 60 seconds,
+with the wait doubling up to 10 minutes (a connection that lasted 30 seconds starts the count over). A failed server
+is also tried once at the start of each turn, by a call to one of its tools and by `tool_search`, so a local server
+started after the session joins it without `/mcp reconnect`. A `lazy` server whose connection ends is not retried;
+the next call starts it.
+
+The log (`~/.azazel/logs/azazel.log`) has a server's failure once, again when the reason changes, and a line when
+the server is connected again. `--debug` adds what the MCP library logs about each attempt.
 
 `azazel mcp list` and `/mcp` show these states: `ready`, `connecting`, `not started`,
 `not started (cached N tools)` for a server that waits for its first call, `disabled`, `waiting for approval`,

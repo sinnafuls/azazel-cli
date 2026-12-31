@@ -29,9 +29,13 @@ use crate::{convert, oauth};
 
 /// Seconds between attempts to reach a server that failed or went away.
 const RETRY_DELAYS: [u64; 5] = [1, 2, 4, 8, 16];
-/// Seconds between attempts once those delays are used up: a local server is often started after
-/// the session, and giving up for good left its tools out of the whole session.
+/// Seconds between attempts once those delays are used up, doubling up to [`RETRY_LONGEST`]: a
+/// local server is often started after the session, and giving up for good left its tools out of
+/// the whole session.
 const RETRY_LATER: u64 = 60;
+const RETRY_LONGEST: u64 = 600;
+/// Why a server whose connections do not last is waited for.
+const KEEPS_DISCONNECTING: &str = "the server keeps disconnecting";
 /// A connection that lasted this long counts as healthy: its loss starts the delays over.
 const STABLE_AFTER: Duration = Duration::from_secs(30);
 /// How long a call waits for a server that is (re)connecting.
@@ -321,6 +325,11 @@ struct Entry {
     /// this to move on.
     connections: u64,
     activity: Arc<Activity>,
+    /// Attempts in a row that did not give a lasting connection; they set the wait before the
+    /// next one.
+    failures: usize,
+    /// The failure last written to the log, so a server that stays away is logged once.
+    reported: Option<String>,
 }
 
 impl Entry {
@@ -333,6 +342,8 @@ impl Entry {
             task: None,
             connections: 0,
             activity: Activity::new(),
+            failures: 0,
+            reported: None,
         }
     }
 
@@ -382,6 +393,16 @@ fn known(inner: &Weak<Inner>, options: &Options, config: &ServerConfig) -> Optio
     }
     let cached = catalog::read(options.cache_dir.as_deref()?, config)?;
     Some(Catalog::of(inner, cached))
+}
+
+/// Replaces the task of `entry` with a new one that connects.
+fn connect_anew(inner: Weak<Inner>, name: &str, entry: &mut Entry) {
+    if let Some(previous) = entry.task.take() {
+        previous.abort();
+    }
+    entry.peer = None;
+    entry.state = State::Connecting;
+    entry.task = Some(tokio::spawn(supervise(inner, name.to_string())));
 }
 
 /// The state a server is in before anything connects.
@@ -481,11 +502,19 @@ async fn idle(weak: &Weak<Inner>, name: &str, after: Option<Duration>) {
     }
 }
 
+/// The seconds to wait after the `failures`th attempt in a row that failed.
+fn retry_delay(failures: usize) -> u64 {
+    let used = failures.saturating_sub(1);
+    match RETRY_DELAYS.get(used) {
+        Some(delay) => *delay,
+        None => (RETRY_LATER << (used - RETRY_DELAYS.len()).min(8)).min(RETRY_LONGEST),
+    }
+}
+
 /// Keeps one server connected: connects, waits for the connection to end, and tries again with
 /// growing delays until it gives up. A server that starts on demand is not connected again when
 /// its connection ends, and is stopped when it has been idle for long enough.
 async fn supervise(weak: Weak<Inner>, name: String) {
-    let mut failures = 0usize;
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let Some(config) = inner.config(&name) else { return };
@@ -506,7 +535,10 @@ async fn supervise(weak: Weak<Inner>, name: String) {
                     instructions,
                 };
                 inner.keep(&config, &catalog);
+                let mut back = false;
                 inner.update(&name, |entry| {
+                    // Not for a server that keeps disconnecting: that is not over yet.
+                    back = entry.reported.take_if(|why| why != KEEPS_DISCONNECTING).is_some();
                     entry.peer = Some(peer);
                     entry.catalog = Some(catalog);
                     entry.state = State::Ready;
@@ -514,6 +546,9 @@ async fn supervise(weak: Weak<Inner>, name: String) {
                     // The time to stop counts from now, not from the call that woke it.
                     entry.activity.touch();
                 });
+                if back {
+                    tracing::info!("mcp server {name}: connected again");
+                }
                 let idle_after = match config.lifecycle {
                     Lifecycle::Lazy => inner.options.idle_timeout,
                     Lifecycle::Eager | Lifecycle::LazyKeepAlive => None,
@@ -521,19 +556,28 @@ async fn supervise(weak: Weak<Inner>, name: String) {
                 drop(inner);
                 let stop = running.cancellation_token();
                 let mut ended = std::pin::pin!(running.waiting());
-                tokio::select! {
-                    ended = &mut ended => tracing::warn!("mcp server {name} disconnected: {ended:?}"),
+                let ended = tokio::select! {
+                    ended = &mut ended => ended,
                     () = idle(&weak, &name, idle_after) => {
                         tracing::info!("mcp server {name}: stopped, nothing has called it for a while");
                         stop.cancel();
                         let _ = ended.await;
                         return;
                     }
-                }
-                if connected.elapsed() >= STABLE_AFTER {
-                    failures = 0;
-                }
+                };
                 let Some(inner) = weak.upgrade() else { return };
+                let stable = connected.elapsed() >= STABLE_AFTER;
+                if stable {
+                    inner.update(&name, |entry| {
+                        entry.failures = 0;
+                        entry.reported = None;
+                    });
+                }
+                if stable || config.lifecycle == Lifecycle::Lazy {
+                    tracing::warn!("mcp server {name} disconnected: {ended:?}");
+                } else {
+                    inner.report(&name, KEEPS_DISCONNECTING);
+                }
                 if config.lifecycle == Lifecycle::Lazy {
                     // The next call starts it again.
                     inner.update(&name, |entry| {
@@ -546,7 +590,7 @@ async fn supervise(weak: Weak<Inner>, name: String) {
                     entry.peer = None;
                     entry.state = State::Connecting;
                 });
-                "the server keeps disconnecting".to_string()
+                KEEPS_DISCONNECTING.to_string()
             }
             Err(ConnectError::NeedsAuth) => {
                 inner.update(&name, |entry| entry.state = State::NeedsAuth);
@@ -558,23 +602,25 @@ async fn supervise(weak: Weak<Inner>, name: String) {
                 return;
             }
             Err(ConnectError::Fatal(why)) => {
+                inner.report(&name, &why);
                 inner.update(&name, |entry| entry.state = State::Failed(why));
                 return;
             }
             Err(ConnectError::Retry(why)) => {
-                tracing::warn!("mcp server {name}: {why}");
+                inner.report(&name, &why);
                 why
             }
         };
-        failures += 1;
-        let delay = match RETRY_DELAYS.get(failures - 1) {
-            Some(delay) => *delay,
-            None => {
-                let Some(inner) = weak.upgrade() else { return };
-                inner.update(&name, |entry| entry.state = State::Failed(problem));
-                RETRY_LATER
+        let Some(inner) = weak.upgrade() else { return };
+        let mut delay = 0;
+        inner.update(&name, |entry| {
+            entry.failures += 1;
+            delay = retry_delay(entry.failures);
+            if entry.failures > RETRY_DELAYS.len() {
+                entry.state = State::Failed(problem);
             }
-        };
+        });
+        drop(inner);
         tokio::time::sleep(Duration::from_secs(delay)).await;
     }
 }
@@ -599,18 +645,37 @@ impl Inner {
         self.read().get(name).map(|entry| entry.config.clone())
     }
 
-    /// Starts (or restarts) the task that keeps `name` connected. The task is started while the
+    /// Logs why `name` is not connected, unless that was the last thing logged about it.
+    fn report(&self, name: &str, why: &str) {
+        let news = self.write().get_mut(name).is_some_and(|entry| {
+            let news = entry.reported.as_deref() != Some(why);
+            entry.reported = Some(why.to_string());
+            news
+        });
+        if news {
+            tracing::warn!("mcp server {name}: {why}");
+        }
+    }
+
+    /// Starts (or restarts) the task that keeps `name` connected, with the delays starting over. The task is started while the
     /// entry is locked and already `Connecting`, so its first change of state (a server that fails
     /// at once) cannot be overwritten.
     fn spawn(self: &Arc<Self>, name: &str) {
         let me = Arc::downgrade(self);
         self.update(name, |entry| {
-            if let Some(previous) = entry.task.take() {
-                previous.abort();
+            entry.failures = 0;
+            connect_anew(me, name, entry);
+        });
+    }
+
+    /// Tries a server that failed once more, at once. The delays go on from where they were, so
+    /// a server that is still away is not tried in quick succession again.
+    fn retry(self: &Arc<Self>, name: &str) {
+        let me = Arc::downgrade(self);
+        self.update(name, |entry| {
+            if matches!(entry.state, State::Failed(_)) {
+                connect_anew(me, name, entry);
             }
-            entry.peer = None;
-            entry.state = State::Connecting;
-            entry.task = Some(tokio::spawn(supervise(me, name.to_string())));
         });
     }
 
@@ -626,7 +691,7 @@ impl Inner {
         });
     }
 
-    /// Tries every server that failed again at once, with the delays starting over.
+    /// Tries every server that failed again at once.
     fn revive_failed(self: &Arc<Self>) {
         let failed: Vec<String> = self
             .read()
@@ -635,7 +700,7 @@ impl Inner {
             .map(|(name, _)| name.clone())
             .collect();
         for name in failed {
-            self.spawn(&name);
+            self.retry(&name);
         }
     }
 
@@ -763,7 +828,7 @@ impl Inner {
             }
             if revive {
                 revived = true;
-                self.spawn(server);
+                self.retry(server);
             }
             if Instant::now() >= deadline {
                 return Err(format!("MCP server `{server}` is still connecting"));
@@ -1379,5 +1444,91 @@ impl McpManager {
             self.0.spawn(name);
         }
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::field::{Field, Visit};
+    use tracing::span;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+
+    use super::*;
+
+    /// Keeps the messages this crate logs on the thread it is the subscriber of.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<String>>>);
+
+    impl Visit for Logged {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            if field.name() == "message" {
+                self.0.lock().unwrap().push(format!("{value:?}"));
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Logged {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target().starts_with("azazel_mcp")
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut self.clone());
+        }
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+
+    #[test]
+    fn the_wait_for_a_server_that_stays_away_grows_to_ten_minutes() {
+        let waits: Vec<u64> = (1..=11).map(retry_delay).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 60, 120, 240, 480, 600, 600]);
+        assert_eq!(retry_delay(usize::MAX), 600);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stays_away_gets_one_try_a_turn_and_one_line_in_the_log() {
+        let server = MockServer::start().await;
+        Mock::given(matchers::any())
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mcp.json");
+        let entry = serde_json::json!({ "mcpServers": { "gone": { "type": "http", "url": server.uri() } } });
+        std::fs::write(&file, entry.to_string()).unwrap();
+        let manager = McpManager::new(
+            config::load(&[file], dir.path(), &|_| None),
+            Arc::new(Services::new()),
+            vec![dir.path().to_path_buf()],
+            Arc::new(Credentials::new(dir.path().join("auth.json"))),
+            Options {
+                startup_wait: Duration::ZERO,
+                defer_threshold: 40,
+                idle_timeout: None,
+                cache_dir: None,
+            },
+        );
+        // As after the short series of tries.
+        manager.0.update("gone", |entry| {
+            entry.state = State::Failed(String::new());
+            entry.failures = RETRY_DELAYS.len();
+        });
+        let logged = Logged::default();
+        let _guard = tracing::subscriber::set_default(logged.clone());
+
+        for turn in 1..=2 {
+            manager.retry_failed(Duration::from_secs(30)).await;
+            let state = manager.status()[0].state.clone();
+            assert!(matches!(state, State::Failed(_)), "turn {turn}: {state}");
+        }
+        let logged = logged.0.lock().unwrap().clone();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].starts_with("mcp server gone: "), "{logged:?}");
+        manager.shutdown();
     }
 }
