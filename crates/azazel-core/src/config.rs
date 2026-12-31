@@ -632,7 +632,7 @@ config_table!(TuiConfig {
     mouse: bool = true,
     /// How the working indicator moves.
     indicator: Indicator = Indicator::Shimmer,
-    /// Phrases the working indicator shows in turn; empty shows what the agent is doing.
+    /// Phrases the working indicator shows in turn; empty shows the built-in ones.
     indicator_text: Vec<String> = Vec::new(),
     /// Tint the working indicator with a colour derived from the session's name.
     session_accent: bool = false,

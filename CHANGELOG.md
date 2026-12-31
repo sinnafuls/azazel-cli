@@ -5,6 +5,14 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Changed
+
+- While no tool runs, the working indicator shows a changing phrase (`Pondering`, `Discombobulating`, `Herding cats`, …) instead of `working` or `thinking`. Set your own with `tui.indicator_text`; `["Working"]` keeps it plain.
+
+### Fixed
+
+- The star of the `claude` style no longer flashes as a green emoji in Windows Terminal.
+
 ## [0.54.6] - 2026-12-31
 
 ### Fixed

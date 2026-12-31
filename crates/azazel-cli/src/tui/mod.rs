@@ -26,6 +26,7 @@ mod pager;
 mod panels;
 mod partial_json;
 mod paste;
+mod phrases;
 mod places;
 mod popup;
 mod probe;
@@ -474,6 +475,8 @@ pub struct Tui {
     /// The session in which `/handoff` was offered for `[session] handoff_at`.
     handoff_offered: Option<String>,
     busy_since: Instant,
+    /// Where the run begins in the list of [`phrases`].
+    phrase_seed: u64,
     /// How fast the lead writes, for the status line.
     rate: rate::Rate,
     /// Where the wave of the `tide` indicator is, moved on as it is drawn.
@@ -774,6 +777,7 @@ async fn run_on(mut backend: Box<dyn Backend>, env: Env, first_prompt: Option<St
         busy: false,
         handoff_offered: None,
         busy_since: Instant::now(),
+        phrase_seed: azazel_ai::credentials::now_ms(),
         rate: rate::Rate::default(),
         wave: Default::default(),
         show_thinking: tui_config.show_thinking,
@@ -1193,8 +1197,9 @@ impl Tui {
     }
 
     /// What the lead is doing, for the rule above the input; nothing while it is idle. The
-    /// words say what it is at (`running shell`, `thinking`), or are the phrases of
-    /// `tui.indicator_text` in turn while no tool runs; `tui.indicator` says what moves.
+    /// words name the tool that runs (`running shell`), or are the phrases of
+    /// `tui.indicator_text`, or the built-in ones, in turn while none does; `tui.indicator`
+    /// says what moves.
     fn activity(&self) -> Option<String> {
         if !self.busy {
             return None;
@@ -1222,13 +1227,8 @@ impl Tui {
         let running = waiting.or(running);
         let (what, phase) = match &running {
             Some(running) => (running.as_str(), tick),
-            None => shimmer::phrase(&config.indicator_text, tick, mode).unwrap_or({
-                if !self.stream.thinking.is_empty() && !self.stream.saw_text {
-                    ("thinking", tick)
-                } else {
-                    ("working", tick)
-                }
-            }),
+            None => shimmer::phrase(&config.indicator_text, tick, mode)
+                .unwrap_or_else(|| phrases::at(self.phrase_seed, tick)),
         };
         let accent = config.session_accent.then(|| {
             let name = self.session.name().unwrap_or_else(|| self.session.id());
@@ -1437,6 +1437,7 @@ impl Tui {
                 self.sync_ghost();
                 self.busy = true;
                 self.busy_since = Instant::now();
+                self.phrase_seed = azazel_ai::credentials::now_ms();
                 self.run_failed = false;
                 self.rate.reset();
             }

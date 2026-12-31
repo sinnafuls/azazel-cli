@@ -320,7 +320,8 @@ const BRAILLE: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧
 /// No `-` or `|`: next to the `--` rule and the `|` between segments they read as more of either.
 const ASCII_SPINNER: &[&str] = &[".", "o", "O", "o"];
 
-const STAR: &[&str] = &["·", "✢", "✳", "✶", "✻", "✽"];
+/// Not `✳` (U+2733): it is an emoji too, and Windows Terminal draws it as a green square.
+const STAR: &[&str] = &["·", "✢", "✲", "✶", "✻", "✽"];
 const ASCII_STAR: &[&str] = &[".", ":", "+", "*", "x", "X"];
 
 /// The symbol table of one [`GlyphLevel`].

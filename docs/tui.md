@@ -88,7 +88,7 @@ The input sits between two full-width rules, with `❯` in front of the first ro
 least 5 rows) and scrolls beyond that; the rules then say how much is out of view (`↑ 3 more`).
 
 While the agent is working, the rule above the input carries the [working indicator](#working-indicator): a
-spinner, `working` / `thinking` / `running <tool>`, the elapsed time and `esc to interrupt`. The same rule also
+spinner, a phrase such as `Pondering` or `running <tool>`, the elapsed time and `esc to interrupt`. The same rule also
 shows:
 
 - what a run waits for when every account is out of its usage window, and how long is left
@@ -332,14 +332,16 @@ Something moves while the agent works, so a glance tells a run that is alive fro
 | `breathe` | One dot that slowly brightens and dims, for those who dislike motion |
 | `orbit` | One circling dot for each running tool call and working sub-agent, as many as fit |
 
-With every choice the words say what the agent is doing, followed by the elapsed time and `esc to interrupt`.
+With every choice the words name the running tool (`running shell`), or are one of about 170 phrases
+(`Pondering`, `Discombobulating`, `Herding cats`) while none runs; a new one comes up every eight seconds. The
+elapsed time and `esc to interrupt` follow.
 With the `ascii` [symbols](#symbols) the same shapes are drawn in plain characters. The indicator is redrawn
 only while the agent works: about 30 times a second for `shimmer`, `kitt`, `bullet`, `tide` and `comet`, and
 about 12 for the others.
 
 | Key in `[tui]` | Effect |
 |---|---|
-| `indicator_text = ["Working", "Still at it"]` | Phrases shown in turn, one pass of the band each (a few seconds each where no band passes), in place of `working` / `thinking`. A running tool is still named (`running shell`) |
+| `indicator_text = ["Working", "Still at it"]` | Your own phrases in place of the built-in ones, shown in turn, one pass of the band each (a few seconds each where no band passes). `["Working"]` always says the same. A running tool is still named (`running shell`) |
 | `session_accent = true` | The centre of the band, or the moving symbol where no band passes, takes a colour derived from the session's name instead of the theme's accent: the same name always gives the same colour, so two terminals with two sessions are told apart at a glance. Renaming the session changes it. Every such colour has the same lightness and saturation, and hues that read badly on a dark background (yellow-green, cyan) are left out |
 
 ### Tool cards

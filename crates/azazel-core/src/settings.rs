@@ -272,7 +272,7 @@ settings! {
             "The symbols the UI draws with: unicode, nerd (needs a Nerd Font) or ascii; auto is unicode unless the locale is not UTF-8.", live;
         "tui.indicator": Choice(Indicator::NAMES), "Working indicator", "How the working indicator moves.", live;
         "tui.indicator_text": List, "Indicator phrases",
-            "Phrases the working indicator shows in turn; empty shows what the agent is doing.";
+            "Phrases the working indicator shows in turn; empty shows the built-in ones.";
         "tui.session_accent": Switch, "Session colour in the indicator",
             "Tint the working indicator with a colour derived from the session's name.", live;
         "tui.todo_max": Number, "Todo rows above the input",
