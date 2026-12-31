@@ -262,6 +262,11 @@ pub fn claim_session(home: &Path, session_id: &str) -> io::Result<Option<Lock>> 
     Lock::acquire(&run_dir(home).join(format!("open-{session_id}.lock")))
 }
 
+/// Whether some process, in the foreground or the background, writes session `session_id` now.
+pub fn claimed(home: &Path, session_id: &str) -> bool {
+    Lock::held(&run_dir(home).join(format!("open-{session_id}.lock")))
+}
+
 /// Locks the session for this process. `Err` names the background session that has it.
 pub fn lock_session(home: &Path, session_id: &str) -> Result<Lock, String> {
     create_run_dir(home).map_err(|e| format!("cannot create {}: {e}", run_dir(home).display()))?;

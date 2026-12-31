@@ -277,8 +277,8 @@ Where the prompt goes:
 - With `--session <id>` every run goes to that session. When a background session has it open, the prompt is sent
   to it: it starts on it at once when it has nothing to do, and after its current work otherwise. When none has, a
   background session is started on it. A session you have open in the interactive UI at that moment is not held by
-  a background session, and the run goes to [a copy of it](sessions-and-checkpoints.md#a-chat-that-is-open-elsewhere):
-  give `--session` a session that only background runs use.
+  a background session, so a run that comes due then is skipped, and the schedule shows why. A one-off schedule ends
+  there, as it does when its check says no. Give `--session` a session that only background runs use.
 
 Schedules are kept per project, in `~/.azazel/projects/<project>/schedules.json`, not in the repository: a checkout
 never brings schedules with it.
