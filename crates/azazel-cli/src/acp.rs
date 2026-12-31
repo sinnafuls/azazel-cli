@@ -599,6 +599,17 @@ impl Session {
         }
     }
 
+    /// What opening the session had to say: that it is a copy, or that a model changed.
+    fn tell_notice(&self) {
+        if let Some(notice) = &self.active.notice {
+            let text = acp::ContentBlock::Text(acp::TextContent::new(format!("\n{notice}\n")));
+            self.shared
+                .update(acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                    text,
+                )));
+        }
+    }
+
     /// Sends the stored conversation, the way it would have arrived while it happened.
     fn replay(&self) {
         let chunk = |block: acp::ContentBlock| acp::ContentChunk::new(block);
@@ -687,8 +698,12 @@ impl Server {
     ) -> Result<Arc<Session>, Error> {
         // A session that is loaded again while it is open is closed first: two agents must not
         // write one session file.
+        let loaded = resume.clone();
+        let mut resume = resume;
         let open = resume.as_ref().and_then(|id| locked(&self.sessions).remove(id));
         if let Some(open) = open {
+            // What it had open, which is a copy when another process held the session.
+            resume = Some(open.active.session.id());
             Server::close(open).await;
         }
         let built = build_app(&self.extensions, |cli| {
@@ -718,7 +733,9 @@ impl Server {
             .await
             .map_err(|e| internal(format!("{e:#}")))?;
         let shared = Arc::new(Shared {
-            session_id: active.session.id(),
+            // A load is answered without an id, so the client goes on using the one it asked
+            // for, also when what is open is a copy of that session.
+            session_id: loaded.unwrap_or_else(|| active.session.id()),
             connection: connection.clone(),
             calls: Mutex::default(),
             announced: tokio::sync::Notify::new(),
@@ -876,6 +893,7 @@ pub async fn run(extensions: Vec<Box<dyn Extension>>) -> u8 {
                         .await
                         .map(|session| {
                             session.replay();
+                            session.tell_notice();
                             acp::LoadSessionResponse::new()
                                 .modes(session.modes())
                                 .config_options(session.config_options())

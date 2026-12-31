@@ -128,8 +128,11 @@ pub struct Active {
     pub resumed: bool,
     /// Something about how it was opened that the user should be told.
     pub notice: Option<String>,
-    /// Keeps other processes out of the session while a background session has it open.
+    /// Says that a background session has the session open.
     _lock: Option<Arc<Lock>>,
+    /// Keeps other processes from writing the session while this one has it open.
+    /// Released when the session is closed.
+    claim: Mutex<Option<Lock>>,
     /// The spans of this session on their way to a tracing backend.
     trace: Option<Watch>,
 }
@@ -1949,7 +1952,7 @@ impl App {
                 )
             })?;
         let from_file = matches!(how, Open::File(_));
-        let (session, resumed) = match how {
+        let (mut session, resumed) = match how {
             Open::New => (
                 Arc::new(SessionStore::create(
                     &self.paths.sessions_dir(),
@@ -1961,12 +1964,28 @@ impl App {
             Open::File(path) => (Arc::new(SessionStore::open(&path)?), true),
             Open::Store(store) => (store, true),
         };
-        let lock = self.lock_session(&session.id(), from_file)?;
-        let (chain, thinking, notice) = if from_file {
+        // A background session's session is attached to, not opened.
+        let id = session.id();
+        if from_file && !self.holds_session(&id) && running::host_of(&self.paths.home, &id).is_some() {
+            bail!(running::in_background(&self.paths.home, &id));
+        }
+        let (claim, copied) = self.claim_session(&mut session)?;
+        let lock = self.lock_session(&session.id())?;
+        let (chain, thinking, mut notice) = if from_file {
             self.as_left(&session, chain, thinking)
         } else {
             (chain, thinking, None)
         };
+        if copied {
+            let copy = format!(
+                "this chat is open in another azazel process, so this is a copy of it (session {})",
+                session.id()
+            );
+            notice = Some(match notice {
+                Some(more) => format!("{copy}; {more}"),
+                None => copy,
+            });
+        }
         if resumed {
             crate::accounts::restore(&session, &self.credentials);
         }
@@ -2108,17 +2127,42 @@ impl App {
             resumed,
             notice,
             _lock: lock,
+            claim: Mutex::new(claim),
             trace,
         })
     }
 
-    /// A background session locks the session it opens. Any other process only makes sure that
-    /// no background session has the file it is about to read and write.
-    fn lock_session(&self, session_id: &str, from_file: bool) -> Result<Option<Arc<Lock>>> {
-        if !self.background {
-            if from_file && running::host_of(&self.paths.home, session_id).is_some() {
-                bail!(running::in_background(&self.paths.home, session_id));
+    /// Whether this background session has `session_id` locked already.
+    fn holds_session(&self, session_id: &str) -> bool {
+        let held = self.session_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        matches!(held.as_ref(), Some((id, lock)) if id == session_id && lock.strong_count() > 0)
+    }
+
+    /// Makes this process the one that writes `session`. When another one does already, the
+    /// chat goes on in a copy, which takes `session`'s place: returns whether it did.
+    fn claim_session(&self, session: &mut Arc<SessionStore>) -> Result<(Option<Lock>, bool)> {
+        let home = &self.paths.home;
+        match running::claim_session(home, &session.id()) {
+            Ok(Some(claim)) => Ok((Some(claim), false)),
+            Ok(None) => {
+                let copy = session
+                    .fork(&self.paths.sessions_dir(), None)
+                    .map_err(|e| anyhow!("the session is open elsewhere and could not be copied: {e}"))?;
+                let claim = running::claim_session(home, &copy.id()).ok().flatten();
+                *session = Arc::new(copy);
+                Ok((claim, true))
             }
+            // A file system without locks: the session opens as it did before there were any.
+            Err(e) => {
+                tracing::warn!("could not lock session {}: {e}", session.id());
+                Ok((None, false))
+            }
+        }
+    }
+
+    /// A background session also holds the lock that says so.
+    fn lock_session(&self, session_id: &str) -> Result<Option<Arc<Lock>>> {
+        if !self.background {
             return Ok(None);
         }
         let mut held = self.session_lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2334,6 +2378,8 @@ impl App {
         let unsaved = active.session.save_pending();
         // The watcher holds the lead that has just ended.
         active.session.watch_saving(None);
+        // Only now that nothing more is written here may another process take the session.
+        active.claim.lock().unwrap_or_else(PoisonError::into_inner).take();
         if unsaved > 0 {
             notes.push(format!(
                 "{unsaved} entries of this chat are still not saved to {}",

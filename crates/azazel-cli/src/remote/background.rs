@@ -1033,8 +1033,10 @@ impl Sessions for BackgroundSessions {
         match crate::detach::start(home, args, &id).await {
             Ok(()) => {
                 self.note_started(&id);
-                let session =
-                    resumed.or_else(|| running::read_entry(home, &id).map(|entry| entry.session_id));
+                // What the host has open: a copy when the session was open in a terminal.
+                let session = running::read_entry(home, &id)
+                    .map(|entry| entry.session_id)
+                    .or(resumed);
                 if let Some(session) = session {
                     self.own(session);
                 }

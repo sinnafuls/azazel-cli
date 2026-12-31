@@ -115,6 +115,15 @@ fails with `this session is running in the background: azazel attach <id>`. `aza
 runs, and `azazel attach --take` brings it back here. Plain `azazel` that would continue such a session attaches to it
 instead of failing.
 
+### A chat that is open elsewhere
+
+Only one process writes a session. Opening a session that another azazel has open, in a second terminal or in any
+other way (`-c`, `--session`, `/resume`, `/open`, print mode, RPC, ACP), copies the chat into a new session, as
+`/fork` does, goes on in the copy and says so: `this chat is open in another azazel process, so this is a copy of
+it (session <id>)`. The original stays with the process that has it. Print mode and RPC report the copy's id. An
+ACP client that loads such a session keeps using the id it asked for; the notice names the copy. The hold ends
+when that process moves to another session (`/new`, `/resume`, `/cd`) or ends, however it ends.
+
 ### Sessions belong to a folder
 
 A project is the folder with `.git` or `.azazel/` and everything under it, and azazel can be started in any folder of

@@ -1698,6 +1698,9 @@ pub(crate) async fn serve_lines(
     app.start(source).await;
     let (finished, mut finishing) = mpsc::unbounded_channel();
     let (events, emitted) = active.lead.subscribe_counted();
+    if let Some(notice) = &active.notice {
+        active.lead.notice(notice.clone());
+    }
     let mut pending = Pending {
         written: emitted,
         lines: VecDeque::new(),

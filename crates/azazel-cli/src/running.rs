@@ -8,8 +8,12 @@
 //! - `<id>.lock`: a file it holds locked for as long as it lives;
 //! - `req-<hash>.req`: the id of the session a named `azazel bg` started, so that the same
 //!   command sent again starts nothing;
-//! - `session-<session id>.lock`: the same for the session it has open, so that no other
-//!   process writes to that session's file.
+//! - `session-<session id>.lock`: the same for the session it has open: it says that a
+//!   background session has it, which is then attached to rather than opened.
+//!
+//! Every process, in the foreground too, also holds `open-<session id>.lock` for the session it
+//! writes. One that finds it taken goes on in a copy of the chat. Nothing else looks at it, so a
+//! session open in a terminal is never taken for one in the background.
 //!
 //! The locks are on files of their own rather than on the session file: on Windows a locked
 //! range cannot be read through another handle, and session files are read by every listing.
@@ -170,7 +174,8 @@ pub fn note_failure(home: &Path, id: &str, why: &str) {
     }
 }
 
-/// A file held locked until this is dropped, which also deletes it.
+/// A file held locked until this is dropped, which also deletes it. The system releases it when
+/// the process ends, however it ends.
 #[derive(Debug)]
 pub struct Lock {
     file: Option<File>,
@@ -180,18 +185,26 @@ pub struct Lock {
 impl Lock {
     /// Takes the lock; `None` when another process holds it.
     pub fn acquire(path: &Path) -> io::Result<Option<Lock>> {
-        let file = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Lock {
-                file: Some(file),
-                path: path.to_path_buf(),
-            })),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(e)) => Err(e),
+        loop {
+            let mut options = File::options();
+            options.create(true).truncate(false).write(true);
+            // Not shared for deletion: a lock file that somebody has open cannot be removed
+            // and then taken again under the same name.
+            #[cfg(windows)]
+            std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0x1 | 0x2);
+            let file = options.open(path)?;
+            match file.try_lock() {
+                // Whoever held it may have deleted the file between the open and the lock.
+                Ok(()) if !same_file(&file, path) => continue,
+                Ok(()) => {
+                    return Ok(Some(Lock {
+                        file: Some(file),
+                        path: path.to_path_buf(),
+                    }));
+                }
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
         }
     }
 
@@ -211,12 +224,42 @@ impl Lock {
     }
 }
 
+/// Whether `path` still names the file behind `file`.
+#[cfg(unix)]
+fn same_file(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(open), Ok(named)) => (open.dev(), open.ino()) == (named.dev(), named.ino()),
+        _ => false,
+    }
+}
+
+/// Windows does not delete a file that is open, so the name cannot have gone.
+#[cfg(not(unix))]
+fn same_file(_: &File, _: &Path) -> bool {
+    true
+}
+
 impl Drop for Lock {
     fn drop(&mut self) {
-        // Closed before it is deleted: Windows does not delete a file that is open.
-        drop(self.file.take());
+        let Some(file) = self.file.take() else { return };
+        // On Unix the file is deleted while it is still locked, so that nobody locks a file
+        // that is about to go; then the lock is released outright, as closing would leave it
+        // held by any duplicate of the descriptor. Windows deletes no file that is open.
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.path);
+        let _ = file.unlock();
+        drop(file);
+        #[cfg(not(unix))]
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Takes the right to write session `session_id`; `None` when another process, or another
+/// session of this one, has it.
+pub fn claim_session(home: &Path, session_id: &str) -> io::Result<Option<Lock>> {
+    create_run_dir(home)?;
+    Lock::acquire(&run_dir(home).join(format!("open-{session_id}.lock")))
 }
 
 /// Locks the session for this process. `Err` names the background session that has it.
@@ -592,6 +635,35 @@ mod tests {
         // The background session that was started in its place has the session.
         let _held = lock_session(home, &session_id).unwrap();
         assert!(list(home).is_empty());
+    }
+
+    #[test]
+    fn a_session_is_written_by_one_at_a_time_and_is_no_background_session_for_it() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let claim = claim_session(home, "s-1").unwrap().unwrap();
+        assert!(claim_session(home, "s-1").unwrap().is_none());
+        assert_eq!(host_of(home, "s-1"), None);
+        // A second descriptor of the lock file must not keep the lock.
+        let duplicate = claim.file.as_ref().unwrap().try_clone().unwrap();
+        drop(claim);
+        // Windows releases with the last handle, which the unlock above has made moot.
+        assert!(claim_session(home, "s-1").unwrap().is_some());
+        drop(duplicate);
+    }
+
+    /// A program the agent starts and that outlives azazel must not keep the chat locked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_process_does_not_get_the_claim() {
+        let home = tempfile::tempdir().unwrap();
+        let _claim = claim_session(home.path(), "s-1").unwrap().unwrap();
+        let open = std::process::Command::new("ls")
+            .args(["-l", "/proc/self/fd"])
+            .output()
+            .unwrap();
+        let open = String::from_utf8_lossy(&open.stdout);
+        assert!(open.contains("->") && !open.contains("open-s-1.lock"), "{open}");
     }
 
     #[test]

@@ -610,6 +610,9 @@ impl Session {
         match opened {
             Ok(active) => {
                 self.events = active.lead.subscribe();
+                if let Some(notice) = &active.notice {
+                    active.lead.notice(notice.clone());
+                }
                 self.active = active;
             }
             Err(e) => {
