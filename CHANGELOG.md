@@ -5,6 +5,10 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Libraries with published security advisories are updated, in the program and in the web page.
+
 ## [0.54.5] - 2026-12-31
 
 ### Changed
