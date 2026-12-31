@@ -139,6 +139,8 @@ pub(crate) async fn run_env<S: AsRef<OsStr>>(
         command
             .arg("-C")
             .arg(dir)
+            // A folder of a clone may be laid out as a bare repository whose config runs programs.
+            .args(["-c", "safe.bareRepository=explicit"])
             .args(quiet)
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")

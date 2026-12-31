@@ -42,9 +42,13 @@ fn git(dir: &Path) -> Command {
         .current_dir(dir)
         // Paths as they are, not octal escapes, and never a pager. No fsmonitor hook: it is a
         // program from the repository's config. Filters (`filter.*.clean`, `.process`) have no
-        // general off switch and do run on modified files in `git diff` and `git status`; they
-        // need write access to `.git/config` to be set, which is accepted.
+        // general off switch and do run on modified files in `git diff` and `git status`. A
+        // clone cannot set them in `.git/config`, but it can carry a folder laid out as a bare
+        // repository with a config of its own: `safe.bareRepository` keeps git from taking such
+        // a folder for one.
         .args([
+            "-c",
+            "safe.bareRepository=explicit",
             "-c",
             "core.quotepath=false",
             "-c",
@@ -741,6 +745,8 @@ pub async fn run_net(dir: &Path, args: &[&str], config: &Path) -> Result<String,
     let command = azazel_core::process::helper_command("git", |c| {
         c.current_dir(dir)
             .args([
+                "-c",
+                "safe.bareRepository=explicit",
                 "-c",
                 "core.quotepath=false",
                 "-c",

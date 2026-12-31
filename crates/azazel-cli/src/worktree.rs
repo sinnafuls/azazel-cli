@@ -51,7 +51,8 @@ pub(crate) async fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Strin
     let output = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["-c", "core.quotepath=false"])
+        // See `crate::git`: a folder of a clone may be laid out to look like a bare repository.
+        .args(["-c", "safe.bareRepository=explicit", "-c", "core.quotepath=false"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("GIT_DIR")
