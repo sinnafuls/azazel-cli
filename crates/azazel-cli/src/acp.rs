@@ -700,7 +700,15 @@ impl Server {
         // write one session file.
         let loaded = resume.clone();
         let mut resume = resume;
-        let open = resume.as_ref().and_then(|id| locked(&self.sessions).remove(id));
+        // Under the id it was asked for, or under that of the copy it went on in.
+        let open = resume.as_ref().and_then(|id| {
+            let mut sessions = locked(&self.sessions);
+            let key = sessions
+                .iter()
+                .find(|(key, open)| *key == id || open.active.session.id() == *id)
+                .map(|(key, _)| key.clone())?;
+            sessions.remove(&key)
+        });
         if let Some(open) = open {
             // What it had open, which is a copy when another process held the session.
             resume = Some(open.active.session.id());
