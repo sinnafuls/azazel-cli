@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -29,6 +29,8 @@ const JOB_TAIL_LINES: usize = 2000;
 const DEFAULT_JOB_TAIL: usize = 100;
 /// How many ended jobs are kept, each with its output.
 const KEPT_JOBS: usize = 50;
+/// How many ended jobs nobody has been told about are kept beside those.
+const KEPT_UNREAD_JOBS: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JobState {
@@ -53,6 +55,8 @@ struct Job {
     agent: Option<String>,
     command: String,
     started: Instant,
+    /// Set when the job ends, before `state` says so.
+    ended: Arc<OnceLock<Instant>>,
     output: Arc<Mutex<OutputBuffer>>,
     state: Arc<Mutex<JobState>>,
     kill: CancellationToken,
@@ -132,13 +136,14 @@ impl Jobs {
         let output = Arc::new(Mutex::new(output));
         let state = Arc::new(Mutex::new(JobState::Running));
         let kill = CancellationToken::new();
+        let ended_at = Arc::new(OnceLock::new());
         let sink = output.clone();
         tokio::spawn(async move {
             while let Some(line) = rx.recv().await {
                 locked(&sink).push(&line);
             }
         });
-        let (task_state, task_kill) = (state.clone(), kill.clone());
+        let (task_state, task_kill, task_ended) = (state.clone(), kill.clone(), ended_at.clone());
         tokio::spawn(async move {
             let ended = tokio::select! {
                 status = child.wait() => JobState::Exited(status.ok().and_then(|s| s.code())),
@@ -148,6 +153,7 @@ impl Jobs {
                     JobState::Killed
                 }
             };
+            let _ = task_ended.set(Instant::now());
             *locked(&task_state) = ended;
         });
 
@@ -157,6 +163,7 @@ impl Jobs {
                 agent: None,
                 command: command.to_string(),
                 started,
+                ended: ended_at,
                 output,
                 state,
                 kill,
@@ -177,6 +184,7 @@ impl Jobs {
             state: Arc::new(Mutex::new(JobState::Running)),
             kill: CancellationToken::new(),
             waiting: Arc::default(),
+            ended: Arc::default(),
         };
         self.insert(
             id,
@@ -184,6 +192,7 @@ impl Jobs {
                 agent: Some(agent.to_string()),
                 command: label.to_string(),
                 started: Instant::now(),
+                ended: handle.ended.clone(),
                 output: handle.output.clone(),
                 state: handle.state.clone(),
                 kill: handle.kill.clone(),
@@ -194,21 +203,23 @@ impl Jobs {
         handle
     }
 
-    /// Records a job and drops the oldest ended ones over [`KEPT_JOBS`]; never one that runs, or
-    /// whose end nobody has been told.
+    /// Records a job and drops those that ended longest ago over [`KEPT_JOBS`], and over
+    /// [`KEPT_UNREAD_JOBS`] among those whose end nobody has been told; never one that runs.
     fn insert(&self, id: String, job: Job) {
         let mut jobs = locked(&self.jobs);
         jobs.insert(id, job);
-        let mut ended: Vec<(Instant, String)> = jobs
-            .iter()
-            .filter(|(_, job)| job.reported && !job.running())
-            .map(|(id, job)| (job.started, id.clone()))
-            .collect();
-        ended.sort();
-        let over = ended.len().saturating_sub(KEPT_JOBS);
-        for (_, id) in ended.into_iter().take(over) {
-            jobs.remove(&id);
-            locked(&self.dropped).insert(id);
+        for (reported, kept) in [(true, KEPT_JOBS), (false, KEPT_UNREAD_JOBS)] {
+            let mut ended: Vec<(Option<Instant>, String)> = jobs
+                .iter()
+                .filter(|(_, job)| job.reported == reported && !job.running())
+                .map(|(id, job)| (job.ended.get().copied(), id.clone()))
+                .collect();
+            ended.sort();
+            let over = ended.len().saturating_sub(kept);
+            for (_, id) in ended.into_iter().take(over) {
+                jobs.remove(&id);
+                locked(&self.dropped).insert(id);
+            }
         }
     }
 
@@ -324,6 +335,7 @@ pub struct TaskHandle {
     state: Arc<Mutex<JobState>>,
     kill: CancellationToken,
     waiting: Arc<Mutex<Option<String>>>,
+    ended: Arc<OnceLock<Instant>>,
 }
 
 impl TaskHandle {
@@ -354,6 +366,7 @@ impl TaskHandle {
     pub fn finish(&self, end: TaskEnd) {
         let mut state = locked(&self.state);
         if *state == JobState::Running {
+            let _ = self.ended.set(Instant::now());
             *state = JobState::Ended(end);
         }
     }
@@ -980,6 +993,26 @@ exit code: 0"
         assert!(jobs.output(&unheard, 1).is_some());
         script();
         assert!(!has(&unheard) && has(running.id()));
+
+        // It is when a job ended that counts, not when it started.
+        running.finish(TaskEnd::Finished);
+        script();
+        assert!(has(running.id()));
+
+        // Those nobody has read are bounded too.
+        let unread = |id: &str| locked(&jobs.jobs).get_mut(id).unwrap().reported = false;
+        let first = jobs.start_task("lua", "lead", "unread");
+        first.finish(TaskEnd::Finished);
+        unread(first.id());
+        for _ in 0..KEPT_UNREAD_JOBS {
+            let next = jobs.start_task("lua", "lead", "unread");
+            next.finish(TaskEnd::Finished);
+            unread(next.id());
+        }
+        assert!(has(first.id()));
+        script();
+        assert!(!has(first.id()));
+        assert_eq!(jobs.entries().len(), KEPT_JOBS + KEPT_UNREAD_JOBS + 1);
     }
 
     #[tokio::test]
