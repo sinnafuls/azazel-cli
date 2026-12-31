@@ -1,7 +1,9 @@
 //! OAuth for remote MCP servers: tokens kept in `auth.json` and the browser login flow.
 
 use std::collections::BTreeMap;
+use std::fs::{File, TryLockError};
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,8 +11,8 @@ use async_trait::async_trait;
 use azazel_ai::{Credential, Credentials};
 use reqwest::Url;
 use rmcp::transport::auth::{
-    AuthClient, AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession, CredentialStore,
-    StoredCredentials,
+    AuthClient, AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession,
+    CredentialRefreshGuard, CredentialStore, StoredCredentials,
 };
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,6 +31,9 @@ const STORED_FIELD: &str = "mcp";
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// How long one connection to the redirect listener may take to send its request head.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a refresh waits for another one of the same login. Under the default limit of a
+/// request to a server.
+const REFRESH_WAIT: Duration = Duration::from_secs(30);
 
 /// The `auth.json` key of a server's tokens: `mcp:<url>`.
 pub fn credential_key(url: &str) -> String {
@@ -39,6 +44,19 @@ pub fn credential_key(url: &str) -> String {
 pub struct AuthJsonStore {
     credentials: Arc<Credentials>,
     key: String,
+    refresh_wait: Duration,
+}
+
+/// The lock of one login's refreshes, held. Unlocked by hand: on Unix the lock would otherwise
+/// last until every copy of the handle is closed, one a child process inherited included.
+struct RefreshLock(File);
+
+impl Drop for RefreshLock {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.unlock() {
+            tracing::warn!("could not release the lock of a login refresh: {e}");
+        }
+    }
 }
 
 impl AuthJsonStore {
@@ -47,7 +65,17 @@ impl AuthJsonStore {
         Self {
             credentials,
             key: credential_key(url),
+            refresh_wait: REFRESH_WAIT,
         }
+    }
+
+    /// The file that is locked while this login is refreshed. Not the lock of `auth.json`, which
+    /// `save` takes itself.
+    fn refresh_lock_path(&self) -> PathBuf {
+        let name = azazel_core::trust::fingerprint(&Value::from(self.key.as_str()));
+        self.credentials
+            .auth_file()
+            .with_file_name(format!("mcp-refresh-{name}.lock"))
     }
 
     /// Applies `change` to `auth.json` on a blocking thread, because it waits for the file's advisory lock.
@@ -103,6 +131,41 @@ impl CredentialStore for AuthJsonStore {
 
     async fn clear(&self) -> Result<(), AuthError> {
         self.update(|file, key| file.remove(key).map(|_| ())).await
+    }
+
+    /// One refresh of a login at a time, over all processes: a refresh token used twice can sign
+    /// the user out. rmcp loads the login once it holds this, so it exchanges the newest token.
+    async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
+        let path = self.refresh_lock_path();
+        let failed = |e: std::io::Error| {
+            AuthError::CredentialStoreError(format!("cannot lock {}: {e}", path.display()))
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(failed)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(failed)?;
+        let deadline = tokio::time::Instant::now() + self.refresh_wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(CredentialRefreshGuard::new(RefreshLock(file)))),
+                Err(TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(AuthError::CredentialStoreError(format!(
+                        "gave up after {} s waiting for {}: another azazel process holds it; end that process and try again",
+                        self.refresh_wait.as_secs(),
+                        path.display()
+                    )));
+                }
+                Err(TryLockError::Error(e)) => return Err(failed(e)),
+            }
+        }
     }
 }
 
@@ -598,6 +661,30 @@ mod tests {
         };
         credentials.store(&key, broken).unwrap();
         assert!(store.load().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn one_refresh_of_a_login_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        let store = |url: &str| {
+            // Credentials of its own, as another process has.
+            let mut store = AuthJsonStore::new(Arc::new(Credentials::new(file.clone())), url);
+            store.refresh_wait = Duration::from_millis(200);
+            store
+        };
+        let (first, second) = (store(SERVER), store(SERVER));
+        let held = first.acquire_refresh_guard().await.unwrap();
+        assert!(held.is_some(), "refreshes are not coordinated");
+        let refused = second.acquire_refresh_guard().await.err().unwrap().to_string();
+        assert!(refused.contains("another azazel process holds it"), "{refused}");
+        // Saving under the guard does not wait for it, and another login has a lock of its own.
+        first.save(stored(full_login())).await.unwrap();
+        let other = store("https://other.example.com/mcp");
+        assert!(other.acquire_refresh_guard().await.unwrap().is_some());
+
+        drop(held);
+        assert!(second.acquire_refresh_guard().await.unwrap().is_some());
     }
 
     async fn fetch(addr: std::net::SocketAddr, request_line: &str) -> String {
