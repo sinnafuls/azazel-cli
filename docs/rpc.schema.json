@@ -2672,7 +2672,7 @@
             "agent",
             "stop"
           ],
-          "description": "The work a prompt started is over. `stop` is `stop`, `length`, `tool_use`, `error` or\n`aborted`."
+          "description": "The work a prompt started is over. `stop` is `stop`, `length`, `tool_use`, `error`,\n`aborted` or `pause` (the provider paused the reply more often than it is sent back)."
         },
         {
           "type": "object",
