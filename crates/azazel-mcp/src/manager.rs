@@ -241,6 +241,8 @@ impl Tool for ProxyTool {
 #[derive(Clone)]
 struct Catalog {
     tools: Vec<Arc<ProxyTool>>,
+    /// See [`Cached::listed`].
+    listed: bool,
     prompts: Vec<Prompt>,
     instructions: Option<String>,
 }
@@ -253,6 +255,7 @@ impl Catalog {
                 .into_iter()
                 .map(|tool| Arc::new(ProxyTool::new(inner.clone(), &cached.server, tool)))
                 .collect(),
+            listed: cached.listed,
             prompts: cached.prompts,
             instructions: cached.instructions,
         }
@@ -263,6 +266,7 @@ impl Catalog {
             server: config.name.clone(),
             fingerprint: config.fingerprint.clone(),
             tools: self.tools.iter().map(|tool| tool.cached()).collect(),
+            listed: self.listed,
             prompts: self.prompts.clone(),
             instructions: self.instructions.clone(),
         }
@@ -781,7 +785,7 @@ impl Inner {
         }
     }
 
-    /// What a freshly connected server offers, kept for the sessions to come when all of it could
+    /// What a freshly connected server offers, kept for the sessions to come when its tools could
     /// be listed. A list that could not leaves what was known of it in place; `Err` when the
     /// tools could not be listed and none are known.
     async fn catalogue(
@@ -797,17 +801,15 @@ impl Inner {
             .and_then(|entry| entry.catalog.clone());
         match listed {
             Ok((tools, prompts)) => {
-                let complete = prompts.is_some();
                 let catalog = Catalog {
                     tools,
+                    listed: true,
                     prompts: prompts
                         .or_else(|| known.map(|known| known.prompts))
                         .unwrap_or_default(),
                     instructions,
                 };
-                if complete {
-                    self.keep(config, &catalog);
-                }
+                self.keep(config, &catalog);
                 Ok(catalog)
             }
             Err(why) => match known.filter(|known| !known.tools.is_empty()) {
@@ -822,14 +824,14 @@ impl Inner {
 
     /// Brings a server that may run to where it belongs once the session's servers are up:
     /// connected, or, for one that starts on demand and whose tools are known, waiting for its
-    /// first call. A list without tools does not count: the server is asked again.
+    /// first call. A list without tools counts only when the server is known to have answered it.
     fn bring_up(self: &Arc<Self>, name: &str) {
         let waits = self.read().get(name).is_some_and(|entry| {
             entry.on_demand()
                 && entry
                     .catalog
                     .as_ref()
-                    .is_some_and(|catalog| !catalog.tools.is_empty())
+                    .is_some_and(|catalog| catalog.listed || !catalog.tools.is_empty())
         });
         if waits {
             self.stop(name, State::Idle);
@@ -915,10 +917,11 @@ impl Inner {
                 && let Some(catalog) = &mut entry.catalog
             {
                 catalog.tools = tools;
+                catalog.listed = true;
                 if let Some(prompts) = prompts {
                     catalog.prompts = prompts;
-                    self.keep(&config, catalog);
                 }
+                self.keep(&config, catalog);
             }
         });
     }
@@ -1786,20 +1789,50 @@ mod tests {
         assert_eq!(manager.status()[0].tools, 1);
         assert_eq!(std::fs::read_to_string(&cache).unwrap(), kept);
 
-        // The prompts alone failing leaves the tools.
+        // The prompts alone failing leaves the tools, and the file gets them with the prompts
+        // known before.
         broken.tools.store(false, Ordering::SeqCst);
         broken.prompts.store(true, Ordering::SeqCst);
+        std::fs::remove_file(&cache).unwrap();
         manager.0.reload("s").await;
         let status = manager.status().remove(0);
         assert_eq!((status.tools, status.prompts), (1, 1));
         assert_eq!(std::fs::read_to_string(&cache).unwrap(), kept);
         manager.shutdown();
 
-        // A list without tools that an earlier version kept: the server is asked again.
-        let mut empty: Cached = serde_json::from_str(&kept).unwrap();
-        empty.tools.clear();
-        catalog::write(&dir.path().join("cache"), &empty);
-        broken.prompts.store(false, Ordering::SeqCst);
+        // A server whose prompts never list is still kept, so the next session leaves it be.
+        std::fs::remove_file(&cache).unwrap();
+        let manager = manager_of(dir.path(), entry.clone(), Services::new());
+        manager.start();
+        until(&manager, |entry| entry.state == State::Ready).await;
+        manager.shutdown();
+        let written: Cached = serde_json::from_str(&std::fs::read_to_string(&cache).unwrap()).unwrap();
+        assert_eq!((written.tools.len(), written.prompts.len()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_list_without_tools_is_believed_only_when_the_server_answered_it() {
+        let server = listing_server(Arc::default()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let entry = serde_json::json!({ "s": { "type": "http", "url": server.uri(), "lifecycle": "lazy" } });
+        let manager = manager_of(dir.path(), entry.clone(), Services::new());
+        let cache = dir.path().join("cache").join("s.json");
+        manager.start();
+        until(&manager, |entry| entry.state == State::Ready).await;
+        manager.shutdown();
+        let mut empty: Value = serde_json::from_str(&std::fs::read_to_string(&cache).unwrap()).unwrap();
+        assert_eq!(empty["listed"], true);
+        empty["tools"] = serde_json::json!([]);
+
+        std::fs::write(&cache, empty.to_string()).unwrap();
+        let manager = manager_of(dir.path(), entry.clone(), Services::new());
+        manager.start();
+        assert_eq!(manager.status()[0].state, State::Idle);
+        manager.shutdown();
+
+        // As an earlier version wrote it, maybe for a list that had failed.
+        empty.as_object_mut().unwrap().remove("listed");
+        std::fs::write(&cache, empty.to_string()).unwrap();
         let manager = manager_of(dir.path(), entry, Services::new());
         manager.start();
         until(&manager, |entry| entry.state == State::Ready).await;
@@ -1882,6 +1915,7 @@ mod tests {
                 entry.state = State::Ready;
                 entry.catalog = Some(Catalog {
                     tools: vec![Arc::new(ProxyTool::new(inner, server, tool))],
+                    listed: true,
                     prompts: Vec::new(),
                     instructions: None,
                 });

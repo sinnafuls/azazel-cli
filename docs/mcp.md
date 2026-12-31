@@ -158,11 +158,13 @@ with their schemas, prompts, instructions) in `~/.azazel/cache/mcp/<server>.json
 listed and found by `tool_search`, the prompts are slash commands and the instructions are in the system prompt,
 all without starting anything. The file holds for one version of the entry: a server whose entry changed, or that
 has no file yet, is started once when the session starts, asked, and from then on treated as its lifecycle says.
-Every connection that can list the server's tools and prompts refreshes the file.
+Every connection that can list the server's tools refreshes the file.
 
-A list that cannot be fetched takes nothing away: the server keeps the tools and prompts it had, and the file is not
-written. A server whose tools cannot be listed and that had none counts as a failed connection and is retried like
-one. A file without tools is not enough to leave a server stopped: it is asked again when the session starts.
+A list that cannot be fetched takes nothing away: the server keeps the tools and prompts it had. A failed tools
+list writes no file, and a server that had no tools then counts as a failed connection and is retried like one.
+When only the prompts cannot be listed, the file gets the new tools and the prompts known before. A server that
+answered that it has no tools stays stopped like any other; a file without tools from an earlier version of azazel
+does not say so, and that server is asked again.
 
 Eager servers start connecting in the background when a session starts. The first request of the session waits at
 most `startup_wait_ms` for them; servers that come up later add their tools to a later request. A server that fails
