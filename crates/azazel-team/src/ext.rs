@@ -434,7 +434,8 @@ fn review_task(reference: Option<&str>, untracked: &[String], security: Option<&
 /// Runs git in `cwd`; its output when it succeeded.
 async fn git(cwd: &std::path::Path, args: &[&str]) -> Option<String> {
     let output = tokio::process::Command::new("git")
-        .args(["-c", "core.quotepath=false"])
+        // A folder of a clone may be laid out as a bare repository whose config runs programs.
+        .args(["-c", "safe.bareRepository=explicit", "-c", "core.quotepath=false"])
         .args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())

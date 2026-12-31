@@ -441,6 +441,8 @@ pub struct Added {
 
 fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new("git");
+    // A folder of a clone may be laid out as a bare repository whose config runs programs.
+    command.args(["-c", "safe.bareRepository=explicit"]);
     if let Some(dir) = dir {
         command.arg("-C").arg(dir);
     }

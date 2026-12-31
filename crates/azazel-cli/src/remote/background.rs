@@ -382,8 +382,11 @@ impl BackgroundSessions {
 /// resolves a file there from `cwd`: relative inside `cwd`, absolute elsewhere.
 pub(crate) fn uploads_folder(home: &Paths, cwd: &str) -> Option<(std::path::PathBuf, String)> {
     let paths = Paths::discover(std::path::Path::new(cwd), Some(&home.home.to_string_lossy()));
-    let dir = if paths.project_root.join(".azazel").is_dir() {
-        paths.project_root.join(".azazel").join("uploads")
+    // Not through a link or a junction: a clone could carry one that leads out of the project.
+    let ours = paths.project_root.join(".azazel");
+    let plain = std::fs::symlink_metadata(&ours).is_ok_and(|meta| meta.is_dir());
+    let dir = if plain {
+        ours.join("uploads")
     } else {
         std::fs::create_dir_all(&paths.project_data).ok()?;
         paths.project_data.join("uploads")
@@ -409,6 +412,67 @@ pub(crate) async fn transcribe(
             UploadError::Invalid(why) => StartError::Invalid(why),
             UploadError::Failed(why) => StartError::Failed(why),
         })
+}
+
+impl BackgroundSessions {
+    /// The session `id` as it is listed now; a lost one is not reached by opening it.
+    async fn entry(&self, id: &str) -> Result<running::Entry, String> {
+        let home = self.paths.home.clone();
+        let wanted = id.to_string();
+        let found = tokio::task::spawn_blocking(move || {
+            running::list_with(&home, true)
+                .into_iter()
+                .find(|e| e.id == wanted)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let entry = found.ok_or_else(|| format!("no background session {id}"))?;
+        if entry.state == running::LOST {
+            return Err(format!("the background session {id} was lost: resume it"));
+        }
+        Ok(entry)
+    }
+
+    /// Connects to the running session of `entry`.
+    async fn connect(&self, entry: running::Entry) -> Result<Conn, String> {
+        let (mut reader, mut writer) = socket::connect(&entry.socket)
+            .await
+            .map_err(|e| format!("cannot reach the background session {}: {e}", entry.id))?;
+        let (frames_tx, frames) = mpsc::channel::<String>(QUEUE);
+        let (commands, mut commands_rx) = mpsc::channel::<String>(64);
+        let redact = self.redact;
+        tokio::spawn(async move {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let read = tokio::select! {
+                    _ = frames_tx.closed() => return,
+                    read = reader.read_line(&mut line) => read,
+                };
+                if !matches!(read, Ok(n) if n > 0) {
+                    return;
+                }
+                let text = line.trim_end();
+                if text.is_empty() {
+                    continue;
+                }
+                let text = for_page(text, redact);
+                if frames_tx.send(text).await.is_err() {
+                    return;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(line) = commands_rx.recv().await {
+                let mut line = for_session(&line, redact);
+                line.push('\n');
+                if writer.write_all(line.as_bytes()).await.is_err() || writer.flush().await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Conn { frames, commands })
+    }
 }
 
 #[async_trait]
@@ -557,67 +621,38 @@ impl Sessions for BackgroundSessions {
             .collect()
     }
 
-    async fn open(&self, id: &str) -> Result<Conn, String> {
-        let home = self.paths.home.clone();
-        let wanted = id.to_string();
-        let found = tokio::task::spawn_blocking(move || {
-            running::list_with(&home, true)
-                .into_iter()
-                .find(|e| e.id == wanted)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        let mut entry = found.ok_or_else(|| format!("no background session {id}"))?;
-        if entry.state == running::LOST {
-            return Err(format!("the background session {id} was lost: resume it"));
+    async fn dormant(&self, id: &str) -> bool {
+        self.entry(id).await.is_ok_and(|entry| entry.interrupted())
+    }
+
+    async fn watch(&self, id: &str) -> Result<Conn, String> {
+        let entry = self.entry(id).await?;
+        if entry.interrupted() {
+            return Err(
+                "it stopped in the middle of a run: a device with full control starts it again by opening it"
+                    .to_string(),
+            );
         }
+        self.connect(entry).await
+    }
+
+    async fn open(&self, id: &str) -> Result<Conn, String> {
+        let mut entry = self.entry(id).await?;
         if entry.interrupted() {
             // Its process died in the middle of a run: it starts again where it stopped.
             let _starting = self.starting.lock().await;
-            self.room().await.map_err(|e| match e {
-                StartError::TooMany(why) => why,
-                _ => "the sessions could not be counted".to_string(),
-            })?;
-            let cli = Cli::parse_from(["azazel"]);
-            entry = revive(&cli, &self.paths, &entry).await?;
+            // Another client may have started it while this one waited.
+            entry = self.entry(id).await?;
+            if entry.interrupted() {
+                self.room().await.map_err(|e| match e {
+                    StartError::TooMany(why) => why,
+                    _ => "the sessions could not be counted".to_string(),
+                })?;
+                let cli = Cli::parse_from(["azazel"]);
+                entry = revive(&cli, &self.paths, &entry).await?;
+            }
         }
-        let (mut reader, mut writer) = socket::connect(&entry.socket)
-            .await
-            .map_err(|e| format!("cannot reach the background session {}: {e}", entry.id))?;
-        let (frames_tx, frames) = mpsc::channel::<String>(QUEUE);
-        let (commands, mut commands_rx) = mpsc::channel::<String>(64);
-        let redact = self.redact;
-        tokio::spawn(async move {
-            let mut line = String::new();
-            loop {
-                line.clear();
-                let read = tokio::select! {
-                    _ = frames_tx.closed() => return,
-                    read = reader.read_line(&mut line) => read,
-                };
-                if !matches!(read, Ok(n) if n > 0) {
-                    return;
-                }
-                let text = line.trim_end();
-                if text.is_empty() {
-                    continue;
-                }
-                let text = for_page(text, redact);
-                if frames_tx.send(text).await.is_err() {
-                    return;
-                }
-            }
-        });
-        tokio::spawn(async move {
-            while let Some(line) = commands_rx.recv().await {
-                let mut line = for_session(&line, redact);
-                line.push('\n');
-                if writer.write_all(line.as_bytes()).await.is_err() || writer.flush().await.is_err() {
-                    return;
-                }
-            }
-        });
-        Ok(Conn { frames, commands })
+        self.connect(entry).await
     }
 
     fn newer_release(&self) -> Option<(String, bool)> {
@@ -1190,6 +1225,32 @@ fn hide(value: &mut Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn uploads_do_not_follow_a_linked_azazel_folder_out_of_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let paths = Paths::discover(tmp.path(), Some(&home.to_string_lossy()));
+        let root = azazel_core::paths::canonical(tmp.path());
+        let (repo, outside) = (root.join("repo"), root.join("outside"));
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = repo.join(".azazel");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        // A junction needs no privilege, unlike a symlink.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([&link, &outside])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (dir, _) = uploads_folder(&paths, &repo.to_string_lossy()).unwrap();
+        assert!(dir.starts_with(home.join("projects")), "{dir:?}");
+    }
 
     #[test]
     fn uploads_never_make_a_folder_a_project_of_its_own() {

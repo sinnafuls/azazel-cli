@@ -552,7 +552,7 @@ fn bg_as_a_command_continues_a_copy_of_the_session_in_the_background() {
 }
 
 /// Ends a process the hard way: nothing of it gets to clean up.
-fn kill_process(pid: u64) {
+pub(crate) fn kill_process(pid: u64) {
     #[cfg(windows)]
     let killed = Command::new("taskkill")
         .args(["/F", "/PID", &pid.to_string()])

@@ -1781,7 +1781,13 @@ impl Team {
             transcripts.join(format!("{id}.jsonl")).exists()
                 || worktrees.join(id).exists()
                 || std::process::Command::new("git")
-                    .args(["show-ref", "--verify", "--quiet"])
+                    .args([
+                        "-c",
+                        "safe.bareRepository=explicit",
+                        "show-ref",
+                        "--verify",
+                        "--quiet",
+                    ])
                     .arg(format!("refs/heads/azazel/{session_short}/{id}"))
                     .current_dir(project_root)
                     // Never the process's own stdin: in `azazel rpc` it is the protocol pipe, and on

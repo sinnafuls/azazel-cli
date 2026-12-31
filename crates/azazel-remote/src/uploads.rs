@@ -73,9 +73,17 @@ pub(crate) fn sanitise(name: &str) -> String {
         .unwrap_or_default()
         .trim()
         .to_ascii_uppercase();
-    let numbered = |p: &str| upper.len() == 4 && upper.starts_with(p) && upper.as_bytes()[3].is_ascii_digit();
-    let reserved =
-        ["CON", "PRN", "AUX", "NUL"].contains(&upper.as_str()) || numbered("COM") || numbered("LPT");
+    // The superscript digits are device numbers to Windows too.
+    let numbered = |p: &str| {
+        let mut rest = upper.strip_prefix(p).unwrap_or_default().chars();
+        matches!(
+            (rest.next(), rest.next()),
+            (Some('0'..='9' | '¹' | '²' | '³'), None)
+        )
+    };
+    let reserved = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&upper.as_str())
+        || numbered("COM")
+        || numbered("LPT");
     let context = ["AGENTS.md", "CLAUDE.md"]
         .iter()
         .any(|n| format!("{stem}{ext}").eq_ignore_ascii_case(n));
@@ -178,6 +186,10 @@ mod tests {
         assert_eq!(sanitise("nul.tar.gz"), "upload-nul.tar.gz");
         assert_eq!(sanitise("COM1.a.txt"), "upload-COM1.a.txt");
         assert_eq!(sanitise("nul .txt"), "upload-nul .txt");
+        for device in ["COM¹", "com².log", "LPT³", "CONIN$", "conout$.txt"] {
+            assert_eq!(sanitise(device), format!("upload-{device}"));
+        }
+        assert_eq!(sanitise("COM¹0"), "COM¹0");
         assert_eq!(sanitise("a\u{202E}b\u{200B}.txt"), "ab.txt");
         assert_eq!(sanitise("AGENTS.md"), "AGENTS (upload).md");
         assert_eq!(sanitise("claude.MD"), "claude (upload).MD");

@@ -881,6 +881,41 @@ impl SwarmRunner {
         let ready = readiness(root, &self.permissions, &scratch).await?;
         let split = self.split(team, plan, &ready);
         self.approve(&split, cancel).await?;
+        // A task of its own from here: an aborted call is dropped while git is still making the
+        // branch, which would be left behind.
+        let call = cancel.child_token();
+        let _dropped = call.clone().drop_guard();
+        let (runner, team, lead) = (self.clone(), team.clone(), lead.clone());
+        let (id, plan) = (id.to_string(), plan.clone());
+        tokio::spawn(async move {
+            let started = runner
+                .launch(&team, &lead, &id, &plan, ready, &split, &call)
+                .await;
+            // Nobody may be left to stop a run that did not start.
+            if started.is_err() && team.swarm().run().is_some_and(|run| run.id() == id) {
+                let _ = team.swarm().apply(RunEvent::Stop);
+            }
+            started
+        })
+        .await
+        .map_err(|e| format!("the swarm did not start: {e}"))?
+    }
+
+    /// Makes the branch of the approved run `id` and starts its driver. Nothing of the branch is
+    /// left when the run does not start, or the call that wanted it is gone.
+    #[allow(clippy::too_many_arguments)]
+    async fn launch(
+        self: &Arc<Self>,
+        team: &Arc<Team>,
+        lead: &AgentInfo,
+        id: &str,
+        plan: &Plan,
+        ready: Readiness,
+        split: &str,
+        call: &CancellationToken,
+    ) -> Result<String, String> {
+        let root = &self.paths.project_root;
+        let scratch = self.paths.cache_dir();
         let _turn = self.turn.lock().await;
         // `/swarm stop` may have come while the user was asked.
         if !team
@@ -911,7 +946,17 @@ impl SwarmRunner {
                  commit.\n",
             );
         }
-        team.swarm().apply(RunEvent::Approve)?;
+        let approved = if call.is_cancelled() {
+            Err("the start of the swarm was aborted".to_string())
+        } else {
+            team.swarm().apply(RunEvent::Approve).map(|_| ())
+        };
+        if let Err(why) = approved {
+            if let Err(e) = integration.remove(true).await {
+                tracing::warn!("could not remove the integration worktree: {e}");
+            }
+            return Err(why);
+        }
         *self.live() = Live {
             run: id.to_string(),
             integration: Some(Arc::new(integration)),
@@ -962,19 +1007,26 @@ impl SwarmRunner {
                     _ = runner.wake.notified() => {}
                     _ = ticks.tick() => {}
                 }
+                // Taken before anything can end the loop: a finished task may not be awaited again.
+                let checked = checked.and_then(|result| {
+                    let (part, attempt, _) = checking.take()?;
+                    let result =
+                        result.unwrap_or_else(|e| Checked::Failed(format!("the check did not end: {e}")));
+                    Some((part, attempt, result))
+                });
                 let _turn = runner.turn.lock().await;
                 if stop.is_cancelled() {
+                    // A failure is still written down; after a pause the attempt is over and refuses it.
+                    if let Some((part, attempt, result @ Checked::Failed(_))) = checked {
+                        runner.settle(&team, &part, attempt, result);
+                    }
                     break;
                 }
                 let (busy, told) = (runner.is_busy(), runner.told.load(Ordering::SeqCst));
                 // Held over the step: the lead must hear why the run came to rest before it
                 // looks at rest to anyone else.
                 let telling = runner.telling();
-                if let Some(result) = checked
-                    && let Some((part, attempt, _)) = checking.take()
-                {
-                    let result =
-                        result.unwrap_or_else(|e| Checked::Failed(format!("the check did not end: {e}")));
+                if let Some((part, attempt, result)) = checked {
                     runner.settle(&team, &part, attempt, result);
                 }
                 let now = (runner.clock)();
@@ -2295,12 +2347,29 @@ impl SwarmRunner {
         }
     }
 
-    async fn finish(&self, cancel: &CancellationToken) -> Result<String, String> {
+    async fn finish(self: &Arc<Self>, cancel: &CancellationToken) -> Result<String, String> {
         self.not_planning()?;
         let team = self.team()?;
         // Before the lock, so that `/swarm stop` works while the user thinks.
         let seen = self.confirm(cancel).await?;
+        // A task of its own: an aborted call is dropped while the patch is still being applied,
+        // and what is applied must be written down.
+        let (runner, cancel) = (self.clone(), cancel.clone());
+        tokio::spawn(async move { runner.apply_result(team, seen, &cancel).await })
+            .await
+            .map_err(|e| format!("`finish` did not end: {e}"))?
+    }
+
+    async fn apply_result(
+        &self,
+        team: Arc<Team>,
+        seen: Option<Verdict>,
+        cancel: &CancellationToken,
+    ) -> Result<String, String> {
         let _turn = self.turn.lock().await;
+        if cancel.is_cancelled() {
+            return Err("`finish` was aborted; nothing was applied".to_string());
+        }
         let run = live_run(&team)?;
         let (integration, verdict) = {
             let live = self.live();

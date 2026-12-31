@@ -524,6 +524,10 @@ async fn links(shared: &Arc<Shared>, req: Request<Incoming>) -> Res {
         Ok((_, device)) => device,
         Err(res) => return *res,
     };
+    // A link is a new device with a new end: a view device would renew itself with one.
+    if device.access != Access::Control {
+        return error(403, "this is a view link: making a link needs a control link");
+    }
     let origin = header(&req, ORIGIN).map(str::to_string);
     let bytes = match body(req).await {
         Ok(bytes) => bytes,
@@ -532,9 +536,6 @@ async fn links(shared: &Arc<Shared>, req: Request<Incoming>) -> Res {
     let Ok(wanted) = serde_json::from_slice::<LinkBody>(&bytes) else {
         return error(400, "send {\"access\": \"view\"} or {\"access\": \"control\"}");
     };
-    if wanted.access == Access::Control && device.access != Access::Control {
-        return error(403, "a view device can make view links only");
-    }
     // The page that asked is the page the link should open, whichever way it was reached.
     let origin = origin.unwrap_or_else(|| shared.origin());
     json_reply(
@@ -1269,6 +1270,9 @@ fn url_query(query: &str) -> std::collections::HashMap<String, String> {
         .collect()
 }
 
+/// The permission modes a session knows.
+const MODES: [&str; 5] = ["plan", "manual", "accept-edits", "auto", "bypass"];
+
 async fn start(shared: &Arc<Shared>, req: Request<Incoming>) -> Res {
     let device = match controller(shared, &req).await {
         Ok(device) => device,
@@ -1278,12 +1282,22 @@ async fn start(shared: &Arc<Shared>, req: Request<Incoming>) -> Res {
         Ok(bytes) => bytes,
         Err(res) => return *res,
     };
-    let Ok(new) = serde_json::from_slice::<NewSession>(&bytes) else {
+    let Ok(mut new) = serde_json::from_slice::<NewSession>(&bytes) else {
         return error(
             400,
             "send {\"cwd\": \"<folder>\"}, with `prompt` and `mode` if you like",
         );
     };
+    // Once, here: what is checked below is what the session is started with.
+    new.mode = new
+        .mode
+        .map(|mode| mode.trim().to_string())
+        .filter(|mode| !mode.is_empty());
+    if let Some(mode) = &new.mode
+        && !MODES.contains(&mode.as_str())
+    {
+        return error(400, "`mode` is plan, manual, accept-edits, auto or bypass");
+    }
     if new.cwd.trim().is_empty() && new.resume.is_none() {
         return error(400, "`cwd` names the folder the session works in");
     }

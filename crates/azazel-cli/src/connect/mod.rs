@@ -209,11 +209,14 @@ pub async fn run(paths: &Paths, config: &Config, args: &ConnectArgs) -> u8 {
         level.as_str()
     );
     let mut wait = Duration::from_secs(1);
+    // One listener for the whole loop: Ctrl+C counts while connected and while waiting.
+    let interrupted = tokio::signal::ctrl_c();
+    tokio::pin!(interrupted);
     loop {
         let started = std::time::Instant::now();
         let outcome = tokio::select! {
-            outcome = connection(&base, &stored, &state) => outcome,
-            _ = tokio::signal::ctrl_c() => {
+            outcome = connection(&base, &stored, &state, SILENCE) => outcome,
+            _ = &mut interrupted => {
                 state.stop_all();
                 println!("disconnected");
                 return EXIT_OK;
@@ -242,10 +245,24 @@ pub async fn run(paths: &Paths, config: &Config, args: &ConnectArgs) -> u8 {
         }
         // Jitter, so that machines a restarted server dropped do not all come back in one second.
         let jitter = Duration::from_millis(rand::random::<u64>() % 1000);
-        tokio::time::sleep(wait + jitter).await;
+        tokio::select! {
+            _ = tokio::time::sleep(wait + jitter) => {}
+            _ = &mut interrupted => {
+                println!("disconnected");
+                return EXIT_OK;
+            }
+        }
         wait = (wait * 2).min(Duration::from_secs(60));
     }
 }
+
+/// The server pings a machine every 25 s. A link that has brought nothing for this long, or does
+/// not take what is sent for this long, is dead without having said so.
+const SILENCE: Duration = Duration::from_secs(90);
+
+/// What the server says with its 401 to a token it does not know. The pairing is deleted for
+/// this answer only: a proxy or a login wall in front of the server answers 401 too.
+const NOT_PAIRED: &str = "that machine is not paired, or was revoked";
 
 enum Ended {
     Revoked,
@@ -253,7 +270,12 @@ enum Ended {
     Dropped(String),
 }
 
-async fn connection(base: &reqwest::Url, stored: &Stored, state: &Arc<tools::State>) -> Ended {
+async fn connection(
+    base: &reqwest::Url,
+    stored: &Stored,
+    state: &Arc<tools::State>,
+    silence: Duration,
+) -> Ended {
     let mut request = match socket_url(base).into_client_request() {
         Ok(request) => request,
         Err(e) => return Ended::Dropped(e.to_string()),
@@ -264,12 +286,23 @@ async fn connection(base: &reqwest::Url, stored: &Stored, state: &Arc<tools::Sta
         }
         Err(_) => return Ended::Unknown,
     }
-    let socket = match tokio_tungstenite::connect_async(request).await {
-        Ok((socket, _)) => socket,
-        Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 401 => {
-            return Ended::Unknown;
+    let dialled = tokio::time::timeout(silence, tokio_tungstenite::connect_async(request)).await;
+    let socket = match dialled {
+        Err(_) => return Ended::Dropped("the server did not answer".to_string()),
+        Ok(Ok((socket, _))) => socket,
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response))) if response.status() == 401 => {
+            let body = response.body().as_deref().unwrap_or_default();
+            let ours = serde_json::from_slice::<serde_json::Value>(body)
+                .is_ok_and(|body| body["error"] == NOT_PAIRED);
+            return match ours {
+                true => Ended::Unknown,
+                false => Ended::Dropped(
+                    "401 from something that is not azazel (if this PC was removed there, pair it again with --code)"
+                        .to_string(),
+                ),
+            };
         }
-        Err(e) => return Ended::Dropped(e.to_string()),
+        Ok(Err(e)) => return Ended::Dropped(e.to_string()),
     };
     let (mut sink, mut stream) = socket.split();
     let (out, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<ToServer>();
@@ -279,38 +312,44 @@ async fn connection(base: &reqwest::Url, stored: &Stored, state: &Arc<tools::Sta
     if out.send(hello).is_err() {
         return Ended::Dropped("closed".to_string());
     }
+    let silent = tokio::time::sleep(silence);
+    tokio::pin!(silent);
     loop {
-        tokio::select! {
+        let next = tokio::select! {
+            _ = &mut silent => return Ended::Dropped("nothing heard from the server".to_string()),
             message = outgoing.recv() => {
                 let Some(message) = message else { return Ended::Dropped("closed".to_string()) };
-                let Ok(text) = serde_json::to_string(&message) else { continue };
-                if let Err(e) = sink.send(Message::text(text)).await {
-                    return Ended::Dropped(e.to_string());
-                }
+                Some(message)
             }
-            message = pty_queue.recv() => {
-                let Some(message) = message else { continue };
-                let Ok(text) = serde_json::to_string(&message) else { continue };
-                if let Err(e) = sink.send(Message::text(text)).await {
-                    return Ended::Dropped(e.to_string());
-                }
-            }
-            message = stream.next() => match message {
-                Some(Ok(Message::Text(text))) => {
-                    let Ok(message) = serde_json::from_str::<ToConnector>(text.as_str()) else { continue };
-                    match message {
-                        ToConnector::Revoked { .. } => return Ended::Revoked,
-                        ToConnector::Welcome { .. } => println!("connected"),
-                        ToConnector::Ping { .. } => {
+            message = pty_queue.recv() => message,
+            message = stream.next() => {
+                silent.as_mut().reset(tokio::time::Instant::now() + silence);
+                match message {
+                    Some(Ok(Message::Text(text))) => match serde_json::from_str::<ToConnector>(text.as_str()) {
+                        Ok(ToConnector::Revoked { .. }) => return Ended::Revoked,
+                        Ok(ToConnector::Welcome { .. }) => println!("connected"),
+                        Ok(ToConnector::Ping { .. }) => {
                             let _ = out.send(ToServer::Pong { v: MACHINE_WIRE });
                         }
-                        other => state.handle(other, &out),
+                        Ok(other) => state.handle(other, &out),
+                        Err(_) => {}
+                    },
+                    Some(Ok(Message::Close(_))) | None => {
+                        return Ended::Dropped("the server closed the connection".to_string());
                     }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Ended::Dropped(e.to_string()),
                 }
-                Some(Ok(Message::Close(_))) | None => return Ended::Dropped("the server closed the connection".to_string()),
-                Some(Ok(_)) => {}
-                Some(Err(e)) => return Ended::Dropped(e.to_string()),
+                None
             }
+        };
+        let Some(text) = next.and_then(|message| serde_json::to_string(&message).ok()) else {
+            continue;
+        };
+        match tokio::time::timeout(silence, sink.send(Message::text(text))).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Ended::Dropped(e.to_string()),
+            Err(_) => return Ended::Dropped("the server takes nothing".to_string()),
         }
     }
 }
@@ -318,6 +357,64 @@ async fn connection(base: &reqwest::Url, stored: &Stored, state: &Arc<tools::Sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn dial(port: u16) -> Ended {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::discover(dir.path(), Some(&dir.path().join("home").to_string_lossy()));
+        let config = Config::default();
+        let allow = tools::allow_of(config.connect.allow);
+        let shared = vec![dir.path().to_path_buf()];
+        let state = Arc::new(tools::State::new(&paths, &config, shared, allow));
+        let base = reqwest::Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let stored = Stored {
+            url: base.to_string(),
+            token: "t".into(),
+            machine_id: "m".into(),
+            name: "pc".into(),
+        };
+        azazel_ai::tls::install();
+        let ended = connection(&base, &stored, &state, Duration::from_secs(2));
+        tokio::time::timeout(Duration::from_secs(30), ended)
+            .await
+            .expect("the connection never ended")
+    }
+
+    #[tokio::test]
+    async fn a_link_that_goes_silent_is_dropped() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _held = tokio_tungstenite::accept_async(stream).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        assert!(matches!(dial(port).await, Ended::Dropped(why) if why.contains("nothing heard")));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn only_azazels_own_401_counts_as_a_lost_pairing() {
+        use std::io::{Read, Write};
+        for (body, ours) in [
+            (format!(r#"{{"error":"{NOT_PAIRED}"}}"#), true),
+            ("<html>Sign in first</html>".to_string(), false),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let answer = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(answer.as_bytes());
+            });
+            assert_eq!(matches!(dial(port).await, Ended::Unknown), ours);
+            server.join().unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn pairing_does_not_follow_a_redirect() {

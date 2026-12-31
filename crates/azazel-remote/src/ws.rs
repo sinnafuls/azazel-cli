@@ -52,6 +52,25 @@ async fn close<S: AsyncRead + AsyncWrite + Unpin>(socket: &mut WebSocketStream<S
     let _ = tokio::time::timeout(Duration::from_secs(5), socket.close(Some(frame))).await;
 }
 
+/// The connection to the session `id` for `device`. Only a control device may make opening it
+/// start a process, within its limit of starts. The error is a close code and the reason.
+pub(crate) async fn reach(shared: &Shared, device: &Device, id: &str) -> Result<crate::Conn, (u16, String)> {
+    let opened = if device.access == Access::Control && shared.sessions.dormant(id).await {
+        if !shared.may_start(&device.id) {
+            return Err((4409, "too many sessions started: wait a minute".into()));
+        }
+        shared.sessions.open(id).await
+    } else if device.access == Access::Control {
+        shared.sessions.open(id).await
+    } else {
+        match shared.sessions.watch(id).await {
+            Err(why) if shared.sessions.dormant(id).await => return Err((4403, why)),
+            opened => opened,
+        }
+    };
+    opened.map_err(|why| (4404, why))
+}
+
 /// A response the client reads like any other.
 fn answer(response: Response) -> Message {
     Message::text(serde_json::to_string(&Frame::Response(response)).unwrap_or_default())
@@ -189,9 +208,9 @@ pub(crate) async fn run<S>(
     let Some(_place) = Connections::acquire(&shared.connections, &device.id) else {
         return close(&mut socket, 4409, "too many connections").await;
     };
-    let mut conn = match shared.sessions.open(&id).await {
+    let mut conn = match reach(&shared, &device, &id).await {
         Ok(conn) => conn,
-        Err(why) => return close(&mut socket, 4404, &why).await,
+        Err((code, why)) => return close(&mut socket, code, &why).await,
     };
     let mut bucket = Bucket::new(20.0, 40.0, since_epoch(shared.auth.now()));
     let left = device

@@ -259,7 +259,7 @@ page does goes through the routes below.
 | `POST /api/sessions` | a control device | Starts a session in a folder. |
 | `POST /api/sessions/{id}/resume` | a control device | Starts a `lost` session again from its saved session, with the limits of starting one; answers `{"id": "<new id>"}`. Another state is `400`. |
 | `POST /api/folders` | a control device | The folders a session may be started in, or those inside one. |
-| `POST /api/links` | a device | Makes a new pairing link. |
+| `POST /api/links` | a control device | Makes a new pairing link. |
 | `POST /api/logout` | a device | Signs this device out. |
 | `GET /api/push` | a device | The key the page subscribes to push with (`key`) and whether this device is subscribed (`subscribed`). `404` when the server keeps no push key. |
 | `POST /api/push` | a device | Keeps the push endpoint of this device, `{"endpoint": "https://…"}`: one per device, and only an https address of a named host (no IP address, no `.local`). Needs `X-Azazel: 1`. |
@@ -423,7 +423,8 @@ have secrets hidden when `remote.redact` is on. A view device gets `403`.
 
 #### `POST /api/links`
 
-Request: `{"access": "view" | "control"}`. A device with view access can make only view links (`403` otherwise).
+Request: `{"access": "view" | "control"}`. A view device gets `403`: a link is a new device with a new end, so it
+could renew its own access with one.
 
 Answer `200`: `{"url": "<origin>/#pair=<secret>", "access": "view", "expires": "<RFC 3339>"}`. The link works once
 and for `remote.link_minutes`. The page shows it as text and as a QR code.
@@ -463,6 +464,9 @@ request with a wrong `Host` or `Origin` gets the plain HTTP answer (`421`, `403`
 is accepted and, when it fails, closed with a code, because a browser cannot read the status of a refused upgrade:
 no device is `4401`, an unknown session `4404`, too many sockets `4409`.
 
+Opening the socket of an `interrupted` session (its process died in the middle of a run) starts it again, which
+only a control device does, within the limit of starts; a view device is closed with `4403`.
+
 Once upgraded:
 
 1. The server sends the session's `hello` frame as the first message.
@@ -488,6 +492,7 @@ A frame carries `"at"`, the position in the session's log. A client that was cut
 | `1003` | A binary message was sent. | A bug of the client. |
 | `1009` | A message was longer than 12 MiB. | Tells the user to send less. |
 | `4401` | Not signed in, or the device was revoked, signed out or has expired. | Shows the pairing screen. Does not retry. |
+| `4403` | A view device opened an `interrupted` session, which only a control device starts again. | Says so. Does not retry. |
 | `4404` | No session has this id (it may have ended). | Goes back to the list. |
 | `4408` | The client fell behind: 4096 frames were waiting to be sent. | Reconnects at once and attaches with `since`. |
 | `4409` | Too many connections: 4 per device, 16 in all. | Waits, then retries with backoff. |
@@ -512,7 +517,8 @@ Ten failed pairing attempts in a row void every open link; a new one has to be m
 
 | What | Limit |
 |---|---|
-| Failed pairings | 5 a minute per address, 20 a minute in all; after 10 in a row every link is void |
+| Failed pairings | 5 a minute per address (an IPv6 client counts as its /64), 20 a minute in all; after 10 in a row every link is void |
+| Wrong machine codes | 5 a minute per address, 6000 a minute in all, so that strangers cannot keep you from pairing a PC |
 | WebSockets | 4 per device, 16 in all |
 | Commands | 20 a second per connection, burst 40 |
 | Message size | 12 MiB |
@@ -648,6 +654,7 @@ Tabs of the page in one browser talk to each other through a `BroadcastChannel`.
 - **Paths.** The previewed server sees `/{path}?{query}` without the `/preview/{port}/{cap}` prefix, so its logs never hold the cap. Relative paths work (`vite --base ./`); root-relative links in its pages do not, but a root-relative `Location` header is rewritten to `/preview/{port}/{cap}/x`.
 - **Headers.** The server gets only content, caching, `Accept*`, `User-Agent`, `Range` and WebSocket handshake headers: no `Cookie`, `Authorization`, `X-Azazel`, `Origin`, `Forwarded` or `X-Forwarded-*`. Back come only `Content-*`, caching, `Location`, `Vary` and the handshake; `Set-Cookie`, `Clear-Site-Data`, `Service-Worker-Allowed` and the like are dropped.
 - **Isolation.** Every answer has `Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups` (no `allow-same-origin`: the page runs in an opaque origin and cannot read this page's storage or call its API), `X-Frame-Options: DENY` and `Access-Control-Allow-Origin: *` without credentials, so module scripts and `fetch` work. A request that this server's own page makes for a script, style or worker of a preview is refused.
+- **The page can read its own link.** Script in a previewed page sees the address it was loaded from, cap included, and can send it elsewhere; whoever has it reaches that port through this server until the cap expires (an hour, or sooner as above). Preview only pages whose code you trust with that; signing the device out ends its links.
 - **Limits.** Bodies stream both ways, up to 64 MiB in and 256 MiB out; 5 s to connect, 30 s to the answer's headers (event streams may run on); 16 connections per device and 64 in all. A WebSocket closes when the device signs out, the cap expires, the server stops or it is idle for 10 minutes.
 
 ## The Terminal pane

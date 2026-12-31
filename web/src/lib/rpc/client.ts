@@ -10,7 +10,7 @@ export type Status =
 	| 'offline' // retries keep failing: the page says so and offers Reconnect; retries go on
 	| 'ended' // the session ended (1000)
 	| 'unauthorized' // 4401: pair again
-	| 'missing' // 4404: no such session
+	| 'missing' // 4404: no such session; 4403: not one this device may open
 	| 'closed'; // closed by the page
 
 export interface SocketLike {
@@ -431,7 +431,7 @@ export class RpcClient {
 		this.failPending('Connection lost', DISCONNECTED);
 		if (this.stopped) return;
 		if (code === 4401) return this.set('unauthorized', reason);
-		if (code === 4404) return this.set('missing', reason);
+		if (code === 4403 || code === 4404) return this.set('missing', reason);
 		if (code === 1000) return this.set('ended', reason);
 		if (code === 1003 || code === 1009) return this.set('closed', reason);
 		// 4408: the host closed us for being slow; resume at once. Anything else: back off.

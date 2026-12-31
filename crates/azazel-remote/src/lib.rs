@@ -265,6 +265,15 @@ pub trait Sessions: Send + Sync + 'static {
     async fn list(&self) -> Vec<SessionInfo>;
     /// Connects to a session. The error says why it cannot be reached (it may have ended).
     async fn open(&self, id: &str) -> Result<Conn, String>;
+    /// Like [`Sessions::open`], but never starts a process for it: what a view device gets.
+    async fn watch(&self, id: &str) -> Result<Conn, String> {
+        self.open(id).await
+    }
+    /// Whether [`Sessions::open`] would start the session's process again (its last run was cut
+    /// short), which counts as starting a session.
+    async fn dormant(&self, _id: &str) -> bool {
+        false
+    }
     /// Whether [`Sessions::start`] can work at all; the page offers a new chat only then.
     fn can_start(&self) -> bool {
         false

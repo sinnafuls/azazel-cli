@@ -388,6 +388,27 @@ pub async fn bg(paths: &Paths, request_id: Option<&str>) -> u8 {
 /// run by itself. Returns the entry of the new process.
 pub(crate) async fn revive(cli: &Cli, paths: &Paths, entry: &Entry) -> Result<Entry, String> {
     let home = &paths.home;
+    // One at a time, in this process and in others: a second caller would take the entry of the
+    // process the first one started for the dead one's, and remove it.
+    let turn = running::run_dir(home).join(format!("revive-{}.lock", entry.id));
+    let _turn = loop {
+        match Lock::acquire(&turn).map_err(|e| format!("cannot lock {}: {e}", turn.display()))? {
+            Some(lock) => break lock,
+            None => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    };
+    // What the caller read may be old by now.
+    let entry = running::list_with(home, true)
+        .into_iter()
+        .find(|now| now.id == entry.id)
+        .ok_or_else(|| format!("no background session {}", entry.id))?;
+    if !entry.interrupted() {
+        return match entry.alive(home) {
+            true => Ok(entry),
+            false => Err(format!("the background session {} was lost: resume it", entry.id)),
+        };
+    }
+    let entry = &entry;
     let mut args: Vec<OsString> = entry.args.iter().map(OsString::from).collect();
     args.extend(["--cwd".into(), entry.cwd.clone().into()]);
     args.extend(["--session".into(), entry.session_file.clone().into()]);

@@ -2,7 +2,7 @@
 //! as hashes), the WebSocket side, and one local socket per machine through which the session
 //! processes send their tool calls. A session never sees a machine's token.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -58,6 +58,8 @@ struct Inner {
     online: HashMap<String, Online>,
     codes: Vec<(String, Instant)>,
     next_epoch: u64,
+    /// Machines revoked in memory whose removal could not be written: revoking again retries.
+    unsaved: HashSet<String>,
 }
 
 pub struct Machines {
@@ -253,13 +255,18 @@ impl Machines {
         machines
     }
 
-    fn save(&self, inner: &Inner) {
-        let Ok(text) = serde_json::to_vec_pretty(&inner.records) else {
-            return;
-        };
-        if let Err(e) = azazel_tools::util::write_atomic_private(&self.file, &text) {
-            tracing::warn!("cannot save the machines: {e}");
+    fn save(&self, inner: &mut Inner) -> Result<(), String> {
+        let written = serde_json::to_vec_pretty(&inner.records)
+            .map_err(|e| e.to_string())
+            .and_then(|text| {
+                azazel_tools::util::write_atomic_private(&self.file, &text).map_err(|e| e.to_string())
+            });
+        match &written {
+            // The whole list is written, so every removal before this is in it.
+            Ok(()) => inner.unsaved.clear(),
+            Err(e) => tracing::warn!("cannot save the machines: {e}"),
         }
+        written
     }
 
     pub fn list(&self) -> Vec<MachineInfo> {
@@ -307,7 +314,7 @@ impl Machines {
             let Some(at) = inner.codes.iter().position(|(c, _)| *c == wanted) else {
                 return Err(StartError::Invalid("that code does not work".to_string()));
             };
-            inner.codes.remove(at);
+            let used = inner.codes.remove(at);
             inner.records.push(Record {
                 id: id.clone(),
                 name: name.clone(),
@@ -318,7 +325,11 @@ impl Machines {
                 tools: Vec::new(),
                 last_seen: now(),
             });
-            self.save(&inner);
+            if let Err(e) = self.save(&mut inner) {
+                inner.records.pop();
+                inner.codes.push(used);
+                return Err(StartError::Failed(format!("the pairing could not be saved: {e}")));
+            }
         }
         self.listen(&id);
         Ok(MachinePaired { id, token, name })
@@ -326,19 +337,28 @@ impl Machines {
 
     pub fn revoke(&self, id: &str) -> Result<(), StartError> {
         let mut inner = lock(&self.inner);
-        let Some(at) = inner.records.iter().position(|r| r.id == id) else {
-            return Err(StartError::Invalid("no such machine".to_string()));
-        };
-        inner.records.remove(at);
+        match inner.records.iter().position(|r| r.id == id) {
+            Some(at) => {
+                inner.records.remove(at);
+            }
+            None if inner.unsaved.contains(id) => {}
+            None => return Err(StartError::Invalid("no such machine".to_string())),
+        }
         if let Some(online) = inner.online.remove(id) {
             if let Ok(line) = serde_json::to_string(&ToConnector::Revoked { v: MACHINE_WIRE }) {
                 let _ = online.tx.try_send(line);
             }
             lose(online, "this machine was revoked");
         }
-        self.save(&inner);
         if let Some(token) = lock(&self.sockets).remove(id) {
             token.cancel();
+        }
+        if let Err(e) = self.save(&mut inner) {
+            inner.unsaved.insert(id.to_string());
+            return Err(StartError::Failed(format!(
+                "the machine is cut off, but that could not be saved, so it would be back after a restart: \
+                 {e}. Revoke it again."
+            )));
         }
         Ok(())
     }
@@ -413,7 +433,8 @@ impl Machines {
                         online.ready = true;
                         welcome = Some(online.tx.clone());
                     }
-                    self.save(&inner);
+                    // Only what the machine says of itself: it says it again when it connects.
+                    let _ = self.save(&mut inner);
                 }
                 ToServer::Update { call, update, .. } => {
                     if let Some(to) = inner.online.get(id).and_then(|o| o.pending.get(&call)) {
@@ -461,7 +482,7 @@ impl Machines {
             if let Some(record) = inner.records.iter_mut().find(|r| r.id == id) {
                 record.last_seen = now();
             }
-            self.save(&inner);
+            let _ = self.save(&mut inner);
         }
     }
 
@@ -1090,6 +1111,37 @@ mod tests {
             .unwrap();
         let got = asking.await.unwrap().unwrap();
         assert_eq!(got["at"], "/shared");
+    }
+
+    #[tokio::test]
+    async fn a_revoke_that_cannot_be_saved_says_so_and_can_be_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Machines::open(dir.path().to_path_buf(), Duration::from_secs(1));
+        let hub = open();
+        let code = hub.code().code;
+        let paired = hub.pair(&code, "pc", "linux").unwrap();
+        let file = dir.path().join("serve").join("machines.json");
+        let saved = std::fs::read(&file).unwrap();
+        // A folder where the file belongs: nothing can be written there.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+
+        let next = hub.code().code;
+        assert!(matches!(
+            hub.pair(&next, "two", "linux"),
+            Err(StartError::Failed(_))
+        ));
+        assert_eq!(hub.list().len(), 1);
+        for _ in 0..2 {
+            assert!(matches!(hub.revoke(&paired.id), Err(StartError::Failed(_))));
+        }
+        assert!(hub.attach(&paired.token).is_err(), "cut off all the same");
+
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, saved).unwrap();
+        hub.revoke(&paired.id).unwrap();
+        assert!(open().attach(&paired.token).is_err());
+        assert!(matches!(hub.revoke(&paired.id), Err(StartError::Invalid(_))));
     }
 
     #[test]

@@ -227,9 +227,9 @@ pub(crate) async fn run<S>(
     let (mut conn, cwd) = if project {
         (None, String::new())
     } else {
-        let conn = match shared.sessions.open(&id).await {
+        let conn = match crate::ws::reach(&shared, &device, &id).await {
             Ok(conn) => conn,
-            Err(why) => return close(&mut socket, 4404, &why).await,
+            Err((code, why)) => return close(&mut socket, code, &why).await,
         };
         let cwd = shared
             .sessions

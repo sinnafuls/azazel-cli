@@ -183,7 +183,7 @@ async fn a_browser_gets_a_cookie_and_signs_out_with_it() {
 }
 
 #[tokio::test]
-async fn a_view_device_cannot_make_a_control_link() {
+async fn a_view_device_cannot_make_a_link() {
     let (server, ..) = server().await;
     let port = server.port();
     let view = format!("Bearer {}", pair(&server, Access::View).await);
@@ -200,7 +200,8 @@ async fn a_view_device_cannot_make_a_control_link() {
         .await
     };
     assert_eq!(post(view.clone(), "control").await.status, 403);
-    assert_eq!(post(view, "view").await.status, 200);
+    // Not even a view link: it would give itself a later end and every socket.
+    assert_eq!(post(view, "view").await.status, 403);
     let made = post(control, "control").await;
     assert_eq!(made.status, 200);
     let url = made.json()["url"].as_str().unwrap().to_string();
@@ -450,6 +451,9 @@ async fn bypass_is_refused_to_a_new_session_unless_allowed_and_starts_are_limite
         }
     };
     assert_eq!(post(r#"{"cwd":"/work","mode":"bypass"}"#).await.status, 403);
+    // The session would trim it, so the check reads it as the session does.
+    assert_eq!(post(r#"{"cwd":"/work","mode":" bypass\n"}"#).await.status, 403);
+    assert_eq!(post(r#"{"cwd":"/work","mode":"Bypass"}"#).await.status, 400);
     assert!(fake.started.lock().unwrap().is_empty());
     for _ in 0..10 {
         assert_eq!(post(r#"{"cwd":"/work"}"#).await.status, 200);

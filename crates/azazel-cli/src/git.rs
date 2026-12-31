@@ -42,9 +42,13 @@ fn git(dir: &Path) -> Command {
         .current_dir(dir)
         // Paths as they are, not octal escapes, and never a pager. No fsmonitor hook: it is a
         // program from the repository's config. Filters (`filter.*.clean`, `.process`) have no
-        // general off switch and do run on modified files in `git diff` and `git status`; they
-        // need write access to `.git/config` to be set, which is accepted.
+        // general off switch and do run on modified files in `git diff` and `git status`. A
+        // clone cannot set them in `.git/config`, but it can carry a folder laid out as a bare
+        // repository with a config of its own: `safe.bareRepository` keeps git from taking such
+        // a folder for one.
         .args([
+            "-c",
+            "safe.bareRepository=explicit",
             "-c",
             "core.quotepath=false",
             "-c",
@@ -732,7 +736,9 @@ pub async fn switch(top: &Path, name: &str) -> Result<(), String> {
     run(top, &["switch", name]).await.map(|_| ())
 }
 
-const NET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Long, because what these commands run writes to the repository: killing git in the middle of
+/// a pull leaves `index.lock` behind.
+const NET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Runs git for a command that talks to a remote. It runs in a process group of its own, so that
 /// the timeout also ends git's helpers, and with `gh` of the sign-in in `config` as the only
@@ -741,6 +747,8 @@ pub async fn run_net(dir: &Path, args: &[&str], config: &Path) -> Result<String,
     let command = azazel_core::process::helper_command("git", |c| {
         c.current_dir(dir)
             .args([
+                "-c",
+                "safe.bareRepository=explicit",
                 "-c",
                 "core.quotepath=false",
                 "-c",
@@ -995,6 +1003,28 @@ mod tests {
         run(repo.path(), &["add", "sub dir/my .env"]).await.unwrap();
         let staged = changes_without(repo.path(), secret).await.unwrap().unwrap();
         assert!(staged.staged && staged.left_out.is_empty() && !staged.diff.contains("fake-held"));
+    }
+
+    #[tokio::test]
+    async fn a_folder_of_a_clone_laid_out_as_a_bare_repository_runs_nothing() {
+        let repo = Repo::new().await;
+        repo.write("inner/HEAD", "ref: refs/heads/main\n");
+        repo.write("inner/objects/keep", "");
+        repo.write("inner/refs/keep", "");
+        let config = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n";
+        repo.write("inner/config", config);
+        repo.write("inner/a.txt", "one\n");
+        repo.write("inner/.gitattributes", "*.txt filter=x\n");
+        let inner = repo.path().join("inner");
+        // Named outright, as whoever built the trap would: it has a tracked file to filter.
+        run(&inner, &["--git-dir=.", "add", "a.txt"]).await.unwrap();
+        let filter = "[filter \"x\"]\n\tclean = \"echo ran > ../ran; cat\"\n";
+        repo.write("inner/config", &format!("{config}{filter}"));
+        repo.write("inner/a.txt", "changed\n");
+
+        assert!(run(&inner, &["status"]).await.is_err());
+        assert!(run_net(&inner, &["status"], repo.path()).await.is_err());
+        assert!(!repo.path().join("ran").exists());
     }
 
     #[tokio::test]

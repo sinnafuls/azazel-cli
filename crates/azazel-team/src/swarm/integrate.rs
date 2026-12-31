@@ -730,6 +730,20 @@ fn unfollowed(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether `file` is executable as the branch has it. Windows keeps no such bit.
+fn same_mode(file: &Path, runs: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(file).is_ok_and(|meta| (meta.permissions().mode() & 0o100 != 0) == runs)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, runs);
+        true
+    }
+}
+
 /// Whether `path` is a directory, not a link, that lies directly in `worktrees`.
 fn in_place(worktrees: &Path, path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
@@ -959,6 +973,7 @@ async fn discard(
 
 /// A worktree at `base`: the records are made to their end, the checkout, which runs the repository's
 /// filters, can be stopped, and a checkout that fails or is stopped here leaves nothing behind.
+/// With it comes its git directory as it was before anything of the repository ran in it.
 async fn new_worktree(
     project: &Path,
     top: &Path,
@@ -966,7 +981,7 @@ async fn new_worktree(
     session_short: &str,
     id: &str,
     base: &str,
-) -> Result<Worktree, String> {
+) -> Result<(Worktree, Option<PathBuf>), String> {
     let create = worktree::create_with(project, worktrees_dir, session_short, id, Some(base), false);
     let made = hookless(create).await?;
     let worktrees = canonical(worktrees_dir);
@@ -978,7 +993,7 @@ async fn new_worktree(
         }
         return Err(format!("could not check out the worktree: {why}"));
     }
-    Ok(made)
+    Ok((made, admin.ok()))
 }
 
 /// A private copy of the index in the git directory `admin`.
@@ -1074,9 +1089,22 @@ impl Integration {
         let lock_file = common_dir(&top).await?.join(format!("azazel-swarm-{run}.lock"));
         let locked = lock_run(&lock_file)?;
         reclaim(&top, &setup.worktrees_dir, &run).await?;
-        let worktree = new_worktree(&project, &top, &setup.worktrees_dir, "swarm", &run, "HEAD").await?;
+        let (worktree, pinned) =
+            new_worktree(&project, &top, &setup.worktrees_dir, "swarm", &run, "HEAD").await?;
         let worktrees = canonical(&setup.worktrees_dir);
-        let admin = linked_git_dir(&top, &worktrees, &worktree.path).await?;
+        let checked = match linked_git_dir(&top, &worktrees, &worktree.path).await {
+            Ok(admin) => git_settings(&top, &admin).await.map(|settings| (admin, settings)),
+            Err(why) => Err(why),
+        };
+        let (admin, settings) = match checked {
+            Ok(checked) => checked,
+            Err(why) => {
+                if let Err(e) = discard(&top, &worktrees, pinned.as_deref(), &worktree).await {
+                    tracing::warn!("could not remove the integration worktree: {e}");
+                }
+                return Err(why);
+            }
+        };
         let head = StdMutex::new(worktree.base.clone());
         let this = Integration {
             setup,
@@ -1088,11 +1116,9 @@ impl Integration {
             lock: Arc::default(),
             lock_file,
             head,
-            settings: Vec::new(),
+            settings,
             notices: StdMutex::default(),
         };
-        let mut this = this;
-        this.settings = git_settings(&this.top, &this.admin).await?;
         // Written down with or without contracts: a resumed run holds the branch to it.
         this.note(&this.head(), None);
         let committed = this.commit_contracts(contracts).await;
@@ -1422,7 +1448,8 @@ impl Integration {
         let tip = self.head();
         let project = &self.setup.checker.project_root;
         let dir = &self.setup.worktrees_dir;
-        new_worktree(project, &self.top, dir, session_short, id, &tip).await
+        let made = new_worktree(project, &self.top, dir, session_short, id, &tip).await?;
+        Ok(made.0)
     }
 
     /// The trailers of the merges on the branch that start with `trailer`.
@@ -1846,7 +1873,9 @@ impl Integration {
         let saved = store
             .save(&self.patch_name(), &patch)
             .map_err(|e| fail(format!("the patch could not be saved: {e}")))?;
-        if !patch.is_empty() {
+        // Already there when a run applied it and ended before that was written down: a second
+        // `git apply` would fail on its own result.
+        if !patch.is_empty() && !matches!(self.in_user_tree().await, Ok(true)) {
             self.would_conflict(&saved).await?;
             let project = self.setup.checker.project_root.clone();
             let top = self.top.clone();
@@ -2043,12 +2072,13 @@ impl Integration {
         .await?;
         let listed = git(&self.top, &["ls-tree", "-r", "-z", "--full-tree", &tip]).await?;
         // `<mode> <type> <object>\t<path>`
-        let held: BTreeMap<&[u8], String> = nul_terminated(&listed)
+        let held: BTreeMap<&[u8], (bool, String)> = nul_terminated(&listed)
             .into_iter()
             .filter_map(|entry| {
                 let tab = entry.iter().position(|&byte| byte == b'\t')?;
-                let object = lossy(&entry[..tab]).split(' ').nth(2)?.to_string();
-                Some((&entry[tab + 1..], object))
+                let meta = lossy(&entry[..tab]);
+                let object = meta.split(' ').nth(2)?.to_string();
+                Some((&entry[tab + 1..], (meta.starts_with("100755 "), object)))
             })
             .collect();
         for path in nul_terminated(&changed) {
@@ -2057,7 +2087,11 @@ impl Integration {
             let exists = std::fs::symlink_metadata(&file).is_ok();
             let same = match held.get(path) {
                 None => !exists,
-                Some(object) => exists && line(&self.top, &["hash-object", "--", &name]).await? == *object,
+                Some((runs, object)) => {
+                    exists
+                        && same_mode(&file, *runs)
+                        && line(&self.top, &["hash-object", "--", &name]).await? == *object
+                }
             };
             if !same {
                 return Ok(false);
@@ -3385,6 +3419,37 @@ mod tests {
         assert!(integration.path().join("a.txt").exists());
         // A run that did start is not taken over.
         assert!(Integration::start(fixture.setup(), &[]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn what_is_in_the_users_tree_already_is_not_applied_again() {
+        let fixture = Fixture::repository();
+        let integration = fixture.integration().await;
+        let worker = integration.worker_worktree("s1", "w").await.unwrap();
+        write(&worker.path, "a.txt", "by the swarm\n");
+        write(&worker.path, "new.txt", "new\n");
+        merge(&integration, "w", &worker, &["**"], &[]).await;
+
+        let first = integration.apply().await.unwrap();
+        let again = integration.apply().await.unwrap();
+
+        assert_eq!(first.files, again.files);
+        let read = std::fs::read_to_string(fixture.root.join("new.txt")).unwrap();
+        assert_eq!(read.trim_end(), "new");
+    }
+
+    #[tokio::test]
+    async fn a_start_that_fails_after_the_checkout_leaves_nothing() {
+        let fixture = Fixture::repository();
+        // Read for the run's settings, once the worktree is made: it cannot be read as a file.
+        let exclude = fixture.root.join(".git/info/exclude");
+        let _ = std::fs::remove_file(&exclude);
+        std::fs::create_dir_all(&exclude).unwrap();
+
+        assert!(Integration::start(fixture.setup(), &[]).await.is_err());
+
+        assert_eq!(git_ok(&fixture.root, &["branch", "--list", "azazel/*"]), "");
+        assert!(!fixture.root.join(".azazel/worktrees/r1").exists());
     }
 
     #[tokio::test]
