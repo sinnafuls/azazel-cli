@@ -961,19 +961,26 @@ impl SwarmRunner {
                     _ = runner.wake.notified() => {}
                     _ = ticks.tick() => {}
                 }
+                // Taken before anything can end the loop: a finished task may not be awaited again.
+                let checked = checked.and_then(|result| {
+                    let (part, attempt, _) = checking.take()?;
+                    let result =
+                        result.unwrap_or_else(|e| Checked::Failed(format!("the check did not end: {e}")));
+                    Some((part, attempt, result))
+                });
                 let _turn = runner.turn.lock().await;
                 if stop.is_cancelled() {
+                    // A failure is still written down; after a pause the attempt is over and refuses it.
+                    if let Some((part, attempt, result @ Checked::Failed(_))) = checked {
+                        runner.settle(&team, &part, attempt, result);
+                    }
                     break;
                 }
                 let (busy, told) = (runner.is_busy(), runner.told.load(Ordering::SeqCst));
                 // Held over the step: the lead must hear why the run came to rest before it
                 // looks at rest to anyone else.
                 let telling = runner.telling();
-                if let Some(result) = checked
-                    && let Some((part, attempt, _)) = checking.take()
-                {
-                    let result =
-                        result.unwrap_or_else(|e| Checked::Failed(format!("the check did not end: {e}")));
+                if let Some((part, attempt, result)) = checked {
                     runner.settle(&team, &part, attempt, result);
                 }
                 let now = (runner.clock)();
