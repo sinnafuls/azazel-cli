@@ -47,14 +47,24 @@ fn rotate(log: &Path, limit: u64) -> io::Result<()> {
         .truncate(false)
         .open(previous(log))?;
     // Whoever holds the lock is doing this already.
-    if old.try_lock().is_err() || !too_long() {
+    if old.try_lock().is_err() {
         return Ok(());
     }
-    let kept = tail(log, limit)?;
-    old.set_len(0)?;
-    old.write_all(&kept)?;
-    // A handle of its own: one opened for appending may not cut a file short on Windows.
-    File::options().write(true).open(log)?.set_len(0)
+    let mut cut = || {
+        if !too_long() {
+            return Ok(());
+        }
+        let kept = tail(log, limit)?;
+        old.set_len(0)?;
+        old.write_all(&kept)?;
+        // A handle of its own: one opened for appending may not cut a file short on Windows.
+        File::options().write(true).open(log)?.set_len(0)
+    };
+    let done = cut();
+    // By hand, not by closing: a process being started just now holds a copy of the handle for a
+    // moment, and the lock would stay with it.
+    let _ = old.unlock();
+    done
 }
 
 /// The log as it is written to.
