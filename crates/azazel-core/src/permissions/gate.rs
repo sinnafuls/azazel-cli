@@ -33,9 +33,11 @@ struct Subject {
     cwd: Option<PathBuf>,
 }
 
+type DirOfTerminal = dyn Fn(Option<&str>) -> Option<PathBuf> + Send + Sync;
+
 /// Where the program a `pty` call acts on was started, by the `id` the call gives. The tools
 /// register it: what is typed into a terminal is judged against that directory.
-pub struct TerminalDirs(pub Box<dyn Fn(Option<&str>) -> Option<PathBuf> + Send + Sync>);
+pub struct TerminalDirs(pub Box<DirOfTerminal>);
 
 impl PermissionGate {
     pub fn new(
