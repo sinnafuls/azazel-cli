@@ -15,6 +15,9 @@ GitHub are its section here.
 - Of the ended background jobs, the 50 that ended last are kept, and up to 200 whose end has not been read.
 - Opening a chat that is already open in another window gives you a copy of it, with a notice, instead of two windows writing into one file. The copy has the chat's scratch files and sub-agent transcripts (newest first, up to 128 MB) and is removed on close if nothing was added to it.
 - A scheduled run for a chat that is open in a terminal is skipped. A one-time schedule ends with that reason.
+- When a command runs in another directory than the agent's, the approval says `runs in <dir>`.
+- The screens of the 16 terminal programs that ended last are kept, and `pty` needs no `id` while only one program is running.
+- `tools.call_timeout_secs` no longer applies to MCP tools, which have time limits of their own.
 
 ### Fixed
 
@@ -33,6 +36,16 @@ GitHub are its section here.
 - A request no longer hangs while another azazel process holds the login lock: `Esc` ends the wait, and after two minutes a login that still works is used or the error names the lock file.
 - Listing models no longer cuts off the renewal of a sign-in, which could sign you out.
 - Sessions with many sub-agents or background jobs use less memory, and long reasoning is drawn faster.
+- A command given a `cwd`, and text typed into a terminal, are checked in the directory they run in. A delete outside the project or a read of a secret file could pass without a question before.
+- Language servers, MCP servers and other helper programs no longer get the machine secret of a session started by `azazel serve`.
+- On Linux and macOS, commands end when azazel is killed or its terminal is closed, and what a background job left running ends with the job.
+- A background job counts as ended only once its output is in, and one ended by a signal says so.
+- Stopping a terminal program that ignores the hangup kills it after a second, on Linux and macOS.
+- An MCP server whose tools cannot be listed for a moment keeps the tools it had.
+- Signing in to an MCP server no longer connects one you have not approved.
+- Two azazel windows no longer renew the same MCP sign-in at once, which could sign you out.
+- An MCP server that prints text that is not UTF-8 to its error output keeps working.
+- A Cursor key that comes from a command is fetched again when Cursor refuses it.
 
 ## [0.54.7] - 2026-12-31
 
