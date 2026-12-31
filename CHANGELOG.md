@@ -21,7 +21,8 @@ GitHub are its section here.
 - On Windows, protected files can no longer be written without a question by adding dots, spaces or a stream name to their name.
 - Trust decisions survive a crash or two saves at once, and a `trust.json` that cannot be read is kept aside.
 - A full disk or a crash during a save no longer loses the earlier part of a chat or stops it from opening. azazel tells you when a chat cannot be saved, keeps trying, and tells you when it is saved again.
-- Reopening and browsing long chats uses less memory.
+- An empty chat is no longer deleted on close when another window has written to it.
+- Reopening and browsing long chats uses less memory: a chat of 600 turns takes about 70 MB to reopen instead of 103 MB.
 - Pressing `Esc` keeps the text the model had already written, in the conversation and in the session.
 - A long turn that Anthropic pauses goes on instead of ending as if it were complete.
 - A Gemini tool call that could not be read is tried again.
