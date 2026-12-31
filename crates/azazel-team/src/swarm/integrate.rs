@@ -3422,7 +3422,7 @@ mod tests {
     #[tokio::test]
     async fn what_is_in_the_users_tree_already_is_not_applied_again() {
         let fixture = Fixture::repository();
-        let mut integration = fixture.integration().await;
+        let integration = fixture.integration().await;
         let worker = integration.worker_worktree("s1", "w").await.unwrap();
         write(&worker.path, "a.txt", "by the swarm\n");
         write(&worker.path, "new.txt", "new\n");
