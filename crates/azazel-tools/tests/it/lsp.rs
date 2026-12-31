@@ -325,6 +325,20 @@ async fn rename_writes_the_servers_edit_and_keeps_the_agent_up_to_date() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_rename_is_not_written_through_a_link_that_leads_outside_the_project() {
+    let bench = bench();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("a.fk");
+    std::fs::write(&target, SOURCE).unwrap();
+    std::os::unix::fs::symlink(&target, bench.root().join("a.fk")).unwrap();
+    let rename = json!({ "action": "rename", "path": "a.fk", "line": 3, "column": 5, "new_name": "total" });
+    let refused = bench.err("lsp", rename).await;
+    assert!(refused.contains("outside the project"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), SOURCE);
+}
+
 #[tokio::test]
 async fn servers_stop_when_the_session_ends_and_start_again_on_demand() {
     let bench = bench();

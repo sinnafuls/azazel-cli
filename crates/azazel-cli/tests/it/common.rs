@@ -47,6 +47,15 @@ pub fn script_fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Records a `no` to "trust this project?" unless there is a decision, so that the interactive UI
+/// of a test starts without the question.
+pub fn decline_trust(home: &Path, project: &Path) {
+    let store = azazel_core::trust::TrustStore::new(home.join("trust.json"));
+    if store.decision(project).is_none() {
+        store.set(project, false).unwrap();
+    }
+}
+
 /// A scripted reply that says `text`.
 pub fn text(text: &str) -> Value {
     json!({ "reply": { "text": text } })

@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use azazel_agent::{ToolCtx, ToolOutput};
 use azazel_core::SessionStore;
@@ -154,7 +155,8 @@ pub fn display_path(base: &Path, path: &Path) -> String {
 }
 
 /// Writes through a temporary file in the same directory and renames it into place, keeping the
-/// permissions of the file being replaced.
+/// permissions of the file being replaced. A link stays a link and the file it leads to is
+/// written; a link that leads to no file is an error.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic_with(path, bytes, false)
 }
@@ -167,6 +169,25 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn write_atomic_with(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
+    // A secret never goes where a link points: the private form replaces the link.
+    let target;
+    let path = if !private && path.is_symlink() {
+        // A dangling link is refused: the permission check could not see where it leads.
+        target = azazel_core::paths::resolve(path)
+            .and_then(|real| std::fs::metadata(&real).map(|_| real))
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{} is a link that cannot be followed ({e}); write the file it should name instead",
+                        path.display()
+                    ),
+                )
+            })?;
+        &target
+    } else {
+        path
+    };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -182,7 +203,15 @@ fn write_atomic_with(path: &Path, bytes: &[u8], private: bool) -> io::Result<()>
             format!("{name}: a file name cannot contain `:`"),
         ));
     }
-    let tmp = path.with_file_name(format!(".{name}.azazel-tmp"));
+    // A private file keeps one name, so that the next write removes what a crash left of a
+    // secret. Others take a name of their own, so that two writes of one file do not meet.
+    let tmp = if private {
+        path.with_file_name(format!(".{name}.azazel-tmp"))
+    } else {
+        static WRITES: AtomicU64 = AtomicU64::new(0);
+        let n = WRITES.fetch_add(1, Ordering::Relaxed);
+        path.with_file_name(format!(".{name}.{}-{n}.azazel-tmp", std::process::id()))
+    };
     let written = (|| {
         if private {
             use std::io::Write;
@@ -198,7 +227,9 @@ fn write_atomic_with(path: &Path, bytes: &[u8], private: bool) -> io::Result<()>
             file.sync_all()?;
         } else {
             use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
+            // Never through a link somebody left under this name.
+            let _ = std::fs::remove_file(&tmp);
+            let mut file = std::fs::File::create_new(&tmp)?;
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
@@ -238,6 +269,51 @@ mod tests {
             std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_through_a_link_changes_its_target_and_keeps_the_link() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("real"), "old").unwrap();
+        symlink("real", at("link")).unwrap();
+        write_atomic(&at("link"), b"new").unwrap();
+        assert!(at("link").is_symlink());
+        assert_eq!(std::fs::read_to_string(at("real")).unwrap(), "new");
+
+        symlink("nothing", at("dangling")).unwrap();
+        symlink("loop", at("loop")).unwrap();
+        for name in ["dangling", "loop"] {
+            let error = write_atomic(&at(name), b"x").unwrap_err().to_string();
+            assert!(error.contains("cannot be followed"), "{error}");
+        }
+        assert!(!at("nothing").exists());
+
+        // The private form replaces the link and leaves its target alone.
+        write_atomic_private(&at("link"), b"secret").unwrap();
+        assert!(!at("link").is_symlink());
+        assert_eq!(std::fs::read_to_string(at("real")).unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_left_under_the_temporary_name_is_not_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "mine").unwrap();
+        // The first name is the private form's; the others are what the other form takes.
+        let pid = std::process::id();
+        let names = (0..64).map(|n| format!(".a.{pid}-{n}.azazel-tmp"));
+        for name in names.chain([".a.azazel-tmp".to_string()]) {
+            std::os::unix::fs::symlink(&outside, dir.path().join(name)).unwrap();
+        }
+        for write in [write_atomic, write_atomic_private] {
+            write(&dir.path().join("a"), b"theirs").unwrap();
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "mine");
+            assert!(!dir.path().join("a").is_symlink());
+        }
     }
 
     #[test]

@@ -311,6 +311,14 @@ pub fn patch_blocking(
         if std::fs::read_to_string(file).ok().as_deref() != Some(text) {
             return Err(format!("skill `{name}` changed since you read it; read it again"));
         }
+        // Writing would follow the link out of the skills folder, which this tool alone may
+        // write without a question.
+        if file.is_symlink() {
+            return Err(format!(
+                "skill `{name}`: {} is a link; edit the file it leads to",
+                file.display()
+            ));
+        }
         wrote = true;
         write_atomic(file, patched.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))?;
         state.seal(name, patched);
@@ -626,6 +634,24 @@ mod tests {
         assert!(out.is_error && out.text_content().contains("exists already"));
         let out = f.run(create("Bad Name")).await;
         assert!(out.is_error && out.text_content().contains("not a skill name"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_skill_file_that_is_a_link_is_not_patched() {
+        let f = fixture();
+        f.run(create("ship-it")).await;
+        let file = f.skills.join("ship-it").join("SKILL.md");
+        let elsewhere = f.skills.with_file_name("elsewhere.md");
+        std::fs::rename(&file, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        f.registry.refresh();
+        f.read("ship-it");
+        let before = std::fs::read_to_string(&elsewhere).unwrap();
+        let patch = json!({"action": "patch", "name": "ship-it", "old": "1. build", "new": "1. test"});
+        let out = f.run(patch).await;
+        assert!(out.is_error, "{}", out.text_content());
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), before);
     }
 
     #[tokio::test]

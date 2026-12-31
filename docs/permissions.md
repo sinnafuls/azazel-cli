@@ -100,7 +100,9 @@ A rule is `tool` or `tool(pattern)`. The tool part is a glob over tool names, so
 | `http` | `domain:<host>` as for `web_fetch`, and `auth:<service>` (a glob over the name) when the request would carry a credential stored with `azazel secrets add`. An `allow` has to cover both subjects. | `http(domain:api.github.com)`, `http(auth:github)` |
 | Any other tool | A glob over the tool's subject, if it has one (for `screen`, the action name) | `screen`, `screen(capture)` |
 
-The `allow`, `ask` and `deny` arrays concatenate across config layers (home, project, `config.local.toml`, environment). A project's `permissions.allow` is ignored until the project is trusted, and so are `additional_dirs` and `mode = "bypass"`; its `ask` and `deny` always apply. See [configuration](configuration.md).
+The `allow`, `ask` and `deny` arrays concatenate across config layers (home, project, `config.local.toml`, environment). A project's `permissions.allow` is ignored until the project is trusted, and so are `additional_dirs` and a `mode` looser than the layers under it give (`plan` is the strictest, then `manual`, `accept-edits`, `auto`, `bypass`); its `ask` and `deny` always apply. See [configuration](configuration.md).
+
+A file tool writes through a symbolic link to the file it leads to. A `deny` or `ask` rule applies when it matches the link or that file; an `allow` rule or session grant for a write has to cover that file.
 
 ### Shell commands
 
@@ -169,12 +171,17 @@ File-writing tools ask before touching:
 
 - anything inside a `.git` directory;
 - `<project>/.azazel/config*.toml`;
+- the project's `<project>/.azazel/models.yml`, `<project>/.azazel/mcp.json` and `<project>/.mcp.json`, which name
+  programs azazel runs and where it sends requests, and copies of them inside `<project>/.azazel/`;
 - every folder skills are loaded from: the project's `<project>/.azazel/skills/`, `<project>/.claude/skills/` and `<project>/.agents/skills/`, `~/.claude/skills/` and `~/.agents/skills/`, the skill folders of installed packages, of `--skill` and of `-e` (as the session holds them), the state file `<project>/.azazel/skills-state*` that says who made each skill, and copies of these folders inside `<project>/.azazel/` (an agent's worktree, `.azazel/worktrees/<id>/.azazel/skills/`);
 - the project's Luau extensions `<project>/.azazel/extensions/` and custom commands `<project>/.azazel/commands/` and
   `<project>/.claude/commands/`, the command folders of packages and `-e`, and copies of these inside
   `<project>/.azazel/`;
 - anything under `~/.azazel/`;
 - shell profiles: `.bashrc`, `.bash_profile`, `.zshrc`, `.zprofile`, `.profile`, `profile.ps1`, `Microsoft.PowerShell_profile.ps1`.
+
+On Windows these names also count written with trailing dots or spaces, or with a stream after a colon
+(`config.toml::$DATA`), since Windows opens the same file.
 
 These prompts have no "always allow" choice, and no allow rule or `auto` mode removes them. Only `bypass` does.
 
@@ -186,7 +193,7 @@ Why the skill and extension folders are protected:
 - A skill's `allowed-tools` is honoured once the project is trusted, so a tool that could write one could write
   itself permissions.
 - Only the `skill_write` tool may write in `.azazel/skills/`, without asking, because an agent's skill gains no
-  permissions. It never writes the state file or the other folders.
+  permissions. It never writes the state file or the other folders, and does not patch a file that is a link.
 - In `plan` mode these writes are refused, not asked about.
 
 ## Secret files

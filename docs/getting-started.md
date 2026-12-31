@@ -128,8 +128,8 @@ To try a model without saving anything:
 azazel --model <provider>/<model-id>
 ```
 
-If the project contains configuration that can run commands (hooks, extensions, MCP servers and similar), azazel
-asks once whether you trust it. See [trust](configuration.md#trust).
+The first time you open azazel in a folder it asks whether you trust the project. Trust lets the project's
+configuration run commands (hooks, extensions, MCP servers and similar); with no, azazel goes on without it. See [trust](configuration.md#trust).
 
 Coming from pi, omp, jcode, Claude Code, Codex CLI, Hermes, OpenCode, Gemini CLI, Qwen Code, Kimi CLI, Mistral Vibe, DeepSeek TUI, Continue, Crush, Goose, Cline, Roo Code, Kilo Code, Aider, OpenClaw, Antigravity CLI, GitHub Copilot CLI or Cloudroom? `azazel migrate --dry-run` shows what `azazel migrate`
 would bring over: models and roles, API keys, skills, commands, agents, MCP servers, rules, settings,

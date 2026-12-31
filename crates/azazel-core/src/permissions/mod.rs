@@ -287,20 +287,35 @@ fn is_shell_profile(parts: &[impl AsRef<str>]) -> bool {
             .any(|w| w[0].as_ref() == ".config" && w[1].as_ref() == "fish" && w[2].as_ref() == "conf.d")
 }
 
+/// The name Windows opens for one component of a path, in lower case: without an alternate data
+/// stream, invisible characters, and trailing dots and spaces.
+fn windows_name(part: &str) -> String {
+    let part = part.split(':').next().unwrap_or_default();
+    let part: String = part.chars().filter(|&c| !crate::ui::is_hidden_char(c)).collect();
+    part.trim_end_matches(['.', ' ']).to_ascii_lowercase()
+}
+
+/// `text`, a normalised path, with each component as Windows opens it (see [`windows_name`]).
+/// Drive letters stay, and so does a component that would be left empty.
+fn as_windows_opens(text: &str) -> String {
+    text.split('/')
+        .map(|part| {
+            let drive = part.len() == 2 && part.ends_with(':');
+            match windows_name(part) {
+                name if drive || name.is_empty() => part.to_string(),
+                name => name,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// A protected name on a PC or for a PC: anything below a `.git` or `.azazel` folder, and shell
 /// profiles. Judged by the name alone, in the spellings Windows treats alike: either separator,
 /// any case, trailing dots and spaces, and an alternate data stream (`.git:x`).
 pub fn pc_protected(subject: &str) -> bool {
     let text = subject.strip_prefix(PC_PATH).unwrap_or(subject);
-    let parts: Vec<String> = text
-        .split(['/', '\\'])
-        .map(|part| {
-            let part = part.split(':').next().unwrap_or_default();
-            // Invisible characters do not change the name Windows opens.
-            let part: String = part.chars().filter(|&c| !crate::ui::is_hidden_char(c)).collect();
-            part.trim_end_matches(['.', ' ']).to_ascii_lowercase()
-        })
-        .collect();
+    let parts: Vec<String> = text.split(['/', '\\']).map(windows_name).collect();
     // `GIT~1` is the short name Windows gives `.git`.
     let short = |p: &str, stem: &str| {
         p.strip_prefix(stem)
@@ -374,6 +389,21 @@ impl Rule {
         self.lists_tool(tool)
             || (matches!(tool, "skill_write" | SECRET_FORM_TOOL)
                 && (self.names("write") || self.names("edit")))
+    }
+
+    /// [`Rule::matches_subject`] for a rule that lets the call through. A file tool writes
+    /// through a link, so for a write the file the link leads to has to be covered, not the name
+    /// of the link.
+    fn permits(&self, call: &Call<'_>, subject: &str, ctx: &MatchCtx<'_>) -> bool {
+        let through_link = call.access == Access::Write
+            && subject_kind(call.tool) == SubjectKind::Path
+            && !subject.starts_with(PC_PATH)
+            && ctx.absolute(subject).is_symlink();
+        if through_link {
+            let real = ctx.resolve(subject).to_string_lossy().into_owned();
+            return self.matches_subject(call.tool, &real, ctx);
+        }
+        self.matches_subject(call.tool, subject, ctx)
     }
 
     /// Whether this rule covers one subject of a call to `tool`. A rule without a pattern covers
@@ -799,10 +829,10 @@ impl PermissionState {
         let unparsed_shell = call.shell.is_some_and(|analysis| !analysis.parsed);
         let covered = !unparsed_shell
             && !call.subjects.is_empty()
-            && call.subjects.iter().all(|subject| {
-                mine.iter()
-                    .any(|grant| grant.matches_subject(call.tool, subject, ctx))
-            });
+            && call
+                .subjects
+                .iter()
+                .all(|subject| mine.iter().any(|grant| grant.permits(call, subject, ctx)));
         if covered {
             return Ok(());
         }
@@ -1039,6 +1069,15 @@ impl PermissionState {
         path.strip_prefix(&dir).is_some_and(|rest| rest.starts_with('/'))
     }
 
+    fn same(a: &Path, b: &Path) -> bool {
+        let (a, b) = (normal(a), normal(b));
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(&b)
+        } else {
+            a == b
+        }
+    }
+
     /// Writes to these always need the user's say-so: git internals, azazel's own config and state,
     /// shell profiles, every folder of skills the session loads (the project's, packages', `--skill`
     /// and `-e`, `~/.claude` and `~/.agents`) together with the file that says who made them (a
@@ -1055,7 +1094,12 @@ impl PermissionState {
             "/.azazel/extensions/",
             "/.azazel/commands/",
         ];
-        let text = normal(path);
+        let mut text = normal(path);
+        // A file that does not exist yet has not had its spelling settled by the disk.
+        if cfg!(windows) {
+            text = as_windows_opens(&text);
+        }
+        let path = Path::new(&text);
         let name = text.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
         let dot_azazel = self.project_root.join(".azazel");
         let in_dot_azazel = Self::under(path, &dot_azazel);
@@ -1066,6 +1110,12 @@ impl PermissionState {
         let skill_state = in_dot_azazel
             && path.parent().is_some_and(|p| normal(p).ends_with("/.azazel"))
             && name.starts_with("skills-state");
+        // They name programs azazel runs, and where it sends requests.
+        let project_servers = (in_dot_azazel
+            && path.parent().is_some_and(|p| normal(p).ends_with("/.azazel"))
+            && (name == "models.yml" || name == "mcp.json"))
+            || (name == ".mcp.json"
+                && (in_dot_azazel || path.parent().is_some_and(|p| Self::same(p, &self.project_root))));
         // Copies of the project's folders, as an agent's worktree under `.azazel/worktrees` has.
         let lower = if cfg!(windows) {
             text.to_ascii_lowercase()
@@ -1088,6 +1138,7 @@ impl PermissionState {
         text.split('/').any(|part| part == ".git")
             || project_config
             || skill_state
+            || project_servers
             || skills
             || Self::under(path, &self.home)
             || is_shell_profile(&text.to_ascii_lowercase().split('/').collect::<Vec<_>>())
@@ -1509,7 +1560,7 @@ impl PermissionState {
         let allows = |subject: &str| {
             rules
                 .iter()
-                .any(|r| r.kind == RuleKind::Allow && r.rule.matches_subject(call.tool, subject, &ctx))
+                .any(|r| r.kind == RuleKind::Allow && r.rule.permits(call, subject, &ctx))
         };
         let unparsed_shell = call.shell.is_some_and(|analysis| !analysis.parsed);
         let by_rule = !unparsed_shell

@@ -9,7 +9,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use crate::common::lines_of;
+use crate::common::{decline_trust, lines_of};
 use azazel_protocol::Frame;
 use serde_json::{Value, json};
 
@@ -1270,6 +1270,7 @@ fn interactive_in(
 ) -> (String, Box<dyn portable_pty::Child + Send + Sync>) {
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
+    decline_trust(&sandbox.home(), &sandbox.project());
     // The interactive UI needs a terminal.
     let pair = native_pty_system()
         .openpty(PtySize {

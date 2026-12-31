@@ -110,7 +110,7 @@ pub fn now() -> i64 {
 static UPDATE: Mutex<()> = Mutex::new(());
 
 /// How many times a change tries for the locks, and how long it waits between tries.
-const LOCK_TRIES: u32 = 20;
+pub(crate) const LOCK_TRIES: u32 = 20;
 const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Runs `run` holding the process-wide lock and the advisory lock `lock`, as the credential file
@@ -118,7 +118,7 @@ const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 /// waiting for it, so a change that waits blocks no other one of this process. This sleeps: call it where blocking is fine
 /// (`spawn_blocking` in async code). The lock file is never beside a project's files: callers keep
 /// it in the azazel home.
-fn locked<R>(lock: &Path, tries: u32, run: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
+pub(crate) fn locked<R>(lock: &Path, tries: u32, run: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
     if let Some(dir) = lock.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -148,7 +148,7 @@ fn locked<R>(lock: &Path, tries: u32, run: impl FnOnce() -> io::Result<R>) -> io
     Err(io::Error::new(
         io::ErrorKind::WouldBlock,
         format!(
-            "another azazel process is changing the skill state ({}); try again in a moment",
+            "another azazel process holds the lock {}; try again in a moment",
             lock.display()
         ),
     ))
@@ -192,7 +192,7 @@ fn not_valid(path: &Path) -> io::Error {
 }
 
 /// Written to a temporary file of this process in the same directory, then renamed into place.
-fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

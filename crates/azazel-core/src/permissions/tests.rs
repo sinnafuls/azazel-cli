@@ -2704,3 +2704,57 @@ fn a_device_path_outside_the_project_counts_as_a_share() {
     }
     assert!(!f.state.is_outside_share(&f.paths.project_root.join("x.env")));
 }
+
+#[test]
+fn the_files_that_name_servers_and_models_are_protected() {
+    let f = fixture("");
+    f.state.set_mode(PermissionMode::Auto);
+    for path in [".azazel/models.yml", ".azazel/mcp.json", ".mcp.json"] {
+        for tool in ["write", "edit", "patch"] {
+            let v = verdict(&f, tool, Access::Write, path);
+            assert!(prompts(&v), "{tool} {path}: {v:?}");
+        }
+    }
+    for path in ["models.yml", "mcp.json", "docs/.mcp.json"] {
+        let v = verdict(&f, "write", Access::Write, path);
+        assert!(allowed(&v), "{path}: {v:?}");
+    }
+}
+
+/// Windows creates `config.toml` for each of these. Elsewhere they are other files.
+#[test]
+fn other_spellings_of_a_protected_name_count_on_windows() {
+    let f = fixture("");
+    f.state.set_mode(PermissionMode::Auto);
+    for path in [
+        ".azazel/config.local.toml.",
+        ".azazel/config.local.toml::$DATA",
+        ".azazel./config.local.toml",
+        ".azazel /models.yml",
+        ".mcp.json.",
+        ".git./hooks/pre-commit",
+    ] {
+        let v = verdict(&f, "write", Access::Write, path);
+        assert_eq!(prompts(&v), cfg!(windows), "{path}: {v:?}");
+    }
+    // The file tools trim a path everywhere, so this one names the file itself on any system.
+    let v = verdict(&f, "write", Access::Write, ".azazel/config.local.toml  ");
+    assert!(prompts(&v), "{v:?}");
+}
+
+/// A file tool writes through a link, so a rule that lets a write through has to cover the file
+/// the link leads to.
+#[cfg(unix)]
+#[test]
+fn an_allow_rule_does_not_reach_through_a_link() {
+    let f = fixture("[permissions]\nallow = [\"write(src/**)\"]\n");
+    let root = &f.paths.project_root;
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/real"), "x").unwrap();
+    std::fs::write(root.join("other"), "x").unwrap();
+    std::os::unix::fs::symlink("real", root.join("src/inside")).unwrap();
+    std::os::unix::fs::symlink("../other", root.join("src/outside")).unwrap();
+    assert!(allowed(&verdict(&f, "write", Access::Write, "src/real")));
+    assert!(allowed(&verdict(&f, "write", Access::Write, "src/inside")));
+    assert!(prompts(&verdict(&f, "write", Access::Write, "src/outside")));
+}

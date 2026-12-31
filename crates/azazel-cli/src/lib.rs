@@ -207,8 +207,8 @@ fn log_targets(level: tracing::Level) -> tracing_subscriber::filter::Targets {
         .with_target("rmcp", level.min(tracing::Level::INFO))
 }
 
-/// Whether this run may execute what the project's configuration asks for. A project that has
-/// such configuration and no recorded decision is asked about once, when a person is present.
+/// Whether this run may execute what the project's configuration asks for. A project with no
+/// recorded decision is asked about once, when a person is present.
 pub(crate) fn project_trust(cli: &Cli, paths: &Paths, interactive: bool) -> bool {
     if cli.trust {
         return true;
@@ -216,6 +216,9 @@ pub(crate) fn project_trust(cli: &Cli, paths: &Paths, interactive: bool) -> bool
     let store = TrustStore::new(paths.trust_file());
     if let Some(decided) = store.decision(&paths.project_root) {
         return decided;
+    }
+    if !interactive {
+        return false;
     }
     let options = LoadOptions {
         trusted: false,
@@ -227,17 +230,22 @@ pub(crate) fn project_trust(cli: &Cli, paths: &Paths, interactive: bool) -> bool
         Err(_) => (true, Default::default()),
     };
     let reasons = needs_trust(paths, compat, &tools);
-    if reasons.is_empty() || !interactive {
-        return false;
+    println!("{}", paths.project_root.display());
+    if !reasons.is_empty() {
+        println!("Trust would turn on:");
+        for reason in &reasons {
+            println!("  - {reason}");
+        }
     }
-    println!("{} has:", paths.project_root.display());
-    for reason in &reasons {
-        println!("  - {reason}");
-    }
+    println!("With no, azazel goes on without the project's settings that need trust.");
     print!("Trust this project? Its config can run commands. [y/N] ");
     let _ = std::io::stdout().flush();
     let mut answer = String::new();
-    if std::io::stdin().read_line(&mut answer).is_err() {
+    // A closed input is no answer: nothing is recorded.
+    if std::io::stdin()
+        .read_line(&mut answer)
+        .map_or(true, |read| read == 0)
+    {
         return false;
     }
     let trusted = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");

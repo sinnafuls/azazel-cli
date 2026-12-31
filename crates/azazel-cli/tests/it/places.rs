@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::common::git;
+use crate::common::{decline_trust, git};
 use azazel_core::process::Shell;
 use azazel_tools::pty::{Key, Mods};
 use azazel_tools::{Terminal, Terminals};
@@ -165,6 +165,7 @@ impl Setup {
     }
 
     fn start(&self, cwd: &Path, rest: &str) -> Arc<Terminal> {
+        decline_trust(&self.home(), cwd);
         let shell = Shell::resolve("powershell");
         self.terminals
             .start(
@@ -293,6 +294,8 @@ fn open_lists_the_sessions_of_every_project_and_goes_to_the_one_chosen() {
         std::fs::create_dir_all(project.join(".azazel")).unwrap();
     }
     setup.print(&first, "work of the first project");
+    // `/open` goes there: it has its answer too.
+    decline_trust(&setup.home(), &first);
 
     let terminal = setup.start(&second, "");
     shows(&terminal, "mock/lead");

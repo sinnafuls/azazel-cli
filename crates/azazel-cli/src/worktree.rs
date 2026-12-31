@@ -351,13 +351,18 @@ pub async fn remove(cwd: &Path, dir: &Path, name: &str, force: bool) -> Result<S
     })
 }
 
-/// A worktree of a project the user trusts is trusted too: it holds the same configuration.
+/// A worktree takes the decision about its project: it holds the same configuration, so the
+/// user is not asked again. A no does not replace what was decided about the worktree itself.
 pub fn inherit_trust(paths: &Paths, worktree: &Path) {
     let store = TrustStore::new(paths.trust_file());
-    if store.decision(&paths.project_root) == Some(true)
-        && let Err(e) = store.set(&canonical(worktree), true)
+    let Some(trusted) = store.decision(&paths.project_root) else {
+        return;
+    };
+    let worktree = canonical(worktree);
+    if (trusted || store.decision(&worktree).is_none())
+        && let Err(e) = store.set(&worktree, trusted)
     {
-        tracing::warn!("could not trust {}: {e}", worktree.display());
+        tracing::warn!("could not record trust for {}: {e}", worktree.display());
     }
 }
 
@@ -476,6 +481,24 @@ mod tests {
         let said = remove(&root, &dir, "work", false).await.unwrap();
         assert!(said.contains("is kept"), "{said}");
         assert_eq!(git_ok(&root, &["branch", "--list", "azazel/work"]), "azazel/work");
+    }
+
+    #[test]
+    fn a_worktree_takes_the_decision_about_its_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, other) = (tmp.path().join("proj"), tmp.path().join("wt"));
+        std::fs::create_dir_all(root.join(".azazel")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let paths = Paths::discover(&root, Some(&tmp.path().join("home").to_string_lossy()));
+        let store = TrustStore::new(paths.trust_file());
+        inherit_trust(&paths, &other);
+        assert_eq!(store.decision(&other), None);
+        store.set(&paths.project_root, false).unwrap();
+        inherit_trust(&paths, &other);
+        assert_eq!(store.decision(&other), Some(false));
+        store.set(&other, true).unwrap();
+        inherit_trust(&paths, &other);
+        assert_eq!(store.decision(&other), Some(true));
     }
 
     #[tokio::test]

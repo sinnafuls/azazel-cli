@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use azazel_agent::agent::ABORTED_TEXT;
 use azazel_agent::{Access, Timeout, Tool, ToolCtx, ToolOutput, ToolPolicy};
 use azazel_core::config::{LspInstall, LspServerConfig, WriteSeverity};
+use azazel_core::paths::canonical;
 use azazel_core::tracker::Splice;
 use azazel_core::{
     Command, CommandHandler, CommandOutcome, Event, EventHandler, EventKind, ExtCtx, ExtError, Extension,
@@ -1277,7 +1278,9 @@ impl LspTool {
         let mut files: Vec<(PathBuf, Vec<TextEdit>)> = Vec::new();
         let mut add = |uri: &Uri, edits: Vec<TextEdit>| -> Result<(), String> {
             let path = uri_to_path(uri).ok_or_else(|| format!("{} is not a file", uri.as_str()))?;
-            if below(root, &path).is_none() {
+            // A write goes through a link, so a link is judged by where it leads.
+            let leads_out = path.is_symlink() && below(&canonical(root), &canonical(&path)).is_none();
+            if below(root, &path).is_none() || leads_out {
                 return Err(format!(
                     "the {what} would change {}, which is outside the project; nothing was changed",
                     path.display()

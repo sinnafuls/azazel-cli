@@ -34,6 +34,7 @@ fn ask(script: &Value, prompt: &str, wanted: &str) -> (String, Duration) {
     let project = dir.path().join("project");
     std::fs::create_dir_all(project.join(".azazel")).unwrap();
     std::fs::write(dir.path().join("script.json"), script.to_string()).unwrap();
+    super::common::decline_trust(&dir.path().join("home"), &project);
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 30,
@@ -125,6 +126,7 @@ fn an_unterminated_paste_does_not_freeze_a_question() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");
     std::fs::create_dir_all(project.join(".azazel")).unwrap();
+    super::common::decline_trust(&dir.path().join("home"), &project);
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 40,
