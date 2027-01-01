@@ -1394,6 +1394,31 @@ async fn a_question_asked_on_the_side_is_answered_while_the_agent_keeps_working(
     assert_eq!(asked.input + asked.output, 15);
 }
 
+/// Print mode ends when the lead is idle with nothing to come: a message must count from the
+/// moment it is sent. One thread, so the lead cannot have taken it before it is looked for.
+#[tokio::test]
+async fn a_message_to_an_idle_lead_counts_before_the_lead_has_taken_it() {
+    let mut bench = Bench::new(1, false).await;
+    bench.mock.push("lead", MockStep::text("hello"));
+    bench.mock.push("lead", MockStep::text("woken"));
+    bench.run("hi").await;
+    let runs = bench.lead.status().runs;
+    assert!(!bench.lead.goes_on_after(runs));
+
+    assert!(bench.team.post("lead", "the script ended".to_string()));
+    assert!(bench.lead.goes_on_after(runs));
+
+    bench.until_idle().await;
+    assert!(bench.lead.goes_on_after(runs), "it has answered since");
+    assert!(!bench.lead.goes_on_after(runs + 1));
+    let asked = bench.mock.requests_for("lead");
+    let last = user_texts(&asked.last().unwrap().messages);
+    assert!(
+        last.iter().any(|text| text.contains("the script ended")),
+        "{last:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_says_how_it_reached_a_queued_a_busy_and_an_idle_agent() {
     let bench = Bench::new(1, false).await;

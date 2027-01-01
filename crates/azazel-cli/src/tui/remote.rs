@@ -941,6 +941,8 @@ impl Backend for Remote {
         let state = self.state();
         AgentStatus {
             busy: state.busy,
+            // Not part of what a session tells; only who drives the agent itself counts its runs.
+            runs: 0,
             turn: state.turn,
             model: state.model.as_deref().and_then(|model| model.parse().ok()),
             via: state.via.as_deref().and_then(|via| via.parse().ok()),

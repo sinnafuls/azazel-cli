@@ -85,6 +85,8 @@ pub async fn run_work(
     on_event: &mut (dyn FnMut(&str, &AgentEvent) + Send),
 ) -> Result<Ended, String> {
     let mut events = active.lead.subscribe();
+    // The lead's runs whose start has been read from `events`.
+    let mut runs = active.lead.status().runs;
     let team = app.registry.services.get::<Team>();
     let mut team_events = team.as_ref().map(|team| team.subscribe());
     match work {
@@ -128,12 +130,13 @@ pub async fn run_work(
         }
         on_event(&lead, &event);
         match event {
+            AgentEvent::AgentStart => runs += 1,
             AgentEvent::MessageEnd { message, .. } => answer = message.answer_text(&mut carried),
             AgentEvent::Idle { stop } => {
                 // Agents still at work will report to the lead, which then goes on.
                 // So will a swarm, which is also busy between its workers.
                 let swarm = app.registry.services.get::<SwarmRunner>().is_some_and(|swarm| {
-                    swarm.is_busy() || swarm.is_started() && *active.lead.steering().borrow() > 0
+                    swarm.is_busy() || swarm.is_started() && active.lead.goes_on_after(runs)
                 });
                 let pending = stop != StopReason::Aborted
                     && (swarm

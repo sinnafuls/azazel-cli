@@ -33,6 +33,7 @@ GitHub are its section here.
 - Reopening and browsing long chats uses less memory: a chat of 600 turns takes about 70 MB to reopen instead of 84 MB.
 - On Windows, a large paste shows up at once: 512 KB takes half a second instead of a minute.
 - On Windows, emoji in pasted or typed text are no longer lost.
+- `azazel -p` no longer ends without the last answer when a background script finishes just as the model does.
 - Pressing `Esc` keeps the text the model had already written, in the conversation and in the session.
 - A long turn that Anthropic pauses goes on instead of ending as if it were complete.
 - A Gemini tool call that could not be read is tried again.

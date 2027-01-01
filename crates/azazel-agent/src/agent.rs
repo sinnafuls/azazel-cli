@@ -142,6 +142,8 @@ pub struct AgentConfig {
 #[derive(Debug, Clone, Default)]
 pub struct AgentStatus {
     pub busy: bool,
+    /// Runs begun so far, each announced by an [`AgentEvent::AgentStart`].
+    pub runs: u64,
     /// Request number within the current prompt.
     pub turn: u32,
     /// Model that answered most recently.
@@ -386,8 +388,13 @@ impl AgentHandle {
         // Every follow-up goes into the one queue, so they run in the order they were sent: one
         // sent through the channel while the agent was between runs could otherwise be
         // overtaken by one queued once the next run had begun. An idle agent is woken to look.
-        let busy = locked(&self.status).busy;
-        locked(&self.waiting).push_back(input);
+        let busy = {
+            // Under the queue's lock, which the agent holds when it finds the queue empty and
+            // stops being busy: one that is busy here still looks.
+            let mut waiting = locked(&self.waiting);
+            waiting.push_back(input);
+            locked(&self.status).busy
+        };
         if busy {
             return !self.commands.is_closed();
         }
@@ -455,6 +462,19 @@ impl AgentHandle {
         let mut status = locked(&self.status).clone();
         status.thinking = self.router.thinking(&status.chain, status.thinking_set);
         status
+    }
+
+    /// Whether the agent works, or has an input that will make it, now or since its run `seen`
+    /// (see [`AgentStatus::runs`]). For a reader of events that is at an `Idle`: the agent may
+    /// have taken its next input, or even answered it, since it emitted that.
+    pub fn goes_on_after(&self, seen: u64) -> bool {
+        // In this order: an input leaves its queue only once `busy` is set, and `busy` ends only
+        // after `runs` has counted the run.
+        if *self.steering.borrow() > 0 || !locked(&self.waiting).is_empty() {
+            return true;
+        }
+        let status = locked(&self.status);
+        status.busy || status.runs > seen
     }
 
     /// How many steering inputs wait for the agent's next step. It changes when one arrives
@@ -767,7 +787,12 @@ type Call = (String, String, Value);
 impl Actor {
     async fn run(mut self) {
         loop {
-            let next = locked(&self.inbox.follow_up).pop_front();
+            // Busy before an input leaves its queue, here and below: see `goes_on_after`.
+            let next = {
+                let mut waiting = locked(&self.inbox.follow_up);
+                locked(&self.core.status).busy = !waiting.is_empty();
+                waiting.pop_front()
+            };
             let command = match next {
                 Some(mut input) => {
                     // One run answers all of them, not one each.
@@ -784,6 +809,7 @@ impl Actor {
             match command {
                 AgentCmd::Prompt(input) | AgentCmd::FollowUp(input) => self.run_prompt(input).await,
                 AgentCmd::Steer(input) => {
+                    locked(&self.core.status).busy = true;
                     self.inbox
                         .steering
                         .send_modify(|pending| *pending = pending.saturating_sub(1));
@@ -804,10 +830,11 @@ impl Actor {
             }
             // Steering that came too late for the run it was meant for starts a run of its own;
             // what was only appended waits for the next prompt, as it asks for no reply.
-            if *self.inbox.steering.borrow() > 0
-                && let Some(steer) = self.inbox.take_steer()
-            {
-                locked(&self.inbox.follow_up).push_front(UserInput::blocks(steer.content));
+            if *self.inbox.steering.borrow() > 0 {
+                locked(&self.core.status).busy = true;
+                if let Some(steer) = self.inbox.take_steer() {
+                    locked(&self.inbox.follow_up).push_front(UserInput::blocks(steer.content));
+                }
             }
             {
                 let mut status = locked(&self.core.status);
@@ -914,7 +941,11 @@ impl Actor {
     fn begin(&mut self) -> CancellationToken {
         let cancel = CancellationToken::new();
         self.inbox.turn_cancel = cancel.clone();
-        locked(&self.core.status).busy = true;
+        {
+            let mut status = locked(&self.core.status);
+            status.busy = true;
+            status.runs += 1;
+        }
         self.running = Some(RunMark::new(self.core.hooks.clone(), self.core.info.clone()));
         self.core.emit(AgentEvent::AgentStart);
         cancel

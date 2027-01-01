@@ -181,6 +181,8 @@ pub async fn run(app: &App, active: &Active, what: What<'_>, format: OutputForma
         }
     }
     let mut events = active.lead.subscribe();
+    // The lead's runs whose start has been read from `events`.
+    let mut runs = active.lead.status().runs;
     let started = match prompt {
         Some((prompt, images)) => app
             .submit(active, prompt, images)
@@ -256,6 +258,7 @@ pub async fn run(app: &App, active: &Active, what: What<'_>, format: OutputForma
             let _ = writeln!(stdout, "{}", event_json(&lead, &event));
         }
         match event {
+            AgentEvent::AgentStart => runs += 1,
             AgentEvent::MessageEnd { message, .. } => answer = message.answer_text(&mut carried),
             AgentEvent::Idle {
                 stop: StopReason::Aborted,
@@ -286,8 +289,9 @@ pub async fn run(app: &App, active: &Active, what: What<'_>, format: OutputForma
                         Some(tokio::time::Instant::now() + wait + Duration::from_secs(10))
                     }
                 };
-                // A wake the lead has not read yet (a script that ended while it finished its turn).
-                let unread = *active.lead.steering().borrow() > 0;
+                // A wake the lead has not read yet, or has gone on with since this event (a script
+                // that ended while it finished its turn).
+                let unread = active.lead.goes_on_after(runs);
                 // A swarm checks and merges between its workers, and then messages the lead.
                 let swarm = app
                     .registry

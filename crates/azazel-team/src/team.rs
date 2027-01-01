@@ -1364,13 +1364,13 @@ The agent left these terminals running (use or stop them with the pty tool):
         let input = UserInput::text(text.clone());
         if target == LEAD {
             let (handle, _) = self.lead().ok_or("there is no lead to message")?;
-            let delivery = if handle.status().busy {
-                handle.steer(input);
-                Delivery::NextStep
-            } else {
-                handle.prompt(input);
-                Delivery::Woke
+            let delivery = match handle.status().busy {
+                true => Delivery::NextStep,
+                false => Delivery::Woke,
             };
+            // A steer starts a run of an idle agent too, and unlike a prompt it is counted as it is
+            // sent: print mode must not end before the lead has taken it.
+            handle.steer(input);
             self.lead_mail.store(true, Ordering::SeqCst);
             self.announce();
             return Ok(delivery);
