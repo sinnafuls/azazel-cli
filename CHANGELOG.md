@@ -31,6 +31,8 @@ GitHub are its section here.
 - A full disk or a crash during a save no longer loses the earlier part of a chat or stops it from opening. azazel tells you when a chat cannot be saved, keeps trying, and tells you when it is saved again.
 - An empty chat is no longer deleted on close when another window has written to it.
 - Reopening and browsing long chats uses less memory: a chat of 600 turns takes about 70 MB to reopen instead of 84 MB.
+- On Windows, a large paste shows up at once: 512 KB takes half a second instead of a minute.
+- On Windows, emoji in pasted or typed text are no longer lost.
 - Pressing `Esc` keeps the text the model had already written, in the conversation and in the session.
 - A long turn that Anthropic pauses goes on instead of ending as if it were complete.
 - A Gemini tool call that could not be read is tried again.

@@ -25,9 +25,9 @@ fn streamed_reply() -> Value {
     json!({ "lead": [{ "events": events }] })
 }
 
-/// A prompt is typed into the UI and `wanted` waits to be shown; returns what the terminal
-/// received from the moment the prompt was sent, and how long that took.
-fn ask(script: &Value, prompt: &str, wanted: &str) -> (String, Duration) {
+/// `keys` are typed into the UI, which shows them as `prompt`, and `wanted` waits to be shown;
+/// returns what the terminal received from the moment the prompt was sent, and how long that took.
+fn ask(script: &Value, keys: &str, prompt: &str, wanted: &str) -> (String, Duration) {
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
     let dir = tempfile::tempdir().unwrap();
@@ -90,7 +90,7 @@ fn ask(script: &Value, prompt: &str, wanted: &str) -> (String, Duration) {
     };
     let mut shown = String::new();
     read_until("mock/lead", &mut shown, &mut writer);
-    writer.write_all(prompt.as_bytes()).unwrap();
+    writer.write_all(keys.as_bytes()).unwrap();
     writer.flush().unwrap();
     let mut typed = String::new();
     read_until(prompt, &mut typed, &mut writer);
@@ -109,11 +109,29 @@ fn ask(script: &Value, prompt: &str, wanted: &str) -> (String, Duration) {
 /// before it draws, so a screen shows what the agent said now, not what it said seconds ago.
 #[test]
 fn a_fast_stream_is_not_drawn_once_per_event() {
-    let (shown, _) = ask(&streamed_reply(), "go", &format!("w{}", WORDS - 1));
+    let (shown, _) = ask(&streamed_reply(), "go", "go", &format!("w{}", WORDS - 1));
     // Every frame is one synchronized update.
     let frames = shown.matches("\x1b[?2026h").count();
     assert!(frames > 0, "the terminal showed no frames: {shown:?}");
     assert!(frames < WORDS / 10, "{frames} frames for {WORDS} events");
+}
+
+/// A character outside the basic plane arrives from a Windows console as two halves, each with a
+/// key release of its own, and must come out whole.
+#[test]
+fn an_emoji_in_the_input_is_kept() {
+    let script = json!({ "lead": [super::common::text("understood")] });
+    let prompt = "a\u{1F600}b";
+    // As Windows Terminal sends keys: `ESC [ key ; scan ; UTF-16 unit ; down ; state ; repeat _`.
+    let keys: String = match cfg!(windows) {
+        true => prompt
+            .encode_utf16()
+            .flat_map(|unit| [1, 0].map(|down| format!("\x1b[0;0;{unit};{down};0;1_")))
+            .collect(),
+        false => prompt.to_string(),
+    };
+    // Waits until the input shows the prompt as it was sent.
+    ask(&script, &keys, prompt, "understood");
 }
 
 /// A bracketed paste whose end never arrives (a terminal that lost it, or a paste cut short)

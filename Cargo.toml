@@ -326,7 +326,11 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 2 # third-party hot code (serde_json, syntect, image, unicode-*) stays fast in dev builds
 
-# crossterm 0.29 with one change (vendor/crossterm/src/event/source/unix/mio.rs): a bracketed paste
-# whose end never arrives is delivered after 1 s of silence instead of swallowing the keyboard (#21).
+# crossterm 0.29 with these changes:
+# - event/source/unix/mio.rs: a bracketed paste whose end never arrives is delivered after 1 s of
+#   silence instead of swallowing the keyboard (#21).
+# - event/source/windows.rs: all waiting console records are read at once, as one call per record
+#   makes a large paste take seconds.
+# - event/sys/windows/parse.rs: the key release between the halves of an emoji no longer loses it.
 [patch.crates-io]
 crossterm = { path = "vendor/crossterm" }

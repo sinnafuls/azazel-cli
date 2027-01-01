@@ -268,6 +268,9 @@ fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent>
                     // are handled by their virtual key codes above.
                     get_char_for_key(key_event).map(KeyCode::Char)
                 }
+                // The release of one half repeats it between the halves: taken for the other half,
+                // it would lose the character.
+                0xD800..=0xDFFF if !key_event.key_down => return None,
                 surrogate @ 0xD800..=0xDFFF => {
                     return Some(WindowsKeyEvent::Surrogate(surrogate));
                 }
