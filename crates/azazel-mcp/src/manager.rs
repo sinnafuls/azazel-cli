@@ -1574,12 +1574,10 @@ impl McpManager {
         if matches!(state, State::WaitingApproval | State::Rejected) {
             return Err(format!("MCP server `{name}` is {state}"));
         }
-        let http = client::http_client(&config)?;
         oauth::login(
             url,
             &config.oauth,
             self.0.credentials.clone(),
-            http,
             show_url,
             LOGIN_WAIT,
         )
