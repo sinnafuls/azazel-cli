@@ -719,7 +719,7 @@ The agent then works with it through `pty`:
 | `stop` | `id?` | Ends the program. Its last screen stays to be read |
 | `list` | | Every terminal of the session with its state and command |
 
-`id` may be left out while only one terminal is open.
+`id` may be left out while there is only one terminal, and for `read` also while only one is running.
 
 #### Keys and the screen
 
@@ -753,7 +753,8 @@ The agent then works with it through `pty`:
 #### Limits
 
 - At most eight programs run in terminals at once. They are ended when the session ends. The screens of the 16
-  that ended last are kept; the `id` of a `pty` call may be left out while one program is running.
+  that ended last are kept. `send` and `stop` need an `id` once there is more than one terminal, ended ones
+  included; `read` without an `id` takes the only running one.
 - `stop` sends a hangup; on Linux and macOS a program that goes on for a second after it is killed, with its
   process group.
 - `timeout_secs` of `shell` does not apply to an interactive command, and `background` cannot be combined with

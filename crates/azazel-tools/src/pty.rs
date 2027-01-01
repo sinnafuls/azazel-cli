@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use azazel_agent::{Access, Tool, ToolCtx, ToolOutput};
 use azazel_core::config::ProcessPriority;
-use azazel_core::process::{Shell, lower_running, lowered};
+use azazel_core::process::{Shell, following, lower_running, lowered};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -863,16 +863,18 @@ impl Terminals {
         all
     }
 
-    /// The terminal a call is about: the one it names, else the only one running, else the
-    /// only one there is.
-    pub(crate) fn target(&self, id: Option<&str>) -> Result<Arc<Terminal>, String> {
+    /// The terminal a call is about: the one it names, else the only one there is. A read may
+    /// also take the only one running among several; typing and stopping may not, as which one
+    /// that is can change while the user is asked. Never removed down to one once there are two
+    /// (see [`Self::forget_oldest_ended`]), so the sole terminal cannot be swapped either.
+    pub(crate) fn target(&self, id: Option<&str>, reading: bool) -> Result<Arc<Terminal>, String> {
         if let Some(id) = id {
             return self
                 .get(id.trim())
                 .ok_or_else(|| format!("no terminal named `{id}`; `list` shows them"));
         }
         let mut all = self.all();
-        if all.iter().filter(|terminal| terminal.running()).count() == 1 {
+        if reading && all.iter().filter(|terminal| terminal.running()).count() == 1 {
             all.retain(|terminal| terminal.running());
         }
         match all.as_slice() {
@@ -961,6 +963,8 @@ impl Terminals {
             ]
         };
         let (program, arguments) = lowered(&shell.program, &arguments, priority);
+        // One that ignores the hangup must not outlive azazel; `$$` and the terminal stay its own.
+        let (program, arguments) = following(program, arguments);
         let mut builder = CommandBuilder::new(&program);
         builder.args(&arguments);
         builder.cwd(cwd);
@@ -1087,8 +1091,9 @@ fn wait_or_kill(terminal: &Terminal, child: &mut (dyn Child + Send + Sync)) -> u
                 // The whole group, which the program leads: what it started goes with it.
                 #[cfg(unix)]
                 if let Some(pid) = child.process_id() {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-s", "KILL", "--", &format!("-{pid}")])
+                    // The shell's own `kill`: slim images have no program of that name.
+                    let _ = std::process::Command::new("/bin/sh")
+                        .args(["-c", r#"kill -9 -"$1""#, "sh", &pid.to_string()])
                         .stderr(std::process::Stdio::null())
                         .status();
                 }
@@ -1156,7 +1161,9 @@ impl PtyTool {
     }
 
     fn target(&self, input: &Value) -> Result<Arc<Terminal>, String> {
-        self.terminals.target(input.get("id").and_then(Value::as_str))
+        let reading = Self::action(input) == Some("read");
+        self.terminals
+            .target(input.get("id").and_then(Value::as_str), reading)
     }
 
     fn action(input: &Value) -> Option<&str> {
@@ -1217,7 +1224,7 @@ impl Tool for PtyTool {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["send", "read", "stop", "list"]},
-                "id": {"type": "string", "description": "The terminal, such as pty-1; may be left out while only one is running"},
+                "id": {"type": "string", "description": "The terminal, such as pty-1; may be left out while there is only one, and for read while only one is running"},
                 "text": {"type": "string", "description": "send: text to type; a line break presses Enter"},
                 "keys": {
                     "type": "array",
@@ -2030,7 +2037,18 @@ mod tests {
             ids.contains(&first.id) && !ids.contains(&"pty-2".to_string()),
             "{ids:?}"
         );
-        assert_eq!(terminals.target(None).unwrap().id, running.id);
+        // Reading takes the running one; typing and stopping want to be told which.
+        let terminals = Arc::new(terminals);
+        assert_eq!(terminals.target(None, true).unwrap().id, running.id);
+        let tool = PtyTool::new(terminals);
+        for action in ["send", "stop"] {
+            let input = json!({"action": action, "text": "x"});
+            assert!(tool.subjects(&input).is_empty(), "{action}");
+            let output = tool.call(input, &ctx(dir.path())).await;
+            assert!(output.text_content().starts_with("`id` is required"), "{action}");
+        }
+        assert!(running.running());
+        running.stop();
     }
 
     #[tokio::test]

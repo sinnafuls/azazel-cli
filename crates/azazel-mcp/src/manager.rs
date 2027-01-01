@@ -496,6 +496,12 @@ impl Drop for Inner {
     }
 }
 
+/// Text of a project's entry as it goes into a question: nothing in it may break out of its line.
+fn one_line(text: &str) -> String {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    text.replace(breaks, "?")
+}
+
 fn target(config: &ServerConfig) -> String {
     match &config.transport {
         Transport::Stdio { command, args, .. } => std::iter::once(command.as_str())
@@ -513,7 +519,7 @@ async fn fetch(
     inner: &Weak<Inner>,
     config: &ServerConfig,
     peer: &Peer<RoleClient>,
-) -> Result<(Vec<Arc<ProxyTool>>, Option<Vec<Prompt>>), String> {
+) -> Result<(Vec<Arc<ProxyTool>>, Option<Vec<Prompt>>), ConnectError> {
     let (server, limit) = (config.name.as_str(), config.timeout);
     let capabilities = peer.peer_info().map(|info| info.capabilities.clone());
     let mut tools = Vec::new();
@@ -527,8 +533,8 @@ async fn fetch(
                     .map(|tool| Arc::new(ProxyTool::new(inner.clone(), server, described(tool))))
                     .collect();
             }
-            Ok(Err(e)) => return Err(format!("could not list tools: {e}")),
-            Err(_) => return Err("listing tools timed out".to_string()),
+            Ok(Err(e)) => return Err(client::request_error("could not list tools", e)),
+            Err(_) => return Err(ConnectError::Retry("listing tools timed out".to_string())),
         }
     }
     let mut prompts = Some(Vec::new());
@@ -608,7 +614,7 @@ async fn supervise(weak: Weak<Inner>, name: String) {
         let attempt = match client::connect(&config, handler, &inner.credentials).await {
             Ok(running) => match inner.catalogue(&config, running.peer()).await {
                 Ok(catalog) => Ok((running, catalog)),
-                Err(why) => Err(ConnectError::Retry(why)),
+                Err(why) => Err(why),
             },
             Err(e) => Err(e),
         };
@@ -792,7 +798,7 @@ impl Inner {
         self: &Arc<Self>,
         config: &ServerConfig,
         peer: &Peer<RoleClient>,
-    ) -> Result<Catalog, String> {
+    ) -> Result<Catalog, ConnectError> {
         let listed = fetch(&Arc::downgrade(self), config, peer).await;
         let instructions = peer.peer_info().and_then(|info| info.instructions.clone());
         let known = self
@@ -812,13 +818,15 @@ impl Inner {
                 self.keep(config, &catalog);
                 Ok(catalog)
             }
-            Err(why) => match known.filter(|known| !known.tools.is_empty()) {
+            // Tools that were known do not make up for a login the server wants.
+            Err(ConnectError::Retry(why)) => match known.filter(|known| !known.tools.is_empty()) {
                 Some(known) => {
                     tracing::warn!("mcp server {}: {why}; the tools it had are kept", config.name);
                     Ok(known)
                 }
-                None => Err(why),
+                None => Err(ConnectError::Retry(why)),
             },
+            Err(refused) => Err(refused),
         }
     }
 
@@ -906,6 +914,10 @@ impl Inner {
         let (tools, prompts) = match fetch(&Arc::downgrade(self), &config, &peer).await {
             Ok(listed) => listed,
             Err(why) => {
+                let why = match why {
+                    ConnectError::NeedsAuth => format!("it needs a login: /mcp login {server}"),
+                    ConnectError::Fatal(why) | ConnectError::Retry(why) => why,
+                };
                 tracing::warn!("mcp server {server}: {why}; the tools it had are kept");
                 return;
             }
@@ -1190,16 +1202,25 @@ impl McpManager {
         let Some(ui) = self.0.services.get::<Ui>() else {
             return;
         };
-        let options: Vec<String> = waiting
-            .iter()
-            .map(|server| format!("{}: {}", server.name, server.target))
-            .collect();
+        // The answer is matched by these texts, so no two servers may share one.
+        let mut options: Vec<String> = Vec::new();
+        for server in &waiting {
+            let plain = one_line(&format!("{}: {}", server.name, server.target));
+            let mut option = plain.clone();
+            let mut number = 1;
+            while options.contains(&option) {
+                number += 1;
+                option = format!("{plain} ({number})");
+            }
+            options.push(option);
+        }
         // What else of an entry decides what runs, kept out of the options so they stay short.
         let base = self.base_dir();
         let also: Vec<String> = waiting
             .iter()
             .filter_map(|server| {
-                also_set(&self.0.config(&server.name)?, &base).map(|also| format!("{} {also}", server.name))
+                let also = also_set(&self.0.config(&server.name)?, &base)?;
+                Some(format!("{} {also}", one_line(&server.name)))
             })
             .collect();
         let question = Question {
@@ -1574,12 +1595,10 @@ impl McpManager {
         if matches!(state, State::WaitingApproval | State::Rejected) {
             return Err(format!("MCP server `{name}` is {state}"));
         }
-        let http = client::http_client(&config)?;
         oauth::login(
             url,
             &config.oauth,
             self.0.credentials.clone(),
-            http,
             show_url,
             LOGIN_WAIT,
         )
@@ -1611,15 +1630,13 @@ fn also_set(config: &ServerConfig, base: &std::path::Path) -> Option<String> {
     let Transport::Stdio { env, cwd, .. } = &config.transport else {
         return None;
     };
-    // The entry is the project's text: nothing in it may break out of its line.
-    let shown = |text: &str| text.replace(char::is_control, "?");
     let mut parts = Vec::new();
     if !env.is_empty() {
-        let names: Vec<String> = env.keys().map(|name| shown(name)).collect();
+        let names: Vec<String> = env.keys().map(|name| one_line(name)).collect();
         parts.push(format!("sets the environment variables {}", names.join(", ")));
     }
     if cwd != base {
-        parts.push(format!("runs in {}", shown(&cwd.display().to_string())));
+        parts.push(format!("runs in {}", one_line(&cwd.display().to_string())));
     }
     (!parts.is_empty()).then(|| parts.join(" and "))
 }
@@ -1811,6 +1828,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_login_wanted_at_listing_is_asked_for_and_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(matchers::body_partial_json(
+            serde_json::json!({ "method": "tools/list" }),
+        ))
+        .respond_with(ResponseTemplate::new(401).insert_header("WWW-Authenticate", "Bearer"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+        Mock::given(matchers::any())
+            .respond_with(answering)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let entry = serde_json::json!({ "s": { "type": "http", "url": server.uri() } });
+        let manager = manager_of(dir.path(), entry, Services::new());
+        manager.start();
+        until(&manager, |entry| {
+            entry.state != State::Connecting || entry.failures > 0
+        })
+        .await;
+        assert_eq!(manager.status()[0].state, State::NeedsAuth);
+        manager.shutdown();
+    }
+
+    #[tokio::test]
     async fn a_list_without_tools_is_believed_only_when_the_server_answered_it() {
         let server = listing_server(Arc::default()).await;
         let dir = tempfile::tempdir().unwrap();
@@ -1991,6 +2034,34 @@ mod tests {
         // The answer still belongs to the right server.
         let states: Vec<State> = manager.status().into_iter().map(|server| server.state).collect();
         assert_eq!(states, [State::Idle, State::Rejected]);
+    }
+
+    #[tokio::test]
+    async fn a_name_or_argument_adds_no_line_to_the_question_and_shares_no_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = Arc::new(Asked::default());
+        let services = Services::new();
+        services.insert(Arc::new(Ui(asked.clone())));
+        // The first two read the same once cleaned.
+        let entries = serde_json::json!({
+            "a\nb": { "command": "run", "env": { "X": "1" } },
+            "a?b": { "command": "run" },
+            "c": { "command": "run", "args": ["one\ntwo"] },
+        });
+        let manager = manager_of(dir.path(), entries, services);
+        for name in ["a\nb", "a?b", "c"] {
+            manager.0.update(name, |entry| {
+                entry.config.approval = Approval::Waiting;
+                entry.state = resting(&entry.config);
+            });
+        }
+        manager.ask_approvals().await;
+        let question = asked.0.lock().unwrap().remove(0);
+        assert_eq!(question.options, ["a?b: run", "a?b: run (2)", "c: run one?two"]);
+        assert_eq!(question.context.unwrap(), "a?b sets the environment variables X");
+        // Only the ticked one may start, not its look-alike.
+        let states: Vec<State> = manager.status().into_iter().map(|server| server.state).collect();
+        assert_eq!(states, [State::Idle, State::Rejected, State::Rejected]);
     }
 
     #[tokio::test]

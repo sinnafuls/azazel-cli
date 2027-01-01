@@ -135,7 +135,10 @@ impl Extension for CoreToolsExt {
         // What is typed into a terminal is judged against the directory its program started in.
         let typed_in = terminals.clone();
         r.service(Arc::new(TerminalDirs(Box::new(move |id| {
-            typed_in.target(id).ok().map(|terminal| terminal.cwd.clone())
+            typed_in
+                .target(id, false)
+                .ok()
+                .map(|terminal| terminal.cwd.clone())
         }))));
         r.service(tracker.clone());
         r.service(artifacts.clone());

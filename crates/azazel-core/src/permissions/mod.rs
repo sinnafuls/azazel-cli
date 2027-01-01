@@ -1284,6 +1284,12 @@ impl PermissionState {
     /// reached by a `cd` earlier in the line, is not seen.
     fn floor_refusal(&self, call: &Call<'_>, ctx: &MatchCtx<'_>) -> Option<String> {
         let (analysis, command) = (call.shell?, call.command?);
+        // Unix takes `..` from where a linked directory leads, Windows from its name. A share was
+        // refused before this.
+        let cwd = match cfg!(unix) {
+            true => canonical(ctx.cwd),
+            false => ctx.cwd.to_path_buf(),
+        };
         shell::recursive_delete_targets(command, analysis)
             .iter()
             .find_map(|(target, removes_links)| {
@@ -1317,7 +1323,7 @@ impl PermissionState {
                     return None;
                 }
                 if !path.starts_with('/') && !starts_with_drive(&path) {
-                    path = format!("{}/{path}", normal(ctx.cwd));
+                    path = format!("{}/{path}", normal(&cwd));
                 }
                 let written = fold(&path);
                 let (path, what) = match off_limits(&written, ctx.home) {
@@ -1360,6 +1366,17 @@ impl PermissionState {
                 .any(|s| self.is_outside_share(&ctx.absolute(s)))
         {
             return Err("credentials are not written to a network share outside the project".to_string());
+        }
+        // Also before anything resolves it: the checks below read scripts and follow links in the
+        // directory the model chose, which on a share talks to that server.
+        // The project's own share is in use already, above the launch folder too.
+        let root = &self.project_root;
+        let foreign =
+            |cwd: &Path| self.is_outside_share(cwd) && !Self::same(cwd, root) && !Self::under(cwd, root);
+        if call.shell.is_some() && call.cwd.is_some_and(foreign) {
+            return Err(
+                "commands are not run in a network share outside the project; `/add-dir` adds it".to_string(),
+            );
         }
         self.denied_by_rule(call, &ctx)?;
         self.within_grants(call, &ctx)?;

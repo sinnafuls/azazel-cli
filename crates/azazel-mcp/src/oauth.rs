@@ -34,6 +34,9 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a refresh waits for another one of the same login. Under the default limit of a
 /// request to a server.
 const REFRESH_WAIT: Duration = Duration::from_secs(30);
+/// The limit of one request of the OAuth flow. Under [`REFRESH_WAIT`]: a refresh is made while the
+/// lock all processes share is held, which a server that never answers must not keep.
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 20_000 });
 
 /// The `auth.json` key of a server's tokens: `mcp:<url>`.
 pub fn credential_key(url: &str) -> String {
@@ -212,6 +215,19 @@ fn describe(error: &AuthError) -> String {
     text
 }
 
+/// An OAuth manager for the server at `url`, with a client of its own: the server's has no limit
+/// on a whole request, as its responses stream.
+async fn manager(url: &str) -> Result<AuthorizationManager, String> {
+    let failed = |e: AuthError| format!("cannot set up OAuth for {url}: {}", describe(&e));
+    let http = azazel_ai::tls::client_builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| format!("could not set up the HTTP client: {e}"))?;
+    let mut manager = AuthorizationManager::new(url).await.map_err(failed)?;
+    manager.with_client(http).map_err(failed)?;
+    Ok(manager)
+}
+
 /// An HTTP client that sends (and refreshes) the stored tokens of the server at `url`.
 /// `Ok(None)` when nothing is stored for it.
 pub async fn authorized_client(
@@ -227,12 +243,7 @@ pub async fn authorized_client(
     if stored.is_none() {
         return Ok(None);
     }
-    let mut manager = AuthorizationManager::new(url)
-        .await
-        .map_err(|e| format!("cannot set up OAuth for {url}: {}", describe(&e)))?;
-    manager
-        .with_client(http.clone())
-        .map_err(|e| format!("cannot set up OAuth for {url}: {}", describe(&e)))?;
+    let mut manager = manager(url).await?;
     manager.set_credential_store(store);
     let usable = manager
         .initialize_from_store()
@@ -250,7 +261,6 @@ pub async fn login(
     url: &str,
     settings: &OAuthSettings,
     credentials: Arc<Credentials>,
-    http: reqwest::Client,
     show_url: &(dyn Fn(&str) + Send + Sync),
     wait: Duration,
 ) -> Result<(), String> {
@@ -267,12 +277,7 @@ pub async fn login(
         .map_err(|e| format!("cannot read the address of the OAuth redirect listener: {e}"))?
         .port();
 
-    let mut manager = AuthorizationManager::new(url)
-        .await
-        .map_err(|e| format!("cannot set up OAuth for {url}: {}", describe(&e)))?;
-    manager
-        .with_client(http)
-        .map_err(|e| format!("cannot set up OAuth for {url}: {}", describe(&e)))?;
+    let mut manager = manager(url).await?;
     manager.set_credential_store(AuthJsonStore::new(credentials, url));
     let resolution = manager
         .resolve_metadata()
@@ -685,6 +690,35 @@ mod tests {
 
         drop(held);
         assert!(second.acquire_refresh_guard().await.unwrap().is_some());
+    }
+
+    /// A server that takes the request and never answers must not keep a login, and with it the
+    /// lock of its refreshes, waiting for ever.
+    #[tokio::test]
+    async fn an_oauth_request_that_is_never_answered_ends() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let silent = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                open.push(stream);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = Arc::new(Credentials::new(dir.path().join("auth.json")));
+        let store = AuthJsonStore::new(Arc::clone(&credentials), &url);
+        store.save(stored(full_login())).await.unwrap();
+
+        let restored = async {
+            let http = azazel_ai::tls::client();
+            if let Ok(Some(client)) = authorized_client(&url, credentials, http).await {
+                assert!(client.get_access_token().await.is_err(), "the token had expired");
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), restored)
+            .await
+            .expect("the OAuth request did not end");
+        silent.abort();
     }
 
     async fn fetch(addr: std::net::SocketAddr, request_line: &str) -> String {

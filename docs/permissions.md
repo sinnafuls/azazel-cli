@@ -30,7 +30,8 @@ asks in `manual` and `accept-edits`.
 
 The relative paths of a command are judged in the directory it runs in: the `cwd` of the `shell` call, or the
 directory the program of a terminal was started in when text is typed into it. The approval says `runs in <dir>`
-when that is not the agent's own directory.
+when that is not the agent's own directory. On Windows a `shell` call whose `cwd` is a network share outside the
+project and the added directories is refused before anything looks into it.
 
 When azazel is started in a folder of the project (`foo/web` of a project in `foo`), that folder is the root: a write to `foo` or to a sibling folder is outside it and is asked about, as in Claude Code, until `--add-dir ..` or `/add-dir ..` adds it. Relative `additional_dirs` are still taken from the project root, where the configuration lives, and the project's `.azazel/config.toml` and the other [protected paths](#protected-paths) stay protected wherever you started. Started at the project root, nothing changes.
 
