@@ -1098,7 +1098,7 @@ every mode. `list` only reads. The tool is not in builds without background sess
 
 | Tool | Input | Behaviour |
 |---|---|---|
-| `session_recall` | `query?`, `regex?`, `range?`, `expand?`, `touched?`, `limit?` | Reads the agent's own conversation from the session file, including what [compaction](sessions-and-checkpoints.md#compaction) summarised away and tool results that were elided |
+| `session_recall` | `query?`, `regex?`, `range?`, `expand?`, `touched?`, `limit?`, `session?` | Reads the agent's own conversation from the session file, including what [compaction](sessions-and-checkpoints.md#compaction) summarised away and tool results that were elided; with `session`, [another chat of the project](#other-chats-of-the-project) |
 
 A long session keeps only a summary of its beginning and short notes in place of old tool results. The session
 file keeps everything, and `session_recall` reads it: the branch the conversation is on, from its first message
@@ -1113,6 +1113,7 @@ runs beside other read-only calls and may be repeated freely.
 | `range` | `[from, to]`: every entry between two ids, in full. An empty id is the start or the end of the conversation |
 | `touched` | `true` lists the files `read`, `write` and `edit` touched. A file that was read comes with the entries that hold what was read; a file that was written, with the entries whose call changed it. Failed calls are left out |
 | `limit` | Most entries returned: 10 for a search (at most 50), 20 for a range (at most 100) |
+| `session` | Look in another chat of this project instead: its id, or `all` for every other chat |
 
 Several inputs may be given in one call; each answers in its own section. A search returns one line per entry,
 `<id>  <who or what>: <the first matching line>`, and says how many entries matched when there are more than
@@ -1123,6 +1124,18 @@ Several inputs may be given in one call; each answers in its own section. A sear
 Entry ids are the ones the session file uses. An agent meets them in three places: an elided result
 (`[result elided: 8140 bytes; session_recall expand=1a2b3c4d]`), the note that ends a summary, and the ids in
 square brackets the summary puts after facts it shortened.
+
+### Other chats of the project
+
+Ask "how did we fix that last week?" and the agent can look it up: `session: "all"` with a `query` searches what
+you and the agent said in every other chat of the project, whichever of its folders the chat was started in. It
+returns the best messages, at most three of a chat, under the id and the name of their chat. Messages that hold
+more and rarer words come first, then the newest. It does not search tool results, the branches you rewound
+away from, or the notes azazel adds to your prompts, and it takes no input but `query` and `limit`.
+
+With the id of a chat as `session` (the start of it will do when it is unique), all other inputs work on that
+chat, tool results included. Chats of other projects cannot be read. What the agent reads goes to your model
+provider, like everything else in the conversation.
 
 ## Web
 

@@ -424,6 +424,11 @@ fn recall_summary(input: &Value) -> Option<String> {
     if input.get("touched").and_then(Value::as_bool) == Some(true) {
         parts.push("files touched".to_string());
     }
+    match text("session") {
+        None => {}
+        Some("all") => parts.push("in other chats".to_string()),
+        Some(id) => parts.push(format!("in chat {id}")),
+    }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
@@ -1537,6 +1542,10 @@ mod tests {
             "/fn \\w+/ · files touched"
         );
         assert_eq!(recall(json!({"expand": ["1a2b3c4d"]})), "entry 1a2b3c4d");
+        assert_eq!(
+            recall(json!({"query": "parser", "session": "all"})),
+            "parser · in other chats"
+        );
         assert_eq!(
             recall(json!({"expand": ["1a2b3c4d", "5e6f7a8b"], "range": ["", "9c0d1e2f"]})),
             "start to 9c0d1e2f · 2 entries"

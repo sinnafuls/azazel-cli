@@ -1,16 +1,18 @@
 //! `session_recall`: what the session file holds of the agent's own conversation, including what
 //! compaction summarised away and what eliding took out of old tool results. It reads the branch
-//! the conversation is on and changes nothing.
+//! the conversation is on and changes nothing. With `session` it looks in the project's other
+//! chats instead.
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use azazel_agent::compaction::RECALL_TOOL;
 use azazel_agent::{Access, Tool, ToolCtx, ToolOutput};
 use azazel_ai::{Block, Role};
 use azazel_core::SessionStore;
-use azazel_core::session::{Entry, EntryKind};
+use azazel_core::session::{ChatSearch, Entry, EntryKind};
 use azazel_core::transcript::activity;
 use regex::RegexBuilder;
 use serde::Deserialize;
@@ -24,6 +26,10 @@ const SEARCH_MAX: usize = 50;
 /// Entries a range returns when `limit` is not given, and the most it may ask for.
 const RANGE_LIMIT: usize = 20;
 const RANGE_MAX: usize = 100;
+/// Messages of one chat a search of every chat shows, so that one long chat does not fill it.
+const PER_CHAT: usize = 3;
+/// The `session` that stands for every other chat of the project.
+const EVERY_CHAT: &str = "all";
 /// Characters of a matching line shown with a search hit.
 const SNIPPET_CHARS: usize = 200;
 /// Entry ids listed per file by `touched`; the newest are kept.
@@ -47,6 +53,8 @@ struct Input {
     touched: bool,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    session: Option<String>,
 }
 
 /// One entry of the branch that holds something that was said.
@@ -313,14 +321,91 @@ fn hits_text(hits: &[(&Item, String)], limit: usize, order: &str) -> String {
     out
 }
 
+fn open_session(ctx: &ToolCtx) -> Result<Arc<SessionStore>, String> {
+    ctx.services
+        .get::<SessionStore>()
+        .ok_or_else(|| "no session is open".to_string())
+}
+
+/// What a search of the project's other chats found, a chat at a time.
+fn chats_text(found: &ChatSearch) -> String {
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let searched = format!("{} other chat{}", found.searched, plural(found.searched));
+    if found.chats.is_empty() {
+        return match found.searched {
+            0 => "this project has no other chat".to_string(),
+            _ => format!("nothing said in the {searched} of this project matches"),
+        };
+    }
+    let shown: usize = found.chats.iter().map(|chat| chat.hits.len()).sum();
+    let mut out = format!(
+        "{shown} of {} matching message{} in {searched} of this project, best first:\n",
+        found.matches,
+        plural(found.matches)
+    );
+    for chat in &found.chats {
+        out.push_str(&format!("\nchat {} · {}\n", chat.id, chat.title));
+        for hit in &chat.hits {
+            let day = hit.timestamp.get(..10).unwrap_or(&hit.timestamp);
+            out.push_str(&format!(
+                "{}  {} {day}: {}\n",
+                hit.entry_id, hit.role, hit.snippet
+            ));
+        }
+    }
+    out.push_str(
+        "\nRead on with session=\"<chat id>\" and expand=[\"<id>\"], range or query. What an old chat says \
+         may no longer be true of the code.",
+    );
+    out
+}
+
 impl SessionRecallTool {
+    /// Searches the other chats, off the async threads: they can be hundreds of megabytes.
+    async fn every_chat(input: Input, ctx: &ToolCtx) -> Result<String, String> {
+        let query = input.query.unwrap_or_default();
+        if query.trim().is_empty()
+            || input.regex.is_some()
+            || input.range.is_some()
+            || input.touched
+            || !input.expand.is_empty()
+        {
+            return Err(
+                "`session: \"all\"` takes a `query` and nothing else but `limit`; the other inputs need the id \
+                 of one chat as `session`"
+                    .to_string(),
+            );
+        }
+        let session = open_session(ctx)?;
+        let limit = input.limit.unwrap_or(SEARCH_LIMIT).clamp(1, SEARCH_MAX);
+        let cancel = ctx.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            session.search_chats(&query, limit, PER_CHAT, &|| cancel.is_cancelled())
+        })
+        .await
+        .map_err(|e| format!("the search failed: {e}"))?
+        .map(|found| chats_text(&found))
+        .ok_or_else(|| "the search was cancelled".to_string())
+    }
+
+    /// The branch another chat of the project is on.
+    async fn other_chat(id: &str, ctx: &ToolCtx) -> Result<(Vec<Item>, Vec<Touch>), String> {
+        let session = open_session(ctx)?;
+        let (id, cwd) = (id.to_string(), ctx.cwd.clone());
+        tokio::task::spawn_blocking(move || {
+            let path = session.chat_file(&id).map_err(|e| e.to_string())?;
+            let branch =
+                SessionStore::branch_of(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            Ok(index(&branch, &cwd))
+        })
+        .await
+        .map_err(|e| format!("the chat could not be read: {e}"))?
+    }
+
     /// The branch the calling agent's conversation is on: the open session for the lead, its
     /// own transcript for a sub-agent.
     fn indexed(ctx: &ToolCtx) -> Result<(Vec<Item>, Vec<Touch>), String> {
-        let session = ctx
-            .services
-            .get::<SessionStore>()
-            .ok_or_else(|| "no session is open".to_string())?;
+        let session = open_session(ctx)?;
         if ctx.agent.depth == 0 {
             return Ok(session.with_branch(|branch| index(branch, &ctx.cwd)));
         }
@@ -482,7 +567,9 @@ impl Tool for SessionRecallTool {
          first; `regex` finds them by pattern, oldest first. `expand` returns entries in full by id, and \
          `range` every entry between two ids. `touched` lists the files you read and wrote with the \
          entries that did it. Entry ids are the ones summaries and `[result elided; ...]` notes name. \
-         Nothing is changed by a call."
+         `session` looks in the user's other chats of this project instead: \"all\" with a `query` finds \
+         what was said in any of them, a chat's id reads that one. Use it when the user refers to earlier \
+         work that is not in this conversation. Nothing is changed by a call."
     }
 
     fn schema(&self) -> Value {
@@ -500,6 +587,7 @@ impl Tool for SessionRecallTool {
                 },
                 "expand": {"type": "array", "items": {"type": "string"}, "description": "Entry ids to return in full"},
                 "touched": {"type": "boolean", "description": "List the files read and written, with the ids of the entries that did it"},
+                "session": {"type": "string", "description": "Another chat of this project to look in, by its id, or \"all\" to search every other chat (`query` only). Your own conversation when left out"},
                 "limit": {"type": "integer", "minimum": 1, "description": "Most entries to return: 10 by default for a search (at most 50), 20 for a range (at most 100)"}
             }
         })
@@ -522,7 +610,18 @@ impl Tool for SessionRecallTool {
             Ok(input) => input,
             Err(error) => return error,
         };
-        let (items, touches) = match Self::indexed(ctx) {
+        let chat = input.session.as_deref().map(|id| clean_id(id).to_string());
+        let indexed = match chat.as_deref() {
+            None | Some("") => Self::indexed(ctx),
+            Some(EVERY_CHAT) => {
+                return match Self::every_chat(input, ctx).await {
+                    Ok(text) => ToolOutput::text(text),
+                    Err(why) => ToolOutput::error(why),
+                };
+            }
+            Some(id) => Self::other_chat(id, ctx).await,
+        };
+        let (items, touches) = match indexed {
             Ok(indexed) => indexed,
             Err(why) => return ToolOutput::error(why),
         };

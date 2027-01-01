@@ -410,6 +410,55 @@ async fn only_the_branch_the_conversation_is_on_is_searched() {
 }
 
 #[tokio::test]
+async fn another_chat_of_the_project_is_found_by_its_words_and_read_by_its_id() {
+    let bench = bench();
+    bench
+        .session
+        .message(&Message::user("how did we do the tokenizer?"));
+    assert_eq!(
+        bench
+            .recall(json!({"query": "tokenizer", "session": "all"}))
+            .await,
+        "this project has no other chat"
+    );
+    let other = SessionStore::create(&bench.dir.path().join("sessions"), bench.dir.path(), None).unwrap();
+    let ids = compacted(&other);
+
+    let found = bench
+        .recall(json!({"query": "unicode tokenizer", "session": "all"}))
+        .await;
+    let chat = format!("chat {} · port the parser to the new tokenizer\n", other.id());
+    assert!(found.contains(&chat), "{found}");
+    let best = found.split_once(&chat).unwrap().1;
+    assert!(best.starts_with(&format!("{}  assistant ", ids.said)), "{found}");
+
+    // What a tool returned is not searched across chats, but is once the chat is named.
+    let none = bench
+        .recall(json!({"query": "zebra-stripe", "session": "all"}))
+        .await;
+    assert_eq!(none, "nothing said in the 1 other chat of this project matches");
+    let inside = bench
+        .recall(json!({"query": "zebra-stripe", "session": other.id()}))
+        .await;
+    assert!(inside.contains(&ids.read_result), "{inside}");
+    let full = bench
+        .recall(json!({"expand": [ids.read_result], "session": other.id()}))
+        .await;
+    assert!(full.contains(PARSER.trim_end()), "{full}");
+
+    for input in [
+        json!({"session": "all"}),
+        json!({"session": "all", "query": "x", "touched": true}),
+    ] {
+        assert!(bench.refused(input).await.contains("takes a `query`"));
+    }
+    assert_eq!(
+        bench.refused(json!({"session": "nope", "query": "x"})).await,
+        "this project has no chat `nope`"
+    );
+}
+
+#[tokio::test]
 async fn a_sub_agent_recalls_its_own_transcript() {
     let bench = bench();
     compacted(&bench.session);

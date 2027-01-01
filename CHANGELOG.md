@@ -5,6 +5,10 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+### Added
+
+- Agents can search your other chats of the same project, so "how did we fix that last week?" works: `session_recall` takes `session`, either `all` or the id of one chat.
+
 ## [0.54.8] - 2027-01-01
 
 ### Changed

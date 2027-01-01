@@ -14,6 +14,10 @@ use azazel_ai::{Message, ModelSpec, Role, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod chats;
+
+pub use chats::{Chat, ChatHit, ChatSearch};
+
 pub const SESSION_VERSION: u32 = 1;
 
 /// First line of a session file.
@@ -1995,15 +1999,19 @@ fn summarise(path: &Path) -> Option<SessionSummary> {
 /// The branch a session file ends on, read without opening the file for writing.
 fn read_branch(path: &Path) -> io::Result<Vec<Entry>> {
     let (_, entries) = read_file(path)?;
-    let by_id: HashMap<&str, &Entry> = entries.iter().map(|e| (e.id.as_str(), e)).collect();
+    let by_id: HashMap<String, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(at, entry)| (entry.id.clone(), at))
+        .collect();
+    let mut cursor = entries.iter().rposition(|entry| !entry.kind.is_journal());
+    // Moved out, not copied: a long chat can be hundreds of megabytes.
+    let mut entries: Vec<Option<Entry>> = entries.into_iter().map(Some).collect();
     let mut branch = Vec::new();
-    let mut cursor = entries.iter().rev().find(|entry| !entry.kind.is_journal());
-    while let Some(entry) = cursor {
-        branch.push(entry.clone());
-        if branch.len() > entries.len() {
-            break; // a parent cycle in a damaged file
-        }
+    // An entry that is gone was taken already: a parent cycle in a damaged file.
+    while let Some(entry) = cursor.and_then(|at| entries[at].take()) {
         cursor = entry.parent_id.as_deref().and_then(|id| by_id.get(id).copied());
+        branch.push(entry);
     }
     branch.reverse();
     Ok(branch)
