@@ -327,7 +327,11 @@ fn a_program_in_a_terminal_does_not_outlive_azazel() {
     let sandbox = Sandbox::new();
     let call = |id: &str, tool: &str, input: serde_json::Value| crate::common::call(id, tool, input);
     let start = |id: &str, command: &str| {
-        call(id, "shell", serde_json::json!({"command": command, "interactive": true}))
+        call(
+            id,
+            "shell",
+            serde_json::json!({"command": command, "interactive": true}),
+        )
     };
     let script = serde_json::json!({"lead": [
         start("c1", "trap '' HUP INT; echo $$ > pid; echo ready; sleep 60; sleep 60"),
@@ -348,7 +352,7 @@ fn a_program_in_a_terminal_does_not_outlive_azazel() {
         .iter()
         .filter(|event| event["type"] == "tool_end")
         .filter_map(|event| event["output"]["content"][0]["text"].as_str())
-        .last()
+        .next_back()
         .unwrap();
     let leads = read.lines().find_map(|line| line.strip_prefix("leads ")).unwrap();
     let ids: Vec<&str> = leads.split_whitespace().collect();
