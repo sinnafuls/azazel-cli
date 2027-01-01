@@ -513,7 +513,7 @@ async fn fetch(
     inner: &Weak<Inner>,
     config: &ServerConfig,
     peer: &Peer<RoleClient>,
-) -> Result<(Vec<Arc<ProxyTool>>, Option<Vec<Prompt>>), String> {
+) -> Result<(Vec<Arc<ProxyTool>>, Option<Vec<Prompt>>), ConnectError> {
     let (server, limit) = (config.name.as_str(), config.timeout);
     let capabilities = peer.peer_info().map(|info| info.capabilities.clone());
     let mut tools = Vec::new();
@@ -527,8 +527,8 @@ async fn fetch(
                     .map(|tool| Arc::new(ProxyTool::new(inner.clone(), server, described(tool))))
                     .collect();
             }
-            Ok(Err(e)) => return Err(format!("could not list tools: {e}")),
-            Err(_) => return Err("listing tools timed out".to_string()),
+            Ok(Err(e)) => return Err(client::request_error("could not list tools", e)),
+            Err(_) => return Err(ConnectError::Retry("listing tools timed out".to_string())),
         }
     }
     let mut prompts = Some(Vec::new());
@@ -608,7 +608,7 @@ async fn supervise(weak: Weak<Inner>, name: String) {
         let attempt = match client::connect(&config, handler, &inner.credentials).await {
             Ok(running) => match inner.catalogue(&config, running.peer()).await {
                 Ok(catalog) => Ok((running, catalog)),
-                Err(why) => Err(ConnectError::Retry(why)),
+                Err(why) => Err(why),
             },
             Err(e) => Err(e),
         };
@@ -792,7 +792,7 @@ impl Inner {
         self: &Arc<Self>,
         config: &ServerConfig,
         peer: &Peer<RoleClient>,
-    ) -> Result<Catalog, String> {
+    ) -> Result<Catalog, ConnectError> {
         let listed = fetch(&Arc::downgrade(self), config, peer).await;
         let instructions = peer.peer_info().and_then(|info| info.instructions.clone());
         let known = self
@@ -812,13 +812,15 @@ impl Inner {
                 self.keep(config, &catalog);
                 Ok(catalog)
             }
-            Err(why) => match known.filter(|known| !known.tools.is_empty()) {
+            // Tools that were known do not make up for a login the server wants.
+            Err(ConnectError::Retry(why)) => match known.filter(|known| !known.tools.is_empty()) {
                 Some(known) => {
                     tracing::warn!("mcp server {}: {why}; the tools it had are kept", config.name);
                     Ok(known)
                 }
-                None => Err(why),
+                None => Err(ConnectError::Retry(why)),
             },
+            Err(refused) => Err(refused),
         }
     }
 
@@ -906,6 +908,10 @@ impl Inner {
         let (tools, prompts) = match fetch(&Arc::downgrade(self), &config, &peer).await {
             Ok(listed) => listed,
             Err(why) => {
+                let why = match why {
+                    ConnectError::NeedsAuth => format!("it needs a login: /mcp login {server}"),
+                    ConnectError::Fatal(why) | ConnectError::Retry(why) => why,
+                };
                 tracing::warn!("mcp server {server}: {why}; the tools it had are kept");
                 return;
             }
@@ -1806,6 +1812,32 @@ mod tests {
         manager.shutdown();
         let written: Cached = serde_json::from_str(&std::fs::read_to_string(&cache).unwrap()).unwrap();
         assert_eq!((written.tools.len(), written.prompts.len()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_login_wanted_at_listing_is_asked_for_and_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(matchers::body_partial_json(
+            serde_json::json!({ "method": "tools/list" }),
+        ))
+        .respond_with(ResponseTemplate::new(401).insert_header("WWW-Authenticate", "Bearer"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+        Mock::given(matchers::any())
+            .respond_with(answering)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let entry = serde_json::json!({ "s": { "type": "http", "url": server.uri() } });
+        let manager = manager_of(dir.path(), entry, Services::new());
+        manager.start();
+        until(&manager, |entry| {
+            entry.state != State::Connecting || entry.failures > 0
+        })
+        .await;
+        assert_eq!(manager.status()[0].state, State::NeedsAuth);
+        manager.shutdown();
     }
 
     #[tokio::test]

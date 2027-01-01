@@ -34,6 +34,25 @@ fn handshake_error(error: rmcp::service::ClientInitializeError) -> ConnectError 
     }
 }
 
+/// A request after the handshake that failed, `what` saying which: a server that wants a login
+/// there is treated as one that wants it in the handshake.
+pub(crate) fn request_error(what: &str, error: rmcp::ServiceError) -> ConnectError {
+    let why = format!("{what}: {error}");
+    let refused = match error {
+        rmcp::ServiceError::TransportSend(error) => {
+            handshake_error(rmcp::service::ClientInitializeError::TransportError {
+                error,
+                context: what.to_string().into(),
+            })
+        }
+        _ => ConnectError::Retry(String::new()),
+    };
+    match refused {
+        ConnectError::NeedsAuth => refused,
+        _ => ConnectError::Retry(why),
+    }
+}
+
 /// The most of one line of a server's stderr that is held; the rest of it follows as more lines.
 const STDERR_LINE: u64 = 8 * 1024;
 
