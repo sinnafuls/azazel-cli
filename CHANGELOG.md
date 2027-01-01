@@ -17,7 +17,7 @@ GitHub are its section here.
 - A scheduled run for a chat that is open in a terminal is skipped. A one-time schedule ends with that reason.
 - When a command runs in another directory than the agent's, the approval says `runs in <dir>`.
 - The screens of the 16 terminal programs that ended last are kept. `pty` needs no `id` to read while only one program is running; `send` and `stop` need one once there is more than one terminal.
-- azazel runs two runtime workers instead of one per core, so a long chat holds less memory: after 600 turns about 100 MB instead of 120 MB on a 16-core PC. `TOKIO_WORKER_THREADS` sets another number.
+- azazel runs two runtime workers instead of one per core, so a long chat holds less memory: after 600 turns about 106 MB instead of 117 MB on a 16-core PC. `TOKIO_WORKER_THREADS` sets another number.
 - On Windows, a command whose `cwd` is a network share outside the project is refused before azazel looks into the share. `/add-dir` adds it.
 - `tools.call_timeout_secs` no longer applies to MCP tools, which have time limits of their own.
 - `azazel remote` and `azazel serve`: a view device can no longer make links, or restart a session that stopped in the middle of a run.
@@ -30,7 +30,7 @@ GitHub are its section here.
 - Trust decisions survive a crash or two saves at once, and a `trust.json` that cannot be read is kept aside.
 - A full disk or a crash during a save no longer loses the earlier part of a chat or stops it from opening. azazel tells you when a chat cannot be saved, keeps trying, and tells you when it is saved again.
 - An empty chat is no longer deleted on close when another window has written to it.
-- Reopening and browsing long chats uses less memory: a chat of 600 turns takes about 70 MB to reopen instead of 103 MB.
+- Reopening and browsing long chats uses less memory: a chat of 600 turns takes about 70 MB to reopen instead of 84 MB.
 - Pressing `Esc` keeps the text the model had already written, in the conversation and in the session.
 - A long turn that Anthropic pauses goes on instead of ending as if it were complete.
 - A Gemini tool call that could not be read is tried again.
