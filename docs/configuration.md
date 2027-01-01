@@ -82,6 +82,9 @@ Other `AZAZEL_` variables are not config overrides: `AZAZEL_HOME` (home director
 binary), `AZAZEL_HOOKS_DISABLED` (load no hooks), `AZAZEL_NO_UPDATE_CHECK` (skip the update check),
 `AZAZEL_GLYPHS` (`nerd`, `unicode` or `ascii`, over `tui.glyphs`).
 
+`TOKIO_WORKER_THREADS` sets the number of threads azazel runs its own work on (default 2). More threads hold more memory
+after a long chat.
+
 ## Models
 
 ```toml

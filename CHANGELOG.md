@@ -5,7 +5,7 @@ GitHub are its section here.
 
 ## [Unreleased]
 
-## [0.54.8] - 2026-12-31
+## [0.54.8] - 2027-01-01
 
 ### Changed
 
@@ -16,7 +16,9 @@ GitHub are its section here.
 - Opening a chat that is already open in another window gives you a copy of it, with a notice, instead of two windows writing into one file. The copy has the chat's scratch files and sub-agent transcripts (newest first, up to 128 MB) and is removed on close if nothing was added to it.
 - A scheduled run for a chat that is open in a terminal is skipped. A one-time schedule ends with that reason.
 - When a command runs in another directory than the agent's, the approval says `runs in <dir>`.
-- The screens of the 16 terminal programs that ended last are kept, and `pty` needs no `id` while only one program is running.
+- The screens of the 16 terminal programs that ended last are kept. `pty` needs no `id` to read while only one program is running; `send` and `stop` need one once there is more than one terminal.
+- azazel runs two runtime workers instead of one per core, so a long chat holds less memory: after 600 turns about 100 MB instead of 120 MB on a 16-core PC. `TOKIO_WORKER_THREADS` sets another number.
+- On Windows, a command whose `cwd` is a network share outside the project is refused before azazel looks into the share. `/add-dir` adds it.
 - `tools.call_timeout_secs` no longer applies to MCP tools, which have time limits of their own.
 - `azazel remote` and `azazel serve`: a view device can no longer make links, or restart a session that stopped in the middle of a run.
 
@@ -41,10 +43,13 @@ GitHub are its section here.
 - Language servers, MCP servers and other helper programs no longer get the machine secret of a session started by `azazel serve`.
 - On Linux and macOS, commands end when azazel is killed or its terminal is closed, and what a background job left running ends with the job.
 - A background job counts as ended only once its output is in, and one ended by a signal says so.
-- Stopping a terminal program that ignores the hangup kills it after a second, on Linux and macOS.
+- Stopping a terminal program that ignores the hangup kills it after a second, on Linux and macOS, and such a program no longer outlives azazel.
+- On Linux and macOS, deleting `..` from a linked folder is refused when the link leads to a place that may never be deleted, such as your home folder.
 - An MCP server whose tools cannot be listed for a moment keeps the tools it had.
 - Signing in to an MCP server no longer connects one you have not approved.
 - Two azazel windows no longer renew the same MCP sign-in at once, which could sign you out.
+- An MCP server that wants a login only when its tools are listed shows `needs login`.
+- The name or arguments of a project's MCP server can no longer add lines to the question whether it may start.
 - An MCP server that prints text that is not UTF-8 to its error output keeps working.
 - A Cursor key that comes from a command is fetched again when Cursor refuses it.
 - `azazel remote`: a mode written with spaces can no longer start a session in `bypass` while `remote.allow_bypass` is off.
