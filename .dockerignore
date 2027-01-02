@@ -13,11 +13,10 @@ web/build
 web/.svelte-kit
 web/test-results
 web/playwright-report
-# Nothing in the image is built from these (only tests include a file of docs/), so a change there
-# keeps the cached layers.
+# Nothing in the image is built from these, so a change there keeps the cached layers. docs/ is not
+# among them: its pages are embedded in the binary.
 .github/
 deploy/
-docs/
 tests/docker/
 install/
 web/tests/

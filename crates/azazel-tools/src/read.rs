@@ -278,7 +278,7 @@ impl Tool for ReadTool {
 }
 
 /// `text` as numbered lines, and the first and last line that are in it (`None` when none is).
-pub(crate) fn render_text(
+pub fn render_text(
     text: &str,
     offset: Option<usize>,
     limit: Option<usize>,

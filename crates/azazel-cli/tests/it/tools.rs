@@ -382,6 +382,35 @@ fn read_takes_the_addresses_of_sessions_jobs_and_memories() {
     );
 }
 
+#[test]
+fn agents_are_told_of_the_built_in_documentation_and_can_read_it() {
+    let sandbox = Sandbox::new();
+    let script = calls(&[
+        ("read", json!({ "path": "azazel://" })),
+        ("read", json!({ "path": "azazel://search/worktree isolation" })),
+        (
+            "read",
+            json!({ "path": "azazel://goals", "offset": 1, "limit": 1 }),
+        ),
+        ("read", json!({ "path": "azazel://nope" })),
+    ]);
+    // The default mode asks nobody in a print run: reading the pages needs no permission.
+    let output = sandbox.azazel(&script, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let results = sandbox.results();
+    assert!(results[0].contains("- azazel://permissions: "), "{}", results[0]);
+    assert!(results[1].contains("azazel://team#"), "{}", results[1]);
+    assert!(results[2].starts_with("1\t# "), "{}", results[2]);
+    assert!(results[3].contains("has no page `nope`"), "{}", results[3]);
+    let told = |request: &Value| request["system"].to_string().contains("azazel://search/");
+    assert!(told(&sandbox.requests()[0]));
+
+    // A prompt that replaces the lead's own is left as it was written.
+    let output = sandbox.azazel(&calls(&[]), &["--system-prompt", "Be brief."]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!told(&sandbox.requests()[0]));
+}
+
 /// A program that replaces the content of the file it is given with `formatted`.
 fn fake_formatter(dir: &Path) -> String {
     let (name, body) = if cfg!(windows) {

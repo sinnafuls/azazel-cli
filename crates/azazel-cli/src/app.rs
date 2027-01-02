@@ -862,6 +862,12 @@ impl App {
                 .map(|value| text_or_file("--append-system-prompt", value, &paths.cwd))
                 .transpose()?,
         })?;
+        // In a machine session `read` runs on that machine, which does not take the address.
+        if cli.machine.is_none() {
+            registry.load(&crate::manual::ManualExt {
+                lead: cli.system_prompt.is_none(),
+            })?;
+        }
         registry.load(&SessionNamesExt {
             auto_name: config.session.auto_name,
         })?;

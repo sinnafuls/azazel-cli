@@ -1491,6 +1491,9 @@ note: called as `bash`; the tool is `shell`; `timeout` was a number in a string,
 | `pr://`, `issue://` | The open pull requests or issues of the repository (`gh pr list`, `gh issue list`, 30 at most) |
 | `pr://<n>`, `issue://<n>` | One pull request or issue: title, state, author, labels, description and comments; for a pull request also its branch, a summary of its checks and the changed files. `#<n>` in a prompt attaches the same text, see [GitHub](github.md) |
 | `pr://<n>/diff` | A pull request's diff |
+| `azazel://` | The pages of this documentation, one line each; see [below](#azazels-own-documentation) |
+| `azazel://<page>`, `azazel://<page>#<section>` | A page (`azazel://team`) or one section of it |
+| `azazel://search/<words>` | The 10 sections that match the words best, with their addresses |
 
 `pr://` and `issue://` run the [`gh`](https://cli.github.com) program in the agent's working directory, with the
 account `gh` is signed in to, and exist only when `gh` is on `PATH` (`azazel doctor` says whether it is). They
@@ -1508,6 +1511,15 @@ Writing there is not a change to the project: it is never asked about, in plan m
 
 A scheme says what reading one of its addresses touches. Addresses that stay on this machine are plain reads.
 Extensions can add more schemes; see [extensions](extensions.md).
+
+### azazel's own documentation
+
+These pages are built into the binary, in the version that runs, and agents are told in their system prompt that
+they can read them. Ask "can azazel do X?" or "set up Y for me" and the agent looks it up, without the network.
+
+A page or section longer than 16 KB comes back as its opening and the list of its sections with their sizes, so
+that an agent reads the one it needs. `offset` and `limit` of `read` return lines of the whole page or section
+instead. In a session on a [connected machine](hosted.md) the addresses are not available, as `read` runs there.
 
 ## `[tools]` configuration
 

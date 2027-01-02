@@ -40,6 +40,7 @@ pub mod login;
 pub mod loops;
 #[cfg(feature = "lsp")]
 mod lsp_cli;
+pub mod manual;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 #[cfg(feature = "memory")]

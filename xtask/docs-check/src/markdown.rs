@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use azazel_cli::manual::slug;
+
 /// One page, with the path it is named by in findings (`docs/tools.md`).
 #[derive(Debug, Clone)]
 pub struct Page {
@@ -229,34 +231,6 @@ fn without_code_spans(text: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// The anchor GitHub makes of a heading: lower case, formatting and punctuation dropped, spaces
-/// to hyphens.
-pub fn slug(heading: &str) -> String {
-    // A link in a heading counts by its text.
-    let mut text = String::new();
-    let mut rest = heading;
-    while let Some(open) = rest.find('[') {
-        let Some(close) = rest[open..].find("](") else {
-            break;
-        };
-        let Some(end) = rest[open + close..].find(')') else {
-            break;
-        };
-        text.push_str(&rest[..open]);
-        text.push_str(&rest[open + 1..open + close]);
-        rest = &rest[open + close + end + 1..];
-    }
-    text.push_str(rest);
-    text.to_lowercase()
-        .chars()
-        .filter_map(|c| match c {
-            ' ' => Some('-'),
-            c if c.is_alphanumeric() || c == '-' || c == '_' => Some(c),
-            _ => None,
-        })
-        .collect()
 }
 
 #[cfg(test)]

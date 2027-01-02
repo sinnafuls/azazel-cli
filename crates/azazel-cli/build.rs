@@ -1,5 +1,6 @@
-//! Deflates the changelog that ships inside the binary (`changelog::shipped` inflates it) and, for a
-//! Windows target, embeds the icon and the file details that Explorer shows.
+//! Deflates the changelog and the documentation that ship inside the binary (`changelog::shipped` and
+//! `manual` inflate them) and, for a Windows target, embeds the icon and the file details that
+//! Explorer shows.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,11 +17,33 @@ fn main() -> std::io::Result<()> {
     let mut packed = DeflateEncoder::new(Vec::new(), Compression::best());
     packed.write_all(&std::fs::read(SOURCE)?)?;
     std::fs::write(out_dir.join("CHANGELOG.md.deflate"), packed.finish()?)?;
+    pack_docs(&out_dir)?;
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         windows_resource(&out_dir)?;
     }
     Ok(())
+}
+
+/// The pages of `docs/` in one file: the name of each without `.md`, a line break and its text,
+/// with a NUL between pages.
+fn pack_docs(out_dir: &Path) -> std::io::Result<()> {
+    const DOCS: &str = "../../docs";
+    println!("cargo:rerun-if-changed={DOCS}");
+    let mut pages = Vec::new();
+    for entry in std::fs::read_dir(DOCS)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|extension| extension == "md")
+            && let Some(name) = path.file_stem()
+        {
+            let text = std::fs::read_to_string(&path)?.replace('\r', "");
+            pages.push(format!("{}\n{text}", name.to_string_lossy()));
+        }
+    }
+    pages.sort();
+    let mut packed = DeflateEncoder::new(Vec::new(), Compression::best());
+    packed.write_all(pages.join("\0").as_bytes())?;
+    std::fs::write(out_dir.join("docs.deflate"), packed.finish()?)
 }
 
 /// A resource is cosmetic, so a machine without a resource compiler (a cross build without
