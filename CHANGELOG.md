@@ -5,6 +5,8 @@ GitHub are its section here.
 
 ## [Unreleased]
 
+## [0.54.10] - 2027-01-02
+
 ### Added
 
 - azazel's documentation is built in for agents: they can list, read and search it at `azazel://`, so you can ask any model what azazel can do or how to set something up.
